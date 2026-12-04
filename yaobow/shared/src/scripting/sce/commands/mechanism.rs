@@ -7,6 +7,36 @@ use imgui::Ui;
 use radiance::comdef::ISceneManager;
 
 #[derive(Debug, Clone)]
+pub struct SceCommandOpenDoor {
+    id: i32,
+    remaining: f32,
+}
+
+impl SceCommandOpenDoor {
+    pub fn new(id: i32) -> Self { Self { id, remaining: 0. } }
+}
+
+impl SceCommand for SceCommandOpenDoor {
+    fn blocks_script(&self) -> bool { true }
+
+    fn initialize(&mut self, scenes: ComRc<ISceneManager>, state: &mut SceState) {
+        if state.asset_mgr().game() == crate::GameType::PAL3
+            && let Ok(id) = u16::try_from(self.id)
+            && let Some(scene) = scenes.scn_scene()
+            && let Some(duration) = scene.inner::<ScnScene>().open_scripted_door(id)
+        {
+            state.global_state_mut().set_adv_input_enabled(false);
+            self.remaining = duration;
+        }
+    }
+
+    fn update(&mut self, _: ComRc<ISceneManager>, _: &Ui, state: &mut SceState, elapsed: f32) -> bool {
+        self.remaining -= elapsed.max(0.);
+        self.remaining <= 0. || state.fast_forward()
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct SceCommandTrigger {
     id: i32,
 }

@@ -35,6 +35,15 @@ pub struct SceVm {
 }
 
 impl SceVm {
+    pub(crate) fn restart_warehouse_search(&mut self) {
+        // Entry coordinates from Q01 SCE procedure 1013, after the first briefing.
+        self.state.global_state_mut().set_adv_input_enabled(false);
+        self.active_commands
+            .push(Box::new(SceCommandLoadScene::new("Q01".into(), "ya".into())));
+        self.active_commands.push(Box::new(SceCommandRoleSetLayer::new(-1, 0)));
+        self.active_commands.push(Box::new(SceCommandRoleSetPos::new(-1, 51, 48)));
+    }
+
     pub fn is_busy(&self) -> bool {
         self.state.global_state().story_battle().suspended()
             || !self.state.global_state().adv_input_enabled()
@@ -561,8 +570,7 @@ impl SceProcContext {
                 command!(self, SceCommandGetMoney, var: i16)
             }
             50 => {
-                // GetFavor
-                nop_command!(self, GetFavor, i16, i32)
+                command!(self, SceCommandGetFavor, var: i16, role: i32)
             }
             51 => {
                 // AddSkill
@@ -597,8 +605,7 @@ impl SceProcContext {
                 command!(self, SceCommandDlgFace, id: i32, face_name: string, left_or_right: i32)
             }
             68 => {
-                // Note
-                nop_command!(self, Note, string)
+                command!(self, SceCommandLocationNote, text: string)
             }
             69 => {
                 // FadeOut
@@ -659,12 +666,11 @@ impl SceProcContext {
                 nop_command!(self, Caption, string, i32)
             }
             87 => {
-                // OpenDoor
-                nop_command!(self, OpenDoor, i32)
+                command!(self, SceCommandOpenDoor, id: i32)
             }
             88 => {
                 // HY_Mode
-                nop_command!(self, HY_Mode, i32)
+                command!(self, SceCommandHyMode, mode: i32)
             }
             89 => {
                 // HY_FLY
@@ -684,13 +690,18 @@ impl SceProcContext {
                 // FadeInWhite
                 command!(self, SceCommandFadeInWhite)
             }
+            100 => {
+                // Deal: opens the merchant named by a DealScript configuration path.
+                command!(self, SceCommandOpenShop, config_path: string)
+            }
+            101 => command!(self, SceCommandGetPawnshopRank, var: i16),
             102 => {
                 // SwitchRS
                 nop_command!(self, SwitchRS, i32)
             }
             104 => {
                 // APPR Entry
-                nop_command!(self, APPREntry)
+                Some(Box::new(SceCommandAppraisal::default()))
             }
             106 => {
                 // ENCAMP_Entry

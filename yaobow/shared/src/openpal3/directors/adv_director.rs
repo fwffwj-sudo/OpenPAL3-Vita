@@ -175,26 +175,23 @@ impl AdventureDirector {
         dialog_renderer: ComRc<crate::openpal3::comdef::IPal3DialogRenderer>,
         status_renderer: ComRc<crate::openpal3::comdef::IPal3StatusRenderer>,
     ) -> Option<Self> {
-        let p_state = match PersistentState::try_load(app_name, slot) {
+        let mut p_state = match PersistentState::try_load(app_name, slot) {
             Ok(state) => state,
             Err(error) => {
                 log::error!("Cannot load save {slot}: {error}");
                 return None;
             }
         };
-        let scene_name = p_state.scene_name();
-        let sub_scene_name = p_state.sub_scene_name();
-        if scene_name.is_none() || sub_scene_name.is_none() {
+        let (Some(scene_name), Some(saved_block)) = (p_state.scene_name(), p_state.sub_scene_name()) else {
             log::error!("Cannot load save {}: scene or sub_scene is empty", slot);
             return None;
-        }
-        if !asset_mgr.scene_exists(
-            scene_name.as_ref().unwrap(),
-            sub_scene_name.as_ref().unwrap(),
-        ) {
+        };
+        let sub_scene_name = asset_mgr.resolve_scene_block(&scene_name, &saved_block);
+        if !asset_mgr.scene_exists(&scene_name, sub_scene_name) {
             log::error!("Cannot load save {slot}: saved scene is not installed");
             return None;
         }
+        p_state.set_scene_name(scene_name.clone(), sub_scene_name.to_owned());
 
         let show_loading = asset_mgr.game() == crate::GameType::PAL3;
         let mut global_state = GlobalState::new(
@@ -209,8 +206,8 @@ impl AdventureDirector {
             input_engine.clone(),
             ui.clone(),
             scene_manager.clone(),
-            asset_mgr.load_sce(scene_name.as_ref().unwrap()),
-            scene_name.as_ref().unwrap().clone(),
+            asset_mgr.load_sce(&scene_name),
+            scene_name.clone(),
             asset_mgr.clone(),
             global_state,
             sce_vm_options,
@@ -220,11 +217,7 @@ impl AdventureDirector {
 
         // don't draw curtain when loading a save
         sce_vm.state_mut().set_curtain(0.);
-        sce_vm.state_mut().try_call_proc_by_name(&format!(
-            "_{}_{}",
-            scene_name.as_ref().unwrap(),
-            sub_scene_name.as_ref().unwrap()
-        ));
+        sce_vm.state_mut().try_call_proc_by_name(&format!("_{scene_name}_{sub_scene_name}"));
 
         let director = Self {
             props: RefCell::new(AdventureDirectorProps {
@@ -434,12 +427,16 @@ enum SaveLoadPhase {
 
 impl AdventureDirectorProps {
     fn update_combat_trial(&mut self, delta_sec: f32) -> bool {
-        self.combat_trial.update(
+        let active = self.combat_trial.update(
             self.sce_vm.global_state_mut(),
             &self.scene_manager,
             self.ui.ui(),
             delta_sec,
-        )
+        );
+        if self.combat_trial.take_return_to_title() {
+            self.sce_vm.state().request_menu_exit();
+        }
+        active
     }
 
     fn create_scene(&mut self, deferred: bool) {
@@ -483,6 +480,14 @@ impl AdventureDirectorProps {
             .borrow_mut()
             .set_position(&global_state.persistent_state_mut().position());
         global_state.play_default_bgm();
+        if global_state.asset_mgr().game() == crate::GameType::PAL3 {
+            if global_state.persistent_state().huaying_mode()
+                == crate::openpal3::states::persistent_state::HuayingMode::Following
+            {
+                scn.follow_with_huaying(&role_entity, role.inner::<RoleController>().nav_layer(), 0.);
+            }
+            self.sce_vm.state_mut().show_scene_title(scn.name(), scn.sub_name());
+        }
     }
 
     fn play_mechanism_sound(&mut self, sound: &str) {
@@ -604,6 +609,36 @@ impl AdventureDirectorProps {
         // transforms all hold their pose; we also skip the world sim
         // below so movement/triggers stop too.
         let adv_enabled = self.sce_vm.global_state().adv_input_enabled();
+        #[cfg(target_os = "vita")]
+        if let Some(scene) = self.scene_manager.scn_scene() {
+            let scn = scene.inner::<crate::openpal3::scene::ScnScene>();
+            if scn.name().eq_ignore_ascii_case("Q01") && scn.scene_type() == 0 {
+                // Bound outdoor draw distance during exploration. Scripted cameras
+                // retain their original range for wide shots and scene transitions.
+                let far_clip = if adv_enabled && !self.sce_vm.is_busy() {
+                    2200.
+                } else {
+                    radiance::scene::Camera::DEFAULT_FAR_CLIP
+                };
+                if let Some(world) = self.scene_manager.scene() {
+                    world.camera_mut().set_far_clip(far_clip);
+                }
+            }
+        }
+        #[cfg(target_os = "vita")]
+        if adv_enabled
+            && !was_loading
+            && !self.sce_vm.is_loading()
+            && self.input_engine.borrow().get_key_state(Key::GamePadStart).pressed()
+        {
+            let renderer = self.sce_vm.state().status_renderer();
+            let opening = !renderer.is_menu_open();
+            renderer.set_menu_open(opening);
+            if !opening {
+                // Consume START before resuming movement and world triggers.
+                return None;
+            }
+        }
         let menu_open = self.sce_vm.state().status_renderer().is_menu_open();
         let freeze = (adv_enabled && menu_open) || was_loading || self.sce_vm.is_loading();
         if let Some(scene) = self.scene_manager.scene() {
@@ -749,6 +784,38 @@ impl AdventureDirectorProps {
         };
 
         let scene_rc = self.scene_manager.scn_scene().unwrap();
+        if self.sce_vm.state().asset_mgr().game() == crate::GameType::PAL3
+            && self.sce_vm.global_state().persistent_state().huaying_mode()
+            == crate::openpal3::states::persistent_state::HuayingMode::Following
+            && let Some(leader) = self.scene_manager.get_resolved_role(self.sce_vm.state(), -1)
+        {
+            scene_rc.inner::<crate::openpal3::scene::ScnScene>()
+                .follow_with_huaying(&leader, nav_layer, delta_sec);
+        }
+        if !self.sce_vm.is_busy() {
+            let scene = scene_rc.inner::<crate::openpal3::scene::ScnScene>();
+            if let Some(guard) = scene.detect_warehouse_guard(nav_layer, &position) {
+                // The main-story variable has value 30901 while looking for clothes.
+                let searching = self.sce_vm.global_state().persistent_state().get_global(i16::MIN)
+                    == Some(30901);
+                log::info!(
+                    "PAL3 warehouse guard {guard} spotted the player in {}/{}; restarting={searching}",
+                    scene.name(),
+                    scene.sub_name()
+                );
+                if searching {
+                    self.sce_vm.restart_warehouse_search();
+                }
+                self.sce_vm.state_mut().show_mechanism_notice(
+                    if searching {
+                        "被巡守发现了，重新来过。"
+                    } else {
+                        "巡守发现了景天。"
+                    }.into(),
+                );
+                return None;
+            }
+        }
         let proc_id_opt = {
             let s = scene_rc.inner::<crate::openpal3::scene::ScnScene>();
             s.test_nav_trigger(nav_layer, &position)
@@ -808,9 +875,29 @@ impl AdventureDirectorProps {
             self.layer_switch_triggered = false;
         }
 
-        let input = self.input_engine.borrow_mut();
-        if input.get_key_state(Key::F).pressed() || input.get_key_state(Key::GamePadEast).pressed()
-        {
+        if cfg!(target_os = "vita") && !self.sce_vm.is_busy() {
+            let ui = self.ui.ui();
+            let io = ui.io();
+            if !io.want_capture_mouse
+                && ui.is_mouse_released(imgui::MouseButton::Left)
+                && let Some(proc_id) = scene_rc
+                    .inner::<crate::openpal3::scene::ScnScene>()
+                    .tap_loot(nav_layer, &position, io.mouse_pos, io.display_size)
+            {
+                if let Some(proc_id) = proc_id {
+                    self.sce_vm.call_proc(proc_id);
+                }
+                return None;
+            }
+        }
+
+        let interact_pressed = {
+            let input = self.input_engine.borrow();
+            input.get_key_state(Key::F).pressed()
+                || input.get_key_state(Key::GamePadEast).pressed()
+                || (cfg!(target_os = "vita") && input.get_key_state(Key::GamePadSouth).pressed())
+        };
+        if interact_pressed {
             let trigger_proc_id = {
                 let scene = scene_rc.inner::<crate::openpal3::scene::ScnScene>();
                 scene
@@ -829,6 +916,7 @@ impl AdventureDirectorProps {
             if let Some(proc_id) = trigger_proc_id {
                 debug!("New proc triggerd: {}", proc_id);
                 self.sce_vm.call_proc(proc_id);
+                return None;
             }
             if scene_rc
                 .inner::<crate::openpal3::scene::ScnScene>()

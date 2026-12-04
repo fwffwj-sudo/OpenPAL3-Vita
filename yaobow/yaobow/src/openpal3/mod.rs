@@ -22,6 +22,18 @@ pub fn run_openpal3_with_agent(agent: Option<Pal4AgentBootOptions>) {
         "initializing OpenPAL3 with asset_path={}",
         opts.asset_path.as_deref().unwrap_or("(empty)")
     );
+    #[cfg(vita)]
+    if let Some(root) = opts.asset_path.as_deref() {
+        let package = std::path::Path::new(root).join("basedata/basedata.cpk");
+        if let Err(error) = std::fs::File::open(&package) {
+            let message = format!(
+                "Cannot open PAL3 game data.\n{}\n{error}\n\nMove the PAL3 game folders to {root}.",
+                package.display()
+            );
+            radiance::application::Platform::show_error_dialog("OpenPAL3", &message);
+            return;
+        }
+    }
     run_app(opts);
 }
 

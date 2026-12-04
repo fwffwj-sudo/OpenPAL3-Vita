@@ -19,6 +19,8 @@ pub fn create_radiance_engine(
     platform: &mut Platform,
     options: crate::rendering::RenderingEngineOptions,
 ) -> Result<CoreRadianceEngine, Box<dyn Error>> {
+    #[cfg(vita)]
+    log::info!("vita: creating ImGui context");
     let ui_manager = Rc::new(UiManager::new(platform));
 
     #[cfg(windows)]
@@ -51,7 +53,10 @@ pub fn create_radiance_engine(
     )?));
 
     #[cfg(vitagl)]
-    let rendering_engine = Rc::new(RefCell::new(crate::rendering::VitaGLRenderingEngine::new()));
+    let rendering_engine = {
+        log::info!("vita: initializing VitaGL renderer");
+        Rc::new(RefCell::new(crate::rendering::VitaGLRenderingEngine::new()))
+    };
 
     #[cfg(vitagl)]
     let _ = options;
@@ -98,6 +103,8 @@ pub fn create_radiance_engine(
         }));
     }
 
+    #[cfg(vita)]
+    log::info!("vita: initializing OpenAL audio");
     let audio_engine = Rc::new(OpenAlAudioEngine::new());
     let input_engine = crate::input::CoreInputEngine::new(platform);
     let scene_manager = ComRc::from_object(DefaultSceneManager::new());

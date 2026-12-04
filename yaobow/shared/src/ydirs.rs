@@ -19,7 +19,7 @@ pub fn save_dir() -> PathBuf {
 
     #[cfg(vita)]
     {
-        PathBuf::from("ux0:yaobow")
+        PathBuf::from("ux0:/data/yaobow")
     }
 }
 
@@ -36,6 +36,6 @@ pub fn config_dir() -> PathBuf {
 
     #[cfg(vita)]
     {
-        PathBuf::from("ux0:yaobow")
+        PathBuf::from("ux0:/data/yaobow")
     }
 }

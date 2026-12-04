@@ -121,6 +121,12 @@ pub struct ScnRole {
     pub dw154: Vec<u32>,
 }
 
+impl ScnRole {
+    pub fn is_warehouse_patrol(&self) -> bool {
+        self.b1 == 4
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ScnFile {
     pub cpk_name: String,

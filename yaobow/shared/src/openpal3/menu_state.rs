@@ -40,6 +40,7 @@ pub struct Pal3MenuState {
     effects: RefCell<super::menu_effects::ItemEffects>,
     sounds: RefCell<Vec<&'static str>>,
     menu_was_open: Cell<bool>,
+    battle_trial_enabled: Cell<bool>,
     thumbnail_uploader: RefCell<Option<radiance_scripting::services::sprite::SpriteUploader>>,
 }
 
@@ -148,6 +149,7 @@ impl Pal3MenuState {
             effects: RefCell::new(super::menu_effects::ItemEffects::default()),
             sounds: RefCell::new(Vec::new()),
             menu_was_open: Cell::new(false),
+            battle_trial_enabled: Cell::new(false),
             thumbnail_uploader: RefCell::new(None),
         })
     }
@@ -314,6 +316,48 @@ impl Pal3MenuState {
 }
 
 impl IPal3MenuStateImpl for Pal3MenuState {
+    fn formation_slot(&self, role: i32) -> i32 {
+        let state = self.state.borrow();
+        let party = state.party();
+        if party.contains(role) {
+            party.formation_slot(role).map_or(0, i32::from)
+        } else {
+            0
+        }
+    }
+
+    fn place_member(&self, role: i32, slot: i32) -> bool {
+        u8::try_from(slot).is_ok_and(|slot| self.state.borrow_mut().party_mut().place_member(role, slot))
+    }
+
+    fn handbook_count(&self, category: i32) -> i32 {
+        self.handbook_entries(&self.state.borrow(), category).count() as i32
+    }
+
+    fn handbook_enemy(&self, category: i32, index: i32) -> i32 {
+        self.handbook_entries(&self.state.borrow(), category)
+            .nth(index as usize)
+            .map_or(0, |enemy| enemy.id as i32)
+    }
+
+    fn handbook_name(&self, id: i32) -> &str {
+        self.data.as_ref().and_then(|data| data.combat_role(id as u32))
+            .map_or("", |enemy| enemy.name.as_str())
+    }
+
+    fn handbook_description(&self, id: i32) -> &str {
+        self.data.as_ref().and_then(|data| data.combat_role(id as u32))
+            .map_or("", |enemy| enemy.description.trim())
+    }
+
+    fn battle_trial_enabled(&self) -> bool {
+        self.battle_trial_enabled.get()
+    }
+
+    fn set_battle_trial_enabled(&self, enabled: bool) {
+        self.battle_trial_enabled.set(enabled);
+    }
+
     fn native_page_preview_texture(&self, page: i32) -> i32 {
         self.preview
             .borrow()
@@ -614,6 +658,17 @@ impl IPal3MenuStateImpl for Pal3MenuState {
         self.data.is_some()
     }
 
+    fn huaying_status(&self) -> i32 {
+        use super::states::persistent_state::HuayingMode;
+        let state = self.state.borrow();
+        match state.huaying_mode() {
+            HuayingMode::Following => 1,
+            HuayingMode::Scripted => 2,
+            HuayingMode::Hidden if state.huaying_joined() => 3,
+            HuayingMode::Hidden => 0,
+        }
+    }
+
     fn controlled_role(&self) -> i32 {
         self.state.borrow().role_controlled()
     }
@@ -770,6 +825,21 @@ impl IPal3MenuStateImpl for Pal3MenuState {
                     i32::from(progress.level.min(3)) + 1
                 }
             })
+    }
+}
+
+impl Pal3MenuState {
+    fn handbook_entries<'a>(
+        &'a self,
+        state: &'a PersistentState,
+        category: i32,
+    ) -> impl Iterator<Item = &'a fileformats::pal3::gdb::RoleDefinition> {
+        // GDB kind order differs from the six tabs of the JusticeBook.
+        let kind = [4, 3, 5, 2, 1, 6].get(category as usize).copied();
+        state.encountered_enemies().filter_map(move |id| {
+            let enemy = self.data.as_ref()?.combat_role(id)?;
+            (Some(enemy.kind) == kind && !enemy.name.is_empty()).then_some(enemy)
+        })
     }
 }
 

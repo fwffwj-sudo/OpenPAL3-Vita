@@ -1,9 +1,13 @@
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    rc::{Rc, Weak},
+};
 
 use imgui::TextureId;
 
 use crate::rendering::{
-    ComponentFactory, MaterialDef, RenderObjectHandle, RenderingComponent, Shader, ShaderProgram,
+    BlendMode, ComponentFactory, MaterialDef, RenderObjectHandle, RenderingComponent, ShaderProgram,
     Texture, TextureDef, VertexBuffer, VideoPlayer,
 };
 
@@ -13,10 +17,15 @@ use super::{
 };
 
 pub struct VitaGLComponentFactory {
-    shaders: RefCell<HashMap<ShaderProgram, Rc<VitaGLShader>>>,
+    shaders: RefCell<HashMap<(ShaderProgram, bool), Option<Rc<VitaGLShader>>>>,
+    textures: RefCell<HashMap<String, Weak<VitaGLTexture>>>,
 }
 
 impl ComponentFactory for VitaGLComponentFactory {
+    fn supports_alpha_override(&self, material: &MaterialDef) -> bool {
+        material.shader() == ShaderProgram::Pal3Actor
+    }
+
     fn create_texture(&self, texture_def: &TextureDef) -> Box<dyn Texture> {
         texture_def.with_image(|img| {
             let rgba_image = img.unwrap_or(&TEXTURE_MISSING_IMAGE);
@@ -50,12 +59,22 @@ impl ComponentFactory for VitaGLComponentFactory {
         material_def: &MaterialDef,
         host_dynamic: bool,
     ) -> RenderObjectHandle {
+        let program = material_def.shader();
+        let additive = program == ShaderProgram::TexturedNoLight
+            && material_def.blend() == BlendMode::Additive;
         let material = Rc::new(VitaGLMaterial::new(
             material_def,
-            self.create_shader(material_def.shader()),
+            self.create_shader(program, additive),
+            material_def
+                .textures()
+                .iter()
+                .map(|texture| self.material_texture(texture))
+                .collect(),
         ));
-        let vro =
-            Rc::new(VitaGLRenderObject::new(vertices, indices, material, host_dynamic).unwrap());
+        let vro = Rc::new(
+            VitaGLRenderObject::new(vertices, indices, material, material_def.params(), host_dynamic)
+                .unwrap(),
+        );
         RenderObjectHandle::from_vitagl(vro)
     }
 
@@ -88,14 +107,35 @@ impl VitaGLComponentFactory {
     pub fn new() -> Self {
         Self {
             shaders: RefCell::new(HashMap::new()),
+            textures: RefCell::new(HashMap::new()),
         }
     }
 
-    fn create_shader(&self, shader: ShaderProgram) -> Rc<VitaGLShader> {
+    fn material_texture(&self, def: &TextureDef) -> Rc<VitaGLTexture> {
+        let mut cache = self.textures.borrow_mut();
+        if let Some(texture) = cache.get(def.cache_key()).and_then(Weak::upgrade) {
+            return texture;
+        }
+        // Share live textures across meshes without keeping retired scenes resident.
+        let texture = def.with_image(|image| {
+            let image = image.unwrap_or(&TEXTURE_MISSING_IMAGE);
+            Rc::new(VitaGLTexture::new(image.width(), image.height(), image))
+        });
+        cache.insert(def.cache_key().to_owned(), Rc::downgrade(&texture));
+        texture
+    }
+
+    fn create_shader(&self, shader: ShaderProgram, additive: bool) -> Option<Rc<VitaGLShader>> {
         self.shaders
             .borrow_mut()
-            .entry(shader)
-            .or_insert_with(|| Rc::new(VitaGLShader::new(shader).unwrap()))
+            .entry((shader, additive))
+            .or_insert_with(|| match VitaGLShader::new(shader, additive) {
+                Ok(shader) => Some(Rc::new(shader)),
+                Err(error) => {
+                    log::warn!("vita: using fixed-function rendering for {shader:?}: {error:#}");
+                    None
+                }
+            })
             .clone()
     }
 }

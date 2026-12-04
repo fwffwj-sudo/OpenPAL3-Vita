@@ -22,6 +22,8 @@ use super::comdef::IScnSceneComponent;
 use super::loaders::nav_loader::NavFile;
 use super::loaders::nav_loader::nav_load_from_file;
 use super::loaders::pol::create_entity_from_pol_model;
+#[cfg(target_os = "vita")]
+use super::loaders::pol::PreparedGround;
 use super::loaders::sce_loader::SceFile;
 use super::loaders::sce_loader::sce_load_from_file;
 use super::loaders::scn_loader::scn_load_from_file;
@@ -46,6 +48,16 @@ pub struct AssetManager {
     scene_names: OnceCell<Rc<SceneNames>>,
     combat_effect_links: OnceCell<Rc<EffectLinks>>,
     combat_effect_catalog: OnceCell<Rc<EffectCatalog>>,
+    #[cfg(target_os = "vita")]
+    ground_cache: std::cell::RefCell<Option<CachedGround>>,
+}
+
+#[cfg(target_os = "vita")]
+struct CachedGround {
+    cpk: String,
+    base: String,
+    is_night: bool,
+    ground: PreparedGround,
 }
 
 impl AssetManager {
@@ -76,6 +88,8 @@ impl AssetManager {
             scene_names: OnceCell::new(),
             combat_effect_links: OnceCell::new(),
             combat_effect_catalog: OnceCell::new(),
+            #[cfg(target_os = "vita")]
+            ground_cache: std::cell::RefCell::new(None),
         }
     }
 
@@ -107,6 +121,18 @@ impl AssetManager {
                 Rc::new(names)
             })
             .clone()
+    }
+
+    pub(crate) fn shop_config(&self, script_path: &str) -> anyhow::Result<String> {
+        let normalized = script_path.replace('\\', "/");
+        let mut parts = normalized.split('/');
+        anyhow::ensure!(
+            parts.next().is_some_and(|part| part.eq_ignore_ascii_case("DealScript"))
+                && parts.clone().all(|part| !part.is_empty() && part != "." && part != ".." && !part.contains(':')),
+            "Invalid PAL3 shop path {script_path}"
+        );
+        self.vfs.read_to_end_from_gbk(self.basedata_path.join(normalized))
+            .map_err(|error| anyhow::anyhow!("{error}"))
     }
 
     pub fn stats_data(&self) -> Rc<StatsData> {
@@ -161,10 +187,25 @@ impl AssetManager {
     }
 
     pub fn scene_exists(&self, cpk_name: &str, scn_name: &str) -> bool {
-        self.vfs.open(self.scn_path(cpk_name, scn_name)).is_ok()
+        let block = self.resolve_scene_block(cpk_name, scn_name);
+        self.vfs.open(self.scn_path(cpk_name, block)).is_ok()
+    }
+
+    pub(crate) fn resolve_scene_block<'a>(&self, cpk: &str, block: &'a str) -> &'a str {
+        // Q01 procedure 312 requests da. Retail Q01.cpk ships the same
+        // southeast layout as d and has no separate da block.
+        if self.game == GameType::PAL3 && cpk.eq_ignore_ascii_case("Q01")
+            && block.eq_ignore_ascii_case("da")
+            && self.vfs.open(self.scn_path(cpk, block)).is_err()
+        {
+            "d"
+        } else {
+            block
+        }
     }
 
     pub fn load_scn(self: &Rc<Self>, cpk_name: &str, scn_name: &str) -> ComRc<IScene> {
+        let scn_name = self.resolve_scene_block(cpk_name, scn_name);
         let scene_path = self.scn_path(cpk_name, scn_name);
 
         let scn_file = scn_load_from_file(&self.vfs, scene_path, self.game);
@@ -342,7 +383,9 @@ impl AssetManager {
         name: String,
         visible: bool,
     ) -> Option<ComRc<IEntity>> {
-        create_mv3_entity(self.clone(), role_name, default_action, name, visible).ok()
+        create_mv3_entity(self.clone(), role_name, default_action, name.clone(), visible)
+            .inspect_err(|error| log::warn!("Cannot load {name} model {role_name}: {error:?}"))
+            .ok()
     }
 
     /// Build the fixed circle blob shadow child entity (`shadow.tga`) attached
@@ -372,6 +415,9 @@ impl AssetManager {
         action_names: &[&'a str],
     ) -> Option<(&'a str, ComRc<IAnimatedMeshComponent>)> {
         for action_name in action_names {
+            if action_name.trim().is_empty() {
+                continue;
+            }
             let anim = self.load_role_anim(entity.clone(), role_name, action_name);
             if anim.is_some() {
                 return Some((action_name, anim.unwrap()));
@@ -394,18 +440,14 @@ impl AssetManager {
             .join(action_name)
             .with_extension("mv3");
 
-        if self.vfs.open(&path).is_ok() {
-            create_animated_mesh_from_mv3(entity, &self.component_factory(), &self.vfs, &path).ok()
-        } else {
-            super::scene::create_animation_from_msh(
-                entity,
-                &self.component_factory(),
-                &self.vfs,
-                path.parent()?,
-                action_name,
-            )
+        create_animated_mesh_from_mv3(entity.clone(), &self.factory, &self.vfs, &path)
+            .or_else(|_| {
+                let folder = path.parent().ok_or_else(|| anyhow::anyhow!("Missing actor folder"))?;
+                super::scene::create_animation_from_msh(
+                    entity, &self.factory, &self.vfs, folder, action_name,
+                )
+            })
             .ok()
-        }
     }
 
     pub fn mv3_path(&self, role_name: &str, action_name: &str) -> PathBuf {
@@ -424,16 +466,8 @@ impl AssetManager {
         is_night: bool,
         index: u16,
     ) -> Option<ComRc<IEntity>> {
-        let folder = self.scene_path.join(cpk_name).join(scn_name);
-        let mut paths = vec![];
-        if is_night {
-            paths.push(folder.join("1").join(pol_name).with_extension("pol"));
-        }
-
-        paths.push(folder.join(pol_name).with_extension("pol"));
-
-        for path in &paths {
-            if self.vfs.open(path).is_ok() {
+        for path in self.scene_pol_paths(cpk_name, scn_name, pol_name, is_night) {
+            if self.vfs.open(&path).is_ok() {
                 return Some(create_entity_from_pol_model(
                     &self.factory,
                     &self.vfs,
@@ -444,6 +478,76 @@ impl AssetManager {
             }
         }
 
+        None
+    }
+
+    fn scene_pol_paths(
+        &self,
+        cpk_name: &str,
+        scn_name: &str,
+        pol_name: &str,
+        is_night: bool,
+    ) -> Vec<PathBuf> {
+        let folder = self.scene_path.join(cpk_name).join(scn_name);
+        let mut paths = Vec::with_capacity(if is_night { 2 } else { 1 });
+        if is_night {
+            paths.push(folder.join("1").join(pol_name).with_extension("pol"));
+        }
+        paths.push(folder.join(pol_name).with_extension("pol"));
+        paths
+    }
+
+    #[cfg(target_os = "vita")]
+    pub(crate) fn cached_ground(&self, cpk: &str, base: &str, is_night: bool) -> Option<PreparedGround> {
+        let mut cache = self.ground_cache.borrow_mut();
+        let cached = cache.as_ref()?;
+        if cached.cpk.eq_ignore_ascii_case(cpk) {
+            if cached.base.eq_ignore_ascii_case(base) && cached.is_night == is_night {
+                log::info!("vita: reusing prepared ground {cpk}/{base}");
+                return Some(cached.ground.clone());
+            }
+            // A room such as bn06 can return to its parent area b.
+            if base.to_ascii_lowercase().strip_prefix(&cached.base)
+                .is_some_and(|room| room.starts_with('n') && room.as_bytes().get(1).is_some_and(u8::is_ascii_digit))
+            {
+                return None;
+            }
+        }
+        cache.take();
+        None
+    }
+
+    #[cfg(target_os = "vita")]
+    pub(crate) fn cache_ground(&self, cpk: &str, base: &str, is_night: bool, ground: PreparedGround) {
+        self.ground_cache.replace(Some(CachedGround {
+            cpk: cpk.to_ascii_lowercase(),
+            base: base.to_ascii_lowercase(),
+            is_night,
+            ground,
+        }));
+    }
+
+    #[cfg(target_os = "vita")]
+    pub(crate) fn open_deferred_ground(
+        &self,
+        cpk_name: &str,
+        scn_name: &str,
+        is_night: bool,
+    ) -> Option<super::loaders::pol::DeferredGroundPol> {
+        for path in self.scene_pol_paths(cpk_name, scn_name, scn_name, is_night) {
+            match super::loaders::pol::DeferredGroundPol::open(&self.vfs, path.clone(), is_night) {
+                Ok(loader) => return Some(loader),
+                Err(error) => {
+                    if !error
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
+                    {
+                        log::error!("vita: cannot open ground {}: {error:#}", path.display());
+                    }
+                }
+            }
+        }
+        log::warn!("vita: no ground model for {cpk_name}/{scn_name}");
         None
     }
 
@@ -536,13 +640,11 @@ impl AssetManager {
         )
     }
 
-    pub fn load_music_data(&self, music_name: &str) -> Vec<u8> {
+    pub fn load_music_data(&self, music_name: &str) -> io::Result<Vec<u8>> {
         let path = self.music_path.join(music_name).with_extension("mp3");
-        self.vfs.read_to_end(path).unwrap()
-    }
-
-    pub fn load_movie_data(&self, movie_name: &str) -> Box<dyn SeekRead> {
-        self.try_load_movie_data(movie_name).unwrap()
+        self.vfs.read_to_end(&path).inspect_err(|error| {
+            log::warn!("Cannot read PAL3 music {}: {error}", path.display());
+        })
     }
 
     pub fn try_load_movie_data(&self, movie_name: &str) -> io::Result<Box<dyn SeekRead>> {

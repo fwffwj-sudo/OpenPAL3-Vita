@@ -19,7 +19,7 @@ use radiance::comdef::{
 use radiance::components::mesh::StaticMeshComponent;
 use radiance::math::Vec3;
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -40,12 +40,15 @@ pub struct ScnScene {
     chest_rewards: RefCell<Vec<ChestReward>>,
     broken_chest_models: RefCell<HashSet<u16>>,
     mechanism_script_running: Cell<bool>,
+    warehouse_guard_detected: Cell<bool>,
     mechanism_player: RefCell<Option<(ComRc<IEntity>, usize)>>,
     party_count: Cell<usize>,
     mechanism_notices: RefCell<Vec<String>>,
     mechanism_sounds: RefCell<Vec<String>>,
     hazard_bounds: RefCell<BTreeMap<u16, (Vec3, Vec3)>>,
     loading_cursor: Cell<Option<usize>>,
+    #[cfg(target_os = "vita")]
+    deferred_ground: RefCell<Option<crate::openpal3::loaders::pol::DeferredGroundPol>>,
     bee: OnceCell<Option<RefCell<super::bee::BeeGuide>>>,
     mouse: OnceCell<Option<RefCell<super::treasure_mouse::TreasureMouse>>>,
 }
@@ -54,6 +57,39 @@ enum PickupWalk {
     Moving,
     Arrived,
     Blocked,
+}
+
+fn huaying_follow_target(leader: &Vec3, camera: &Vec3, clear: impl Fn(&Vec3) -> bool) -> (Vec3, Vec3) {
+    let dx = camera.x - leader.x;
+    let dz = camera.z - leader.z;
+    let distance = dx.hypot(dz);
+    let toward = if distance >= 10. {
+        Vec3::new(dx / distance, 0., dz / distance)
+    } else {
+        Vec3::new(std::f32::consts::FRAC_1_SQRT_2, 0., std::f32::consts::FRAC_1_SQRT_2)
+    };
+    let right = Vec3::new(toward.z, 0., -toward.x);
+    let offset = |side, forward, lift| {
+        let mut p = Vec3::add(leader, &Vec3::add(
+            &Vec3::scalar_mul(side, &right), &Vec3::scalar_mul(forward, &toward),
+        ));
+        p.y += lift;
+        p
+    };
+    let target = [52., -52., 32., -32.].into_iter()
+        .map(|side| offset(side, 22., 42.))
+        .find(clear)
+        .unwrap_or_else(|| offset(25., 15., 69.));
+    (target, toward)
+}
+
+fn warehouse_guard_in_range(guard: &Vec3, forward: &Vec3, player: &Vec3) -> bool {
+    let delta = Vec3::sub(player, guard);
+    let distance = delta.x.hypot(delta.z);
+    let facing = forward.x * delta.x + forward.z * delta.z;
+    delta.y.abs() <= 24.
+        && (distance <= 30.
+            || (distance <= 80. && facing >= distance * std::f32::consts::FRAC_1_SQRT_2))
 }
 
 ComObject_ScnSceneComponent!(super::ScnScene);
@@ -106,12 +142,15 @@ impl ScnScene {
             chest_rewards: RefCell::new(vec![]),
             broken_chest_models: RefCell::new(HashSet::new()),
             mechanism_script_running: Cell::new(false),
+            warehouse_guard_detected: Cell::new(false),
             mechanism_player: RefCell::new(None),
             party_count: Cell::new(1),
             mechanism_notices: RefCell::new(vec![]),
             mechanism_sounds: RefCell::new(vec![]),
             hazard_bounds: RefCell::new(BTreeMap::new()),
             loading_cursor: Cell::new(None),
+            #[cfg(target_os = "vita")]
+            deferred_ground: RefCell::new(None),
             bee: OnceCell::new(),
             mouse: OnceCell::new(),
         }
@@ -119,6 +158,8 @@ impl ScnScene {
 
     pub(crate) fn defer_loading(&self) {
         self.loading_cursor.set(Some(0));
+        #[cfg(target_os = "vita")]
+        self.scene.inner::<radiance::scene::CoreScene>().set_visible(false);
     }
 
     pub(crate) fn advance_loading(&self) -> f32 {
@@ -126,6 +167,44 @@ impl ScnScene {
             .loading_cursor
             .get()
             .expect("scene loading not deferred");
+        #[cfg(target_os = "vita")]
+        if cursor == 0 {
+            let mut ground = self.deferred_ground.borrow_mut();
+            if ground.is_none() {
+                if let Some(prepared) = self.asset_mgr.cached_ground(
+                    &self.cpk_name, &self.scn_file.scn_base_name, self.scn_file.is_night,
+                ) {
+                    self.scene.add_entity(prepared.create_entity());
+                    self.loading_cursor.set(Some(1));
+                    return 0.8;
+                }
+                log::info!("vita: opening ground for {}/{}", self.cpk_name, self.scn_name);
+                *ground = self.asset_mgr.open_deferred_ground(
+                    &self.cpk_name,
+                    &self.scn_file.scn_base_name,
+                    self.scn_file.is_night,
+                );
+                if ground.is_some() {
+                    return 0.;
+                }
+            }
+            if let Some(loader) = ground.as_mut() {
+                let progress =
+                    loader.advance(&*self.asset_mgr.component_factory(), self.asset_mgr.vfs());
+                if progress < 1. {
+                    return 0.8 * progress;
+                }
+                let (prepared, cacheable) = ground.take().unwrap().finish(&*self.asset_mgr.component_factory());
+                self.scene.add_entity(prepared.create_entity());
+                if cacheable {
+                    self.asset_mgr.cache_ground(
+                        &self.cpk_name, &self.scn_file.scn_base_name, self.scn_file.is_night, prepared,
+                    );
+                }
+            }
+            self.loading_cursor.set(Some(1));
+            return 0.8;
+        }
         let objects_end = 2 + self.scn_file.nodes.len();
         let total = objects_end + 6 + self.scn_file.roles.len();
         let start = Instant::now();
@@ -160,6 +239,8 @@ impl ScnScene {
         }
         self.loading_cursor.set(Some(cursor));
         if cursor == total {
+            #[cfg(target_os = "vita")]
+            self.scene.inner::<radiance::scene::CoreScene>().set_visible(true);
             1.
         } else if cursor < objects_end {
             // The main POL is the native 0..80% phase. Placed objects and
@@ -180,6 +261,12 @@ impl ScnScene {
                 .map(|m| (m.id, m.saved_state()))
                 .collect(),
         );
+        let root_visibility: BTreeMap<_, _> = self.scene.root_entities().into_iter()
+            .filter_map(|entity| {
+                let id = entity.name().strip_prefix("OBJECT_")?.parse::<u16>().ok()?;
+                Some((id, entity.visible()))
+            })
+            .collect();
         state.set_object_visibility(
             self.name(),
             self.sub_name(),
@@ -187,8 +274,7 @@ impl ScnScene {
                 .nodes
                 .iter()
                 .filter_map(|node| {
-                    self.get_root_object(node.index as i32)
-                        .map(|entity| (node.index, entity.visible()))
+                    root_visibility.get(&node.index).map(|&visible| (node.index, visible))
                 })
                 .collect(),
         );
@@ -519,6 +605,15 @@ impl ScnScene {
                 }
                 self.apply_mechanism_pose(mechanism, false);
             }
+        } else if self.scn_file.nodes.iter().any(|node| {
+            node.index == id && node.node_type == 17 && node.ladder_nav_coord1.0 != 0
+                && node.name.to_ascii_lowercase().ends_with(".cvd")
+        }) && let Some(entity) = self.get_root_object(id as i32)
+            && cvd_entity::animation_duration(&entity) > 0.
+        {
+            cvd_entity::start_scene_animation(&entity);
+            entity.set_visible(true);
+            log::info!("PAL3 scene animation Trigger({id}) in {}/{}", self.name(), self.sub_name());
         } else {
             log::warn!(
                 "Unsupported PAL3 native Trigger({}) in {}/{}",
@@ -526,6 +621,20 @@ impl ScnScene {
                 self.name(),
                 self.sub_name()
             );
+        }
+    }
+
+    pub(crate) fn open_scripted_door(&self, id: u16) -> Option<f32> {
+        if !self.scn_file.nodes.iter().any(|node| node.index == id && node.node_type == 14) {
+            return None;
+        }
+        let entity = self.get_root_object(i32::from(id))?;
+        let duration = cvd_entity::animation_duration(&entity);
+        if duration.is_finite() && duration > 0. {
+            cvd_entity::start_scene_animation(&entity);
+            Some(duration)
+        } else {
+            None
         }
     }
 
@@ -622,30 +731,97 @@ impl ScnScene {
 
     /// Outer Option marks a consumed interaction, even when no script is called.
     pub fn interact_mechanism(&self, layer: usize, position: &Vec3) -> Option<Option<u32>> {
+        self.interact_with_mechanism(layer, position, None)
+    }
+
+    pub(crate) fn tap_loot(
+        &self,
+        layer: usize,
+        position: &Vec3,
+        tap: [f32; 2],
+        [width, height]: [f32; 2],
+    ) -> Option<Option<u32>> {
+        let camera = self.scene.camera();
+        let view_projection = radiance::math::Mat44::multiplied(
+            camera.projection_matrix(),
+            &radiance::math::Mat44::inversed(camera.transform().matrix()),
+        );
+        let radius = (height * 0.045).clamp(16., 32.);
+        let selected = self.mechanisms.borrow().iter().filter_map(|mechanism| {
+            if !matches!(mechanism.kind, 24 | 26 | 41)
+                || mechanism.layer as usize != layer
+                || mechanism.state.remaining == 0
+                || mechanism.pickup_claimed()
+            {
+                return None;
+            }
+            let entity = self.get_root_object(mechanism.id as i32)?;
+            if !entity.visible() {
+                return None;
+            }
+            let mut anchor = entity.transform().borrow().position();
+            if Vec3::sub(&anchor, position).norm2() >= 400. * 400. {
+                return None;
+            }
+            if let Some((min, max)) = cvd_entity::model_bounds(&entity)
+                .or_else(|| Self::mechanism_bounds(&entity))
+            {
+                let (min, max) = radiance::math::transform_aabb(
+                    [min.x, min.y, min.z], [max.x, max.y, max.z],
+                    entity.transform().borrow().matrix(),
+                );
+                anchor = Vec3::new((min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5, (min[2] + max[2]) * 0.5);
+            }
+            let clip = view_projection.floats().map(|row| {
+                row[0] * anchor.x + row[1] * anchor.y + row[2] * anchor.z + row[3]
+            });
+            if clip[3] <= 0. || clip[2].abs() > clip[3] {
+                return None;
+            }
+            let x = (0.5 + 0.5 * clip[0] / clip[3]) * width;
+            let y = (0.5 - 0.5 * clip[1] / clip[3]) * height;
+            let distance = (x - tap[0]).hypot(y - tap[1]);
+            (distance <= radius).then_some((mechanism.id, distance, clip[3]))
+        }).min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.2.total_cmp(&b.2)));
+        drop(camera);
+        self.interact_with_mechanism(layer, position, Some(selected?.0))
+    }
+
+    fn interact_with_mechanism(
+        &self,
+        layer: usize,
+        position: &Vec3,
+        selected: Option<u16>,
+    ) -> Option<Option<u32>> {
         if self.mechanism_input_locked() {
             return Some(None);
         }
-        for mechanism in self.mechanisms.borrow_mut().iter_mut() {
-            let visible = self
-                .get_root_object(mechanism.id as i32)
-                .map(|e| e.visible())
-                .unwrap_or(mechanism.active);
-            if !matches!(mechanism.kind, 5 | 23 | 24 | 26 | 29 | 41)
-                || !visible
+        let mut blocked_pickup = false;
+        let reach = if selected.is_some() { 400. } else { 200. };
+        let mut mechanisms = self.mechanisms.borrow_mut();
+        let mut candidates: Vec<_> = mechanisms.iter_mut().filter_map(|mechanism| {
+            if selected.is_some_and(|id| id != mechanism.id)
+                || !matches!(mechanism.kind, 5 | 23 | 24 | 26 | 29 | 41)
                 || mechanism.layer as usize != layer
-                || Vec3::sub(
-                    position,
-                    &self
-                        .get_root_object(mechanism.id as i32)
-                        .map(|e| e.transform().borrow().position())
-                        .unwrap_or(mechanism.position),
-                )
-                .norm2()
-                    >= 200. * 200.
-            {
-                continue;
-            }
-            mechanism.active = visible;
+            { return None; }
+            let object = self.get_root_object(mechanism.id as i32);
+            let visible = object.as_ref().map_or(mechanism.active, |entity| entity.visible());
+            let anchor = object.map_or(mechanism.position, |entity| entity.transform().borrow().position());
+            let distance = Vec3::sub(position, &anchor).norm2();
+            (visible && distance < reach * reach).then_some((mechanism, distance))
+        }).collect();
+        // Only rerank loot. Keep the authored priority of switches and other mechanisms.
+        let mut nearest_loot: Vec<_> = candidates.iter().enumerate()
+            .filter_map(|(index, (m, dist))| matches!(m.kind, 24 | 41).then_some((index, *dist)))
+            .collect();
+        nearest_loot.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let mut loot_order = nearest_loot.into_iter().map(|(index, _)| index);
+        let order: Vec<_> = candidates.iter().enumerate().map(|(index, (m, _))| {
+            if matches!(m.kind, 24 | 41) { loot_order.next().unwrap() } else { index }
+        }).collect();
+        for index in order {
+            let mechanism = &mut *candidates[index].0;
+            mechanism.active = true;
             if mechanism.kind == 29 {
                 if mechanism.activate(false) != Activation::Interact {
                     continue;
@@ -674,13 +850,31 @@ impl ScnScene {
                 if let Some(proc_id) = mechanism.activation_proc().filter(|_| mechanism.kind == 24)
                 {
                     mechanism.pickup_mut().unwrap().waiting_for_script = true;
+                    #[cfg(target_os = "vita")]
+                    log::info!("vita: pickup {} triggered script {proc_id}", mechanism.id);
                     return Some(Some(proc_id));
                 }
-                let target = self.mechanism_approach_target(mechanism, position);
-                mechanism.pickup_mut().unwrap().interaction = Some(ApproachInteraction {
+                let mut target = self.mechanism_approach_target(mechanism, position);
+                target.y = self.get_root_object(mechanism.id as i32)
+                    .map_or(mechanism.position.y, |entity| entity.transform().borrow().position().y);
+                let Some(mut waypoints) = self.nav.pickup_route(layer, position, target) else {
+                    blocked_pickup = true;
+                    if selected.is_some() {
+                        self.mechanism_notices.borrow_mut().push("走不到这件物品旁边。".into());
+                    }
+                    #[cfg(target_os = "vita")]
+                    log::warn!("vita: no reachable stand position for pickup {}/{} #{}", self.name(), self.sub_name(), mechanism.id);
+                    continue;
+                };
+                let target = waypoints.pop_back().unwrap_or(target);
+                let pickup = mechanism.pickup_mut().unwrap();
+                pickup.approach_waypoints = waypoints;
+                pickup.interaction = Some(ApproachInteraction {
                     player: player.name(),
                     target,
                 });
+                #[cfg(target_os = "vita")]
+                log::info!("vita: approaching pickup {}", mechanism.id);
                 return Some(mechanism.activation_proc());
             }
             if mechanism.kind == 26 {
@@ -800,7 +994,7 @@ impl ScnScene {
                 }
             }
         }
-        None
+        blocked_pickup.then_some(None)
     }
 
     fn mechanism_approach_target(&self, mechanism: &Mechanism, position: &Vec3) -> Vec3 {
@@ -1098,27 +1292,42 @@ impl ScnScene {
             .as_ref()
             .is_none_or(|(player, _)| player.name() != interaction.player)
         {
-            mechanism.pickup_mut().unwrap().interaction = None;
+            let pickup = mechanism.pickup_mut().unwrap();
+            pickup.interaction = None;
+            pickup.approach_waypoints.clear();
             return;
         }
         let Some(player) = self.mechanism_role(&interaction.player) else {
-            mechanism.pickup_mut().unwrap().interaction = None;
+            let pickup = mechanism.pickup_mut().unwrap();
+            pickup.interaction = None;
+            pickup.approach_waypoints.clear();
             return;
         };
+        let waypoint = mechanism
+            .pickup()
+            .and_then(|pickup| pickup.approach_waypoints.front().copied())
+            .unwrap_or(interaction.target);
         match self.walk_pickup_to(
             &player,
             mechanism.layer as usize,
-            &interaction.target,
+            &waypoint,
             delta_sec,
         ) {
             PickupWalk::Moving => {}
             PickupWalk::Blocked => {
-                mechanism.pickup_mut().unwrap().interaction = None;
+                let pickup = mechanism.pickup_mut().unwrap();
+                pickup.interaction = None;
+                pickup.approach_waypoints.clear();
+                #[cfg(target_os = "vita")]
+                log::warn!("vita: path to pickup {} is blocked", mechanism.id);
                 if let Some(controller) = RoleController::get_role_controller(player) {
                     controller.inner::<RoleController>().idle();
                 }
             }
             PickupWalk::Arrived => {
+                if mechanism.pickup_mut().unwrap().approach_waypoints.pop_front().is_some() {
+                    return;
+                }
                 if mechanism.kind == 41 {
                     mechanism.state.animation_time = Some(0.);
                     self.mechanism_sounds
@@ -1649,40 +1858,23 @@ impl ScnScene {
                 PickupWalk::Moving
             };
         }
-        let mut position = player.transform().borrow().position();
+        let position = player.transform().borrow().position();
         let remain = Vec3::sub(target, &position);
         let distance = remain.x.hypot(remain.z);
         if distance == 0. {
             return PickupWalk::Arrived;
         }
         let amount = (100. * delta_sec).min(distance);
-        let sample_step = self
-            .nav
-            .block_sizes
-            .get(layer)
-            .map(|block| block.0.min(block.1).abs() * 0.5)
-            .unwrap_or(1.)
-            .max(1.);
-        let samples = (amount / sample_step).ceil().max(1.) as usize;
-        let mut next = position;
-        for sample in 1..=samples {
-            let fraction = sample as f32 / samples as f32;
-            next.x = position.x + remain.x * amount * fraction / distance;
-            next.z = position.z + remain.z * amount * fraction / distance;
-            let Some(point) = self.nav.point_at(layer, &next) else {
-                return PickupWalk::Blocked;
-            };
-            if point.distance_to_border == 0 {
-                return PickupWalk::Blocked;
-            }
-            next.y = point.height;
-        }
-        position = next;
+        let mut next = Vec3::add(&position, &Vec3::scalar_mul(amount / distance, &remain));
+        let Some(height) = self.nav.walkable_segment_height(layer, &position, &next) else {
+            return PickupWalk::Blocked;
+        };
+        next.y = height;
         let transform = player.transform();
         transform
             .borrow_mut()
             .look_at(target)
-            .set_position(&position);
+            .set_position(&next);
         if let Some(controller) = RoleController::get_role_controller(player.clone()) {
             controller.inner::<RoleController>().walk();
         }
@@ -1953,18 +2145,21 @@ impl ScnScene {
         let nav_coord = self.scene_coord_to_nav_coord(layer, coord);
         let nav_coord = (nav_coord.0 as i32, nav_coord.1 as i32);
 
-        for trigger in &*self.nav_triggers.borrow() {
-            if Self::test_coord_in_bound(nav_coord, (trigger.nav_coord_min, trigger.nav_coord_max))
-            {
-                if trigger.node_type == 14
-                    || (trigger.node_type == 0 && trigger.layer as usize == layer)
-                {
-                    return Some(trigger.sce_proc_id);
-                }
-            }
-        }
-
-        None
+        // Each layer has its own NAV grid. The same cell numbers can describe
+        // unrelated locations, such as the courtyard and a rooftop door.
+        self.nav_triggers
+            .borrow()
+            .iter()
+            .find(|trigger| {
+                matches!(trigger.node_type, 0 | 14)
+                    && trigger.layer as usize == layer
+                    && trigger.sce_proc_id != 0
+                    && Self::test_coord_in_bound(
+                        nav_coord,
+                        (trigger.nav_coord_min, trigger.nav_coord_max),
+                    )
+            })
+            .map(|trigger| trigger.sce_proc_id)
     }
 
     fn test_coord_in_bound(coord: (i32, i32), boundary: ((i32, i32), (i32, i32))) -> bool {
@@ -1975,6 +2170,9 @@ impl ScnScene {
     }
 
     pub fn test_nav_layer_trigger(&self, layer: usize, coord: &Vec3) -> bool {
+        if self.nav.layer_count() <= 1 {
+            return false;
+        }
         if let Some(layer_triggers) = &self.nav.nav_file.maps[layer].layer_triggers {
             let nav_coord = self
                 .nav
@@ -2049,27 +2247,59 @@ impl ScnScene {
 
     pub fn test_role_trigger(&self, coord: &Vec3, exclude_role: i32) -> Option<u32> {
         const D: f32 = 100.;
-        for role in self.scene.entities() {
-            if role.name() == format!("ROLE_{}", exclude_role) {
-                continue;
-            }
+        let excluded = format!("ROLE_{exclude_role}");
+        let player_layer = self.mechanism_player.borrow().as_ref().map(|(_, layer)| *layer);
+        self.scene
+            .entities()
+            .iter()
+            .filter(|role| role.visible() && role.name() != excluded)
+            .filter_map(|role| {
+                let controller = RoleController::get_role_controller(role.clone())?;
+                let controller = controller.inner::<RoleController>();
+                let proc_id = controller.proc_id();
+                let distance = Vec3::sub(coord, &role.transform().borrow().position()).norm2();
+                (proc_id > 0
+                    && player_layer.is_none_or(|layer| layer == controller.nav_layer())
+                    && distance < D * D)
+                    .then_some((distance, proc_id as u32))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, proc_id)| proc_id)
+    }
 
-            if !role.visible() {
-                continue;
-            }
-
-            let role_position = role.transform().borrow().position();
-            if Vec3::sub(coord, &role_position).norm2() < D * D {
-                let role_model = RoleController::get_role_controller(role);
-                if role_model.is_none() {
-                    continue;
-                }
-
-                return Some(role_model.unwrap().inner::<RoleController>().proc_id() as u32);
-            }
+    pub(crate) fn detect_warehouse_guard(&self, layer: usize, position: &Vec3) -> Option<u8> {
+        if self.asset_mgr.game() != crate::GameType::PAL3
+            || !self.cpk_name.eq_ignore_ascii_case("Q01")
+            || !self.scn_file.is_night
+        {
+            return None;
         }
-
-        None
+        let noticed = self
+            .scn_file
+            .roles
+            .iter()
+            .filter(|role| role.is_warehouse_patrol())
+            .find_map(|role| {
+                let entity = self.get_role_entity(i32::from(role.index))?;
+                let controller = RoleController::get_role_controller(entity.clone())?;
+                let controller = controller.inner::<RoleController>();
+                if !entity.visible() || !controller.is_active() || controller.nav_layer() != layer {
+                    return None;
+                }
+                let transform = entity.transform();
+                let transform = transform.borrow();
+                let guard = transform.position();
+                let matrix = transform.matrix();
+                let forward = Vec3::new(-matrix[0][2], 0., -matrix[2][2]);
+                (warehouse_guard_in_range(&guard, &forward, position)
+                    && self.nav.warehouse_guard_can_see(layer, &guard, position))
+                    .then_some(role.index)
+            });
+        if self.warehouse_guard_detected.replace(noticed.is_some()) {
+            None
+        } else {
+            noticed
+        }
     }
 
     pub fn test_ladder(&self, layer: usize, coord: &Vec3) -> Option<LadderTestResult> {
@@ -2188,6 +2418,46 @@ impl ScnScene {
             .filter(|e| e.name().starts_with("ROLE_"))
             .cloned()
             .collect()
+    }
+
+    pub(crate) fn follow_with_huaying(&self, leader: &ComRc<IEntity>, layer: usize, delta: f32) {
+        let Some(pet) = self.get_role_entity(5)
+            .filter(|pet| !std::ptr::eq(&**pet, &**leader)) else {
+            return;
+        };
+        let Some(controller) = RoleController::get_role_controller(pet.clone()) else {
+            return;
+        };
+        let controller = controller.inner::<RoleController>();
+        let lead = leader.transform().borrow().position();
+        let camera = self.scene.camera().transform().position();
+        let (desired, toward_camera) = huaying_follow_target(&lead, &camera, |point| {
+            self.nav.point_at(layer, point).is_some_and(|cell| {
+                cell.distance_to_border > 0 && (cell.height - lead.y).abs() <= 24.
+            })
+        });
+        let transform = pet.transform();
+        let mut transform = transform.borrow_mut();
+        let current = transform.position();
+        let gap = Vec3::sub(&desired, &current);
+        let appearing = !controller.is_active() || !pet.visible();
+        let snap = appearing || delta == 0. || controller.nav_layer() != layer || gap.norm() > 160.;
+        let next = if snap {
+            desired
+        } else {
+            Vec3::add(&current, &Vec3::scalar_mul(1. - (-9. * delta.max(0.)).exp(), &gap))
+        };
+        transform.set_position(&next).look_at(&Vec3::add(&next, &toward_camera));
+        drop(transform);
+        controller.set_nav_layer(layer);
+        if appearing {
+            controller.set_active(true);
+            controller.idle();
+            log::info!(
+                "PAL3 Huaying following in {}/{}: position={next:?}, mesh={}",
+                self.name(), self.sub_name(), pet.get_rendering_component().is_some(),
+            );
+        }
     }
 
     /// Advance ambient NPC patrols by `delta_sec`. Only roles that were given a
@@ -2533,7 +2803,19 @@ impl ScnScene {
             let layer = (role.nav_layer as usize).min(self.nav.layer_count().saturating_sub(1));
             let nav_coord = self
                 .scene_coord_to_nav_coord(layer, &Vec3::new(role.position_x, 0., role.position_z));
-            let height = self.get_height(layer, nav_coord);
+            let height = if self.asset_mgr.game() == crate::GameType::PAL3
+                && self.name().eq_ignore_ascii_case("Q01")
+                && self.sub_name().eq_ignore_ascii_case("yn01")
+                && role.index == 13
+                && role.name == "247"
+                && role.action_name.eq_ignore_ascii_case("z5")
+            {
+                // The blocked NAV cells under the chairs store the lower floor.
+                // This NPC is authored on the raised walkway beside the counter.
+                9.3
+            } else {
+                self.get_height(layer, nav_coord)
+            };
             // Role model's authored forward is +Z (SOUTH); apply the role's
             // facing (degrees, 0x44) on top of that base. Sign mirrors
             // SceCommandRoleTurnFace (`-degree.to_radians()`). The base is a
@@ -2695,6 +2977,132 @@ impl Nav {
             ((position.x - map.min_coord.x) / block.0) as i32,
             ((position.z - map.min_coord.z) / block.1) as i32,
         )
+    }
+
+    fn warehouse_guard_can_see(&self, layer: usize, from: &Vec3, to: &Vec3) -> bool {
+        let Some(map) = self.nav_file.maps.get(layer) else {
+            return false;
+        };
+        let (step_x, step_z) = self.block_sizes[layer];
+        let x = (from.x - map.min_coord.x) / step_x;
+        let z = (from.z - map.min_coord.z) / step_z;
+        let dx = (to.x - from.x) / step_x;
+        let dz = (to.z - from.z) / step_z;
+        let steps = (2. * dx.hypot(dz)).ceil().max(1.) as usize;
+        (0..=steps).all(|sample| {
+            let progress = sample as f32 / steps as f32;
+            let x = (x + dx * progress).floor() as i32;
+            let z = (z + dz * progress).floor() as i32;
+            let on_patrol_edge = map
+                .map
+                .get(z as usize)
+                .and_then(|row| row.get(x as usize))
+                .is_some_and(|point| point.distance_to_border as u8 == 1);
+            // The warehouse paths use clearance-1 cells beside the shelves.
+            // They restrict player movement but still allow the guard to see.
+            on_patrol_edge || self.get(layer, x, z).is_some_and(|point| point.distance_to_border > 0)
+        })
+    }
+
+    fn walkable_segment_height(&self, layer: usize, from: &Vec3, to: &Vec3) -> Option<f32> {
+        let block = self.block_sizes[layer];
+        let sample_step = (block.0.min(block.1) * 0.5).max(1.);
+        let dx = to.x - from.x;
+        let dz = to.z - from.z;
+        let samples = (dx.hypot(dz) / sample_step).ceil().max(1.) as usize;
+        let mut height = from.y;
+        for sample in 1..=samples {
+            let t = sample as f32 / samples as f32;
+            let point = self.point_at(layer, &Vec3::new(from.x + dx * t, height, from.z + dz * t))?;
+            if point.distance_to_border == 0 {
+                return None;
+            }
+            height = point.height;
+        }
+        Some(height)
+    }
+
+    fn pickup_route(&self, layer: usize, from: &Vec3, target: Vec3) -> Option<VecDeque<Vec3>> {
+        let Some(map) = self.nav_file.maps.get(layer) else {
+            return Some(VecDeque::new());
+        };
+        const VERTICAL_REACH: f32 = 72.;
+        let within_height = |height: f32| (target.y - height).abs() <= VERTICAL_REACH;
+        if self.walkable_segment_height(layer, from, &target).is_some_and(within_height) {
+            return Some(VecDeque::new());
+        }
+
+        let (step_x, step_z) = self.block_sizes[layer];
+        let cell_at = |position: &Vec3| {
+            (
+                ((position.x - map.min_coord.x) / step_x).floor() as i32,
+                ((position.z - map.min_coord.z) / step_z).floor() as i32,
+            )
+        };
+        let walkable = |(x, z)| self.get(layer, x, z).filter(|point| point.distance_to_border > 0);
+        let center = |(x, z), height| {
+            Vec3::new(
+                map.min_coord.x + (x as f32 + 0.5) * step_x,
+                height,
+                map.min_coord.z + (z as f32 + 0.5) * step_z,
+            )
+        };
+        let start = cell_at(from);
+        let goal = cell_at(&target);
+        let start_height = walkable(start)?.height;
+        let exact_goal = walkable(goal).is_some_and(|point| within_height(point.height));
+        // Some items are tucked behind the edge of the authored walkable area.
+        // Allow a nearby stand position for those items only.
+        let ground_reach = (3. * step_x.max(step_z)).clamp(30., 45.);
+        let mut nearest = None;
+        let mut nearest_distance = f32::INFINITY;
+        let mut parents = BTreeMap::from([(start, (start, start_height))]);
+        let mut queue = VecDeque::from([(start, start_height, 0)]);
+        while let Some((cell, height, steps)) = queue.pop_front() {
+            if exact_goal && cell == goal {
+                nearest = Some(cell);
+                break;
+            }
+            if !exact_goal && within_height(height) {
+                let stand = center(cell, height);
+                let distance = (stand.x - target.x).hypot(stand.z - target.z);
+                // Props placed on tables or other furniture can sit farther past
+                // the NAV edge than items laid directly on the floor.
+                let reach = if target.y - height > 16. { 64. } else { ground_reach };
+                if distance <= reach && distance < nearest_distance {
+                    nearest = Some(cell);
+                    nearest_distance = distance;
+                }
+            }
+            if steps == 48 {
+                continue;
+            }
+            // Cardinal steps avoid clipping the corners of blocked cells.
+            let (x, z) = cell;
+            for next in [(x + 1, z), (x - 1, z), (x, z + 1), (x, z - 1)] {
+                if parents.contains_key(&next) {
+                    continue;
+                }
+                if let Some(point) = walkable(next) {
+                    parents.insert(next, (cell, point.height));
+                    queue.push_back((next, point.height, steps + 1));
+                }
+            }
+        }
+        let mut cell = nearest?;
+        let mut route = VecDeque::new();
+        if exact_goal {
+            route.push_front(target);
+        }
+        loop {
+            let (parent, height) = parents[&cell];
+            route.push_front(center(cell, height));
+            if cell == start {
+                break;
+            }
+            cell = parent;
+        }
+        Some(route)
     }
 
     pub fn new(nav_file: NavFile, native: bool) -> Self {

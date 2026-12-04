@@ -12,7 +12,16 @@ impl Platform {
         }
     }
 
-    pub fn initialize(&mut self) {}
+    pub fn initialize(&mut self) {
+        let stack_free = unsafe {
+            vitasdk_sys::psp2::kernel::threadmgr::thread::sceKernelGetThreadStackFreeSize(0)
+        };
+        if stack_free >= 0 {
+            log::info!("vita: main thread has {stack_free} bytes of free stack at startup");
+        } else {
+            log::warn!("vita: cannot query main thread stack: {stack_free:#x}");
+        }
+    }
 
     pub fn run_event_loop<F: FnMut()>(&self, mut update_engine: F) {
         loop {
@@ -44,7 +53,9 @@ impl Platform {
 
         use std::fmt::Write;
 
-        let mut screen = screen::DebugScreen::new();
+        let Some(mut screen) = screen::DebugScreen::new() else {
+            return;
+        };
         let _ = screen.write_str(msg);
 
         std::thread::sleep(std::time::Duration::from_secs(100));

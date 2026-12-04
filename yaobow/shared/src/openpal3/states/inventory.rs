@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+pub(crate) const STACK_LIMIT: i32 = 99;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemStack {
     pub id: u32,
@@ -30,7 +32,7 @@ impl InventoryState {
     pub(crate) fn add_stack(&mut self, id: u32, count: i32) {
         if let Some(stack) = self.stacks.iter_mut().find(|stack| stack.id == id) {
             // Native 0x40cf36 caps only existing stacks, after signed wrapping addition.
-            stack.count = stack.count.wrapping_add(count).min(99);
+            stack.count = stack.count.wrapping_add(count).min(STACK_LIMIT);
         } else {
             self.stacks.push(ItemStack { id, count });
         }

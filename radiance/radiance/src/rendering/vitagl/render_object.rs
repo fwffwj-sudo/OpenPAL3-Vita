@@ -1,9 +1,9 @@
-use std::cell::{RefCell, RefMut};
+use std::cell::{Cell, RefCell, RefMut};
 use std::rc::Rc;
 
 use crate::{
     math::Mat44,
-    rendering::{RenderObject, VertexBuffer, VertexComponents},
+    rendering::{MaterialParams, RenderObject, VertexBuffer, VertexComponents},
 };
 
 use super::material::VitaGLMaterial;
@@ -13,13 +13,17 @@ pub struct VitaGLRenderObject {
     vertices: RefCell<VertexBuffer>,
     material: Rc<VitaGLMaterial>,
     indices: Vec<u32>,
+    bounds: Cell<Option<([f32; 3], [f32; 3])>>,
 
     model_matrix: RefCell<Mat44>,
+    uv_xform: Cell<[f32; 4]>,
+    model_alpha: Cell<f32>,
 }
 
 impl RenderObject for VitaGLRenderObject {
     fn update_vertices(&self, updater: &dyn Fn(RefMut<VertexBuffer>)) {
         updater(self.vertices.borrow_mut());
+        self.bounds.set(None);
         unsafe {
             use vitagl_sys::*;
             glBindBuffer(GL_ARRAY_BUFFER, self.buffers[0]);
@@ -31,6 +35,26 @@ impl RenderObject for VitaGLRenderObject {
             );
         }
     }
+
+    fn local_aabb(&self) -> Option<([f32; 3], [f32; 3])> {
+        self.bounds.get()
+    }
+
+    fn set_uv_xform(&self, scale: [f32; 2], offset: [f32; 2]) {
+        self.uv_xform.set([scale[0], scale[1], offset[0], offset[1]]);
+    }
+
+    fn set_alpha_override(&self, alpha: Option<f32>) -> bool {
+        if let Some(value) = alpha {
+            if !value.is_finite() || !self.material.supports_alpha_override() {
+                return false;
+            }
+            self.model_alpha.set(value.clamp(0., 1.));
+        } else {
+            self.model_alpha.set(1.);
+        }
+        true
+    }
 }
 
 impl VitaGLRenderObject {
@@ -38,6 +62,7 @@ impl VitaGLRenderObject {
         vertices: VertexBuffer,
         indices: Vec<u32>,
         material: Rc<VitaGLMaterial>,
+        params: &MaterialParams,
         host_dynamic: bool,
     ) -> anyhow::Result<Self> {
         let mut buffers = [0; 2];
@@ -68,13 +93,30 @@ impl VitaGLRenderObject {
             glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
         }
 
+        let bounds = if host_dynamic { None } else { vertices.aabb_min_max() };
         Ok(Self {
             buffers,
             vertices: RefCell::new(vertices),
             material,
             indices,
+            bounds: Cell::new(bounds),
             model_matrix: RefCell::new(Mat44::new_identity()),
+            uv_xform: Cell::new([
+                params.uv_scale[0],
+                params.uv_scale[1],
+                params.uv_offset[0],
+                params.uv_offset[1],
+            ]),
+            model_alpha: Cell::new(1.),
         })
+    }
+
+    pub fn uv_xform(&self) -> [f32; 4] {
+        self.uv_xform.get()
+    }
+
+    pub fn model_alpha(&self) -> f32 {
+        self.model_alpha.get()
     }
 
     pub fn buffers(&self) -> &[u32; 2] {

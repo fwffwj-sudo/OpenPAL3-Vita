@@ -1,0 +1,283 @@
+diff --git a/p7/src/interpreter/context/data.rs b/p7/src/interpreter/context/data.rs
+index 3a8ca4d..3b56578 100644
+--- a/p7/src/interpreter/context/data.rs
++++ b/p7/src/interpreter/context/data.rs
+@@ -831,8 +831,7 @@ impl super::Context {
+                     })?
+                     .fields
+                     .clone();
+-                let copy = self.heap.len() as u32;
+-                self.heap.push(Struct { fields: Vec::new() });
++                let copy = self.allocate_struct(Vec::new());
+                 structs.insert(index, copy);
+                 let fields = fields
+                     .into_iter()
+diff --git a/p7/src/interpreter/context/execution.rs b/p7/src/interpreter/context/execution.rs
+index 9dffc93..f17519b 100644
+--- a/p7/src/interpreter/context/execution.rs
++++ b/p7/src/interpreter/context/execution.rs
+@@ -2,7 +2,7 @@ use crate::bytecode::{Instruction, ResolvedDispatch};
+ use crate::errors::RuntimeError;
+ 
+ use super::Context;
+-use super::data::{ContextResult, Data, StackFrame, Struct};
++use super::data::{ContextResult, Data, StackFrame};
+ 
+ /// Encode a `HostReturnTy` as a `Data::Array`-tagged tree so the host
+ /// dispatcher can pop+decode it without a custom serialization format.
+@@ -924,15 +924,12 @@ impl Context {
+                         match resolved_data {
+                             Data::StructRef(ref_id) => {
+                                 let ref_usize = ref_id as usize;
+-                                if ref_usize >= self.heap.len() {
+-                                    return Err(RuntimeError::VariableNotFound(format!(
+-                                        "struct ref {} out of bounds (heap size {}) at pc {}",
+-                                        ref_id,
+-                                        self.heap.len(),
+-                                        pc
+-                                    )));
+-                                }
+-                                let struct_fields = &self.heap[ref_usize].fields;
++                                let structure = self.heap.get(ref_usize).ok_or_else(|| {
++                                    RuntimeError::VariableNotFound(format!(
++                                        "invalid struct ref {ref_id} in Ldfield at pc {pc}"
++                                    ))
++                                })?;
++                                let struct_fields = &structure.fields;
+                                 if (field_idx as usize) >= struct_fields.len() {
+                                     return Err(RuntimeError::VariableNotFound(format!(
+                                         "field index {} out of bounds (struct has {} fields) at pc {}",
+@@ -993,23 +990,20 @@ impl Context {
+                     match resolved_ref {
+                         Data::StructRef(ref_id) => {
+                             let ref_usize = ref_id as usize;
+-                            if ref_usize >= self.heap.len() {
+-                                return Err(RuntimeError::VariableNotFound(format!(
+-                                    "struct ref {} out of bounds (heap size {}) in Stfield at pc {}",
+-                                    ref_id,
+-                                    self.heap.len(),
+-                                    pc
+-                                )));
+-                            }
+-                            if (field_idx as usize) >= self.heap[ref_usize].fields.len() {
++                            let structure = self.heap.get_mut(ref_usize).ok_or_else(|| {
++                                RuntimeError::VariableNotFound(format!(
++                                    "invalid struct ref {ref_id} in Stfield at pc {pc}"
++                                ))
++                            })?;
++                            if (field_idx as usize) >= structure.fields.len() {
+                                 return Err(RuntimeError::VariableNotFound(format!(
+                                     "field index {} out of bounds (struct has {} fields) in Stfield at pc {}",
+                                     field_idx,
+-                                    self.heap[ref_usize].fields.len(),
++                                    structure.fields.len(),
+                                     pc
+                                 )));
+                             }
+-                            self.heap[ref_usize].fields[field_idx as usize] = field_value;
++                            structure.fields[field_idx as usize] = field_value;
+                         }
+                         other => {
+                             return Err(RuntimeError::VariableNotFound(format!(
+@@ -1036,8 +1030,7 @@ impl Context {
+                     fields.reverse();
+ 
+                     // Allocate struct on heap
+-                    let struct_ref = self.heap.len() as u32;
+-                    self.heap.push(Struct { fields });
++                    let struct_ref = self.allocate_struct(fields);
+ 
+                     // Push reference onto stack
+                     self.stack_frame_mut()?
+@@ -1351,7 +1344,7 @@ impl Context {
+                             dispatch: Some((concrete_type_id, origin_module_idx)),
+                         });
+                     } else if let Data::StructRef(ref_idx) = struct_ref {
+-                        // Struct heap doesn't have a GC yet, so `generation` is reserved as 0.
++                        // Struct IDs are never reused, so they need no generation.
+                         self.stack_frame_mut()?.stack.push(Data::ProtoRefRef {
+                             ref_idx,
+                             generation: 0,
+diff --git a/p7/src/interpreter/context/gc.rs b/p7/src/interpreter/context/gc.rs
+index 44b7040..70c601a 100644
+--- a/p7/src/interpreter/context/gc.rs
++++ b/p7/src/interpreter/context/gc.rs
+@@ -5,7 +5,7 @@ use super::data::Data;
+ use crate::errors::RuntimeError;
+ 
+ impl Context {
+-    /// Mark-and-sweep garbage collector for the box heap.
++    /// Mark-and-sweep garbage collector for the box and struct heaps.
+     ///
+     /// Storage is a stable-handle slab ([`super::BoxHeap`]); the sweep
+     /// frees unmarked slots in place rather than compacting. Each freed
+@@ -25,11 +25,13 @@ impl Context {
+ 
+     fn collect_garbage_inner(&mut self) -> Result<(), RuntimeError> {
+         self.flush_released_roots();
+-        // Mark phase: identify all reachable boxes
++        // Mark phase: identify all reachable boxes and structs.
+         let mut marked = HashSet::new();
+-        self.mark_reachable(&mut marked);
++        let mut structs = HashSet::new();
++        self.mark_reachable(&mut marked, &mut structs);
+ 
+         // Sweep phase: free unmarked slots and run finalizers
++        self.heap.sweep(&structs);
+         let result = self.sweep(&marked);
+         self.collection_guards
+             .retain(|guard| guard.strong_count() != 0);
+@@ -37,7 +39,7 @@ impl Context {
+     }
+ 
+     /// Mark phase: traverse all roots and mark reachable boxes
+-    fn mark_reachable(&self, marked: &mut HashSet<u32>) {
++    fn mark_reachable(&self, marked: &mut HashSet<u32>, structs: &mut HashSet<u32>) {
+         let mut pending = Vec::new();
+         for frame in &self.stack {
+             pending.extend(&frame.stack);
+@@ -62,7 +64,6 @@ impl Context {
+         }
+         pending.extend(self.external_roots.iter().flatten());
+ 
+-        let mut structs = HashSet::new();
+         while let Some(data) = pending.pop() {
+             match data {
+                 Data::ManagedReference { location, .. } => {
+diff --git a/p7/src/interpreter/context/location.rs b/p7/src/interpreter/context/location.rs
+index 4f1e4aa..9eb8d08 100644
+--- a/p7/src/interpreter/context/location.rs
++++ b/p7/src/interpreter/context/location.rs
+@@ -648,7 +648,7 @@ mod tests {
+         assert_eq!(context.read_location(&field).unwrap(), &Data::Int(2));
+         context.write_location(&field, Data::Int(42)).unwrap();
+         assert_eq!(context.heap[1].fields[0], Data::Int(42));
+-        assert_eq!(context.heap[0].fields[0], Data::Int(1));
++        assert!(context.heap.get(0).is_none());
+         context.remove_external_root(root);
+         context.collect_garbage().unwrap();
+         assert_eq!(context.box_heap.live_count(), 0);
+diff --git a/p7/src/interpreter/context/mod.rs b/p7/src/interpreter/context/mod.rs
+index 4722578..edeafb4 100644
+--- a/p7/src/interpreter/context/mod.rs
++++ b/p7/src/interpreter/context/mod.rs
+@@ -17,11 +17,13 @@ pub use execution::encode_return_ty;
+ mod gc;
+ mod location;
+ mod modules;
++mod struct_heap;
+ 
+ pub use box_heap::BoxHeap;
+ pub use bridge::ProtocolValue;
+ pub use data::*;
+ pub use location::ManagedLocation;
++pub use struct_heap::StructHeap;
+ 
+ /// Registration metadata for an `@foreign` proto. Created via
+ /// [`Context::register_foreign_type`] before any module that uses the proto
+@@ -73,7 +75,7 @@ pub struct Context {
+     instance_id: u64,
+     pub stack: Vec<StackFrame>,
+     modules: Vec<Module>,
+-    pub heap: Vec<Struct>,
++    pub heap: StructHeap,
+     pub box_heap: BoxHeap,
+     // GC state
+     allocation_count: usize,
+@@ -168,7 +170,7 @@ impl Context {
+             instance_id: NEXT_CONTEXT_ID.fetch_add(1, Ordering::Relaxed),
+             stack: vec![StackFrame::new()],
+             modules: Vec::new(),
+-            heap: Vec::new(),
++            heap: StructHeap::default(),
+             box_heap: BoxHeap::new(),
+             allocation_count: 0,
+             gc_threshold: 100, // Run GC after every 100 allocations
+@@ -236,6 +238,11 @@ impl Context {
+         }
+     }
+ 
++    fn allocate_struct(&mut self, fields: Vec<Data>) -> u32 {
++        self.allocation_count += 1;
++        self.heap.push(Struct { fields })
++    }
++
+     #[inline]
+     pub fn begin_foreign_call(&mut self) -> bool {
+         if !self.profiling_enabled {
+diff --git a/p7/tests/runtime_values.rs b/p7/tests/runtime_values.rs
+index ef7f2cc..75a64f6 100644
+--- a/p7/tests/runtime_values.rs
++++ b/p7/tests/runtime_values.rs
+@@ -128,7 +128,10 @@ fn gc_collects_unreachable_struct_box_cycles() {
+     ctx.remove_external_root(root);
+     ctx.collect_garbage().expect("unreachable cycle");
+     assert_eq!(ctx.box_heap.live_count(), 0);
+-    assert_eq!(ctx.heap.len(), 1, "struct storage is not reclaimed");
++    assert!(ctx.heap.is_empty());
++    let new_id = ctx.heap.push(Struct { fields: vec![] });
++    assert_ne!(new_id, 0);
++    assert!(ctx.heap.get(0).is_none());
+ }
+ 
+ #[test]
+diff --git a/p7/src/interpreter/context/struct_heap.rs b/p7/src/interpreter/context/struct_heap.rs
+new file mode 100644
+--- /dev/null
++++ b/p7/src/interpreter/context/struct_heap.rs
+@@ -0,0 +1,55 @@
++use std::collections::{HashMap, HashSet};
++use std::ops::{Index, IndexMut};
++
++use super::Struct;
++
++/// Struct IDs stay stable across collections. A collected ID is never reused,
++/// so a stale reference cannot resolve to another struct.
++#[derive(Default)]
++pub struct StructHeap {
++    entries: HashMap<u32, Struct>,
++    next_id: u32,
++}
++
++impl StructHeap {
++    pub fn push(&mut self, value: Struct) -> u32 {
++        let id = self.next_id;
++        self.next_id = id.checked_add(1).expect("struct heap exhausted its IDs");
++        self.entries.insert(id, value);
++        id
++    }
++
++    pub fn len(&self) -> usize {
++        self.entries.len()
++    }
++
++    pub fn is_empty(&self) -> bool {
++        self.entries.is_empty()
++    }
++
++    pub fn get(&self, index: usize) -> Option<&Struct> {
++        self.entries.get(&u32::try_from(index).ok()?)
++    }
++
++    pub fn get_mut(&mut self, index: usize) -> Option<&mut Struct> {
++        self.entries.get_mut(&u32::try_from(index).ok()?)
++    }
++
++    pub(super) fn sweep(&mut self, marked: &HashSet<u32>) {
++        self.entries.retain(|id, _| marked.contains(id));
++    }
++}
++
++impl Index<usize> for StructHeap {
++    type Output = Struct;
++
++    fn index(&self, index: usize) -> &Self::Output {
++        self.get(index).expect("invalid struct ID")
++    }
++}
++
++impl IndexMut<usize> for StructHeap {
++    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
++        self.get_mut(index).expect("invalid struct ID")
++    }
++}

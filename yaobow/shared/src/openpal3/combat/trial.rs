@@ -37,6 +37,7 @@ pub(crate) struct StoryBattleTrial {
     active: Option<ActiveTrial>,
     blocked: Option<String>,
     game_over: bool,
+    return_to_title: bool,
 }
 
 struct ActiveTrial {
@@ -50,6 +51,10 @@ struct ActiveTrial {
 }
 
 impl StoryBattleTrial {
+    pub fn take_return_to_title(&mut self) -> bool {
+        std::mem::take(&mut self.return_to_title)
+    }
+
     /// True also on the return frame: exploration and SCE resume next frame,
     /// never underneath the final battle UI or its consumed confirmation click.
     pub fn update(
@@ -63,8 +68,8 @@ impl StoryBattleTrial {
             ui.window("PAL3 game over")
                 .size([360., 140.], imgui::Condition::FirstUseEver)
                 .build(|| {
-                    ui.text("Defeat");
-                    ui.text_wrapped("Reload a save or restart to play again.");
+                    ui.text("战斗失败");
+                    self.return_to_title |= ui.button("返回标题");
                 });
             return true;
         }
@@ -73,7 +78,7 @@ impl StoryBattleTrial {
                 .size([480., 180.], imgui::Condition::FirstUseEver)
                 .build(|| {
                     ui.text_wrapped(reason);
-                    ui.text_wrapped("Reload a save or restart. The story has not advanced.");
+                    self.return_to_title |= ui.button("返回标题");
                 });
             return true;
         }
@@ -98,6 +103,7 @@ impl StoryBattleTrial {
                         request.id,
                         request.enemies
                     );
+                    state.persistent_state_mut().record_encounter(request.enemies);
                     self.active = Some(trial);
                 }
                 Err(error) => self.stop(state, scenes, error),
@@ -138,6 +144,8 @@ impl StoryBattleTrial {
 }
 
 impl ActiveTrial {
+    // Keep the battle setup's large temporaries out of the idle update's stack frame.
+    #[cfg_attr(target_os = "vita", inline(never))]
     fn prepare(
         state: &GlobalState,
         scenes: &ComRc<ISceneManager>,
@@ -315,11 +323,11 @@ impl ActiveTrial {
             .always_auto_resize(true)
             .build(|| {
                 ui.text(if *outcome == BattleOutcome::Victory {
-                    "Victory"
+                    "战斗胜利"
                 } else {
-                    "Defeat"
+                    "战斗失败"
                 });
-                ui.text(format!("Money gained: {}", plan.report().money_gained));
+                ui.text(format!("获得金钱 {}", plan.report().money_gained));
                 for (role, experience) in plan.report().applied_experience.iter().enumerate() {
                     if self.host.commands().battle().actor(role).is_some() {
                         ui.text(format!("{}: +{experience} EXP", self.names[role]));
@@ -328,7 +336,7 @@ impl ActiveTrial {
                 for (id, count) in &plan.report().items {
                     ui.text(format!("Item {id}: +{count}"));
                 }
-                confirmed = ui.button("Continue") || ui.is_key_pressed_no_repeat(imgui::Key::Enter);
+                confirmed = ui.button("继续") || ui.is_key_pressed_no_repeat(imgui::Key::Enter);
             });
         if !confirmed {
             return Ok(None);

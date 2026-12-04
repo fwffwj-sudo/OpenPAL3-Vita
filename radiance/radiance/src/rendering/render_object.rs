@@ -33,10 +33,7 @@ pub trait RenderObject {
     /// `uv = inTexCoord * scale + offset` produces the requested
     /// transform on the next draw.
     ///
-    /// Default implementation is a no-op so backends that don't yet
-    /// support per-material UV animation (vitagl, dummy) silently ignore
-    /// it; the runtime PAL4 `UvAnimComponent` calls this unconditionally
-    /// against every render object it knows about.
+    /// Backends without per-object UV animation may ignore this update.
     fn set_uv_xform(&self, _scale: [f32; 2], _offset: [f32; 2]) {}
 
     /// Enable camera-distance clipping around an authored local sphere center.

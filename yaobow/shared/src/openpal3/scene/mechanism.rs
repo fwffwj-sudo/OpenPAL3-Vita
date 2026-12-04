@@ -11,6 +11,7 @@
 //! Native mechanism camera cues and sound actions are not reproduced here.
 
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 
 use crate::openpal3::loaders::scn_loader::ScnNode;
 use crate::openpal3::scene::path::Polyline;
@@ -132,6 +133,8 @@ pub struct MechanismAction {
 pub struct PickupState {
     pub claimed: bool,
     pub interaction: Option<ApproachInteraction>,
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    pub approach_waypoints: VecDeque<Vec3>,
     #[serde(skip)]
     pub waiting_for_script: bool,
 }
@@ -321,6 +324,7 @@ impl Mechanism {
                     pickup: matches!(node.node_type, 24 | 41).then_some(PickupState {
                         claimed: false,
                         interaction: None,
+                        approach_waypoints: VecDeque::new(),
                         waiting_for_script: false,
                     }),
                     transport: (node.node_type == 5).then_some(TransportState {
@@ -424,6 +428,7 @@ impl Mechanism {
                 pickup: Some(PickupState {
                     claimed: false,
                     interaction: None,
+                    approach_waypoints: VecDeque::new(),
                     waiting_for_script: false,
                 }),
                 transport: None,
@@ -861,6 +866,7 @@ impl Mechanism {
         }
         pickup.claimed = true;
         pickup.interaction = None;
+        pickup.approach_waypoints.clear();
         pickup.waiting_for_script = false;
         self.active = false;
         true

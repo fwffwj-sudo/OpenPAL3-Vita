@@ -106,6 +106,7 @@ pub struct Pal3Service {
     /// the first successful `play_intro_movie` call; subsequent calls
     /// return `None` so re-entry into the start menu (e.g. exit-to-menu
     /// from a future Adventure flow) skips the intro.
+    #[cfg(not(vita))]
     intro_played: Cell<bool>,
     /// Agent-server bridge. `None` when no `--agent-port` flag was
     /// passed; `Some(_)` enables [`Self::pump_agent`] and makes
@@ -129,6 +130,7 @@ impl Pal3Service {
             pending_debug_install: Cell::new(false),
             debug_layer_installed: Cell::new(false),
             debug_layer_handle: RefCell::new(None),
+            #[cfg(not(vita))]
             intro_played: Cell::new(false),
             agent_bridge: RefCell::new(None),
         })
@@ -536,6 +538,8 @@ impl IPal3ServiceImpl for Pal3Service {
         );
 
         let menu = factory.make_pal3_start_menu(asset_path);
+        #[cfg(vita)]
+        log::info!("vita: constructed PAL3 start menu");
         match menu.query_interface::<IDirector>() {
             Some(director) => director,
             None => {
@@ -657,12 +661,7 @@ impl IPal3ServiceImpl for Pal3Service {
             GameType::PAL3A => "P01",
             _ => "PI01",
         };
-        // `load_music_data` panics on a missing track; isolate it so a
-        // partial asset set still yields a (silent) menu.
-        let data = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            asset_mgr.load_music_data(track)
-        }))
-        .ok()?;
+        let data = asset_mgr.load_music_data(track).ok()?;
         let mut source = audio_engine.create_source();
         source.set_data(data, AudioCodec::Mp3);
         source.set_gain(Pal3AudioMix::load().music());
@@ -684,11 +683,10 @@ impl IPal3ServiceImpl for Pal3Service {
             GameType::PAL3A => AtlasManifest::Plug,
             _ => AtlasManifest::Tli,
         };
-        let manifest = common::store_ext::StoreExt2::read_to_end(
-            asset_mgr.vfs(),
-            Pal3UiAtlas::manifest_path(kind),
-        )
-        .ok()?;
+        let path = Pal3UiAtlas::manifest_path(kind);
+        let manifest = common::store_ext::StoreExt2::read_to_end(asset_mgr.vfs(), path)
+            .inspect_err(|error| log::warn!("Cannot read PAL3 menu manifest {path}: {error}"))
+            .ok()?;
         Some(Pal3UiAtlas::create(sprites, &manifest, kind))
     }
 
@@ -732,6 +730,13 @@ impl IPal3ServiceImpl for Pal3Service {
         Some(VideoHandle::create(cache, player, width, height))
     }
 
+    #[cfg(vita)]
+    fn play_intro_movie(&self, _asset_path: &str) -> Option<ComRc<IVideoHandle>> {
+        log::info!("vita: skipping startup LOGO.bik for the menu test");
+        None
+    }
+
+    #[cfg(not(vita))]
     fn play_intro_movie(&self, asset_path: &str) -> Option<ComRc<IVideoHandle>> {
         // PAL3A ships no intro movie; skip straight to the menu.
         if self.last_game.get() == GameType::PAL3A {
@@ -749,7 +754,10 @@ impl IPal3ServiceImpl for Pal3Service {
         let audio_engine = engine.audio_engine();
         drop(engine);
 
-        let reader = asset_mgr.load_movie_data("LOGO");
+        let reader = asset_mgr
+            .try_load_movie_data("LOGO")
+            .inspect_err(|error| log::warn!("Cannot read PAL3 startup movie LOGO: {error}"))
+            .ok()?;
         let mut player = component_factory.create_video_player();
         let size = player.play(
             component_factory.clone(),

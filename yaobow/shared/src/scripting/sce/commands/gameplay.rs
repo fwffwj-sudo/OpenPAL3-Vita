@@ -6,6 +6,63 @@ use crosscom::ComRc;
 use imgui::Ui;
 use radiance::comdef::ISceneManager;
 
+fn write_script_var(state: &mut SceState, var: i16, value: i32) {
+    if var < 0 {
+        state.global_state_mut().persistent_state_mut().set_global(var, value);
+    } else {
+        state.context_mut().set_local(var, value);
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SceCommandGetFavor(i16, i32);
+
+impl SceCommandGetFavor {
+    pub fn new(var: i16, role: i32) -> Self { Self(var, role) }
+}
+
+impl SceCommand for SceCommandGetFavor {
+    fn update(&mut self, _: ComRc<ISceneManager>, _: &Ui, state: &mut SceState, _: f32) -> bool {
+        if state.asset_mgr().game() == GameType::PAL3 {
+            let favor = state.global_state().persistent_state().favor(self.1);
+            write_script_var(state, self.0, favor);
+        }
+        true
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SceCommandGetPawnshopRank(i16);
+
+impl SceCommandGetPawnshopRank {
+    pub fn new(var: i16) -> Self { Self(var) }
+}
+
+impl SceCommand for SceCommandGetPawnshopRank {
+    fn update(&mut self, _: ComRc<ISceneManager>, _: &Ui, state: &mut SceState, _: f32) -> bool {
+        // The management minigame does not award rank upgrades yet. Native
+        // procedure 241 treats rank zero as the initial 1n01e interior.
+        write_script_var(state, self.0, 0);
+        true
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SceCommandLocationNote(String);
+
+impl SceCommandLocationNote {
+    pub fn new(text: String) -> Self { Self(text) }
+}
+
+impl SceCommand for SceCommandLocationNote {
+    fn update(&mut self, _: ComRc<ISceneManager>, _: &Ui, state: &mut SceState, _: f32) -> bool {
+        if state.asset_mgr().game() == GameType::PAL3 {
+            state.show_location_note(&self.0);
+        }
+        true
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SceCommandAddSkill {
     role_id: i32,

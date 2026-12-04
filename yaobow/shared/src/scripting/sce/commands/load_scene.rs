@@ -39,6 +39,13 @@ impl SceCommand for SceCommandLoadScene {
             return false;
         }
         if !self.started {
+            let resolved = state.asset_mgr().resolve_scene_block(&self.name, &self.sub_name);
+            if resolved != self.sub_name {
+                log::info!("PAL3 scene alias {}/{} -> {resolved}", self.name, self.sub_name);
+                self.sub_name = resolved.to_owned();
+            }
+            #[cfg(target_os = "vita")]
+            log::info!("vita: entering PAL3 scene {}/{}", self.name, self.sub_name);
             let last_scene = scene_manager.scn_scene();
             if let Some(scene) = &last_scene {
                 scene
@@ -99,7 +106,12 @@ impl SceCommand for SceCommandLoadScene {
         }
 
         state.try_call_proc_by_name(&format!("_{}_{}", self.name, self.sub_name));
+        if staged {
+            state.show_scene_title(&self.name, &self.sub_name);
+        }
 
+        #[cfg(target_os = "vita")]
+        log::info!("vita: ready PAL3 scene {}/{}", self.name, self.sub_name);
         true
     }
 }

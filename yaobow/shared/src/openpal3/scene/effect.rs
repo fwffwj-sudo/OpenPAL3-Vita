@@ -303,7 +303,7 @@ fn build_flame(
     let entity = build_billboard(
         factory,
         atlas,
-        "effect_flame",
+        &format!("pal3_effect_flame:{}", dir.display()),
         width,
         base_y,
         base_y + height,

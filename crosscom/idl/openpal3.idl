@@ -280,6 +280,17 @@ interface IPal3MenuState: IUnknown {
     bool save_audio_settings();
     // Queued until the host's pre-update hook, outside the UI/engine borrow.
     bool request_return_to_menu();
+    int formation_slot(int role);
+    bool place_member(int role, int slot);
+    int handbook_count(int category);
+    int handbook_enemy(int category, int index);
+    &str handbook_name(int id);
+    &str handbook_description(int id);
+    // Opt in to the experimental PAL3 story battle driver for this session.
+    bool battle_trial_enabled();
+    void set_battle_trial_enabled(bool enabled);
+    // 0 before meeting, 1 following, 2 in a scripted scene, 3 temporarily away.
+    int huaying_status();
 }
 
 [uuid(367cc58a-61c5-447e-bd05-d855e637bfeb)]

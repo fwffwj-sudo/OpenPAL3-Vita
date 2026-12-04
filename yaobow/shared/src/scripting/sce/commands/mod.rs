@@ -59,6 +59,7 @@ mod role_turn_face;
 mod script_run_mode;
 mod set_bigmap_element;
 mod show_chat_rest;
+mod shop;
 mod start_hidefight;
 mod stop_music;
 mod testgoto;
@@ -87,8 +88,8 @@ pub use fade_out_white::SceCommandFadeOutWhite;
 pub use fop::SceCommandFop;
 pub use gameplay::{
     SceCommandAddItem, SceCommandAddMoney, SceCommandAddSkill, SceCommandAverageLv,
-    SceCommandFavorAdd, SceCommandFullRoleAtt, SceCommandFullTeamAtt, SceCommandInTeam,
-    SceCommandRemoveItem,
+    SceCommandFavorAdd, SceCommandFullRoleAtt, SceCommandFullTeamAtt, SceCommandGetFavor,
+    SceCommandGetPawnshopRank, SceCommandInTeam, SceCommandLocationNote, SceCommandRemoveItem,
 };
 pub use get_appr::SceCommandGetAppr;
 pub use get_combat::SceCommandGetCombat;
@@ -98,12 +99,12 @@ pub use get_time_sel::SceCommandGetTimeSel;
 pub use goto::SceCommandGoto;
 pub use guide_bee::SceCommandGuideBee;
 pub use have_item::SceCommandHaveItem;
-pub use hy_fly::SceCommandHyFly;
+pub use hy_fly::{SceCommandHyFly, SceCommandHyMode};
 pub use idle::SceCommandIdle;
 pub use if_in_team::SceCommandIfInTeam;
 pub use lk_ghost::SceCommandLkGhost;
 pub use load_scene::SceCommandLoadScene;
-pub use mechanism::{SceCommandGetSwitch, SceCommandTrigger};
+pub use mechanism::{SceCommandGetSwitch, SceCommandOpenDoor, SceCommandTrigger};
 pub use movie::SceCommandMovie;
 pub use music::SceCommandMusic;
 pub use nop::SceCommandNop;
@@ -131,6 +132,7 @@ pub use role_turn_face::SceCommandRoleTurnFace;
 pub use script_run_mode::SceCommandScriptRunMode;
 pub use set_bigmap_element::SceCommandSetBigMapElement;
 pub use show_chat_rest::SceCommandShowChatRest;
+pub use shop::SceCommandOpenShop;
 pub use start_hidefight::SceCommandStartHideFight;
 pub use stop_music::SceCommandStopMusic;
 pub use testgoto::SceCommandTestGoto;
@@ -180,3 +182,5 @@ impl Direction {
         z: -1.,
     };
 }
+mod appraisal;
+pub use appraisal::SceCommandAppraisal;

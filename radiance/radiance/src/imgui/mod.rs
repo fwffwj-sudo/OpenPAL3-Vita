@@ -103,15 +103,20 @@ impl ImguiContext {
         }
 
         #[cfg(vita)]
-        context.fonts().add_font(&[FontSource::TtfData {
-            data: radiance_assets::FONT_LXGW_NEOXIHEI_SCREEN,
-            size_pixels: 18. * platform.dpi_scale(),
-            config: Some(FontConfig {
-                rasterizer_multiply: 1.,
-                glyph_ranges: FontGlyphRanges::chinese_simplified_common(),
-                ..FontConfig::default()
-            }),
-        }]);
+        {
+            let fonts = context.fonts();
+            fonts.tex_desired_width = 2048;
+            fonts.flags.insert(FontAtlasFlags::NO_POWER_OF_TWO_HEIGHT);
+            fonts.add_font(&[FontSource::TtfData {
+                data: radiance_assets::FONT_LXGW_NEOXIHEI_SCREEN,
+                size_pixels: 18. * dpi_scale,
+                config: Some(FontConfig {
+                    oversample_h: 1,
+                    glyph_ranges: FontGlyphRanges::chinese_full(),
+                    ..FontConfig::default()
+                }),
+            }]);
+        }
 
         context.io_mut().config_flags |= imgui::ConfigFlags::DOCKING_ENABLE;
 

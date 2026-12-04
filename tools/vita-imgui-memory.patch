@@ -1,0 +1,15 @@
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -46,7 +46,9 @@ impl ImguiRenderer {
+             let io = &mut *imgui::sys::igGetIO();
+             io.MouseDrawCursor = false;
+ 
+-            let imgui_mempool_size = 0x200000;
++            // 24 bytes per vertex. Reserve 12 MiB and keep the renderer's
++            // existing 0x66700-vertex headroom for wrapping the pointers.
++            let imgui_mempool_size = 0x80000;
+             let vertex_buffer =
+                 imgui::sys::igMemAlloc(std::mem::size_of::<f32>() * imgui_mempool_size * 3)
+                     as *mut f32;
+

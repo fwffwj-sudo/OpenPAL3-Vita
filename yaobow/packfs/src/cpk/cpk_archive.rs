@@ -105,7 +105,7 @@ impl CpkArchive {
         self.reader
             .seek(std::io::SeekFrom::Start(entry.start_pos as u64))?;
         let mut content = vec![0; entry.packed_size as usize];
-        self.reader.read(&mut content)?;
+        self.reader.read_exact(&mut content)?;
         if !entry.is_compressed() {
             Ok(MemoryFile::new(Cursor::new(content)))
         } else {
@@ -120,6 +120,33 @@ impl CpkArchive {
     pub fn build_directory(&mut self) -> IoResult<CpkEntry> {
         let file_names = Self::read_file_names(&mut self.reader, &self.entries)?;
         Ok(Self::build_directory_internal(&self.entries, &file_names))
+    }
+
+    pub(crate) fn list_directory(&mut self, name: &[u8]) -> IoResult<Vec<(String, bool)>> {
+        let parent_crc = if name.is_empty() {
+            0
+        } else {
+            let crc = super::crc_checksum(name);
+            self._get_entry_by_crc(crc)
+                .filter(CpkTable::is_dir)
+                .ok_or(IoError::from(IoErrorKind::NotFound))?;
+            crc
+        };
+        let children: Vec<_> = self
+            .entries
+            .iter()
+            .copied()
+            .filter(|entry| {
+                entry.father_crc == parent_crc
+                    && (entry.is_dir() || entry.is_file())
+                    && entry.flag & CpkTableFlag::IsDeleted as u32 == 0
+            })
+            .collect();
+        let names = Self::read_file_names(&mut self.reader, &children)?;
+        Ok(names
+            .into_iter()
+            .zip(children.iter().map(CpkTable::is_dir))
+            .collect())
     }
 
     pub fn is_pal4(&self) -> bool {

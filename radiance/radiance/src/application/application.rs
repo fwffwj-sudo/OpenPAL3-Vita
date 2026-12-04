@@ -167,19 +167,20 @@ impl IApplicationImpl for Application {
             let _ = event_loop.run_app(&mut adapter);
         }
 
-        #[cfg(windows)]
+        #[cfg(any(windows, vita))]
         {
-            // The legacy Win32 Platform has no first-resumed concept —
-            // the window already exists by the time `Platform::new`
-            // returns. Bootstrap the engine inline so `engine_ready`
-            // is true before the first tick, then drive the Win32
-            // message pump.
+            // Win32 and Vita lack a first-resumed callback. Bring up the
+            // engine before the first tick drains the startup components.
+            #[cfg(vita)]
+            log::info!("vita: starting Radiance engine");
             Self::bootstrap_engine(
                 &self.platform,
                 &self.radiance_engine,
                 &self.engine_ready,
                 self.engine_options,
             );
+            #[cfg(vita)]
+            log::info!("vita: entering event loop");
             self.platform.borrow().run_event_loop(tick);
         }
 
@@ -366,10 +367,7 @@ impl Application {
         // blocks — otherwise the borrow_mut here would panic. See
         // `Application::run`'s scoped block.
         //
-        // On Windows the legacy Win32 Platform has no first-resumed
-        // hook; the window already exists by the time `Platform::new`
-        // returns, so `Application::run` bootstraps the engine inline
-        // via `bootstrap_engine` and skips this registration entirely.
+        // Win32 and Vita bootstrap the engine inline in `Application::run`.
         #[cfg(any(linux, macos, android))]
         {
             let platform_for_hook = platform.clone();
@@ -407,10 +405,8 @@ impl Application {
 
     /// Create the rendering engine for the live window and fill the
     /// `radiance_engine` slot, flipping `engine_ready` to `true`.
-    /// Called from the winit `WindowReadyCallback` (after first
-    /// resumed) on Linux/macOS/Android, and inline from
-    /// `Application::run` on Windows (where the window exists from
-    /// `Platform::new` onward).
+    /// Called after first resumed on Linux/macOS/Android and inline from
+    /// `Application::run` on Windows and Vita.
     fn bootstrap_engine(
         platform: &Rc<RefCell<Platform>>,
         radiance_engine: &Rc<RefCell<Option<Rc<RefCell<CoreRadianceEngine>>>>>,

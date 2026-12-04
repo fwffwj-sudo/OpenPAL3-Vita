@@ -879,26 +879,7 @@ impl LightMapMaterialDef {
         );
         let textures: Vec<Arc<TextureDef>> = textures
             .into_iter()
-            .map(|name| {
-                TextureStore::get_or_update(name, || {
-                    let mut buf = Vec::new();
-                    let b = match get_reader(name) {
-                        None => radiance_assets::TEXTURE_WHITE_TEXTURE_FILE,
-                        Some(mut reader) => {
-                            reader.read_to_end(&mut buf).unwrap();
-                            &buf
-                        }
-                    };
-
-                    image::load_from_memory(b)
-                        .or_else(|err| {
-                            log::error!("Cannot load texture: {}", &err);
-                            Err(err)
-                        })
-                        .ok()
-                        .and_then(|img| Some(img.to_rgba8()))
-                })
-            })
+            .map(|name| Self::load_texture(name, || get_reader(name)))
             .collect();
 
         MaterialDef::builder(ShaderProgram::TexturedLightmap)
@@ -906,6 +887,45 @@ impl LightMapMaterialDef {
             .textures_with_samplers(textures, samplers)
             .build()
     }
+
+    pub fn load_texture<R: Read>(
+        name: &str,
+        get_reader: impl FnOnce() -> Option<R>,
+    ) -> Arc<TextureDef> {
+        TextureStore::get_or_update(name, || {
+            let mut buf = Vec::new();
+            let bytes = match get_reader() {
+                None => radiance_assets::TEXTURE_WHITE_TEXTURE_FILE,
+                Some(mut reader) => {
+                    if let Err(err) = reader.read_to_end(&mut buf) {
+                        log::error!("Cannot read texture {name}: {err}");
+                        return None;
+                    }
+                    &buf
+                }
+            };
+            match decode_lightmap_texture(name, bytes) {
+                Ok(image) => Some(image.to_rgba8()),
+                Err(err) => {
+                    log::error!("Cannot load texture {name}: {err}");
+                    None
+                }
+            }
+        })
+    }
+}
+
+fn decode_lightmap_texture(name: &str, bytes: &[u8]) -> image::ImageResult<image::DynamicImage> {
+    image::load_from_memory(bytes).or_else(|error| {
+        if std::path::Path::new(name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("tga"))
+        {
+            image::load_from_memory_with_format(bytes, ImageFormat::Tga)
+        } else {
+            Err(error)
+        }
+    })
 }
 
 /// Per-vertex Y-gradient material. Used by the PAL4 nav-mesh

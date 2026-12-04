@@ -853,6 +853,10 @@ interface IUiHost: IUnknown {
     // scene-transition curtain / fade overlay.
     void fill_rect(float x0, float y0, float x1, float y1,
                    float r, float g, float b, float a);
+    void stroke_line(float x0, float y0, float x1, float y1,
+                     float width, float r, float g, float b, float a);
+    void draw_circle(float x, float y, float radius, bool filled,
+                     float r, float g, float b, float a);
 
     // Blit a (possibly stretched) sub-region of a texture atlas into the
     // absolute rect `[x0,y0]`..`[x1,y1]`. `u0,v0`/`u1,v1` are normalised

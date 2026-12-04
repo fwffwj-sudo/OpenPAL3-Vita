@@ -6386,6 +6386,45 @@ fn scene_with_nav(nodes: Vec<ScnNode>, cpk: &str, nav: NavFile, game: crate::Gam
 }
 
 #[test]
+fn rooftop_door_uses_only_its_own_navigation_layer() {
+    let mut rooftop_door = node(37, 14, u16::MAX);
+    rooftop_door.nav_layer = 1;
+    rooftop_door.nav_trigger_coord_min = (2, 2);
+    rooftop_door.nav_trigger_coord_max = (3, 3);
+    rooftop_door.sce_proc_id = 158;
+
+    let mut ground_door = node(5, 0, u16::MAX);
+    ground_door.nav_trigger_coord_min = (5, 2);
+    ground_door.nav_trigger_coord_max = (5, 3);
+    ground_door.sce_proc_id = 109;
+
+    let layer = |height: f32, x: f32| NavMap {
+        layer_triggers: None,
+        min_coord: Vec3::new(x, height, 0.),
+        max_coord: Vec3::new(x + 90., height, 90.),
+        width: 8,
+        height: 8,
+        map: vec![vec![NavMapPoint { height, distance_to_border: 2 }; 8]; 8],
+    };
+    let scene = scene_with_nav(
+        vec![rooftop_door, ground_door],
+        "Q01",
+        NavFile {
+            version: 2,
+            maps: vec![layer(0., 0.), layer(150., 100.)],
+            unknown2: vec![],
+        },
+        crate::GameType::PAL3,
+    );
+    scene.load_objects_for_test();
+
+    assert_eq!(scene.test_nav_trigger(0, &Vec3::new(25., 0., 25.)), None);
+    assert_eq!(scene.test_nav_trigger(1, &Vec3::new(125., 150., 25.)), Some(158));
+    assert_eq!(scene.test_nav_trigger(0, &Vec3::new(55., 0., 25.)), Some(109));
+    assert_eq!(scene.test_nav_trigger(1, &Vec3::new(155., 150., 25.)), None);
+}
+
+#[test]
 fn mechanism_links_wait_for_completion_and_survive_scene_restore() {
     let switch = node(9, 23, 3);
     let mut platform = node(3, 22, u16::MAX);
@@ -7486,6 +7525,56 @@ fn scripted_teapot_visibility_survives_save_and_scene_reload() {
             visible.then_some(1901)
         );
     }
+}
+
+#[test]
+fn ordinary_pickup_routes_to_a_walkable_stand_position() {
+    let mut pickup = node(2, 24, u16::MAX);
+    pickup.position = Vec3::new(42., 10., 42.);
+    pickup.ladder_nav_coord1 = (6215, 1);
+    let blocked = NavMapPoint {
+        height: 10.,
+        distance_to_border: 0,
+    };
+    let clear = NavMapPoint {
+        distance_to_border: 2,
+        ..blocked
+    };
+    let mut map = vec![vec![blocked; 7]; 7];
+    for row in &mut map[..=5] {
+        row[0] = clear;
+    }
+    map[5][..=5].fill(clear);
+    let scene = scene_with_nav(
+        vec![pickup],
+        "Q01",
+        NavFile {
+            version: 1,
+            maps: vec![NavMap {
+                layer_triggers: None,
+                min_coord: Vec3::new(0., 0., 0.),
+                max_coord: Vec3::new(96., 0., 96.),
+                width: 7,
+                height: 7,
+                map,
+            }],
+            unknown2: vec![],
+        },
+        crate::GameType::PAL3,
+    );
+    let start = Vec3::new(6., 10., 6.);
+    cache_player(&scene, start);
+    assert_eq!(scene.interact_mechanism(0, &start), Some(None));
+    scene.update_mechanisms(0.2);
+    assert!(scene.take_pickup_rewards().is_empty());
+    for _ in 0..12 {
+        scene.update_mechanisms(0.2);
+        let position = scene.get_role_entity(0).unwrap().transform().borrow().position();
+        assert!(scene.get_distance_to_border_by_scene_coord(0, &position) > 0.);
+    }
+    assert_eq!(scene.take_pickup_rewards(), vec![(6215, 0)]);
+    assert!(!scene.mechanism_input_locked());
+    assert!(!scene.get_root_object(2).unwrap().visible());
 }
 
 #[test]

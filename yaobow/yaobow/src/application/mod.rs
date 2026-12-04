@@ -141,6 +141,8 @@ impl IComponentImpl for YaobowApplicationLoader {
     fn on_loading(&self) {
         self.app.set_title("妖弓 - Project Yaobow");
 
+        #[cfg(vita)]
+        log::info!("vita: initializing Yaobow script host");
         // Bootstrap the script root. This also QIs the script's PAL4
         // factory surface and installs it on `Pal4Service`.
         let (factory, host_context) = install_script_factory(&self.app, self.config.clone());
@@ -168,6 +170,8 @@ impl IComponentImpl for YaobowApplicationLoader {
                     .borrow()
                     .clone()
                     .unwrap_or_else(|| self.config.borrow().asset_path_for(game).to_string());
+                #[cfg(vita)]
+                log::info!("vita: loading {} assets from {}", game.app_name(), asset_path);
                 if let Err(err) =
                     self.direct_boot(game, asset_path, &factory, &host_context, &scene_manager)
                 {
@@ -603,7 +607,7 @@ pub fn resolve_asset_path(game: GameType) -> Option<String> {
     #[cfg(vita)]
     {
         return match game {
-            GameType::PAL3 => Some("ux0:games/PAL3".to_string()),
+            GameType::PAL3 => Some("ux0:/data/PAL3".to_string()),
             GameType::PAL4 => Some("ux0:games/PAL4".to_string()),
             _ => None,
         };

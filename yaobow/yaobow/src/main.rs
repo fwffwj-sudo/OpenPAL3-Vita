@@ -1,10 +1,14 @@
 //! Thin binary entry point. All app logic lives in `yaobow_lib`.
 
+#[cfg(not(vita))]
 use agent_server::AgentLogSink;
+#[cfg(not(vita))]
 use log::{Level, LevelFilter, Log, Metadata, Record};
 use shared::video::register_opengb_video_decoders;
+use yaobow_lib::run_openpal3;
+#[cfg(not(vita))]
 use yaobow_lib::{
-    Pal4AgentBootOptions, run_opengujian, run_openpal3, run_openpal3_with_agent, run_openpal3a,
+    Pal4AgentBootOptions, run_opengujian, run_openpal3_with_agent, run_openpal3a,
     run_openpal3a_with_agent, run_openpal4, run_openpal4_with_agent, run_openpal5,
     run_openpal5_with_agent, run_openpal5q, run_openpal5q_with_agent, run_openswd5,
     run_openswd5_with_agent, run_openswdcf, run_openswdcf_with_agent, run_openswdhc,
@@ -16,9 +20,10 @@ pub fn main() {
 
     #[cfg(vita)]
     {
-        init_logger(None);
+        init_vita_logger();
+        log::info!("OpenPAL3 Vita test 23 (v0.1.0-alpha.1)");
         register_opengb_video_decoders();
-        run_openpal4();
+        run_openpal3();
     }
 
     #[cfg(not(vita))]
@@ -120,6 +125,7 @@ pub fn main() {
 /// `--agent-reply-timeout-secs` flags out of the command-line tail.
 /// Returns `None` when no `--agent-port` is present; otherwise an
 /// [`Pal4AgentBootOptions`] ready for [`run_openpal4_with_agent`].
+#[cfg(not(vita))]
 fn parse_agent_args(extra: &[String]) -> Option<Pal4AgentBootOptions> {
     let mut port: Option<u16> = None;
     let mut bind: Option<std::net::IpAddr> = None;
@@ -162,6 +168,7 @@ fn parse_agent_args(extra: &[String]) -> Option<Pal4AgentBootOptions> {
     Some(opts)
 }
 
+#[cfg(not(vita))]
 fn init_logger(agent_sink: Option<AgentLogSink>) {
     #[cfg(any(windows, linux, macos, android))]
     {
@@ -187,15 +194,16 @@ fn init_logger(agent_sink: Option<AgentLogSink>) {
         }
     }
 
-    #[cfg(vita)]
-    {
-        let _ = agent_sink;
-        let logger = simplelog::WriteLogger::new(
-            simplelog::LevelFilter::Error,
-            simplelog::Config::default(),
-            std::fs::File::create("ux0:data/yaobow.log").unwrap(),
-        );
+}
 
+#[cfg(vita)]
+fn init_vita_logger() {
+    if let Ok(file) = std::fs::File::create("ux0:data/pal3-vita.log") {
+        let logger = simplelog::WriteLogger::new(
+            simplelog::LevelFilter::Info,
+            simplelog::Config::default(),
+            file,
+        );
         simplelog::CombinedLogger::init(vec![logger]).unwrap();
     }
 }
@@ -205,11 +213,13 @@ fn init_logger(agent_sink: Option<AgentLogSink>) {
 /// by `/v1/log/tail`) **and** into `SimpleLogger` (which formats and
 /// prints to stdout). `enabled`/`flush` short-circuit through both
 /// backends so existing level filters keep working.
+#[cfg(not(vita))]
 struct TeeLogger {
     agent: &'static AgentLogSink,
     console: simple_logger::SimpleLogger,
 }
 
+#[cfg(not(vita))]
 impl Log for TeeLogger {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
         self.agent.enabled(metadata) || self.console.enabled(metadata)
@@ -242,4 +252,12 @@ fn _force_level_imports() {
 
 #[used]
 #[unsafe(export_name = "_newlib_heap_size_user")]
-pub static _NEWLIB_HEAP_SIZE_USER: u32 = 216 * 1024 * 1024;
+// VitaSDK reserves this heap before C++ static constructors run. Leave
+// room in main RAM for the loaded image, system libraries, and VitaGL.
+pub static _NEWLIB_HEAP_SIZE_USER: u32 = 160 * 1024 * 1024;
+
+// Battle setup and scene loading can use hundreds of KiB of stack.
+#[cfg(vita)]
+#[used]
+#[unsafe(export_name = "sceUserMainThreadStackSize")]
+pub static VITA_MAIN_THREAD_STACK_SIZE: u32 = 2 * 1024 * 1024;

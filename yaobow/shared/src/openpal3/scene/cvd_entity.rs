@@ -653,6 +653,11 @@ pub(super) fn configure_background_playback(entity: &ComRc<IEntity>) {
     set_background_rate(entity);
 }
 
+pub(super) fn start_scene_animation(entity: &ComRc<IEntity>) {
+    set_animation_time(entity, 0.);
+    configure_playback(entity, Playback::Once);
+}
+
 fn set_background_rate(entity: &ComRc<IEntity>) {
     if let Some(component) = entity.get_component(ICvdModel::uuid()) {
         // Original background Attach at 0x4200b8 sets TimeScale to 0.2.

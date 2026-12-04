@@ -34,6 +34,21 @@ impl PartyState {
         self.formation_slots.get(role_id as usize).copied()
     }
 
+    pub fn place_member(&mut self, role_id: i32, slot: u8) -> bool {
+        if !self.contains(role_id) || !(1..=ROLE_COUNT as u8).contains(&slot) {
+            return false;
+        }
+        let role = role_id as usize;
+        let other = self.members().find(|&other| {
+            other != role_id && self.formation_slots[other as usize] == slot
+        });
+        if let Some(other) = other {
+            self.formation_slots[other as usize] = self.formation_slots[role];
+        }
+        self.formation_slots[role] = slot;
+        true
+    }
+
     pub fn set_in_team(&mut self, role_id: i32, joined: bool) -> bool {
         let role = role_id as usize;
         if role >= ROLE_COUNT {

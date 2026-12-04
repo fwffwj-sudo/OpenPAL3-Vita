@@ -138,9 +138,11 @@ pub struct SceState {
     // dialog renderer.
     status_renderer: ComRc<crate::openpal3::comdef::IPal3StatusRenderer>,
     menu_state: ComRc<crate::openpal3::comdef::IPal3MenuState>,
+    scene_title: Option<(String, f32)>,
     mechanism_notice: Option<(String, f32)>,
     reward_notices: Vec<RewardNotice>,
     hazard_damage_feedback: Vec<HazardDamageFeedback>,
+    appraisal_succeeded: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -215,9 +217,11 @@ impl SceState {
             dialog_renderer,
             status_renderer,
             menu_state,
+            scene_title: None,
             mechanism_notice: None,
             reward_notices: vec![],
             hazard_damage_feedback: vec![],
+            appraisal_succeeded: false,
         }
     }
 
@@ -352,6 +356,8 @@ impl SceState {
     /// when the player has control (no SCE proc running).
     pub fn render_status(&mut self, delta_sec: f32, scene_manager: ComRc<ISceneManager>) {
         let renderer = self.status_renderer.clone();
+        self.menu_state
+            .set_battle_trial_enabled(self.global_state.story_battle().trial_enabled());
         let menu = self.menu_state.clone();
         let menu = menu.inner::<crate::openpal3::menu_state::Pal3MenuState>();
         let role_position = scene_manager
@@ -389,8 +395,18 @@ impl SceState {
                 &Mat44::inversed(&camera.transform().matrix()),
             )
         });
-        self.ui.with_ui_host(|ui_host| {
+        let show_scene_title = self.curtain.abs() <= f32::EPSILON
+            && self.mechanism_notice.is_none()
+            && self.reward_notices.is_empty();
+        let drew_scene_title = self.ui.with_ui_host(|ui_host| {
             renderer.render_status(ui_host.clone(), delta_sec, self.menu_state.clone());
+            let mut drew_scene_title = false;
+            if show_scene_title && !renderer.is_menu_open()
+                && let Some((title, _)) = &self.scene_title
+            {
+                renderer.render_notice(ui_host.clone(), title);
+                drew_scene_title = true;
+            }
             if let Some((text, _)) = &self.mechanism_notice {
                 renderer.render_notice(ui_host.clone(), text);
             }
@@ -426,7 +442,13 @@ impl SceState {
                     }
                 }
             }
-        });
+            drew_scene_title
+        }).unwrap_or(false);
+        let trial_enabled = self.menu_state.battle_trial_enabled();
+        if trial_enabled != self.global_state.story_battle().trial_enabled() {
+            log::info!("PAL3 story combat trial enabled={trial_enabled}");
+            self.global_state.story_battle_mut().set_trial_enabled(trial_enabled);
+        }
         if menu.take_earth_pearl_request() {
             self.call_proc(return_proc);
             self.global_state.set_adv_input_enabled(false);
@@ -462,6 +484,12 @@ impl SceState {
             }
         }
         let elapsed = delta_sec.max(0.);
+        if drew_scene_title && let Some((_, remaining)) = &mut self.scene_title {
+            *remaining -= elapsed.min(0.1);
+            if *remaining <= 0. {
+                self.scene_title = None;
+            }
+        }
         if let Some((_, remaining)) = &mut self.mechanism_notice {
             *remaining -= elapsed;
             if *remaining <= 0. {
@@ -477,6 +505,20 @@ impl SceState {
             notice.elapsed += elapsed;
         }
         self.reward_notices.retain(|notice| notice.elapsed < 4.);
+    }
+
+    pub(crate) fn show_scene_title(&mut self, scene: &str, block: &str) {
+        let names = self.asset_mgr.scene_names();
+        self.scene_title = names.lookup(scene, block).map(|name| (name.to_owned(), 3.));
+        if let Some((title, _)) = &self.scene_title {
+            log::info!("PAL3 scene banner {scene}/{block}: {title}");
+        }
+    }
+
+    pub(crate) fn show_location_note(&mut self, text: &str) {
+        if !text.trim().is_empty() {
+            self.scene_title = Some((text.trim().to_owned(), 3.));
+        }
     }
 
     pub fn show_mechanism_notice(&mut self, text: String) {
@@ -558,6 +600,10 @@ impl SceState {
         self.menu_state
             .inner::<crate::openpal3::menu_state::Pal3MenuState>()
             .take_requested_return_to_menu()
+    }
+
+    pub(crate) fn request_menu_exit(&self) {
+        self.menu_state.request_return_to_menu();
     }
 
     pub fn report_menu_load_failed(&self) {

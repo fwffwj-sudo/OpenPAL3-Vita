@@ -47,7 +47,17 @@ impl Store for CpkFs {
                 entries.into_iter(),
             ))))
         } else {
-            Ok(Entries::new(vec![]))
+            let name = p.to_string_lossy().replace('/', "\\").to_lowercase();
+            let name = encoding::all::GBK
+                .encode(name.trim_matches('\\'), EncoderTrap::Strict)
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+            let entries = self.cpk_archive.borrow_mut().list_directory(&name)?;
+            Ok(Entries::new(entries.into_iter().map(|(name, directory)| {
+                Ok(Entry {
+                    name: name.into(),
+                    kind: if directory { EntryKind::Dir } else { EntryKind::File },
+                })
+            })))
         }
     }
 }

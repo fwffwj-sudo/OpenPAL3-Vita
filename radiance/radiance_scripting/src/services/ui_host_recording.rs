@@ -196,6 +196,8 @@ pub enum UiCall {
         b: f32,
         a: f32,
     },
+    StrokeLine { points: [f32; 4], width: f32, color: [f32; 4] },
+    DrawCircle { center: [f32; 2], radius: f32, filled: bool, color: [f32; 4] },
     AdditiveImage {
         texture_com_id: i32,
         rect: [f32; 4],
@@ -715,6 +717,14 @@ impl IUiHostImpl for HostFacade {
             a,
         });
     }
+    fn stroke_line(&self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, r: f32, g: f32, b: f32, a: f32) {
+        self.inner.record(UiCall::StrokeLine { points: [x0, y0, x1, y1], width, color: [r, g, b, a] });
+    }
+
+    fn draw_circle(&self, x: f32, y: f32, radius: f32, filled: bool, r: f32, g: f32, b: f32, a: f32) {
+        self.inner.record(UiCall::DrawCircle { center: [x, y], radius, filled, color: [r, g, b, a] });
+    }
+
     fn image_rect(
         &self,
         texture_com_id: i32,

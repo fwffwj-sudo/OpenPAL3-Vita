@@ -41,7 +41,7 @@ pub struct Framebuffer {
 }
 
 impl Framebuffer {
-    pub fn new() -> Framebuffer {
+    pub fn new() -> Option<Framebuffer> {
         // Allocate memory to use as display buffer
         let mut base: *mut c_void = ::core::ptr::null_mut();
         let block_uid = unsafe {
@@ -51,13 +51,22 @@ impl Framebuffer {
                 SCREEN_FB_SIZE as u32,
                 ::core::ptr::null_mut(),
             );
-            sceKernelGetMemBlockBase(block_uid, &mut base);
+            if block_uid < 0 {
+                log::warn!("Cannot allocate Vita error screen: {block_uid:#x}");
+                return None;
+            }
+            let result = sceKernelGetMemBlockBase(block_uid, &mut base);
+            if result < 0 || base.is_null() {
+                sceKernelFreeMemBlock(block_uid);
+                log::warn!("Cannot map Vita error screen: {result:#x}");
+                return None;
+            }
             block_uid
         };
-        Framebuffer {
+        Some(Framebuffer {
             buf: base as *mut u32,
             block_uid,
-        }
+        })
     }
 
     pub fn set_display(&mut self) {
@@ -105,16 +114,16 @@ impl Write for DebugScreen {
 }
 
 impl DebugScreen {
-    pub fn new() -> Self {
-        let mut framebuffer = Framebuffer::new();
+    pub fn new() -> Option<Self> {
+        let mut framebuffer = Framebuffer::new()?;
         framebuffer.set_display();
-        Self {
+        Some(Self {
             framebuffer,
             coord_x: 0,
             coord_y: 0,
             color_fg: DEFAULT_FG,
             color_bg: DEFAULT_BG,
-        }
+        })
     }
 
     #[allow(unused)]

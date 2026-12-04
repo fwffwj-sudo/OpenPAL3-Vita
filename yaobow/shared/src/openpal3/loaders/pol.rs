@@ -1,6 +1,6 @@
 use common::store_ext::StoreExt2;
 use crosscom::ComRc;
-use fileformats::pol::{PolMaterialInfo, PolTriangle, PolVertex, read_pol};
+use fileformats::pol::{PolFile, PolMaterialInfo, PolTriangle, PolVertex, read_pol};
 use mini_fs::{MiniFs, StoreExt};
 use radiance::comdef::{IEntity, IStaticMeshComponent};
 use radiance::components::mesh::{Geometry, StaticMeshComponent, TexCoord};
@@ -10,6 +10,10 @@ use radiance::rendering::{
     Pal3GeomMaterialDef, SimpleMaterialDef,
 };
 use radiance::scene::CoreEntity;
+#[cfg(target_os = "vita")]
+use radiance::rendering::{ShaderProgram, TextureDef};
+#[cfg(target_os = "vita")]
+use std::{collections::{HashMap, HashSet}, sync::Arc, time::{Duration, Instant}};
 use std::io::BufReader;
 use std::{
     path::{Path, PathBuf},
@@ -54,6 +58,7 @@ pub(crate) fn create_menu_preview(
     texture_override: Option<&str>,
 ) -> anyhow::Result<ComRc<IEntity>> {
     let pol = read_pol(&mut BufReader::new(vfs.open(model)?))?;
+    let bounds = model_bounds(&pol);
     let mut geometries = Vec::new();
     for mesh in &pol.meshes {
         for info in &mesh.material_info {
@@ -87,13 +92,13 @@ pub(crate) fn create_menu_preview(
         }
     }
     let entity = CoreEntity::create(model.to_owned(), true);
+    let mesh = StaticMeshComponent::new(entity.clone(), geometries, factory.clone());
+    if let Some(bounds) = bounds {
+        mesh.set_model_bounds(bounds);
+    }
     entity.add_component(
         IStaticMeshComponent::uuid(),
-        ComRc::from_object(StaticMeshComponent::new(
-            entity.clone(),
-            geometries,
-            factory.clone(),
-        )),
+        ComRc::from_object(mesh),
     );
     Ok(entity)
 }
@@ -104,22 +109,7 @@ fn load_pol_model<P: AsRef<Path>>(
 ) -> anyhow::Result<(Vec<Geometry>, Option<(Vec3, Vec3)>)> {
     let mut reader = BufReader::new(vfs.open(&path)?);
     let pol = read_pol(&mut reader)?;
-    // Original 0x10015ed9 loads these bounds; 0x429c5d caches GetTotalOBBox.
-    let bounds = pol
-        .meshes
-        .iter()
-        .map(|mesh| {
-            (
-                Vec3::new(mesh.aabb_min.x, mesh.aabb_min.y, mesh.aabb_min.z),
-                Vec3::new(mesh.aabb_max.x, mesh.aabb_max.y, mesh.aabb_max.z),
-            )
-        })
-        .reduce(|(a, b), (c, d)| {
-            (
-                Vec3::new(a.x.min(c.x), a.y.min(c.y), a.z.min(c.z)),
-                Vec3::new(b.x.max(d.x), b.y.max(d.y), b.z.max(d.z)),
-            )
-        });
+    let bounds = model_bounds(&pol);
     let mut geometries = vec![];
     for mesh in &pol.meshes {
         for material in &mesh.material_info {
@@ -142,6 +132,175 @@ fn load_pol_model<P: AsRef<Path>>(
     }
 
     Ok((geometries, bounds))
+}
+
+fn model_bounds(pol: &PolFile) -> Option<(Vec3, Vec3)> {
+    // Original 0x10015ed9 loads these bounds; 0x429c5d caches GetTotalOBBox.
+    pol.meshes
+        .iter()
+        .map(|mesh| {
+            (
+                Vec3::new(mesh.aabb_min.x, mesh.aabb_min.y, mesh.aabb_min.z),
+                Vec3::new(mesh.aabb_max.x, mesh.aabb_max.y, mesh.aabb_max.z),
+            )
+        })
+        .reduce(|(a, b), (c, d)| {
+            (
+                Vec3::new(a.x.min(c.x), a.y.min(c.y), a.z.min(c.z)),
+                Vec3::new(b.x.max(d.x), b.y.max(d.y), b.z.max(d.z)),
+            )
+        })
+}
+
+#[cfg(target_os = "vita")]
+pub(crate) struct DeferredGroundPol {
+    path: PathBuf,
+    pending: std::collections::VecDeque<(Rc<Vec<PolVertex>>, PolMaterialInfo)>,
+    total: usize,
+    objects: Vec<radiance::rendering::RenderObjectHandle>,
+    lightmap_textures: HashMap<PathBuf, Arc<TextureDef>>,
+    uploaded_textures: HashSet<String>,
+    resident_bytes: usize,
+    started: Instant,
+    is_night: bool,
+}
+
+#[cfg(target_os = "vita")]
+#[derive(Clone)]
+pub(crate) struct PreparedGround(Rc<radiance::rendering::RenderingComponent>);
+
+#[cfg(target_os = "vita")]
+impl PreparedGround {
+    pub fn create_entity(&self) -> ComRc<IEntity> {
+        use radiance::comdef::IEntityExt;
+        let entity = CoreEntity::create(format!("OBJECT_{}", u16::MAX), true);
+        entity.set_rendering_component(Some(self.0.clone()));
+        entity
+    }
+}
+
+#[cfg(target_os = "vita")]
+impl DeferredGroundPol {
+    pub fn open(vfs: &MiniFs, path: PathBuf, is_night: bool) -> anyhow::Result<Self> {
+        let started = Instant::now();
+        let pol = read_pol(&mut std::io::Cursor::new(vfs.read_to_end(&path)?))?;
+        let pending: std::collections::VecDeque<_> = pol
+            .meshes
+            .into_iter()
+            .flat_map(|mesh| {
+                let vertices = Rc::new(mesh.vertices);
+                mesh.material_info.into_iter().map(move |info| (vertices.clone(), info))
+            })
+            .collect();
+        let total = pending.len();
+        log::info!("vita: loading ground {} ({total} materials, parsed in {:.2}s)", path.display(), started.elapsed().as_secs_f32());
+        Ok(Self {
+            path,
+            pending,
+            total,
+            objects: Vec::with_capacity(total),
+            lightmap_textures: HashMap::new(),
+            uploaded_textures: HashSet::new(),
+            resident_bytes: 0,
+            started: Instant::now(),
+            is_night,
+        })
+    }
+
+    pub fn advance(&mut self, factory: &dyn ComponentFactory, vfs: &MiniFs) -> f32 {
+        let start = std::time::Instant::now();
+        let previous = self.total - self.pending.len();
+        let budget = Duration::from_millis(if self.total >= 600 { 65 } else { 40 });
+        while let Some((vertices, material)) = self.pending.pop_front() {
+            let definition = if material.texture_count == 1 {
+                load_material(&material, vfs, &self.path)
+            } else {
+                let directory = self.path.parent().unwrap_or_else(|| Path::new(""));
+                let textures = material
+                    .texture_names
+                    .iter()
+                    .map(|name| {
+                        let path = directory.join(name.as_str().unwrap());
+                        self.lightmap_textures.entry(path.clone()).or_insert_with(|| {
+                            LightMapMaterialDef::load_texture(path.to_str().unwrap(), || {
+                                let dds = path.with_extension("dds");
+                                if dds == path {
+                                    vfs.open(&path).ok()
+                                } else {
+                                    vfs.open(&dds).or_else(|_| vfs.open(&path)).ok()
+                                }
+                            })
+                        }).clone()
+                    })
+                    .collect();
+                let definition = pol_lightmap_material(
+                    MaterialDef::builder(ShaderProgram::TexturedLightmap)
+                        .debug_name("lightmap_material")
+                        .textures(textures)
+                        .build(),
+                    pol_blend(&material),
+                );
+                if self.is_night {
+                    // Lift the baked shadows without increasing the existing highlights.
+                    definition.with_lightmap_params(1.333 * 0.90, 0.10)
+                } else {
+                    definition
+                }
+            };
+            let geometry = create_geometry(
+                &vertices,
+                &material.triangles,
+                definition,
+                material.texture_count == 1,
+            );
+            if !geometry.indices.is_empty() {
+                for texture in geometry.material.textures() {
+                    if self.uploaded_textures.insert(texture.cache_key().to_owned()) {
+                        self.resident_bytes += texture.with_image(|image| {
+                            image.map_or(0, |image| image.width().max(8) as usize * image.height().max(8) as usize * 4)
+                        });
+                    }
+                }
+                self.resident_bytes += 2 * (geometry.vertices.data().len() + geometry.indices.len() * 4);
+                self.objects.push(factory.create_render_object(
+                    geometry.vertices,
+                    geometry.indices,
+                    &geometry.material,
+                    false,
+                ));
+            }
+            if start.elapsed() >= budget {
+                break;
+            }
+        }
+        let completed = self.total - self.pending.len();
+        if completed / 256 != previous / 256 || previous == 0 || self.pending.is_empty() {
+            log::info!(
+                "vita: ground {}: {completed}/{} materials",
+                self.path.display(),
+                self.total,
+            );
+        }
+        if self.pending.is_empty() {
+            log::info!(
+                "vita: prepared ground {} in {:.1}s ({} unique lightmap/diffuse textures)",
+                self.path.display(),
+                self.started.elapsed().as_secs_f32(),
+                self.lightmap_textures.len(),
+            );
+            1.
+        } else {
+            completed as f32 / self.total as f32
+        }
+    }
+
+    pub fn finish(self, factory: &dyn ComponentFactory) -> (PreparedGround, bool) {
+        // Cache one large parent map while visiting its rooms. This bound also
+        // includes the CPU copies of the vertex and index buffers.
+        let cacheable = self.total >= 600 && self.resident_bytes <= 48 * 1024 * 1024;
+        log::info!("vita: ground residency estimate {:.1} MiB, cacheable={cacheable}", self.resident_bytes as f32 / 1048576.);
+        (PreparedGround(Rc::new(factory.create_rendering_component(self.objects))), cacheable)
+    }
 }
 
 pub(crate) fn load_battle_weapon(
@@ -201,14 +360,7 @@ fn load_material<P: AsRef<Path>>(material: &PolMaterialInfo, vfs: &MiniFs, path:
         })
         .collect();
 
-    // PAL3 `.pol` materials carry `use_alpha`: 0 means the surface is
-    // fully opaque (no cutout, no blending), non-zero means the legacy
-    // alpha-test path (cutout against `MaterialParams::alpha_ref`).
-    let blend = if material.use_alpha == 0 {
-        BlendMode::Opaque
-    } else {
-        BlendMode::AlphaTest
-    };
+    let blend = pol_blend(material);
 
     if texture_paths.len() == 1 {
         // No baked lightmap: shade dynamically from the scene `.lgt` lights
@@ -220,23 +372,32 @@ fn load_material<P: AsRef<Path>>(material: &PolMaterialInfo, vfs: &MiniFs, path:
         .with_blend(blend)
     } else {
         let textures: Vec<_> = texture_paths.iter().map(|p| p.to_str().unwrap()).collect();
-        LightMapMaterialDef::create(textures, |name| {
-            PathBuf::from(name)
-                .file_stem()
-                .and_then(|_| vfs.open(name).ok())
-        })
-        .with_blend(blend)
-        // PAL3's baked lightmaps are the primary scene lighting. Apply them
-        // faithfully: gain ≈ 2.0 (intensity 1.333 × the shader's 1.5) with no
-        // ambient floor, so shadowed areas stay dark and the warm baked tone
-        // isn't washed toward grey. (The shared shader's 0.3 floor was tuned
-        // for PAL4's dark caves; PAL3 opts out via ambient_floor = 0.0.)
-        .with_lightmap_params(1.333, 0.0)
+        pol_lightmap_material(
+            LightMapMaterialDef::create(textures, |name| {
+                PathBuf::from(name)
+                    .file_stem()
+                    .and_then(|_| vfs.open(name).ok())
+            }),
+            blend,
+        )
     }
 }
 
+fn pol_blend(material: &PolMaterialInfo) -> BlendMode {
+    if material.use_alpha == 0 {
+        BlendMode::Opaque
+    } else {
+        BlendMode::AlphaTest
+    }
+}
+
+fn pol_lightmap_material(material: MaterialDef, blend: BlendMode) -> MaterialDef {
+    // PAL3 uses a baked-light gain of about 2.0 and no ambient floor.
+    material.with_blend(blend).with_lightmap_params(1.333, 0.)
+}
+
 fn create_geometry(
-    all_vertices: &Vec<PolVertex>,
+    all_vertices: &[PolVertex],
     triangles: &[PolTriangle],
     material: MaterialDef,
     lit: bool,

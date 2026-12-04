@@ -52,11 +52,17 @@ pub fn init_virtual_fs_with_catalog<P: AsRef<Path>>(
     let vfs = mount_packages_recursive(
         vfs,
         local_asset_path.as_ref(),
-        &PathBuf::from("./"),
+        Path::new(""),
         pkg_key,
         &mut catalog,
     );
 
+    #[cfg(vita)]
+    log::info!(
+        "vita: mounted {} archives from {}",
+        catalog.mounts().len(),
+        local_asset_path.as_ref().display()
+    );
     (vfs, catalog)
 }
 
@@ -67,10 +73,28 @@ fn mount_packages_recursive(
     pkg_key: Option<&str>,
     catalog: &mut AssetCatalog,
 ) -> MiniFs {
-    let path = local_path.join(relative_path);
-    if path.is_dir() {
-        for entry in fs::read_dir(path).unwrap() {
-            let entry = entry.unwrap();
+    let is_root = relative_path.as_os_str().is_empty();
+    let path = if is_root {
+        local_path.to_path_buf()
+    } else {
+        local_path.join(relative_path)
+    };
+    if is_root || path.is_dir() {
+        let entries = match fs::read_dir(&path) {
+            Ok(entries) => entries,
+            Err(error) => {
+                log::warn!("Cannot scan asset directory {}: {error}", path.display());
+                return vfs;
+            }
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    log::warn!("Cannot read an asset entry in {}: {error}", path.display());
+                    continue;
+                }
+            };
             if entry.file_name().eq_ignore_ascii_case("PALSound") {
                 continue;
             }
@@ -80,16 +104,10 @@ fn mount_packages_recursive(
         }
     } else {
         let vfs_path = PathBuf::from("/").join(relative_path.with_extension(""));
-        // Physical path recorded in the catalog, relative to
-        // `local_path`, without the `mount_packages_recursive` internal
-        // `./` recursion prefix.
-        let physical_relative_path = relative_path
-            .strip_prefix("./")
-            .unwrap_or(relative_path)
-            .to_path_buf();
+        let physical_relative_path = relative_path.to_path_buf();
 
         match path.extension().and_then(|ext| ext.to_str()) {
-            Some("cpk") => {
+            Some(ext) if ext.eq_ignore_ascii_case("cpk") => {
                 log::debug!("Mounting {:?} <- {:?}", &vfs_path, &path);
                 match CpkFs::new(&path) {
                     Ok(cpk) => {

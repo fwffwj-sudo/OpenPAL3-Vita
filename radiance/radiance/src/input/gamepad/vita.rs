@@ -13,7 +13,15 @@ impl VitaGamepadInput {
         use vitasdk_sys::psp2common::ctrl::*;
         unsafe {
             let mut ctrl: SceCtrlData = std::mem::zeroed();
-            sceCtrlPeekBufferPositive(0, &mut ctrl as *mut _, 1);
+            if sceCtrlPeekBufferPositive(0, &mut ctrl, 1) <= 0
+                || ctrl.buttons & SCE_CTRL_INTERCEPTED != 0
+            {
+                ctrl.buttons = 0;
+                ctrl.lx = 128;
+                ctrl.ly = 128;
+                ctrl.rx = 128;
+                ctrl.ry = 128;
+            }
             set_key_state(
                 states,
                 Key::GamePadEast,
@@ -35,6 +43,7 @@ impl VitaGamepadInput {
                 ctrl.buttons & SCE_CTRL_TRIANGLE != 0,
             );
             set_key_state(states, Key::GamePadDPadUp, ctrl.buttons & SCE_CTRL_UP != 0);
+            set_key_state(states, Key::GamePadStart, ctrl.buttons & SCE_CTRL_START != 0);
             set_key_state(
                 states,
                 Key::GamePadDPadDown,
@@ -51,13 +60,26 @@ impl VitaGamepadInput {
                 ctrl.buttons & SCE_CTRL_RIGHT != 0,
             );
 
-            axis_states[Axis::LeftStickX as usize].set_value(ctrl.lx as f32 / 255.0 * 2.0 - 1.0);
-            axis_states[Axis::LeftStickY as usize].set_value(-(ctrl.ly as f32 / 255.0 * 2.0 - 1.0));
-            axis_states[Axis::RightStickX as usize].set_value(ctrl.rx as f32 / 255.0 * 2.0 - 1.0);
-            axis_states[Axis::RightStickY as usize]
-                .set_value(-(ctrl.ry as f32 / 255.0 * 2.0 - 1.0));
+            let (left_x, left_y) = normalize_stick(ctrl.lx, ctrl.ly);
+            let (right_x, right_y) = normalize_stick(ctrl.rx, ctrl.ry);
+            axis_states[Axis::LeftStickX as usize].set_value(left_x);
+            axis_states[Axis::LeftStickY as usize].set_value(left_y);
+            axis_states[Axis::RightStickX as usize].set_value(right_x);
+            axis_states[Axis::RightStickY as usize].set_value(right_y);
         }
     }
+}
+
+fn normalize_stick(raw_x: u8, raw_y: u8) -> (f32, f32) {
+    const DEAD_ZONE: f32 = 0.24;
+    let x = (f32::from(raw_x) - 128.) / 128.;
+    let y = (128. - f32::from(raw_y)) / 128.;
+    let length = x.hypot(y);
+    if length <= DEAD_ZONE {
+        return (0., 0.);
+    }
+    let scale = (length.min(1.) - DEAD_ZONE) / ((1. - DEAD_ZONE) * length);
+    (x * scale, y * scale)
 }
 
 fn set_key_state(states: &mut [KeyState], key: Key, down: bool) {

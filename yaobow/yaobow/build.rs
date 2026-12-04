@@ -17,6 +17,11 @@ fn main() {
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap();
     match target_os.as_str() {
         "android" => println!("cargo:rustc-link-lib=OpenSLES"),
+        "vita" => {
+            // Keep the stack setting and leave space for vita-elf-create's module metadata.
+            println!("cargo:rustc-link-arg-bin=yaobow=-Wl,--undefined=sceUserMainThreadStackSize");
+            println!("cargo:rustc-link-arg-bin=yaobow=-Wl,--defsym=__sce_headroom=0x2000");
+        }
         _ => (),
     };
 

@@ -1,4 +1,5 @@
 mod factory;
+mod imgui;
 mod material;
 mod render_object;
 mod shader;

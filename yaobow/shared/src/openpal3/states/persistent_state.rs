@@ -1,6 +1,6 @@
 use radiance::math::Vec3;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use crate::openpal3::loaders::stats::StatsData;
@@ -15,6 +15,13 @@ use crate::openpal3::combat::settlement::{BattleFields, SettlementFailure};
 
 pub const PAL3_APP_NAME: &str = "OpenPAL3";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum HuayingMode {
+    Hidden,
+    Following,
+    Scripted,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PersistentState {
     app_name: String,
@@ -25,9 +32,15 @@ pub struct PersistentState {
     #[serde(default)]
     role_controlled: i32,
     party: PartyState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    huaying_mode: Option<HuayingMode>,
+    #[serde(default)]
+    huaying_joined: bool,
     money: i32,
     #[serde(default)]
     favor: [i32; 5],
+    #[serde(default)]
+    huaying_favor: i32,
     play_seconds: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     thumbnail_png: Option<Vec<u8>>,
@@ -35,6 +48,8 @@ pub struct PersistentState {
     inventory: InventoryState,
     #[serde(default)]
     magic: MagicState,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    encountered_enemies: BTreeSet<u32>,
     scene: Option<String>,
     sub_scene: Option<String>,
     #[serde(default)]
@@ -52,18 +67,30 @@ impl PersistentState {
             nav_layer: 0,
             role_controlled: 0,
             party: PartyState::default(),
+            huaying_mode: None,
+            huaying_joined: false,
             money: 0,
             favor: [0; 5],
+            huaying_favor: 0,
             play_seconds: 0.0,
             thumbnail_png: None,
             stats: StatsState::default(),
             inventory: InventoryState::default(),
             magic: MagicState::default(),
+            encountered_enemies: BTreeSet::new(),
             scene: None,
             sub_scene: None,
             scene_mechanisms: HashMap::new(),
             scene_object_visibility: HashMap::new(),
         }
+    }
+
+    pub fn record_encounter(&mut self, enemies: [Option<u32>; 6]) {
+        self.encountered_enemies.extend(enemies.into_iter().flatten());
+    }
+
+    pub fn encountered_enemies(&self) -> impl Iterator<Item = u32> + '_ {
+        self.encountered_enemies.iter().copied()
     }
 
     fn get_data_dir(app_name: &str) -> PathBuf {
@@ -138,6 +165,28 @@ impl PersistentState {
         self.global_vars.get(&var).and_then(|v| Some(*v))
     }
 
+    pub(crate) fn huaying_mode(&self) -> HuayingMode {
+        self.huaying_mode.unwrap_or_else(|| {
+            // First recruitment in Q05, then the return to Yuzhou in Q01.
+            if self.huaying_joined() {
+                HuayingMode::Following
+            } else {
+                HuayingMode::Hidden
+            }
+        })
+    }
+
+    pub(crate) fn set_huaying_mode(&mut self, mode: HuayingMode) {
+        self.huaying_joined |= mode == HuayingMode::Following || self.huaying_joined();
+        self.huaying_mode = Some(mode);
+    }
+
+    pub(crate) fn huaying_joined(&self) -> bool {
+        self.huaying_joined
+            || self.huaying_mode == Some(HuayingMode::Following)
+            || matches!(self.get_global(i16::MIN), Some(10400 | 10401))
+    }
+
     pub fn position(&mut self) -> Vec3 {
         self.position
     }
@@ -190,12 +239,22 @@ impl PersistentState {
     }
 
     pub fn add_favor(&mut self, role: i32, amount: i32) {
-        if let Some(value) = usize::try_from(role)
+        if role == 5 {
+            self.huaying_favor = self.huaying_favor.wrapping_add(amount);
+        } else if let Some(value) = usize::try_from(role)
             .ok()
             .and_then(|role| self.favor.get_mut(role))
         {
             // Original 0x40eb10 performs an unclamped signed addition.
             *value = value.wrapping_add(amount);
+        }
+    }
+
+    pub(crate) fn favor(&self, role: i32) -> i32 {
+        if role == 5 {
+            self.huaying_favor
+        } else {
+            self.favor.get(role as usize).copied().unwrap_or(0)
         }
     }
 
@@ -258,6 +317,36 @@ impl PersistentState {
             return false;
         }
         self.inventory.remove_one(id);
+        true
+    }
+
+    pub(crate) fn shop_quantity_limit(&self, id: u32, price: i32, buying: bool) -> i32 {
+        use super::inventory::STACK_LIMIT;
+
+        let owned = self.inventory.quantity(id);
+        if price <= 0 || owned < 0 {
+            return 0;
+        }
+        if buying {
+            (STACK_LIMIT - owned).max(0).min(self.money / price).max(0)
+        } else {
+            owned.clamp(0, STACK_LIMIT).min(i32::MAX.saturating_sub(self.money) / price)
+        }
+    }
+
+    pub(crate) fn trade_shop_item(&mut self, id: u32, price: i32, count: i32, buying: bool) -> bool {
+        if count <= 0 || count > self.shop_quantity_limit(id, price, buying) {
+            return false;
+        }
+        if buying {
+            self.inventory.add_stack(id, count);
+            self.money -= price * count;
+        } else {
+            for _ in 0..count {
+                self.inventory.remove_one(id);
+            }
+            self.money += price * count;
+        }
         true
     }
 

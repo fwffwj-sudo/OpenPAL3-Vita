@@ -39,10 +39,9 @@ impl SceCommand for SceCommandRoleSetPos {
             .unwrap();
         role.transform().borrow_mut().set_position(&position);
 
-        state
-            .global_state_mut()
-            .persistent_state_mut()
-            .set_position(position);
+        if self.role_id == -1 || self.role_id == state.global_state().role_controlled() {
+            state.global_state_mut().persistent_state_mut().set_position(position);
+        }
 
         true
     }

@@ -171,7 +171,9 @@ impl GlobalState {
     }
 
     pub fn play_bgm(&mut self, name: &str) {
-        let data = self.asset_mgr.load_music_data(name);
+        let Ok(data) = self.asset_mgr.load_music_data(name) else {
+            return;
+        };
         self.bgm_source.set_data(data, AudioCodec::Mp3);
         self.bgm_source.play(true);
     }
@@ -264,7 +266,11 @@ impl GlobalState {
         if self.asset_mgr.game() == crate::GameType::PAL3 {
             crate::openpal3::movie_gallery::record_movie(name);
         }
-        let reader = self.asset_mgr.load_movie_data(name);
+        let reader = self
+            .asset_mgr
+            .try_load_movie_data(name)
+            .inspect_err(|error| log::warn!("Cannot read PAL3 movie {name}: {error}"))
+            .ok()?;
         let factory = self.asset_mgr.component_factory();
         self.video_player.play(
             factory,

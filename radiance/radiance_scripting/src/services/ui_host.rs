@@ -1069,6 +1069,28 @@ impl IUiHostImpl for ImguiUiHost {
         });
     }
 
+    fn stroke_line(&self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, r: f32, g: f32, b: f32, a: f32) {
+        let _ = with_frame("stroke_line", |f| {
+            let scale = f.dpi_scale.max(f32::EPSILON);
+            f.ui.get_background_draw_list()
+                .add_line([x0 * scale, y0 * scale], [x1 * scale, y1 * scale],
+                    imgui::ImColor32::from_rgba_f32s(r, g, b, a))
+                .thickness(width * scale)
+                .build();
+        });
+    }
+
+    fn draw_circle(&self, x: f32, y: f32, radius: f32, filled: bool, r: f32, g: f32, b: f32, a: f32) {
+        let _ = with_frame("draw_circle", |f| {
+            let scale = f.dpi_scale.max(f32::EPSILON);
+            f.ui.get_background_draw_list()
+                .add_circle([x * scale, y * scale], radius * scale,
+                    imgui::ImColor32::from_rgba_f32s(r, g, b, a))
+                .filled(filled)
+                .build();
+        });
+    }
+
     fn image_rect(
         &self,
         texture_com_id: i32,

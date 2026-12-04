@@ -13,7 +13,7 @@ static const float3 HIGH = float3(1.0, 0.0, 0.0);
 
 float4 main(
 	float worldY : TEXCOORD0
-) {
+) : COLOR {
 	float t = saturate((worldY - Y_MIN) / max(Y_MAX - Y_MIN, 1e-6));
 	return float4(lerp(LOW, HIGH, t), 1.0);
 }

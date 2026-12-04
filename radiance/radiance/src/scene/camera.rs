@@ -30,8 +30,10 @@ pub struct Frustum {
 }
 
 impl Camera {
+    pub const DEFAULT_FAR_CLIP: f32 = 100000.;
+
     pub fn new() -> Self {
-        Self::new_with_params(30. * std::f32::consts::PI / 180., 4. / 3., 10., 100000.)
+        Self::new_with_params(30. * std::f32::consts::PI / 180., 4. / 3., 10., Self::DEFAULT_FAR_CLIP)
     }
 
     pub fn new_with_params(fov43: f32, aspect: f32, near_clip: f32, far_clip: f32) -> Self {
@@ -110,6 +112,13 @@ impl Camera {
         self.far_clip
     }
 
+    pub fn set_far_clip(&mut self, distance: f32) {
+        if distance.is_finite() && distance > self.near_clip && self.far_clip != distance {
+            self.far_clip = distance;
+            self.update_projection_matrix();
+        }
+    }
+
     /// Build a six-plane view frustum in world space from the camera's
     /// current view + projection. Each plane is stored as
     /// `[nx, ny, nz, d]` with the inside-positive convention
@@ -124,6 +133,54 @@ impl Camera {
     pub fn frustum(&self) -> Frustum {
         let view = Mat44::inversed(&self.transform.matrix());
         let m = Mat44::multiplied(&self.projection, &view);
+        Frustum::from_view_projection(&m)
+    }
+
+    fn update_projection_matrix(&mut self) {
+        if let Some(height) = self.orthographic_height {
+            let mut projection = Mat44::new_zero();
+            projection[0][0] = 2. / (height * self.aspect);
+            projection[1][1] = 2. / height;
+            projection[2][2] = -2. / (self.far_clip - self.near_clip);
+            projection[2][3] = -(self.far_clip + self.near_clip) / (self.far_clip - self.near_clip);
+            projection[3][3] = 1.;
+            self.projection = projection;
+            return;
+        }
+        self.projection = Self::generate_projection_matrix(
+            self.fov43,
+            self.aspect,
+            self.near_clip,
+            self.far_clip,
+        );
+    }
+
+    fn generate_projection_matrix(fov43: f32, aspect: f32, near_clip: f32, far_clip: f32) -> Mat44 {
+        let fov = Self::calculate_fov(fov43, aspect);
+        let mut mat = Mat44::new_zero();
+        let fti = 1. / (fov / 2.).tan();
+
+        mat[0][0] = if aspect < 1. { fti / aspect } else { fti };
+        mat[1][1] = if aspect < 1. { fti } else { fti * aspect };
+        mat[2][2] = -(far_clip + near_clip) / (far_clip - near_clip);
+        mat[2][3] = -2. * near_clip * far_clip / (far_clip - near_clip);
+        mat[3][2] = -1.;
+
+        mat
+    }
+
+    fn calculate_fov(fov43: f32, aspect: f32) -> f32 {
+        if aspect > 1. {
+            fov43 / 4. * 3. * aspect
+        } else {
+            fov43
+        }
+    }
+}
+
+impl Frustum {
+    /// Extract bounds in the coordinate space of the supplied clip transform.
+    pub(crate) fn from_view_projection(m: &Mat44) -> Self {
         let r = m.floats();
 
         // Row order: [left, right, bottom, top, near, far].
@@ -172,48 +229,7 @@ impl Camera {
             let inv = if len > f32::EPSILON { 1.0 / len } else { 1.0 };
             planes[i] = [p[0] * inv, p[1] * inv, p[2] * inv, p[3] * inv];
         }
-        Frustum { planes }
-    }
-
-    fn update_projection_matrix(&mut self) {
-        if let Some(height) = self.orthographic_height {
-            let mut projection = Mat44::new_zero();
-            projection[0][0] = 2. / (height * self.aspect);
-            projection[1][1] = 2. / height;
-            projection[2][2] = -2. / (self.far_clip - self.near_clip);
-            projection[2][3] = -(self.far_clip + self.near_clip) / (self.far_clip - self.near_clip);
-            projection[3][3] = 1.;
-            self.projection = projection;
-            return;
-        }
-        self.projection = Self::generate_projection_matrix(
-            self.fov43,
-            self.aspect,
-            self.near_clip,
-            self.far_clip,
-        );
-    }
-
-    fn generate_projection_matrix(fov43: f32, aspect: f32, near_clip: f32, far_clip: f32) -> Mat44 {
-        let fov = Self::calculate_fov(fov43, aspect);
-        let mut mat = Mat44::new_zero();
-        let fti = 1. / (fov / 2.).tan();
-
-        mat[0][0] = if aspect < 1. { fti / aspect } else { fti };
-        mat[1][1] = if aspect < 1. { fti } else { fti * aspect };
-        mat[2][2] = -(far_clip + near_clip) / (far_clip - near_clip);
-        mat[2][3] = -2. * near_clip * far_clip / (far_clip - near_clip);
-        mat[3][2] = -1.;
-
-        mat
-    }
-
-    fn calculate_fov(fov43: f32, aspect: f32) -> f32 {
-        if aspect > 1. {
-            fov43 / 4. * 3. * aspect
-        } else {
-            fov43
-        }
+        Self { planes }
     }
 }
 

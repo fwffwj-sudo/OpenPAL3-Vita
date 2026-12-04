@@ -177,7 +177,14 @@ impl Default for StoryBattleLifecycle {
 
 impl StoryBattleLifecycle {
     pub fn enable_trial(&mut self) {
-        self.trial_enabled = true;
+        self.set_trial_enabled(true);
+    }
+
+    pub fn set_trial_enabled(&mut self, enabled: bool) {
+        self.trial_enabled = enabled;
+        if !enabled && !self.suspended() {
+            self.settings = BattleSettings::default();
+        }
     }
 
     pub fn trial_enabled(&self) -> bool {

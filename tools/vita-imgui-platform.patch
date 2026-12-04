@@ -1,0 +1,260 @@
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,7 +1,4 @@
+-#![feature(offset_of)]
+-
+-use std::ffi::c_void;
+-use std::mem::{offset_of, zeroed};
++use std::mem::zeroed;
+ 
+ use bindings::c_ImGui_ImplVitaGL_InitTouch;
+ use imgui::sys::*;
+@@ -14,14 +11,6 @@
+ use crate::bindings::c_ImGui_ImplVitaGL_PollTouch;
+ 
+ pub struct ImguiRenderer {
+-    imgui_mempool_size: usize,
+-    start_vertex: *mut f32,
+-    start_texcoord: *mut f32,
+-    start_color: *mut u8,
+-    vertex_buffer: *mut f32,
+-    texcoord_buffer: *mut f32,
+-    color_buffer: *mut u8,
+-    index_buffer: *mut u16,
+     font_texture: Option<std::ffi::c_uint>,
+     touch_usage: bool,
+     gamepad_usage: bool,
+@@ -31,7 +20,6 @@
+     mouse_pressed: [i32; 3],
+     hires_x: i32,
+     hires_y: i32,
+-    counter: usize,
+ }
+ 
+ impl ImguiRenderer {
+@@ -46,35 +34,10 @@
+             let io = &mut *imgui::sys::igGetIO();
+             io.MouseDrawCursor = false;
+ 
+-            let imgui_mempool_size = 0x200000;
+-            let vertex_buffer =
+-                imgui::sys::igMemAlloc(std::mem::size_of::<f32>() * imgui_mempool_size * 3)
+-                    as *mut f32;
+-            let texcoord_buffer =
+-                imgui::sys::igMemAlloc(std::mem::size_of::<f32>() * imgui_mempool_size * 2)
+-                    as *mut f32;
+-            let color_buffer: *mut u8 =
+-                imgui::sys::igMemAlloc(std::mem::size_of::<u8>() * imgui_mempool_size * 4)
+-                    as *mut u8;
+-            let index_buffer =
+-                imgui::sys::igMemAlloc(std::mem::size_of::<u16>() * 0xF000) as *mut u16;
+-
+-            for i in 0..0xF000 {
+-                *index_buffer.add(i) = i as u16;
+-            }
+-
+             io.ClipboardUserData = std::ptr::null_mut();
+             c_ImGui_ImplVitaGL_InitTouch();
+ 
+             Self {
+-                imgui_mempool_size,
+-                start_color: color_buffer,
+-                start_texcoord: texcoord_buffer,
+-                start_vertex: vertex_buffer,
+-                color_buffer,
+-                texcoord_buffer,
+-                vertex_buffer,
+-                index_buffer,
+                 font_texture: None,
+                 touch_usage: true,
+                 gamepad_usage: true,
+@@ -84,7 +47,6 @@
+                 mouse_pressed: [0; 3],
+                 hires_x: 0,
+                 hires_y: 0,
+-                counter: 0,
+             }
+         }
+     }
+@@ -305,8 +267,6 @@
+ 
+             io.MousePos = imgui::sys::ImVec2::new(self.mx as f32, self.my as f32);
+ 
+-            // imgui::sys::igNewFrame();
+-            vglIndexPointerMapped(self.index_buffer as *const _);
+         }
+     }
+ 
+@@ -328,171 +288,10 @@
+         }
+     }
+ 
+-    pub fn render(&mut self) {
+-        unsafe {
+-            imgui::sys::igRender();
+-            let draw_data = imgui::sys::igGetDrawData();
+-
+-            let io = &mut *imgui::sys::igGetIO();
+-            let fb_width = (io.DisplaySize.x * io.DisplayFramebufferScale.x) as i32;
+-            let fb_height = (io.DisplaySize.y * io.DisplayFramebufferScale.y) as i32;
+-            if fb_width == 0 || fb_height == 0 {
+-                return;
+-            }
+-
+-            imgui::sys::ImDrawData_ScaleClipRects(draw_data, io.DisplayFramebufferScale);
+-
+-            let mut last_texture = 0;
+-            glGetIntegerv(GL_TEXTURE_BINDING_2D, &mut last_texture);
+-
+-            let mut last_polygon_mode = [0; 2];
+-            glGetIntegerv(GL_POLYGON_MODE, last_polygon_mode.as_mut_ptr());
+-            let mut last_viewport = [0; 4];
+-            glGetIntegerv(GL_VIEWPORT, last_viewport.as_mut_ptr());
+-            let mut last_scissor_box = [0; 4];
+-            glGetIntegerv(GL_SCISSOR_BOX, last_scissor_box.as_mut_ptr());
+-
+-            glUseProgram(0);
+-            glEnable(GL_BLEND);
+-            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+-            glDisable(GL_CULL_FACE);
+-            glDisable(GL_DEPTH_TEST);
+-            glEnable(GL_SCISSOR_TEST);
+-            glEnableClientState(GL_VERTEX_ARRAY);
+-            glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+-            glEnableClientState(GL_COLOR_ARRAY);
+-            glEnable(GL_TEXTURE_2D);
+-            glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+-
+-            glViewport(0, 0, fb_width, fb_height);
+-            glMatrixMode(GL_PROJECTION);
+-            glPushMatrix();
+-            glLoadIdentity();
+-            glOrtho(
+-                0.,
+-                io.DisplaySize.x as f64,
+-                io.DisplaySize.y as f64,
+-                0.,
+-                0.,
+-                1.,
+-            );
+-            glMatrixMode(GL_MODELVIEW);
+-            glPushMatrix();
+-            glLoadIdentity();
+-
+-            let count = (*draw_data).CmdListsCount;
+-
+-            for n in 0..count {
+-                let cmd_list = &mut **(*draw_data).CmdLists.add(n as usize);
+-                let vtx_buffer = cmd_list.VtxBuffer.Data as *mut u8;
+-                let mut idx_buffer = cmd_list.IdxBuffer.Data;
+-
+-                for cmd_i in 0..cmd_list.CmdBuffer.Size {
+-                    let pcmd = &mut *cmd_list.CmdBuffer.Data.add(cmd_i as usize);
+-                    if pcmd.UserCallback.is_some() {
+-                        (pcmd.UserCallback.as_ref().unwrap())(cmd_list, pcmd);
+-                    } else {
+-                        glBindTexture(GL_TEXTURE_2D, pcmd.TextureId as u32);
+-                        glScissor(
+-                            pcmd.ClipRect.x as i32,
+-                            (fb_height as f32 - pcmd.ClipRect.w) as i32,
+-                            (pcmd.ClipRect.z - pcmd.ClipRect.x) as i32,
+-                            (pcmd.ClipRect.w - pcmd.ClipRect.y) as i32,
+-                        );
+-
+-                        let vp = self.vertex_buffer;
+-                        let tp = self.texcoord_buffer;
+-                        let cp = self.color_buffer;
+-                        let indices = idx_buffer;
+-                        for idx in 0..pcmd.ElemCount {
+-                            let index = *(indices.add(idx as usize));
+-                            let vertices = vtx_buffer.add(
+-                                offset_of!(ImDrawVert, pos)
+-                                    + std::mem::size_of::<ImDrawVert>() * index as usize,
+-                            ) as *const _ as *const f32;
+-                            let texcoords = vtx_buffer.add(
+-                                offset_of!(ImDrawVert, uv)
+-                                    + std::mem::size_of::<ImDrawVert>() * index as usize,
+-                            ) as *const _ as *const f32;
+-                            let colors = vtx_buffer.add(
+-                                offset_of!(ImDrawVert, col)
+-                                    + std::mem::size_of::<ImDrawVert>() * index as usize,
+-                            ) as *const _ as *const u8;
+-
+-                            *self.vertex_buffer = *vertices.add(0);
+-                            *self.vertex_buffer.add(1) = *vertices.add(1);
+-                            *self.vertex_buffer.add(2) = 0.;
+-                            *self.texcoord_buffer.add(0) = *texcoords.add(0);
+-                            *self.texcoord_buffer.add(1) = *texcoords.add(1);
+-                            *self.color_buffer.add(0) = *colors.add(0);
+-                            *self.color_buffer.add(1) = *colors.add(1);
+-                            *self.color_buffer.add(2) = *colors.add(2);
+-                            *self.color_buffer.add(3) = *colors.add(3);
+-                            self.vertex_buffer = self.vertex_buffer.add(3);
+-                            self.texcoord_buffer = self.texcoord_buffer.add(2);
+-                            self.color_buffer = self.color_buffer.add(4);
+-                        }
+-
+-                        if false
+-                        /*shaders_usage*/
+-                        {
+-                            vglVertexAttribPointerMapped(0, vp as *const _);
+-                            vglVertexAttribPointerMapped(1, tp as *const _);
+-                            vglVertexAttribPointerMapped(2, cp as *const _);
+-                        } else {
+-                            vglVertexPointerMapped(3, vp as *const _);
+-                            vglTexCoordPointerMapped(tp as *const _);
+-                            vglColorPointerMapped(GL_UNSIGNED_BYTE, cp as *const _);
+-                        }
+-                        vglDrawObjects(GL_TRIANGLES, pcmd.ElemCount as i32, GL_TRUE as u8);
+-                    }
+-
+-                    idx_buffer = idx_buffer.add(pcmd.ElemCount as usize);
+-                    self.counter += pcmd.ElemCount as usize;
+-                    if self.counter > self.imgui_mempool_size - 0x66700 {
+-                        self.vertex_buffer = self.start_vertex;
+-                        self.color_buffer = self.start_color;
+-                        self.texcoord_buffer = self.start_texcoord;
+-                        self.counter = 0;
+-                    }
+-                }
+-            }
+-
+-            glDisableClientState(GL_COLOR_ARRAY);
+-            glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+-            glDisableClientState(GL_VERTEX_ARRAY);
+-            glBindTexture(GL_TEXTURE_2D, last_texture as u32);
+-            glMatrixMode(GL_MODELVIEW);
+-            glPopMatrix();
+-            glMatrixMode(GL_PROJECTION);
+-            glPopMatrix();
+-            glPolygonMode(GL_FRONT, last_polygon_mode[0] as u32);
+-            glPolygonMode(GL_BACK, last_polygon_mode[1] as u32);
+-            glViewport(
+-                last_viewport[0],
+-                last_viewport[1],
+-                last_viewport[2],
+-                last_viewport[3],
+-            );
+-            glScissor(
+-                last_scissor_box[0],
+-                last_scissor_box[1],
+-                last_scissor_box[2],
+-                last_scissor_box[3],
+-            );
+-        }
+-    }
+ }
+ 
+ impl Drop for ImguiRenderer {
+     fn drop(&mut self) {
+-        unsafe {
+-            imgui::sys::igMemFree(self.color_buffer as *mut c_void);
+-            imgui::sys::igMemFree(self.texcoord_buffer as *mut c_void);
+-            imgui::sys::igMemFree(self.vertex_buffer as *mut c_void);
+-            imgui::sys::igMemFree(self.index_buffer as *mut c_void);
+-        }
+-
+         self.invalidate_device_objects();
+     }
+ }

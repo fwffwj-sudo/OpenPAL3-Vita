@@ -1,14 +1,17 @@
 use std::rc::Rc;
 
-use image::RgbaImage;
-
-use crate::rendering::MaterialDef;
+use crate::rendering::{BlendMode, CullMode, MaterialDef, ShaderProgram};
 
 use super::{shader::VitaGLShader, texture::VitaGLTexture};
 
 pub struct VitaGLMaterial {
     name: String,
-    shader: Rc<VitaGLShader>,
+    shader: Option<Rc<VitaGLShader>>,
+    program: ShaderProgram,
+    blend: BlendMode,
+    cull_lightmap_backfaces: bool,
+    lightmap_params: [f32; 4],
+    lightmap_tint: [f32; 4],
     textures: Vec<Rc<VitaGLTexture>>,
 }
 
@@ -19,37 +22,67 @@ impl std::fmt::Debug for VitaGLMaterial {
 }
 
 impl VitaGLMaterial {
-    pub fn new(def: &MaterialDef, shader: Rc<VitaGLShader>) -> Self {
-        let textures = def
-            .textures()
-            .iter()
-            .map(|t| {
-                t.with_image(|img| {
-                    let image = img.unwrap_or(&TEXTURE_MISSING);
-                    Rc::new(VitaGLTexture::new(image.width(), image.height(), image))
-                })
-            })
-            .collect();
-
+    pub fn new(
+        def: &MaterialDef,
+        shader: Option<Rc<VitaGLShader>>,
+        textures: Vec<Rc<VitaGLTexture>>,
+    ) -> Self {
+        let alpha_test = def.blend() == BlendMode::AlphaTest;
+        let params = def.params();
         Self {
             name: def.debug_name().to_string(),
             shader,
+            program: def.shader(),
+            blend: def.blend(),
+            cull_lightmap_backfaces: def.shader() == ShaderProgram::TexturedLightmap
+                && def.cull() == CullMode::Back,
+            lightmap_params: [
+                if alpha_test { params.alpha_ref } else { -1. },
+                1.5 * params.intensity,
+                params.ambient_floor,
+                if def.blend() == BlendMode::Opaque { 1. } else { 0. },
+            ],
+            lightmap_tint: params.tint,
             textures,
         }
     }
 
-    pub fn shader(&self) -> &VitaGLShader {
-        &self.shader
+    pub fn uses_multiply(&self) -> bool {
+        self.blend == BlendMode::Multiply
+    }
+
+    pub fn uses_additive(&self) -> bool {
+        self.blend == BlendMode::Additive
+    }
+
+    pub fn supports_alpha_override(&self) -> bool {
+        self.program == ShaderProgram::Pal3Actor && self.shader.is_some()
+    }
+
+    pub fn uses_lightmap(&self) -> bool {
+        self.program == ShaderProgram::TexturedLightmap
+    }
+
+    pub fn culls_backfaces(&self) -> bool {
+        self.cull_lightmap_backfaces || self.uses_additive()
+    }
+
+    pub fn shader(&self) -> Option<&VitaGLShader> {
+        self.shader.as_deref()
+    }
+
+    pub fn set_lightmap_uniforms(&self, shader: &VitaGLShader) {
+        if self.uses_lightmap() {
+            shader.set_lightmap_uniforms(&self.lightmap_params, &self.lightmap_tint);
+        }
+    }
+
+    pub fn fallback_texture_slot(&self) -> usize {
+        // Lightmapped materials store the lightmap in slot zero and the base texture in slot one.
+        usize::from(self.program == ShaderProgram::TexturedLightmap && self.textures.len() > 1)
     }
 
     pub fn textures(&self) -> &[Rc<VitaGLTexture>] {
         &self.textures
     }
-}
-
-lazy_static::lazy_static! {
-static ref TEXTURE_MISSING: RgbaImage =
-image::load_from_memory(radiance_assets::TEXTURE_MISSING_TEXTURE_FILE)
-    .unwrap()
-    .to_rgba8();
 }

@@ -21,7 +21,7 @@ enum ScenePendingChange {
 
 pub struct CoreScene {
     active: Cell<bool>,
-    visible: bool,
+    visible: Cell<bool>,
     entities: RefCell<Vec<ComRc<IEntity>>>,
     camera: RefCell<Camera>,
     lighting: RefCell<crate::scene::SceneLighting>,
@@ -36,7 +36,7 @@ impl CoreScene {
     pub fn new() -> Self {
         Self {
             active: Cell::new(true),
-            visible: true,
+            visible: Cell::new(true),
             entities: RefCell::new(vec![]),
             camera: RefCell::new(Camera::new()),
             lighting: RefCell::new(crate::scene::SceneLighting::default()),
@@ -65,8 +65,8 @@ impl CoreScene {
         self.active.get()
     }
 
-    pub fn set_visible(&mut self, visible: bool) {
-        self.visible = visible;
+    pub fn set_visible(&self, visible: bool) {
+        self.visible.set(visible);
     }
 
     fn collect_entities(entity: ComRc<IEntity>, entities: &mut Vec<ComRc<IEntity>>) {
@@ -407,7 +407,7 @@ impl ISceneImpl for CoreScene {
     }
 
     fn visible(&self) -> bool {
-        self.visible
+        self.visible.get()
     }
 
     fn unload(&self) {

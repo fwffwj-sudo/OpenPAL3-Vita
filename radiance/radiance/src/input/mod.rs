@@ -104,6 +104,7 @@ pub enum Key {
     GamePadDPadDown,
     GamePadDPadLeft,
     GamePadDPadRight,
+    GamePadStart,
     Unknown,
 }
 
@@ -169,6 +170,7 @@ impl Key {
             "gamepaddpaddown" => Self::GamePadDPadDown,
             "gamepaddpadleft" => Self::GamePadDPadLeft,
             "gamepaddpadright" => Self::GamePadDPadRight,
+            "gamepadstart" => Self::GamePadStart,
             _ => return None,
         })
     }
