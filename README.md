@@ -11,7 +11,7 @@
 
 《仙剑奇侠传三》开源实现。仙三开源版仍处于早期开发阶段，存在很多未实现的功能及 Bug，暂无完善的游戏体验。
 
-## PlayStation Vita 首次公开测试
+## PlayStation Vita 首次测试
 
 这个分支基于 [OpenPAL3](https://github.com/dontpanic92/OpenPAL3) 开发 Vita 实机移植，保留上游项目和许可证。VPK 安装方式、开发进度和实测范围见 [Vita 测试说明](docs/VITA_ALPHA.md)。
 
