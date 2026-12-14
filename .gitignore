@@ -1,4 +1,14 @@
 target
+/.pal3-tools/
+*.vpk
+*.velf
+*.elf
+*.psp2dmp
+*.cpk
+*.suprx
+/Save/
+/.env
+/.env.*
 **/*.rs.bk
 .idea
 .redo
