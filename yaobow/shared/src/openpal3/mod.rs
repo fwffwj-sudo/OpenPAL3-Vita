@@ -8,6 +8,8 @@ pub mod comdef {
 pub mod combat;
 pub mod directors;
 pub mod loaders;
+#[cfg(target_os = "vita")]
+pub(crate) mod menu_equipment_preview;
 mod menu_effects;
 pub(crate) mod menu_preview;
 pub mod menu_state;

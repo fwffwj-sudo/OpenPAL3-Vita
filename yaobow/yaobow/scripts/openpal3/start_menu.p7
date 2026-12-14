@@ -386,11 +386,12 @@ pub struct[radiance.IUiLayer, radiance.IDirector] Pal3StartMenuDirector(
 
         if self.mode == MODE_LOAD && self.atlas != null {
             let down = ui.mouse_down(0);
+            self.browser.read_controls(self.host.input());
             let slot = self.browser.paint(ui, self.atlas!, true,
                 ui.mouse_pos_x(), ui.mouse_pos_y(),
                 down && !self.load_prev_down, !down && self.load_prev_down, down, false);
             self.load_prev_down = down;
-            if self.host.input().key_pressed(KEY_ESCAPE) || slot == -1 { self.go_main(); }
+            if slot == -1 { self.go_main(); }
             if slot > 0 { self.fire_load_slot(slot); }
             return 0;
         }
@@ -635,13 +636,14 @@ fn paint_cover_button(
     mouse_y: float,
     held: bool,
 ) {
-    if !art.normal.valid { return; }
+    let fallback = !art.normal.valid;
+    if fallback && wid != WID_XINDEGUSHI && wid != WID_JIUDEHUIYI { return; }
     let scale = canvas.w / NATIVE_CANVAS_W;
     let rect = gui.Rect(
         canvas.x + nx * scale,
         canvas.y + ny * scale,
-        art.normal.w * scale,
-        art.normal.h * scale,
+        (if fallback { 176.0 } else { art.normal.w }) * scale,
+        (if fallback { 48.0 } else { art.normal.h }) * scale,
     );
     let hovered = rect.contains(mouse_x, mouse_y);
     let press = ctx.pressed(ui);
@@ -651,8 +653,16 @@ fn paint_cover_button(
     } else if hovered && art.hover.valid {
         image = art.hover;
     }
-    ui.image_rect(image.texture, rect.x, rect.y, rect.right(), rect.bottom(),
-        image.u0, image.v0, image.u1, image.v1);
+    if fallback {
+        ui.fill_rect(rect.x, rect.y, rect.right(), rect.bottom(),
+            0.10, 0.19, 0.22, if hovered { 0.98 } else { 0.87 });
+        let label = if wid == WID_XINDEGUSHI { "开始游戏" } else { "继续游戏" };
+        ui.text_at_size(rect.x + 48.0 * scale, rect.y + 12.0 * scale, 20.0 * scale,
+            0.98, 0.91, 0.69, 1.0, label);
+    } else {
+        ui.image_rect(image.texture, rect.x, rect.y, rect.right(), rect.bottom(),
+            image.u0, image.v0, image.u1, image.v1);
+    }
     if hovered && held && press == gui.NO_PRESS {
         ctx.set_pressed(ui, wid);
         return;

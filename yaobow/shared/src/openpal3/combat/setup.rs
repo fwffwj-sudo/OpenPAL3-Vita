@@ -1,7 +1,7 @@
 use super::{
     CombatRng,
     ai::EnemyAiProfile,
-    battle::{BattleState, PhysicalActor},
+    battle::{AttackPattern, BattleState, PhysicalActor},
     loot::StealPool,
     sword::MagicSwordCharge,
     timeline::{ACTOR_SLOTS, Opening},
@@ -43,6 +43,7 @@ impl BattleSetup {
     ) -> Result<Self, SetupError> {
         let mut actors = std::array::from_fn(|_| None);
         let mut formation_slots = [None; ACTOR_SLOTS];
+        let mut attack_patterns = [AttackPattern::Single; ACTOR_SLOTS];
         let mut enemy_profiles = std::array::from_fn(|_| None);
         for (index, id) in enemies.into_iter().enumerate() {
             let Some(id) = id else { continue };
@@ -82,12 +83,32 @@ impl BattleSetup {
                 Resources { hp, qi, mp },
             );
             actor.normal_attack = definition.normal_attack;
+            attack_patterns[5 + index] = match data.magic(definition.normal_attack).map(|attack| attack.target_mode) {
+                Some(5) => AttackPattern::Row,
+                Some(6) => AttackPattern::Column,
+                _ => AttackPattern::Single,
+            };
+            actor.normal_attack_poison = data.magic(definition.normal_attack).and_then(|attack| {
+                if (901..=929).contains(&attack.id)
+                    && attack.kind == 2
+                    && matches!(attack.target_mode, 1 | 5 | 6)
+                    && attack.resource_amounts.iter().all(|&amount| amount == 0)
+                    && attack.conditions[..5].iter().all(|&value| matches!(value, 0 | 1))
+                    && attack.conditions[5..].iter().all(|&value| value == 0)
+                    && attack.conditions[..5].contains(&1)
+                {
+                    Some(std::array::from_fn(|index| attack.conditions[index] == 1))
+                } else {
+                    None
+                }
+            });
             actor.role_id = Some(id);
             actor.qi_gain = definition.qi_gain;
             actor.poison_immune =
                 definition.status_immune || definition.model.starts_with(['B', 'b']);
-            actor.unsupported_turn_effects =
-                definition.turn_escape_chance > 0.0 || matches!(id, 7372 | 7378 | 7395);
+            actor.turn_escape_chance = definition.turn_escape_chance;
+            actor.unsupported_turn_effects = !(0.0..=100.0).contains(&actor.turn_escape_chance)
+                || matches!(id, 7372 | 7378 | 7395);
             actor.steal_pool = StealPool {
                 money: i32::from(definition.stealable_money),
                 item_id: definition.stealable_item,
@@ -137,6 +158,11 @@ impl BattleSetup {
             actor.reduced_pattern = reduced;
             actor.hit_divisor = weapon.hit_divisor.max(1);
             actor.weapon_subtype = weapon.subtype;
+            attack_patterns[role] = match (role, weapon.subtype) {
+                (0, _) | (3, 3) | (4, 1) => AttackPattern::Column,
+                (2, 7) | (3, 4) => AttackPattern::Row,
+                _ => AttackPattern::Single,
+            };
             actor.magic_sword = role == 0 && weapon.id == 6603;
             if actor.magic_sword {
                 let (spell_id, gain) = stats.magic_sword_charge_config();
@@ -186,8 +212,10 @@ impl BattleSetup {
             actors[role] = Some(actor);
             formation_slots[role] = party.formation_slot(role as i32);
         }
+        let mut battle = BattleState::with_rng(actors, opening, rng, money);
+        battle.set_formation(formation_slots, attack_patterns);
         Ok(Self {
-            battle: BattleState::with_rng(actors, opening, rng, money),
+            battle,
             enemy_profiles,
             formation_slots,
         })

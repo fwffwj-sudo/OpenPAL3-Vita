@@ -7,7 +7,7 @@ use super::{
         choose_noncasting_physical_with_rest, choose_offensive_action,
     },
     loot::{StealPool, TheftReport},
-    magic::{SpellError, SpellReport, SpellTargetReport, SpellTargets, enemy_spell_delta},
+    magic::{SpellError, SpellReport, SpellTargetReport, SpellTargets, enemy_hp_recovery, enemy_spell_delta, party_hp_effect, party_spell_delta},
     native_integer, physical_base_delta,
     poison::{PoisonState, PoisonTick},
     resources::CombatVitals,
@@ -27,6 +27,7 @@ pub struct PhysicalActor {
     pub attributes: Attributes,
     pub vitals: CombatVitals,
     pub normal_attack: u32,
+    pub(super) normal_attack_poison: Option<[bool; 5]>,
     pub qi_gain: i32,
     pub hit_divisor: i32,
     pub weapon_subtype: u8,
@@ -34,6 +35,7 @@ pub struct PhysicalActor {
     pub magic_sword_charge: Option<MagicSwordCharge>,
     pub poison: PoisonState,
     pub poison_immune: bool,
+    pub(super) turn_escape_chance: f32,
     pub unsupported_turn_effects: bool,
     pub reduced_pattern: bool,
     pub double_damage: bool,
@@ -69,6 +71,7 @@ impl PhysicalActor {
                 current,
             ),
             normal_attack: 0,
+            normal_attack_poison: None,
             qi_gain: 0,
             hit_divisor: 1,
             weapon_subtype: 0,
@@ -76,6 +79,7 @@ impl PhysicalActor {
             magic_sword_charge: None,
             poison: PoisonState::default(),
             poison_immune: false,
+            turn_escape_chance: 0.,
             unsupported_turn_effects: false,
             reduced_pattern: false,
             double_damage: false,
@@ -90,6 +94,12 @@ impl PhysicalActor {
             steal_pool: StealPool::default(),
             element_table: [0; 5],
         }
+    }
+
+    pub(super) fn supports_enemy_normal_attack(&self) -> bool {
+        !(901..=929).contains(&self.normal_attack)
+            || (922..=925).contains(&self.normal_attack)
+            || self.normal_attack_poison.is_some()
     }
 }
 
@@ -110,21 +120,69 @@ pub enum AttackError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AttackReport {
+    pub target: usize,
     pub outcome: AttackOutcome,
     /// The action-wide critical roll can succeed even when the target evades.
     pub critical: bool,
     pub evaded: bool,
     pub reflected: bool,
     pub recipient: Option<usize>,
+    /// Signed hit before the HP gauge caps the actual change.
+    pub hp_delta: i32,
     pub hp_change: i32,
     pub qi_change: i32,
+    pub charge_interrupted: bool,
     pub theft: Option<TheftReport>,
+}
+
+impl AttackReport {
+    fn blocked(target: usize) -> Self {
+        Self {
+            target, outcome: AttackOutcome::Blocked, critical: false, evaded: false,
+            reflected: false, recipient: None, hp_delta: 0, hp_change: 0,
+            qi_change: 0, charge_interrupted: false, theft: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum AttackPattern {
+    #[default]
+    Single,
+    Row,
+    Column,
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(super) struct RecoveryEffect {
+    pub amounts: [i32; 3],
+    pub clear_poison: [bool; 5],
+    pub percent_of_maximum: [bool; 3],
+    pub revive: bool,
+}
+
+impl RecoveryEffect {
+    fn deltas(self, maximum: Resources) -> [i32; 3] {
+        let maxima = [maximum.hp, maximum.qi, maximum.mp];
+        std::array::from_fn(|index| {
+            let amount = self.amounts[index];
+            if self.percent_of_maximum[index] {
+                let percentage = f64::from(amount) * f64::from(0.01f32);
+                native_integer((percentage * f64::from(maxima[index])) as f32)
+            } else {
+                amount
+            }
+        })
+    }
 }
 
 /// Headless ordinary physical combat state. Command scheduling, enemy decisions,
 /// special/on-hit effects and SCE/world lifecycle are separate integration layers.
 pub struct BattleState {
     actors: [Option<PhysicalActor>; ACTOR_SLOTS],
+    formation_slots: [Option<u8>; ACTOR_SLOTS],
+    attack_patterns: [AttackPattern; ACTOR_SLOTS],
+    arena_element: Option<usize>,
     timeline: InitiativeTimeline,
     rng: CombatRng,
     money: i32,
@@ -152,6 +210,9 @@ impl BattleState {
         let timeline = InitiativeTimeline::new(speeds, opening, &mut rng);
         Self {
             actors,
+            formation_slots: [None; ACTOR_SLOTS],
+            attack_patterns: [AttackPattern::Single; ACTOR_SLOTS],
+            arena_element: None,
             timeline,
             rng,
             money,
@@ -162,6 +223,101 @@ impl BattleState {
 
     pub fn actor(&self, slot: usize) -> Option<&PhysicalActor> {
         self.actors.get(slot)?.as_ref()
+    }
+
+    pub(super) fn set_formation(
+        &mut self,
+        slots: [Option<u8>; ACTOR_SLOTS],
+        patterns: [AttackPattern; ACTOR_SLOTS],
+    ) {
+        self.formation_slots = slots;
+        self.attack_patterns = patterns;
+    }
+
+    pub(super) fn set_arena_element(&mut self, element: usize) {
+        self.arena_element = (element < 5).then_some(element);
+    }
+
+    fn position_element(&self, source: usize) -> Option<usize> {
+        let terrain = self.arena_element?;
+        let slot = usize::from(self.formation_slots[source]?.checked_sub(1)?);
+        let mut element = [4, 0, 3, 1, 2][terrain];
+        for _ in 0..*[1, 2, 4, 3, 0].get(slot)? {
+            element = [1, 3, 4, 2, 0][element];
+        }
+        Some(element)
+    }
+
+    fn attack_targets(&self, source: usize, target: usize) -> Vec<usize> {
+        let mut targets = vec![target];
+        let pattern = self.attack_patterns[source];
+        let sector = |slot: usize| {
+            let index = usize::from(self.formation_slots[slot]?.checked_sub(1)?);
+            let (row, column) = if slot < 5 {
+                [(1, 0), (0, 0), (1, 2), (0, 2), (2, 1)].get(index).copied()?
+            } else {
+                [(1, 0), (2, 1), (1, 2), (0, 0), (0, 2), (1, 1)].get(index).copied()?
+            };
+            match pattern {
+                AttackPattern::Row => Some(row),
+                AttackPattern::Column => Some(column),
+                AttackPattern::Single => None,
+            }
+        };
+        if let Some(primary) = sector(target) {
+            targets.extend((0..ACTOR_SLOTS).filter(|&slot| {
+                slot != target
+                    && (slot < 5) == (target < 5)
+                    && sector(slot) == Some(primary)
+                    && self.actor(slot).is_some_and(|actor| {
+                        actor.vitals.enabled && !actor.vitals.removed && actor.vitals.current.hp > 0
+                    })
+            }));
+        }
+        targets
+    }
+
+    pub(super) fn can_receive_recovery(&self, target: usize, effect: RecoveryEffect) -> bool {
+        self.actor(target).is_some_and(|actor| {
+            let v = &actor.vitals;
+            let [hp, qi, mp] = effect.deltas(v.maximum);
+            if effect.revive {
+                return !v.enabled && !v.removed && !v.invulnerable && v.current.hp == 0 && v.maximum.hp > 0
+                    && effect.amounts[0] > 0;
+            }
+            v.enabled
+                && !v.removed
+                && !v.invulnerable
+                && v.current.hp > 0
+                && ((hp > 0 && v.current.hp < v.maximum.hp)
+                    || (qi > 0 && v.current.qi < v.maximum.qi)
+                    || (mp > 0 && v.current.mp < v.maximum.mp)
+                    || actor.poison.active.iter().zip(effect.clear_poison).any(|(&active, clear)| active && clear))
+        })
+    }
+
+    pub(super) fn apply_recovery(&mut self, target: usize, effect: RecoveryEffect) {
+        let actor = self.actors[target].as_mut().unwrap();
+        let vitals = &mut actor.vitals;
+        let [mut hp, qi, mp] = effect.deltas(vitals.maximum);
+        if effect.revive {
+            vitals.enabled = true;
+            actor.death_credit = None;
+            self.pending_deaths[target] = false;
+            self.timeline.hold_actor(target, false);
+            self.timeline.reset_progress(target);
+            hp = hp.max(1);
+        }
+        if hp > 0 {
+            vitals.change_hp(hp, &mut self.money);
+        }
+        vitals.change_qi(qi);
+        vitals.change_mp(mp);
+        for (index, clear) in effect.clear_poison.into_iter().enumerate() {
+            if clear {
+                actor.poison.set(index, false, vitals.invulnerable, actor.poison_immune);
+            }
+        }
     }
 
     pub fn timeline(&self) -> &InitiativeTimeline {
@@ -284,12 +440,23 @@ impl BattleState {
         source: usize,
         target: usize,
         count: usize,
+        at_rest: [bool; ACTOR_SLOTS],
         mut allocate_notice: impl FnMut() -> bool,
     ) -> Result<Vec<AttackReport>, AttackError> {
         self.validate_effect_pair(source, target)?;
-        let mut reports = Vec::with_capacity(count);
-        for _ in 0..count {
-            reports.push(self.resolve_physical_effect(source, target, &mut allocate_notice)?);
+        let mut reports = Vec::new();
+        for target in self.attack_targets(source, target) {
+            if !at_rest[target] && self.actor(target).unwrap().vitals.enabled {
+                reports.push(AttackReport {
+                    outcome: AttackOutcome::Miss,
+                    evaded: true,
+                    ..AttackReport::blocked(target)
+                });
+                continue;
+            }
+            for _ in 0..count {
+                reports.push(self.resolve_physical_effect(source, target, &mut allocate_notice)?);
+            }
         }
         Ok(reports)
     }
@@ -311,16 +478,8 @@ impl BattleState {
             0
         };
         let critical = self.roll_percent(critical_chance);
-        let mut report = AttackReport {
-            outcome: AttackOutcome::Blocked,
-            critical,
-            evaded: false,
-            reflected: false,
-            recipient: None,
-            hp_change: 0,
-            qi_change: 0,
-            theft: None,
-        };
+        let mut report = AttackReport::blocked(target);
+        report.critical = critical;
         if !defender.vitals.enabled || defender.physical_barrier {
             return Ok(report);
         }
@@ -389,20 +548,13 @@ impl BattleState {
         report.reflected = reflected;
         let recipient = if reflected { source } else { target };
         report.recipient = Some(recipient);
-        if !reflected
-            && self
-                .timeline
-                .meter(target)
-                .is_some_and(|meter| meter.preparing && meter.action < READY_THRESHOLD)
-        {
-            self.timeline.cancel_action(target);
-        }
-        report.hp_change = self.apply_hp(
+        (report.hp_change, report.hp_delta) = self.apply_hp_packet(
             recipient,
             delta,
             if reflected { target } else { source } as i32,
         );
         if !reflected {
+            report.charge_interrupted = report.hp_change < 0 && self.recoil_charge(target, false);
             if target < 5 {
                 let actor = self.actors[target].as_mut().unwrap();
                 let before = actor.vitals.current.qi;
@@ -418,7 +570,16 @@ impl BattleState {
                     .luck
                     .wrapping_sub(defender.attributes.luck)
                     .wrapping_add(5);
-                self.roll_percent(chance);
+                if self.roll_percent(chance)
+                    && let Some(poison) = attacker.normal_attack_poison
+                    && self.actor(target).unwrap().vitals.current.hp > 0
+                {
+                    for (index, apply) in poison.into_iter().enumerate() {
+                        if apply {
+                            self.set_poison(target, index, true).expect("validated on-hit target");
+                        }
+                    }
+                }
             }
             if self.roll_percent(attacker.steal_chance_percent) {
                 let theft = self.actors[target]
@@ -452,7 +613,7 @@ impl BattleState {
         self.validate_effect_pair(source, target)
     }
 
-    /// HP/poison enemy spell effect stage (native 0x4f1420), not command preparation.
+    /// Enemy spell effect stage (native 0x4f1420), not command preparation.
     /// Explicit target masks remain stable through death and movement. Costs are
     /// paid once after all targets, including when every single-target hit misses.
     pub fn resolve_enemy_spell(
@@ -493,7 +654,8 @@ impl BattleState {
             return Err(SpellError::NotOwned);
         }
         let spell = data.magic(spell_id).ok_or(SpellError::UnknownSpell)?;
-        if spell.kind != 2 || !matches!(spell.target_mode, 3 | 4) {
+        let recovering = enemy_hp_recovery(spell);
+        if !recovering && (spell.kind != 2 || !matches!(spell.target_mode, 3 | 4)) {
             return Err(SpellError::UnsupportedKind);
         }
         if spell.conditions[5..].iter().any(|&value| value != 0)
@@ -503,11 +665,12 @@ impl BattleState {
         {
             return Err(SpellError::UnsupportedConditions);
         }
-        if spell.resource_amounts[0] > 0
-            || (spell.resource_amounts[0] == 0
-                && !spell.conditions[..5].iter().any(|&value| value != 0))
-            || spell.resource_modes[0] != 0
-            || spell.resource_amounts[1..].iter().any(|&value| value != 0)
+        if !recovering
+            && (spell.resource_amounts[0] > 0
+                || (spell.resource_amounts[0] == 0
+                    && !spell.conditions[..5].iter().any(|&value| value != 0))
+                || spell.resource_modes[0] != 0
+                || spell.resource_amounts[1..].iter().any(|&value| value != 0))
         {
             return Err(SpellError::UnsupportedResources);
         }
@@ -521,8 +684,8 @@ impl BattleState {
             return Err(SpellError::UnsupportedEquipment);
         }
         let selected: Vec<_> = match (spell.target_mode, targets) {
-            (3, SpellTargets::Single(target)) => vec![target],
-            (4, SpellTargets::Group(mask)) => mask
+            (1 | 3, SpellTargets::Single(target)) => vec![target],
+            (2 | 4, SpellTargets::Group(mask)) => mask
                 .into_iter()
                 .enumerate()
                 .filter_map(|(slot, selected)| selected.then_some(slot))
@@ -531,7 +694,9 @@ impl BattleState {
         };
         for &target in &selected {
             let actor = self.actor(target).ok_or(SpellError::InvalidTarget)?;
-            if target >= 5 {
+            if recovering != (target >= 5)
+                || (recovering && admission && !self.can_receive_enemy_healing(target))
+            {
                 return Err(SpellError::InvalidTarget);
             }
             if actor.unsupported_equipment {
@@ -539,6 +704,17 @@ impl BattleState {
             }
         }
         Ok(selected)
+    }
+
+    pub(super) fn can_receive_enemy_healing(&self, target: usize) -> bool {
+        self.actor(target).is_some_and(|actor| {
+            let vitals = &actor.vitals;
+            vitals.enabled
+                && !vitals.removed
+                && !vitals.invulnerable
+                && vitals.current.hp > 0
+                && vitals.current.hp < vitals.maximum.hp
+        })
     }
 
     /// Once the presentation callback has admitted a packet, costs are not
@@ -555,6 +731,7 @@ impl BattleState {
         let selected =
             self.validate_enemy_spell(source, profile, spell_id, targets, data, false)?;
         let spell = data.magic(spell_id).unwrap();
+        let recovering = enemy_hp_recovery(spell);
         let level = self.actor(source).unwrap().level;
         let mut report = SpellReport {
             targets: vec![],
@@ -562,13 +739,32 @@ impl BattleState {
             mp_change: 0,
         };
         for target in selected {
+            if recovering {
+                let accepted = self.can_receive_enemy_healing(target);
+                let (hp_change, hp_delta) = if accepted {
+                    self.apply_hp_packet(target, i32::from(spell.resource_amounts[0]), source as i32)
+                } else {
+                    (0, 0)
+                };
+                report.targets.push(SpellTargetReport {
+                    target,
+                    missed: !accepted,
+                    hp_change,
+                    hp_delta,
+                    poison_changed: false,
+                    charge_restarted: false,
+                });
+                continue;
+            }
             let missed = spell.target_mode == 3 && !spell.allow_moving_target && !at_rest[target];
             if missed {
                 report.targets.push(SpellTargetReport {
                     target,
                     missed: true,
                     hp_change: 0,
+                    hp_delta: 0,
                     poison_changed: false,
+                    charge_restarted: false,
                 });
                 continue;
             }
@@ -584,27 +780,19 @@ impl BattleState {
                     );
                 }
             }
-            let hp_change = if spell.resource_amounts[0] != 0 {
+            let (hp_change, hp_delta) = if spell.resource_amounts[0] != 0 {
                 let delta = enemy_spell_delta(level, spell.resource_amounts[0], &mut self.rng);
-                self.apply_hp(target, delta, source as i32)
+                self.apply_hp_packet(target, delta, source as i32)
             } else {
-                0
+                (0, 0)
             };
-            if hp_change < 0
-                && self
-                    .timeline
-                    .meter(target)
-                    .is_some_and(|meter| meter.preparing && meter.action < READY_THRESHOLD)
-            {
-                // Spell interruption clears readiness, unlike physical cancellation
-                // which restores the native half-ready meter.
-                self.timeline.set_progress(target, 0, 0, true);
-            }
             report.targets.push(SpellTargetReport {
                 target,
                 missed: false,
                 hp_change,
+                hp_delta,
                 poison_changed,
+                charge_restarted: hp_change < 0 && self.recoil_charge(target, true),
             });
         }
         let caster = self.actors[source].as_mut().unwrap();
@@ -636,6 +824,74 @@ impl BattleState {
             actor.vitals.invulnerable,
             actor.poison_immune,
         ))
+    }
+
+    pub(super) fn party_spell_target_mask(
+        &self,
+        spell: &fileformats::pal3::gdb::MagicDefinition,
+    ) -> [bool; ACTOR_SLOTS] {
+        let Some(hp) = party_hp_effect(spell) else { return [false; ACTOR_SLOTS] };
+        std::array::from_fn(|slot| {
+            (slot < 5) == (hp > 0)
+                && self.actor(slot).is_some_and(|actor| {
+                    let vitals = &actor.vitals;
+                    vitals.enabled
+                        && !vitals.removed
+                        && !vitals.invulnerable
+                        && vitals.current.hp > 0
+                        && (hp < 0 || vitals.current.hp < vitals.maximum.hp)
+                })
+        })
+    }
+
+    pub(super) fn resolve_party_spell_packet(
+        &mut self,
+        source: usize,
+        spell: &fileformats::pal3::gdb::MagicDefinition,
+        targets: SpellTargets,
+        at_rest: [bool; ACTOR_SLOTS],
+    ) -> Result<SpellReport, SpellError> {
+        let hp = party_hp_effect(spell).ok_or(SpellError::UnsupportedKind)?;
+        let level = self.actor(source).ok_or(SpellError::InvalidActor)?.level;
+        let element = self.position_element(source);
+        let eligible = self.party_spell_target_mask(spell);
+        let selected = match targets {
+            SpellTargets::Single(slot) => std::array::from_fn(|i| i == slot),
+            SpellTargets::Group(mask) => mask,
+        };
+        let mut report = SpellReport { targets: Vec::new(), qi_change: 0, mp_change: 0 };
+        for (target, chosen) in selected.into_iter().enumerate() {
+            if !chosen {
+                continue;
+            }
+            let hit = eligible[target]
+                && (spell.target_mode != 3 || spell.allow_moving_target || at_rest[target]);
+            let (hp_change, hp_delta) = if hit {
+                let delta = if spell.kind == 2 && hp < 0 {
+                    party_spell_delta(level, hp, spell.elements, element, &mut self.rng)
+                } else {
+                    hp
+                };
+                self.apply_hp_packet(target, delta, source as i32)
+            } else {
+                (0, 0)
+            };
+            report.targets.push(SpellTargetReport {
+                target,
+                missed: !hit,
+                hp_change,
+                hp_delta,
+                poison_changed: false,
+                charge_restarted: hp_change < 0 && self.recoil_charge(target, true),
+            });
+        }
+        let vitals = &mut self.actors[source].as_mut().unwrap().vitals;
+        let before = vitals.current;
+        vitals.change_qi(-spell.qi_cost);
+        vitals.change_mp(-spell.mp_cost);
+        report.qi_change = vitals.current.qi - before.qi;
+        report.mp_change = vitals.current.mp - before.mp;
+        Ok(report)
     }
 
     /// Native poison phase 0x4f48c0, once per accepted actor-turn boundary.
@@ -685,6 +941,44 @@ impl BattleState {
         Ok(ticks)
     }
 
+    pub(super) fn try_enemy_escape(&mut self, slot: usize) -> bool {
+        let Some(actor) = self.actor(slot) else {
+            return false;
+        };
+        let chance = actor.turn_escape_chance;
+        if slot < 5
+            || self.must_fail
+            || !actor.vitals.enabled
+            || actor.vitals.removed
+            || actor.vitals.current.hp <= 0
+            || !(0. < chance && chance <= 100.)
+        {
+            return false;
+        }
+        let threshold = native_integer((f64::from(chance) * f64::from(10.24f32)) as f32);
+        if (self.rng.next_u15() % 1024) as i32 >= threshold {
+            return false;
+        }
+        // An enemy that leaves alive is still enabled for reward accounting.
+        self.actors[slot].as_mut().unwrap().vitals.removed = true;
+        self.timeline.reset_progress(slot);
+        true
+    }
+
+    pub(super) fn roll_player_escape(&mut self, source: usize) -> Option<bool> {
+        let speed = i64::from(self.actor(source)?.attributes.speed);
+        let fastest_enemy = (5..ACTOR_SLOTS)
+            .filter_map(|slot| self.actor(slot))
+            .filter(|actor| {
+                actor.vitals.enabled && !actor.vitals.removed && actor.vitals.current.hp > 0
+            })
+            .map(|actor| i64::from(actor.attributes.speed))
+            .max()?;
+        // Vita trial rule pending verification against the PC executable.
+        let chance = (50 + 5 * (speed - fastest_enemy)).clamp(15, 85) as i32;
+        Some(self.roll_percent(chance))
+    }
+
     fn validate_effect_pair(&self, source: usize, target: usize) -> Result<(), AttackError> {
         let attacker = self.actor(source).ok_or(AttackError::InvalidActor)?;
         let defender = self.actor(target).ok_or(AttackError::InvalidTarget)?;
@@ -697,10 +991,7 @@ impl BattleState {
         if attacker.unsupported_weapon_on_hit {
             return Err(AttackError::UnsupportedOnHitEffect);
         }
-        if source >= 5
-            && (901..=929).contains(&attacker.normal_attack)
-            && !(922..=925).contains(&attacker.normal_attack)
-        {
+        if source >= 5 && !attacker.supports_enemy_normal_attack() {
             return Err(AttackError::UnsupportedOnHitEffect);
         }
         Ok(())
@@ -713,6 +1004,25 @@ impl BattleState {
     }
 
     fn apply_hp(&mut self, slot: usize, delta: i32, source: i32) -> i32 {
+        self.apply_hp_packet(slot, delta, source).0
+    }
+
+    fn recoil_charge(&mut self, target: usize, spell_hit: bool) -> bool {
+        if !self.timeline.meter(target).is_some_and(|meter| {
+            meter.preparing && meter.action < READY_THRESHOLD
+        }) {
+            return false;
+        }
+        if spell_hit {
+            // A damaging spell restarts the preparation leg.
+            self.timeline.set_progress(target, 0, 0, true)
+        } else {
+            // Native 0x4db8b0 cancels the selection and restores half readiness.
+            self.timeline.cancel_action(target)
+        }
+    }
+
+    fn apply_hp_packet(&mut self, slot: usize, delta: i32, source: i32) -> (i32, i32) {
         let actor = self.actors[slot].as_mut().unwrap();
         let before = actor.vitals.current.hp;
         let mutation = actor
@@ -732,7 +1042,7 @@ impl BattleState {
             actor.cannot_evade = false;
             self.timeline.reset_progress(slot);
         }
-        after.wrapping_sub(before)
+        (after.wrapping_sub(before), mutation.display_delta)
     }
 }
 
@@ -751,6 +1061,44 @@ fn elemental_adjustment(source: &[u32; 5], target: &[u32; 5]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formation_hits_and_moving_targets_are_resolved_at_the_marker() {
+        let mut battle = BattleState::new(
+            std::array::from_fn(|slot| matches!(slot, 0 | 5 | 6 | 7).then(actor)),
+            Opening::Normal, 6, 0,
+        );
+        let mut positions = [None; ACTOR_SLOTS];
+        positions[0] = Some(1);
+        positions[5] = Some(1);
+        positions[6] = Some(4);
+        positions[7] = Some(3);
+        let mut patterns = [AttackPattern::Single; ACTOR_SLOTS];
+        patterns[0] = AttackPattern::Column;
+        battle.set_formation(positions, patterns);
+        let mut at_rest = [true; ACTOR_SLOTS];
+        at_rest[0] = false;
+        at_rest[5] = false;
+        let attacks = battle.resolve_physical_batch(0, 5, 1, at_rest, || true).unwrap();
+        assert_eq!(attacks.iter().map(|hit| hit.target).collect::<Vec<_>>(), [5, 6]);
+        assert!(attacks[0].evaded);
+        assert!(!attacks[1].evaded);
+        let retaliation = battle.resolve_physical_batch(5, 0, 1, at_rest, || true).unwrap();
+        assert!(retaliation[0].evaded);
+    }
+
+    #[test]
+    fn damage_feedback_uses_effect_after_guard_before_overkill() {
+        let mut battle = BattleState::new(
+            std::array::from_fn(|slot| matches!(slot, 0 | 5).then(actor)),
+            Opening::Normal, 6, 0,
+        );
+        let defender = battle.actors[5].as_mut().unwrap();
+        defender.vitals.current.hp = 25;
+        defender.vitals.defending = true;
+        let (actual, displayed) = battle.apply_hp_packet(5, -100, 0);
+        assert_eq!((actual, displayed), (-25, -50));
+    }
 
     fn actor() -> PhysicalActor {
         let mut actor = PhysicalActor::new(
@@ -774,6 +1122,50 @@ mod tests {
         actor.normal_attack = 924;
         actor.qi_gain = 8;
         actor
+    }
+
+    #[test]
+    fn bishan_attacks_can_deal_zero_without_evasion_at_defense_31() {
+        for (id, attack, speed, normal_attack) in [(7302, 28, 3, 924), (7303, 32, 3, 923)] {
+            let mut jing_tian = actor();
+            jing_tian.attributes.defense = 31;
+            let mut enemy = actor();
+            enemy.role_id = Some(id);
+            enemy.attributes.attack = attack;
+            enemy.attributes.speed = speed;
+            enemy.normal_attack = normal_attack;
+            enemy.reduced_pattern = normal_attack == 923;
+            let mut actors = std::array::from_fn(|_| None);
+            actors[0] = Some(jing_tian);
+            actors[5] = Some(enemy);
+            let mut battle = BattleState::new(actors, Opening::Normal, 1, 0);
+            let report = battle.resolve_physical(5, 0).unwrap();
+            assert!(!report.evaded, "{id}");
+            assert_eq!(report.hp_change, 0, "{id}");
+            assert_eq!(battle.actor(0).unwrap().vitals.current.hp, 10000, "{id}");
+        }
+    }
+
+    #[test]
+    fn ordinary_enemy_hit_applies_retail_water_poison_without_poisoning_immune_targets() {
+        for immune in [false, true] {
+            let mut party = actor();
+            party.poison_immune = immune;
+            let mut enemy = actor();
+            enemy.attributes.luck = 200;
+            enemy.normal_attack = 901;
+            enemy.normal_attack_poison = Some([false, false, true, false, false]);
+            let mut actors = std::array::from_fn(|_| None);
+            actors[0] = Some(party);
+            actors[5] = Some(enemy);
+            let mut battle = BattleState::new(actors, Opening::Normal, 1, 0);
+            let report = battle.resolve_physical(5, 0).unwrap();
+            assert_eq!(report.outcome, AttackOutcome::Hit);
+            assert!(report.hp_change < 0);
+            let poison = &battle.actor(0).unwrap().poison;
+            assert_eq!(poison.active[2], !immune);
+            assert_eq!(poison.remaining[2], if immune { 0 } else { 5 });
+        }
     }
 
     #[test]
@@ -1046,6 +1438,28 @@ mod tests {
         assert_eq!(battle.actor(5).unwrap().vitals.current.hp, 0);
         let meter = battle.timeline().meter(5).unwrap();
         assert_eq!((meter.ready, meter.action, meter.preparing), (0, 0, false));
+    }
+
+    #[test]
+    fn physical_charge_recoil_requires_damage_before_cast_completion() {
+        for (progress, invulnerable, interrupted) in [
+            (3590, false, true),
+            (3590, true, false),
+            (READY_THRESHOLD, false, false),
+        ] {
+            let mut actors = std::array::from_fn(|_| None);
+            actors[0] = Some(actor());
+            let mut enemy = actor();
+            enemy.vitals.invulnerable = invulnerable;
+            actors[5] = Some(enemy);
+            let mut battle = BattleState::new(actors, Opening::Normal, 1, 200);
+            battle.timeline_mut().set_progress(5, 0, progress, true);
+            let hit = battle.resolve_physical(0, 5).unwrap();
+            assert_eq!(hit.charge_interrupted, interrupted);
+            let meter = battle.timeline().meter(5).unwrap();
+            let expected = if interrupted { (5750, 0, false) } else { (0, progress, true) };
+            assert_eq!((meter.ready, meter.action, meter.preparing), expected);
+        }
     }
 
     #[test]

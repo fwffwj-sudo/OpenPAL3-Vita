@@ -1060,7 +1060,8 @@ fn explicit_menu_actions_target_items_and_transfer_equipment_only_on_release() {
     click(740.0, 210.0);
     click(268.0, 570.0);
     frame(0.0, 0.0, false, false, false);
-    click(300.0, 205.0);
+    // The equipped weapon occupies the first row, followed by bag items.
+    click(300.0, 228.0);
     assert_eq!(
         state.borrow().stats().character(1).unwrap().equipment()[5],
         Some(82201)

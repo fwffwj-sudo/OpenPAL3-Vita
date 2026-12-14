@@ -379,6 +379,11 @@ fn handle_save_slot(ctx: &Pal3DispatchCtx, params: SlotParams) -> AgentResponse 
             "PAL3 script is running; wait for player control before saving",
         ));
     }
+    if !director.can_save_here() {
+        return AgentResponse::err(AgentError::conflict(
+            "PAL3 saving is unavailable here; use a save point in a dungeon",
+        ));
+    }
     if let Some(engine) = ctx.bridge.rendering_engine.borrow().clone() {
         director
             .sce_vm()

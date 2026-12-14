@@ -1,7 +1,7 @@
 use crate::openpal3::loaders::stats::StatsData;
 use fileformats::pal3::gdb::RoleDefinition;
 
-use super::{CombatRng, battle::PhysicalActor, timeline::ACTOR_SLOTS};
+use super::{CombatRng, battle::PhysicalActor, magic::enemy_hp_recovery, timeline::ACTOR_SLOTS};
 
 #[derive(Debug, Clone, Copy)]
 pub struct EnemyAiProfile {
@@ -17,6 +17,20 @@ impl EnemyAiProfile {
             spells: role.spells,
             uses_items: false,
         }
+    }
+
+    pub(super) fn validate_trial_spells(&self, data: &StatsData) -> Result<(), AiError> {
+        for &id in self.spells.iter().filter(|&&id| id != 0) {
+            let spell = data.magic(id).ok_or(AiError::UnknownSpell)?;
+            let offensive = spell.kind == 2 && matches!(spell.target_mode, 3 | 4) && id != 7711;
+            if !offensive && !enemy_hp_recovery(spell) {
+                return Err(AiError::UnsupportedSpellKind);
+            }
+            if spell.prerequisite != -1 {
+                return Err(AiError::UnsupportedSpellPrerequisite);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -79,8 +93,7 @@ pub fn choose_noncasting_physical_with_rest(
     })
 }
 
-/// Native offensive-only decision trees. Known buff/heal/special spells reject
-/// the whole profile, never silently disappear to force physical fallback.
+/// Native offensive trees and the trial's single-target HP recovery decision.
 pub fn choose_offensive_action(
     actors: &[Option<PhysicalActor>; ACTOR_SLOTS],
     source: usize,
@@ -104,7 +117,7 @@ fn choose_action(
         .get(source)
         .and_then(Option::as_ref)
         .ok_or(AiError::InvalidActor)?;
-    if source < 5 || !actor.vitals.enabled || actor.vitals.current.hp <= 0 {
+    if source < 5 || !actor.vitals.enabled || actor.vitals.removed || actor.vitals.current.hp <= 0 {
         return Err(AiError::InvalidActor);
     }
     if !at_rest[source] {
@@ -119,13 +132,17 @@ fn choose_action(
     if profile.uses_items {
         return Err(AiError::UnsupportedItems);
     }
-    if (901..=929).contains(&actor.normal_attack) && !(922..=925).contains(&actor.normal_attack) {
+    if !actor.supports_enemy_normal_attack() {
         return Err(AiError::UnsupportedOnHitEffect);
     }
     if actor.unsupported_weapon_on_hit {
         return Err(AiError::UnsupportedOnHitEffect);
     }
-    for actor in actors.iter().flatten() {
+    for (slot, actor) in actors.iter().enumerate() {
+        let Some(actor) = actor else { continue };
+        if slot >= 5 && actor.vitals.removed {
+            continue;
+        }
         if actor.unsupported_equipment {
             return Err(AiError::UnsupportedEquipment);
         }
@@ -149,15 +166,7 @@ fn choose_action(
         }
     }
     if let Some(data) = data {
-        for &id in profile.spells.iter().filter(|&&id| id != 0) {
-            let spell = data.magic(id).ok_or(AiError::UnknownSpell)?;
-            if spell.kind != 2 || !matches!(spell.target_mode, 3 | 4) || id == 7711 {
-                return Err(AiError::UnsupportedSpellKind);
-            }
-            if spell.prerequisite != -1 {
-                return Err(AiError::UnsupportedSpellPrerequisite);
-            }
-        }
+        profile.validate_trial_spells(data)?;
     }
     let source_hp = actor.vitals.current.hp;
     let source_max = actor.vitals.maximum.hp;
@@ -184,16 +193,15 @@ fn choose_action(
             .fold(0i32, |sum, actor| sum.wrapping_add(actor.vitals.current.hp))
             / living_party.len() as i32
     };
+    let mp = actor.vitals.current.mp;
     let select = |area: bool, hp: i32| {
-        data.and_then(|data| {
-            select_offensive_spell(profile, data, actor.vitals.current.mp, area, hp)
-        })
+        data.and_then(|data| select_offensive_spell(profile, data, mp, area, hp))
     };
     // The original samples each slot in order, including absent slots, rather
     // than choosing uniformly among living party members.
     let mut start = ACTOR_SLOTS;
     for (slot, actor) in actors.iter().enumerate() {
-        if rng.next_u15() % 3 == 1 && actor.is_some() {
+        if rng.next_u15() % 3 == 1 && actor.as_ref().is_some_and(|actor| !actor.vitals.removed) {
             start = slot;
             break;
         }
@@ -203,7 +211,7 @@ fn choose_action(
     }
     for (slot, actor) in actors.iter().enumerate().skip(start) {
         let Some(actor) = actor else { continue };
-        if !actor.vitals.enabled {
+        if !actor.vitals.enabled || actor.vitals.removed {
             continue;
         }
         // The critical tree tries an ordinary hit before any spell attempt.
@@ -249,6 +257,21 @@ fn choose_action(
         // Only the healthy tree has these nested enemy-side 30% attempts.
         if slot >= 5 && healthy && rng.next_u15() % 1024 < 307 {
             rng.next_u15();
+            // Reuse the captured RNG path. The trial tries a known recovery
+            // spell on the wounded ally currently being sampled.
+            if actor.vitals.current.hp < actor.vitals.maximum.hp
+                && let Some(data) = data
+                && let Some(spell) = profile
+                    .spells
+                    .iter()
+                    .filter_map(|&id| data.magic(id))
+                    .find(|spell| spell.mp_cost <= mp && enemy_hp_recovery(spell))
+            {
+                return Ok(Some(EnemyAction::Spell {
+                    spell_id: spell.id,
+                    target: (spell.target_mode == 1).then_some(slot),
+                }));
+            }
         }
     }
     Ok(None)
@@ -316,6 +339,54 @@ mod tests {
             spells: [0; 4],
             uses_items: false,
         }
+    }
+
+    #[test]
+    fn a_fled_enemy_does_not_block_the_remaining_enemies() {
+        let mut actors = std::array::from_fn(|_| None);
+        actors[0] = Some(actor());
+        actors[5] = Some(actor());
+        let mut fled = actor();
+        fled.vitals.removed = true;
+        actors[6] = Some(fled);
+        let mut rng = CombatRng::new(6);
+        assert_eq!(choose_noncasting_physical(&actors, 5, &profile(), &mut rng), Ok(Some(0)));
+        assert_eq!(choose_noncasting_physical(&actors, 6, &profile(), &mut rng), Err(AiError::InvalidActor));
+    }
+
+    #[test]
+    fn enemy_recovery_targets_a_wounded_ally_only_when_affordable() {
+        use crate::openpal3::loaders::stats::test_data_with_magic;
+        use fileformats::pal3::gdb::MagicDefinition;
+
+        let mut warm_mist = MagicDefinition {
+            id: 202,
+            kind: 3,
+            target_mode: 1,
+            mp_cost: 6,
+            prerequisite: -1,
+            ..Default::default()
+        };
+        warm_mist.resource_amounts[0] = 40;
+        let data = test_data_with_magic(&[warm_mist]);
+        let mut profile = profile();
+        profile.spells[0] = 202;
+        let mut actors = std::array::from_fn(|_| None);
+        for slot in [0, 5, 6] {
+            actors[slot] = Some(actor());
+        }
+        actors[0].as_mut().unwrap().vitals.current.hp = 80;
+        actors[6].as_mut().unwrap().vitals.current.hp = 60;
+        actors[5].as_mut().unwrap().vitals.current.mp = 6;
+        let decide = |actors: &[Option<PhysicalActor>; ACTOR_SLOTS]| {
+            choose_offensive_action(actors, 5, &profile, &mut CombatRng::new(0), [true; ACTOR_SLOTS], &data)
+        };
+        assert_eq!(decide(&actors), Ok(Some(EnemyAction::Spell { spell_id: 202, target: Some(6) })));
+        actors[5].as_mut().unwrap().vitals.current.mp = 5;
+        assert_eq!(decide(&actors), Ok(None));
+        actors[5].as_mut().unwrap().vitals.current.mp = 6;
+        actors[6].as_mut().unwrap().vitals.current.hp = 100;
+        assert_eq!(decide(&actors), Ok(None));
     }
 
     #[test]

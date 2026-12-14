@@ -90,7 +90,7 @@ impl VictoryPose {
         let actor = battle.actor(slot).context("Missing victory survivor")?;
         // Conditions14/17 skip the native pose, but are not yet represented by
         // this bounded physical host. Do not silently animate those actors.
-        if !matches!(slot, 0 | 4)
+        if slot >= 5
             || !actor.vitals.enabled
             || actor.vitals.current.hp <= 0
             || actor.vitals.removed
@@ -375,7 +375,7 @@ impl EndingHostStep {
                 for event in &group.events {
                     match event {
                         VictoryEvent::Music(music) => {
-                            music.apply(&mut [Some(state.bgm_source()), None, None]);
+                            music.apply(&mut [Some(state.ending_bgm_source()), None, None]);
                         }
                         VictoryEvent::Ui(ui) | VictoryEvent::Reward { step: ui, .. } => {
                             ui.play_audio(state)?;
@@ -388,7 +388,7 @@ impl EndingHostStep {
                 for event in &group.events {
                     match event {
                         EndingEvent::Music(music) => {
-                            music.apply(&mut [Some(state.bgm_source()), None, None]);
+                            music.apply(&mut [Some(state.ending_bgm_source()), None, None]);
                         }
                         EndingEvent::Ui(ui) => ui.play_audio(state)?,
                     }

@@ -49,6 +49,7 @@ pub(super) struct CastingPresentation {
     released: bool,
     reset: [bool; 2],
     death_reaction: bool,
+    ending_cancelled: bool,
     name_visible: bool,
 }
 
@@ -86,6 +87,7 @@ impl CastingPresentation {
             released: false,
             reset: [false; 2],
             death_reaction: false,
+            ending_cancelled: false,
             name_visible: false,
         })
     }
@@ -122,6 +124,10 @@ impl CastingPresentation {
         Ok(())
     }
 
+    pub(super) fn cancel_for_ending(&mut self) {
+        self.ending_cancelled = true;
+    }
+
     pub(super) fn advance(
         &mut self,
         commands: &mut BattleCommands,
@@ -136,6 +142,7 @@ impl CastingPresentation {
         };
         let source = self.source;
         let id = self.id;
+        let spell_id = self.spell_id;
         let entity = &self.entity;
         let tasks = &mut self.tasks;
         let acquired = &mut self.acquired;
@@ -144,7 +151,8 @@ impl CastingPresentation {
         let name_visible = &mut self.name_visible;
         let plan = self.plan;
         // Native 0x5136d0 -> 0x4fcd50 cancels groups belonging to a dead source.
-        let cancelled = commands.battle().actor(source).unwrap().vitals.current.hp <= 0;
+        let ending_cancelled = self.ending_cancelled;
+        let cancelled = ending_cancelled || commands.battle().actor(source).unwrap().vitals.current.hp <= 0;
         self.group
             .advance_to(now, cancelled, true, |index, start, cancelled| {
                 match index {
@@ -160,6 +168,11 @@ impl CastingPresentation {
                     }
                     2 => Ok(cancelled || f64::from(now) - f64::from(start) >= 2.),
                     3 | 5 => {
+                        if index == 5 && ending_cancelled {
+                            tasks.clear(id.task_owner()).map_err(|error| {
+                                anyhow::anyhow!("Cannot clear ending casting task: {error:?}")
+                            })?;
+                        }
                         let initialized = &mut reset[usize::from(index == 5)];
                         if !*initialized && tasks.is_idle() {
                             let controller =
@@ -182,6 +195,9 @@ impl CastingPresentation {
                         Ok(cancelled || tasks.is_idle())
                     }
                     4 => {
+                        if ending_cancelled {
+                            return Ok(true);
+                        }
                         let callback = commands
                             .advance_spell_presentation(
                                 id,
@@ -200,19 +216,19 @@ impl CastingPresentation {
                         if callback.presentation.start_animation {
                             let controller =
                                 RoleController::get_role_controller(entity.clone()).unwrap();
-                            let animation = CastingAnimation::new(controller, plan.animation)
-                                .map_err(|error| {
-                                    anyhow::anyhow!("Cannot queue casting pose: {error:?}")
-                                })?;
-                            tasks
-                                .push(
-                                    id.task_owner(),
-                                    ActorTaskMode::Append,
-                                    Phase::Casting(animation),
-                                )
-                                .map_err(|error| {
-                                    anyhow::anyhow!("Cannot queue casting actor task: {error:?}")
-                                })?;
+                            let animation = CastingAnimation::prepare_optional(controller, plan.animation)
+                            .map_err(|error| anyhow::anyhow!("Cannot queue casting pose: {error:?}"))?;
+                            if let Some(animation) = animation {
+                                tasks
+                                    .push(
+                                        id.task_owner(),
+                                        ActorTaskMode::Append,
+                                        Phase::Casting(animation),
+                                    )
+                                    .map_err(|error| {
+                                        anyhow::anyhow!("Cannot queue casting actor task: {error:?}")
+                                    })?;
+                            }
                         }
                         for (requested, stage) in [
                             (callback.presentation.first_visual, plan.stages[0]),

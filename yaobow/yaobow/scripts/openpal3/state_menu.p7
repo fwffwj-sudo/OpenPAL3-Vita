@@ -1,6 +1,7 @@
 // Native PAL3 800x600 menu geometry, reconstructed from the shipped executable.
 import radiance;
 import shared.openpal3;
+import scripting_services;
 import radiance_scripting.ui as gui;
 import yaobow.openpal3.save_load;
 
@@ -86,6 +87,15 @@ pub struct MenuState(
             if self.arrow_y >= 6 { self.arrow_y = 6; self.arrow_back = false; }
         }
         return self.second_click;
+    }
+
+    pub fn select_save_tab(self: &Self) {
+        self.tab = 7;
+        self.browser.saving = true;
+    }
+
+    pub fn read_save_controls(self: &Self, input: &scripting_services.IInputService) {
+        if self.tab == 7 { self.browser.read_controls(input); }
     }
 
     pub fn on_open(self: &Self, gameplay: &openpal3.IPal3MenuState) {
@@ -243,7 +253,7 @@ pub struct MenuState(
                 self.tab = i; self.page = 0; self.item = 0;
                 self.from_bag = false; self.description_first = 0;
                 self.cancel_item(); self.feedback = "";
-                if i == 7 { self.browser.begin(gameplay.save_slots(), true); }
+                if i == 7 { self.browser.begin(gameplay.save_slots(), gameplay.can_save_here()); }
             }
             if over && !enabled { c.text(312.0, 524.0, "此功能尚未实现", true); }
         }
@@ -252,12 +262,21 @@ pub struct MenuState(
         c.blit(TOOLBAR + "Exit" + exit_variant + ".tga", 763.0, 547.0, 37.0, 48.0);
         let close = !modal && self.button(20, exit_over, press, release);
         if self.tab == 7 {
+            self.browser.save_allowed = gameplay.can_save_here();
+            if !self.browser.save_allowed && self.browser.saving {
+                self.browser.saving = false;
+                self.browser.confirmation = 0;
+            }
+            if !self.browser.save_allowed {
+                c.text(250.0, 480.0, "请到存档点保存", true);
+            }
             if gameplay.take_load_failed() {
                 self.browser.slots = gameplay.save_slots();
                 self.browser.feedback = "读取失败，存档可能已经改变";
             }
             let slot = self.browser.paint(ui, atlas, false, mx, my,
                 press, release, down, exiting);
+            if slot == -1 { return false; }
             let quit_over = !modal && inside(nx, ny, 696.0, 456.0, 73.0, 75.0);
             let quit_variant = if quit_over && down && !modal { "2" } else {
                 if quit_over && !modal { "1" } else { "0" }
@@ -448,11 +467,14 @@ pub struct MenuState(
         }
         c.text(590.0, 317.0, "选队员后点阵位", true);
         c.text(590.0, 345.0, "可交换两人位置", true);
-        c.text(590.0, 392.0, "花楹", true);
+        c.text(590.0, 373.0, "站位影响接敌距离", true);
         let pet = game.huaying_status();
-        c.text(590.0, 420.0, if pet == 1 { "跟随中" } else {
-            if pet == 2 { "剧情行动中" } else { if pet == 3 { "暂时离队" } else { "尚未遇见" } }
-        }, true);
+        if pet != 0 {
+            c.text(590.0, 392.0, "花楹", true);
+            c.text(590.0, 420.0, if pet == 1 { "已同行" } else {
+                if pet == 2 { "剧情行动中" } else { "暂时离队" }
+            }, true);
+        }
     }
 
     fn paint_sword(self: &Self, c: &Canvas, game: &openpal3.IPal3MenuState,
@@ -584,10 +606,15 @@ pub struct MenuState(
                 self.page = 0; self.from_bag = false; self.feedback = "";
             }
         }
-        let weapon_over = inside(nx, ny, 368.0, 4.0, 32.0, 108.0);
-        let weapon_variant = if weapon_over && down { "2" } else { if weapon_over { "1" } else { "0" } };
+        let weapon_over = inside(nx, ny, 310.0, 4.0, 106.0, 108.0);
+        let weapon_variant = if self.equipment_slot == 5 || (weapon_over && down) { "2" } else { if weapon_over { "1" } else { "0" } };
         c.blit(ROOT + "Equip/Weapon_Ctrl" + weapon_variant + ".tga", 368.0, 4.0, 32.0, 108.0);
         c.blit(ROOT + "Equip/WeaponIcon.tga", 336.0, 40.0, 20.0, 32.0);
+        let weapon = game.equipment_item(self.role, 5);
+        c.ui.clip_rect(c.x + 310.0 * c.scale, c.y + 87.0 * c.scale,
+            c.x + 419.0 * c.scale, c.y + 111.0 * c.scale, () => {
+                c.small_text(310.0, 89.0, if weapon == 0 { "未装备武器" } else { game.item_name(weapon) });
+            });
         if self.button(205, weapon_over, press, release) {
             self.equipment_slot = 5; self.equipment_category = 0;
             self.page = 0; self.from_bag = false; self.feedback = "";
@@ -632,6 +659,8 @@ pub struct MenuState(
         let mut indices: array<int> = [];
         let categories: array<int> = if self.tab == 2 { [11, 7, 8, 9, 10] } else { [1, 3, 2, 5, 4, 6] };
         let category = categories[if self.tab == 2 { self.equipment_category } else { self.category }];
+        let equipped = if self.tab == 2 { game.equipment_item(self.role, self.equipment_slot) } else { 0 };
+        if equipped != 0 { indices.push(-1); }
         for index in Range(0, game.inventory_count()) {
             let id = game.inventory_item(index);
             let item_category = game.item_category(id);
@@ -656,7 +685,7 @@ pub struct MenuState(
             }
             self.page = first;
         }
-        c.small_text(269.0, 177.0, "物品种类：" + int_str(count));
+        c.small_text(269.0, 177.0, (if self.tab == 2 { "装备项目：" } else { "物品种类：" }) + int_str(count));
         let up_variant = if up && down { "6" } else { if up { "5" } else { "4" } };
         let down_variant = if bottom && down { "9" } else { if bottom { "8" } else { "7" } };
         c.blit(COMMON + "Scroll/scrollbar" + up_variant + ".tga", 536.0, 216.0, 22.0, 26.0);
@@ -665,21 +694,24 @@ pub struct MenuState(
         c.blit(COMMON + "Scroll/scrollbar0.tga", 534.0, thumb_y, 26.0, 28.0);
         let mut present = false;
         for index in indices {
-            if game.inventory_item(index) == self.item { present = true; }
+            if index >= 0 && game.inventory_item(index) == self.item { present = true; }
         }
         if (self.tab == 1 || self.from_bag) && !present {
-            self.select_item(if count == 0 { 0 } else { game.inventory_item(indices[self.page]) });
-            if count == 0 { self.from_bag = false; }
+            let first = if count == 0 { -1 } else { indices[self.page] };
+            self.select_item(if first < 0 { equipped } else { game.inventory_item(first) });
+            if first < 0 { self.from_bag = false; }
         }
         for row in Range(0, 12) {
             if self.page + row >= count { break; }
             let index = indices[self.page + row];
-            let id = game.inventory_item(index);
+            let worn = index < 0;
+            let id = if worn { equipped } else { game.inventory_item(index) };
             let y = 201.0 + (row as float) * 23.0;
             let over = inside(nx, ny, 269.0, y, 256.0, 23.0);
-            let allowed = self.tab != 2 || game.can_equip_item(self.role, self.equipment_slot, id)
-                || game.equipment_item(self.role, self.equipment_slot) == id;
-            if id == self.item || over { c.blit(ROOT + "Prop/List_Grid.tga", 269.0, y, 256.0, 24.0); }
+            let allowed = worn || self.tab != 2 || game.can_equip_item(self.role, self.equipment_slot, id)
+                || equipped == id;
+            let selected = id == self.item && (id != equipped || worn != self.from_bag);
+            if selected || over { c.blit(ROOT + "Prop/List_Grid.tga", 269.0, y, 256.0, 24.0); }
             c.ui.clip_rect(c.x + 269.0 * c.scale, c.y + y * c.scale,
                 c.x + 485.0 * c.scale, c.y + (y + 23.0) * c.scale, () => {
                     c.ui.text_at_size(c.x + 269.0 * c.scale, c.y + (y + 2.0) * c.scale,
@@ -689,7 +721,12 @@ pub struct MenuState(
                 });
             c.ui.clip_rect(c.x + 489.0 * c.scale, c.y + y * c.scale,
                 c.x + 535.0 * c.scale, c.y + (y + 23.0) * c.scale, () => {
-                    c.small_text(489.0, y + 2.0, int_str(game.inventory_quantity(index)));
+                    if worn {
+                        c.ui.text_at_size(c.x + 489.0 * c.scale, c.y + (y + 2.0) * c.scale,
+                            14.0 * c.scale, 0.047, 0.122, 0.0, 1.0, "已装备");
+                    } else {
+                        c.small_text(489.0, y + 2.0, int_str(game.inventory_quantity(index)));
+                    }
                 });
             if interactive && self.tab == 1 && over && press && self.second_click {
                 self.select_item(id); self.held = -1;
@@ -702,10 +739,14 @@ pub struct MenuState(
                     game.play_item_menu_sound(false);
                 }
             } else if interactive && self.button(100 + row, over, press, release) {
-                self.select_item(id); self.from_bag = self.tab == 2; self.feedback = "";
+                self.select_item(id); self.from_bag = self.tab == 2 && !worn; self.feedback = "";
             }
         }
-        if count == 0 { c.small_text(290.0, 230.0, "此类别没有物品"); }
+        if count == 0 {
+            c.small_text(290.0, 230.0, if self.tab == 2 && self.equipment_slot == 5 {
+                "背包中没有备用武器"
+            } else { "此类别没有物品" });
+        }
     }
 
     fn paint_item(self: &Self, c: &Canvas, game: &openpal3.IPal3MenuState,

@@ -55,6 +55,7 @@ pub struct[openpal3.IPal3StatusRenderer] Pal3StatusRendererImpl(
     // Previous-frame left-button state for press/release detection.
     pub prev_down: bool = false,
     pub menu_needs_refresh: bool = false,
+    save_input: ?&scripting_services.IInputService = null,
 ) {
     pub fn render_loading(self: &Self, ui: &radiance.IUiHost, progress: float, dt: float) -> bool {
         return self.loading_screen.paint(ui, progress, dt);
@@ -140,6 +141,7 @@ pub struct[openpal3.IPal3StatusRenderer] Pal3StatusRendererImpl(
                 self.menu_needs_refresh = false;
             } else {
                 self.menu.tick(ui.time_milliseconds(), down);
+                if self.save_input != null { self.menu.read_save_controls(self.save_input!); }
                 let stay = self.menu.paint(ui, self.atlas, gameplay, pmx, pmy, press, release, down);
                 self.menu_open = stay;
             }
@@ -217,6 +219,17 @@ pub struct[openpal3.IPal3StatusRenderer] Pal3StatusRendererImpl(
         self.menu_open = open;
         self.menu_needs_refresh = open;
         self.hud_pressed = false;
+        0
+    }
+
+    pub fn open_save_menu(self: &Self) -> int {
+        self.menu.select_save_tab();
+        self.set_menu_open(true);
+        0
+    }
+
+    pub fn set_save_input(self: &Self, input: &scripting_services.IInputService) -> int {
+        self.save_input = input;
         0
     }
 

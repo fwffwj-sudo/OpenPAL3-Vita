@@ -79,8 +79,8 @@ pub struct RoleController {
     model_alpha: Cell<Option<f32>>,
     weapon_meshes: RefCell<Vec<ComRc<IStaticMeshComponent>>>,
     idle_anim_name: String,
-    walking_anim_name: String,
-    running_anim_name: String,
+    walking_anim_name: RefCell<Option<String>>,
+    running_anim_name: RefCell<Option<String>>,
     anim_repeat_mode: RefCell<RoleAnimationRepeatMode>,
     is_active: RefCell<bool>,
     state: RefCell<RoleState>,
@@ -106,7 +106,6 @@ impl RoleController {
         role_name: &str,
         idle_anim: &str,
     ) -> Result<Self, EntityError> {
-        let idle_anim = idle_anim;
         let anim = asset_mgr
             .load_role_anim_first(entity.clone(), role_name, &[idle_anim, "c01", "z1"])
             .ok_or(EntityError::EntityAnimationNotFound)?;
@@ -123,38 +122,24 @@ impl RoleController {
         idle_anim_name: &str,
         idle_anim: ComRc<IAnimatedMeshComponent>,
     ) -> Self {
+        let idle_anim_name = idle_anim_name.to_lowercase();
         let animations = DashMap::new();
         if !idle_anim_name.trim().is_empty() {
-            animations.insert(idle_anim_name.to_string(), idle_anim);
+            animations.insert(idle_anim_name.clone(), idle_anim);
         }
-
-        let walking_anim =
-            asset_mgr.load_role_anim_first(entity.clone(), role_name, &["c02", "z3"]);
-        let running_anim =
-            asset_mgr.load_role_anim_first(entity.clone(), role_name, &["c03", "c02", "z3"]);
-
-        let walking_anim_name = walking_anim
-            .map(|(name, _)| name)
-            .unwrap_or(idle_anim_name)
-            .to_string();
-
-        let running_anim_name = running_anim
-            .map(|(name, _)| name)
-            .unwrap_or(walking_anim_name.as_str())
-            .to_string();
 
         Self {
             entity,
             model_name: RefCell::new(role_name.to_string()),
             asset_mgr: asset_mgr.clone(),
             animations,
-            active_anim_name: RefCell::new(idle_anim_name.to_string()),
+            active_anim_name: RefCell::new(idle_anim_name.clone()),
             playback_id: Cell::new(0),
             model_alpha: Cell::new(None),
             weapon_meshes: RefCell::new(Vec::new()),
-            idle_anim_name: idle_anim_name.to_string(),
-            walking_anim_name,
-            running_anim_name,
+            idle_anim_name,
+            walking_anim_name: RefCell::new(None),
+            running_anim_name: RefCell::new(None),
             anim_repeat_mode: RefCell::new(RoleAnimationRepeatMode::Repeat(1)),
             is_active: RefCell::new(false),
             state: RefCell::new(RoleState::Idle),
@@ -419,11 +404,11 @@ impl RoleController {
     }
 
     pub fn run(&self) {
-        if *self.state.borrow() != RoleState::Running {
-            let name = self.running_anim_name.clone();
-            self.play_anim(&name, RoleAnimationRepeatMode::Loop);
-            *self.state.borrow_mut() = RoleState::Running;
-        }
+        self.play_movement(
+            RoleState::Running,
+            &self.running_anim_name,
+            &["c03", "c02", "z3"],
+        );
     }
 
     pub fn idle(&self) {
@@ -435,11 +420,33 @@ impl RoleController {
     }
 
     pub fn walk(&self) {
-        if *self.state.borrow() != RoleState::Walking {
-            let name = self.walking_anim_name.clone();
-            self.play_anim(&name, RoleAnimationRepeatMode::Loop);
-            *self.state.borrow_mut() = RoleState::Walking;
+        self.play_movement(RoleState::Walking, &self.walking_anim_name, &["c02", "z3"]);
+    }
+
+    fn play_movement(
+        &self,
+        state: RoleState,
+        selected: &RefCell<Option<String>>,
+        candidates: &[&str],
+    ) {
+        if self.state() == state {
+            return;
         }
+
+        // Construct locomotion meshes when the role starts moving. Retain the
+        // selected fallback as well as the mesh cached by try_play_anim.
+        let cached = selected.borrow().clone();
+        if let Some(name) = cached {
+            self.play_anim(&name, RoleAnimationRepeatMode::Loop);
+        } else if let Some(name) = candidates
+            .iter()
+            .copied()
+            .chain(std::iter::once(self.idle_anim_name.as_str()))
+            .find(|name| self.try_play_anim(name, RoleAnimationRepeatMode::Loop))
+        {
+            selected.replace(Some(name.to_string()));
+        }
+        self.state.replace(state);
     }
 
     pub fn set_auto_play_idle(&self, auto_play_idle: bool) {
@@ -489,6 +496,8 @@ impl RoleController {
         self.animations
             .retain(|name, _| name == &self.idle_anim_name);
         *self.model_name.borrow_mut() = model.to_string();
+        self.walking_anim_name.replace(None);
+        self.running_anim_name.replace(None);
         self.state.replace(RoleState::Idle);
         if !self.is_active() {
             self.entity.set_rendering_component(None);
@@ -842,6 +851,54 @@ pub(crate) mod actor_animation_tests {
             0.,
         );
         ComRc::from_object(component)
+    }
+
+    #[test]
+    fn movement_uses_cached_idle_and_remembers_the_first_playable_clip_for_each_gait() {
+        let factory = Rc::new(AlphaFactory::default());
+        let assets = Rc::new(AssetManager::new(
+            factory.clone(),
+            Rc::new(MiniFs::new(true)),
+        ));
+        let entity = CoreEntity::create("movement actor".into(), true);
+        let clip = || {
+            alpha_clip(
+                entity.clone(),
+                factory.clone(),
+                radiance::rendering::ShaderProgram::Pal3Actor,
+            )
+        };
+        let role = RoleController::new_from_idle_animation(
+            entity.clone(),
+            assets,
+            "test",
+            "C01",
+            clip(),
+        );
+        role.set_active(true);
+        assert_eq!(role.active_animation_name(), "c01");
+        assert_eq!(role.animations.len(), 1);
+        assert!(role.walking_anim_name.borrow().is_none());
+        assert!(role.running_anim_name.borrow().is_none());
+
+        role.animations.insert("z3".into(), clip());
+        role.walk();
+        assert_eq!(role.active_animation_name(), "z3");
+        assert_eq!(role.state(), RoleState::Walking);
+
+        role.animations.insert("c02".into(), clip());
+        role.run();
+        assert_eq!(role.active_animation_name(), "c02");
+        assert_eq!(role.state(), RoleState::Running);
+        assert_eq!(role.repeat_mode(), RoleAnimationRepeatMode::Loop);
+        let playback_id = role.playback_id();
+        role.run();
+        assert_eq!(role.playback_id(), playback_id);
+
+        role.walk();
+        assert_eq!(role.active_animation_name(), "z3");
+        role.idle();
+        assert_eq!(role.active_animation_name(), "c01");
     }
 
     #[test]

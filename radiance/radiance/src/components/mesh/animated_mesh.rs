@@ -25,6 +25,7 @@ pub struct AnimatedMeshComponent {
     component_factory: Rc<dyn ComponentFactory>,
     props: RefCell<AnimatedMeshComponentProps>,
     animation_events: RefCell<AnimationEventManager>,
+    frame_delta: Cell<fn(f32) -> f32>,
     playback_id: std::cell::Cell<u64>,
     alpha_override: Cell<Option<f32>>,
     rendering: RefCell<Weak<RenderingComponent>>,
@@ -60,6 +61,7 @@ impl AnimatedMeshComponent {
             entity,
             component_factory,
             animation_events: RefCell::new(AnimationEventManager::new()),
+            frame_delta: Cell::new(std::convert::identity),
             playback_id: std::cell::Cell::new(0),
             alpha_override: Cell::new(None),
             rendering: RefCell::new(Weak::new()),
@@ -168,6 +170,11 @@ impl AnimatedMeshComponent {
 
     pub fn add_morph_last_time(&self, time: f32) {
         self.props_mut().last_time += time;
+    }
+
+    /// Convert a scene update interval into playback time for this mesh.
+    pub fn set_frame_delta(&self, frame_delta: fn(f32) -> f32) {
+        self.frame_delta.set(frame_delta);
     }
 
     pub fn reset_morph_last_time(&self) {
@@ -501,7 +508,7 @@ impl IComponentImpl for AnimatedMeshComponent {
                 self.props_mut().morph_animation_state = MorphAnimationState::Holding;
                 self.set_morph_hold();
             } else {
-                self.add_morph_last_time(delta_sec);
+                self.add_morph_last_time((self.frame_delta.get())(delta_sec));
             }
 
             self.render(last_time);

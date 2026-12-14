@@ -4,6 +4,7 @@ mod collision;
 mod cvd_entity;
 mod effect;
 mod error;
+mod field_jump;
 mod mechanism;
 #[cfg(test)]
 pub(crate) mod mechanism_tests;
@@ -16,6 +17,7 @@ mod treasure_mouse;
 
 pub use cvd_entity::create_entity_from_cvd_model;
 pub use effect::build_effect;
+pub(crate) use field_jump::FieldJump;
 pub use mechanism::MechanismState;
 pub(crate) use msh_actor::create_animation_from_msh;
 #[cfg(test)]

@@ -6,7 +6,7 @@ use radiance::math::Vec3;
 
 use crate::{
     openpal3::{
-        directors::SceneManagerExtensions, scene::RoleController,
+        directors::SceneManagerExtensions, scene::{RoleController, ScnScene},
         states::persistent_state::HuayingMode,
     },
     scripting::sce::{SceCommand, SceState},
@@ -28,7 +28,7 @@ impl SceCommand for SceCommandHyMode {
         }
         let mode = match self.0 {
             0 => HuayingMode::Hidden,
-            1 => HuayingMode::Following,
+            1 => HuayingMode::WithParty,
             2 => HuayingMode::Scripted,
             _ => {
                 log::warn!("Unsupported PAL3 Huaying mode {}", self.0);
@@ -36,25 +36,20 @@ impl SceCommand for SceCommandHyMode {
             }
         };
         state.global_state_mut().persistent_state_mut().set_huaying_mode(mode);
-        if mode == HuayingMode::Following {
-            if let Some(scene) = scenes.scn_scene()
-                && let Some(leader) = scenes.get_resolved_role(state, -1)
-                && let Some(controller) = RoleController::get_role_controller(leader.clone())
-                && controller.inner::<RoleController>().is_active()
+        if let Some(component) = scenes.scn_scene() {
+            let scene = component.inner::<ScnScene>();
+            let visible = mode == HuayingMode::Scripted;
+            let actor = if visible { scene.load_huaying_actor() } else { scene.get_role_entity(5) };
+            if let Some(actor) = actor
+                && let Some(controller) = RoleController::get_role_controller(actor.clone())
             {
-                scene.inner::<crate::openpal3::scene::ScnScene>().follow_with_huaying(
-                    &leader, controller.inner::<RoleController>().nav_layer(), 0.,
-                );
-            }
-        } else {
-            scenes.resolve_role_mut_do(state, 5, |entity, controller| {
-                let visible = mode == HuayingMode::Scripted;
-                if controller.is_active() != visible || entity.visible() != visible {
+                let controller = controller.inner::<RoleController>();
+                if controller.is_active() != visible || actor.visible() != visible {
                     controller.set_active(visible);
                 }
-            });
+            }
+            log::info!("PAL3 Huaying mode {mode:?} in {}/{}", scene.name(), scene.sub_name());
         }
-        log::info!("PAL3 Huaying mode: {mode:?}");
         true
     }
 }

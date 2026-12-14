@@ -1,9 +1,11 @@
-use std::rc::Rc;
+use std::{collections::VecDeque, rc::Rc};
 
 use anyhow::{Context, Result, bail};
 use crosscom::ComRc;
+use fileformats::pal3::gdb::ItemDefinition;
 use imgui::Ui;
-use radiance::comdef::{IScene, ISceneExt, ISceneManager};
+use radiance::comdef::{IEntityExt, IScene, ISceneExt, ISceneManager};
+use radiance::math::{Mat44, Vec3};
 
 use crate::openpal3::{
     directors::SceneManagerExtensions,
@@ -14,13 +16,19 @@ use crate::openpal3::{
 use super::{
     CombatRng,
     arena::{ArenaConfig, BattleArena, party_battle_model},
+    battle::{AttackOutcome, AttackReport, RecoveryEffect},
     commands::BattleCommands,
+    ending_group::{EndingEvent, VictoryEvent},
+    ending_music::EndingMusicState,
+    ending_presentation::EndingGroupStep,
+    ending_ui::{EndingUiInput, EndingUiStep},
     lifecycle::{
         BattleId, BattleOutcome, BattleReturn, BattleTerminal, StoryBattleRequest, TerminalPhase,
     },
+    magic::{SpellTargets, party_hp_effect},
     presentation_host::BattlePresentationHost,
     settlement::BattleSettlement,
-    setup::BattleSetup,
+    setup::{BattleSetup, shuffle_enemy_slots},
     timeline::{ACTOR_SLOTS, Opening},
 };
 
@@ -38,6 +46,7 @@ pub(crate) struct StoryBattleTrial {
     blocked: Option<String>,
     game_over: bool,
     return_to_title: bool,
+    encounter_rejected: bool,
 }
 
 struct ActiveTrial {
@@ -46,13 +55,106 @@ struct ActiveTrial {
     adventure: ComRc<IScene>,
     adventure_active: bool,
     terminal: BattleTerminal,
+    encounter_role: Option<u8>,
     names: [String; ACTOR_SLOTS],
     result: Option<(BattleOutcome, BattleSettlement)>,
+    animated_ending: bool,
+    ending_elapsed: f32,
+    ending_banner: bool,
+    ending_fade: [u8; 4],
+    result_elapsed: Option<f32>,
+    game_over_on_defeat: bool,
+    opening: Opening,
+    opening_notice_secs: f32,
+    escape_failure_secs: f32,
+    recovery_page: usize,
+    showing_recovery: bool,
+    recovery_touch_y: Option<f32>,
+    impacts: [f32; ACTOR_SLOTS],
+    spell_flashes: [f32; ACTOR_SLOTS],
+    damage_numbers: [VecDeque<DamageNumber>; ACTOR_SLOTS],
+    framed_formation: bool,
+}
+
+const DAMAGE_NUMBER_SECS: f32 = 1.2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DamageValue {
+    Hp(i32),
+    Evaded,
+    Missed,
+    Blocked,
+    ChargeInterrupted,
+    ChargeRestarted,
+}
+
+impl DamageValue {
+    fn physical(hit: &AttackReport) -> Self {
+        if hit.hp_delta != 0 {
+            Self::Hp(hit.hp_delta)
+        } else if hit.evaded {
+            Self::Evaded
+        } else if hit.outcome == AttackOutcome::Blocked {
+            Self::Blocked
+        } else {
+            Self::Hp(0)
+        }
+    }
+
+    fn label(self) -> (String, [f32; 3]) {
+        match self {
+            Self::Hp(delta) if delta < 0 => (delta.unsigned_abs().to_string(), [1., 0.46, 0.34]),
+            Self::Hp(delta) if delta > 0 => (format!("+{delta}"), [0.44, 1., 0.57]),
+            Self::Hp(_) => ("0".into(), [0.94, 0.88, 0.65]),
+            Self::Evaded => ("闪避".into(), [0.78, 0.91, 1.]),
+            Self::Missed => ("未命中".into(), [0.78, 0.91, 1.]),
+            Self::Blocked => ("无效".into(), [0.94, 0.88, 0.65]),
+            Self::ChargeInterrupted => ("施法中断".into(), [1., 0.82, 0.45]),
+            Self::ChargeRestarted => ("重新集气".into(), [1., 0.82, 0.45]),
+        }
+    }
+}
+
+struct DamageNumber {
+    value: DamageValue,
+    elapsed: f32,
+}
+
+#[cfg(test)]
+#[test]
+fn physical_popup_distinguishes_zero_damage_evasion_and_immunity() {
+    let mut hit = AttackReport {
+        target: 5,
+        outcome: AttackOutcome::Miss,
+        critical: false,
+        evaded: false,
+        reflected: false,
+        recipient: None,
+        hp_delta: 0,
+        hp_change: 0,
+        qi_change: 0,
+        charge_interrupted: false,
+        theft: None,
+    };
+    assert_eq!(DamageValue::physical(&hit).label().0, "0");
+    hit.evaded = true;
+    assert_eq!(DamageValue::physical(&hit).label().0, "闪避");
+    hit.evaded = false;
+    hit.outcome = AttackOutcome::Blocked;
+    assert_eq!(DamageValue::physical(&hit).label().0, "无效");
+    hit.outcome = AttackOutcome::Hit;
+    hit.hp_delta = -28;
+    hit.hp_change = -12;
+    assert_eq!(DamageValue::physical(&hit).label().0, "28");
 }
 
 impl StoryBattleTrial {
     pub fn take_return_to_title(&mut self) -> bool {
         std::mem::take(&mut self.return_to_title)
+    }
+
+    pub(crate) fn take_encounter_rejection(&mut self) -> bool {
+        std::mem::take(&mut self.encounter_rejected)
     }
 
     /// True also on the return frame: exploration and SCE resume next frame,
@@ -63,14 +165,10 @@ impl StoryBattleTrial {
         scenes: &ComRc<ISceneManager>,
         ui: &Ui,
         delta: f32,
+        item_page_step: i32,
+        confirm_pressed: bool,
     ) -> bool {
         if self.game_over {
-            ui.window("PAL3 game over")
-                .size([360., 140.], imgui::Condition::FirstUseEver)
-                .build(|| {
-                    ui.text("战斗失败");
-                    self.return_to_title |= ui.button("返回标题");
-                });
             return true;
         }
         if let Some(reason) = &self.blocked {
@@ -91,6 +189,10 @@ impl StoryBattleTrial {
                     .story_battle_mut()
                     .begin(request.id)
                     .map_err(|error| anyhow::anyhow!("Cannot begin battle: {error:?}"))?;
+                if let Some(scene) = scenes.scn_scene() {
+                    let scene = scene.inner::<ScnScene>();
+                    state.start_battle_bgm(scene.name(), scene.sub_name());
+                }
                 trial.adventure.set_active(false);
                 scenes.push_scene(trial.host.arena().scene.clone());
                 trial.host.arena().scene.set_active(false);
@@ -99,12 +201,20 @@ impl StoryBattleTrial {
             match result {
                 Ok(trial) => {
                     log::info!(
-                        "PAL3 combat trial started: {:?}, enemies={:?}",
+                        "PAL3 combat trial started: {:?}, enemies={:?}, opening={:?}",
                         request.id,
-                        request.enemies
+                        request.enemies,
+                        request.opening
                     );
                     state.persistent_state_mut().record_encounter(request.enemies);
                     self.active = Some(trial);
+                }
+                Err(error)
+                    if request.encounter_role.is_some()
+                        && state.cancel_encounter(request.id).is_ok() =>
+                {
+                    log::warn!("PAL3 map encounter could not start: {error:#}");
+                    self.encounter_rejected = true;
                 }
                 Err(error) => self.stop(state, scenes, error),
             }
@@ -115,10 +225,11 @@ impl StoryBattleTrial {
             .active
             .as_mut()
             .unwrap()
-            .advance(state, scenes, ui, delta);
+            .advance(state, scenes, ui, delta, item_page_step, confirm_pressed);
         match result {
             Ok(Some(action)) => {
                 self.game_over = action == BattleReturn::GameOver;
+                self.return_to_title |= self.game_over;
                 self.active = None;
             }
             Ok(None) => {}
@@ -137,6 +248,7 @@ impl StoryBattleTrial {
         log::error!("PAL3 combat trial stopped: {reason}");
         self.blocked = Some(reason);
         state.stop_combat_travel_sounds();
+        state.end_battle_bgm(false);
         if let Some(scene) = scenes.scene() {
             scene.set_active(false);
         }
@@ -163,25 +275,42 @@ impl ActiveTrial {
         let scn = component.inner::<ScnScene>();
         let assets = state.asset_mgr();
         let data = assets.stats_data();
+        // Asset fixtures need reproducible outcomes; live battles stay random.
+        let mut rng = CombatRng::new(if cfg!(test) { 6 } else { rand::random() });
+        let mut enemies = request.enemies;
+        if request.encounter_role.is_some() {
+            shuffle_enemy_slots(&mut enemies, &mut rng);
+        }
         let mut setup = {
             let persistent = state.persistent_state();
             BattleSetup::new(
                 persistent.party(),
                 persistent.stats(),
                 &data,
-                request.enemies,
-                Opening::Normal,
-                // Asset fixtures need reproducible outcomes; live battles stay random.
-                CombatRng::new(if cfg!(test) { 6 } else { rand::random() }),
+                enemies,
+                request.opening,
+                rng,
                 persistent.money(),
             )
             .map_err(|error| anyhow::anyhow!("Unsupported combat setup: {error:?}"))?
         };
         setup.battle.set_must_fail(request.settings.must_fail);
+        if request.encounter_role.is_some() {
+            for (index, profile) in setup.enemy_profiles.iter().enumerate() {
+                let Some(profile) = profile else { continue };
+                let actor = setup.battle.actor(index + 5).context("Missing encounter actor")?;
+                if actor.unsupported_turn_effects
+                    || !actor.supports_enemy_normal_attack()
+                {
+                    bail!("Encounter enemy {} uses unsupported turn or attack effects", profile.role_id);
+                }
+            }
+        }
         let config = ArenaConfig::load(&assets)?;
         // Trial-only visual limitation: use the authored default terrain map.
         // Native terrain selection and encounter activation remain separate.
         let selection = config.select(scn.name(), scn.sub_name(), 0)?;
+        setup.battle.set_arena_element(selection.element);
         let [width, height] = ui.io().display_size;
         let (mut arena, entry) = BattleArena::load_ordinary_entry(
             &assets,
@@ -205,13 +334,27 @@ impl ActiveTrial {
             } else {
                 (
                     data.combat_role(actor.role_id.unwrap())
-                        .unwrap()
+                        .context("Missing battle enemy definition")?
                         .model
                         .clone(),
                     "z1",
                 )
             };
-            *name = model.clone();
+            *name = match actor.role_id {
+                Some(id) => data
+                    .combat_role(id)
+                    .filter(|definition| !definition.name.is_empty())
+                    .map_or_else(|| model.clone(), |definition| definition.name.clone()),
+                None => ["景天", "雪见", "龙葵", "紫萱", "长卿"][slot].to_owned(),
+            };
+            if let Some(id) = actor.role_id {
+                log::info!(
+                    "PAL3 enemy slot {slot} id {id}: Lv={} HP={} MP={} ATK={} DEF={} SPD={} LUK={}",
+                    actor.level, actor.vitals.maximum.hp, actor.vitals.maximum.mp,
+                    actor.attributes.attack, actor.attributes.defense,
+                    actor.attributes.speed, actor.attributes.luck,
+                );
+            }
             arena.add_actor(
                 slot,
                 create_mv3_entity(
@@ -242,6 +385,14 @@ impl ActiveTrial {
                 }
             }
         }
+        let base_names = names.clone();
+        for (slot, name) in names.iter_mut().enumerate().skip(5) {
+            let matches = |other: &&String| other.as_str() == name.as_str();
+            if !name.is_empty() && base_names[5..].iter().filter(matches).count() > 1 {
+                let ordinal = base_names[5..=slot].iter().filter(matches).count();
+                *name = format!("{name} {ordinal}");
+            }
+        }
         let mut host = Box::new(BattlePresentationHost::new(
             arena,
             BattleCommands::new(setup.battle),
@@ -255,8 +406,25 @@ impl ActiveTrial {
             adventure_active: adventure.is_active(),
             adventure,
             terminal: BattleTerminal::new(request.settings),
+            encounter_role: request.encounter_role,
             names,
             result: None,
+            animated_ending: false,
+            ending_elapsed: 0.,
+            ending_banner: false,
+            ending_fade: [0; 4],
+            result_elapsed: None,
+            game_over_on_defeat: request.settings.game_over_enabled,
+            opening: request.opening,
+            opening_notice_secs: 2.5,
+            escape_failure_secs: 0.,
+            recovery_page: 0,
+            showing_recovery: false,
+            recovery_touch_y: None,
+            impacts: [0.; ACTOR_SLOTS],
+            spell_flashes: [0.; ACTOR_SLOTS],
+            damage_numbers: std::array::from_fn(|_| VecDeque::new()),
+            framed_formation: false,
         })
     }
 
@@ -266,17 +434,124 @@ impl ActiveTrial {
         scenes: &ComRc<ISceneManager>,
         ui: &Ui,
         delta: f32,
+        item_page_step: i32,
+        confirm_pressed: bool,
     ) -> Result<Option<BattleReturn>> {
+        let delta = crate::openpal3::asset_manager::pal3_actor_frame_delta(delta);
         let scene = scenes.scene().context("Battle scene was removed")?;
         if !std::ptr::eq(&*scene, &*self.host.arena().scene) {
             bail!("Battle scene ownership changed");
         }
+        for time in &mut self.impacts {
+            *time = (*time - delta).max(0.);
+        }
+        for time in &mut self.spell_flashes {
+            *time = (*time - delta).max(0.);
+        }
+        for numbers in &mut self.damage_numbers {
+            for number in numbers.iter_mut() {
+                number.elapsed += delta;
+            }
+            numbers.retain(|number| number.elapsed < DAMAGE_NUMBER_SECS);
+        }
+        let can_confirm_result = self.result_elapsed.is_some_and(|age| age >= 0.4);
+        let confirm = confirm_pressed || ui.is_key_pressed_no_repeat(imgui::Key::Enter);
         if self.result.is_none() {
+            if let Some(role) = self.encounter_role
+                && let Some(escaped) = self.host.try_trial_escape()
+            {
+                if escaped {
+                    state
+                        .escape_encounter(self.id, self.host.commands().battle())
+                        .map_err(|error| anyhow::anyhow!("Cannot escape battle: {error:?}"))?;
+                    let action = state
+                        .take_battle_return(self.id)
+                        .map_err(|error| anyhow::anyhow!("Cannot return from escape: {error:?}"))?
+                        .context("Battle escape return already consumed")?;
+                    scenes.pop_scene();
+                    self.adventure.set_active(self.adventure_active);
+                    if let Some(scene) = scenes.scn_scene() {
+                        scene.inner::<ScnScene>().mark_escaped_encounter(role);
+                    }
+                    log::info!("PAL3 player escaped: {:?}, map role {role}", self.id);
+                    return Ok(Some(action));
+                }
+                self.escape_failure_secs = 2.5;
+                log::info!("PAL3 player escape failed: {:?}, map role {role}", self.id);
+            }
             scene.set_active(true);
             let step = self
                 .host
                 .advance_trial(f64::from(delta), &mut self.terminal)?;
+            if step.entry_finished && !std::mem::replace(&mut self.framed_formation, true) {
+                self.host.arena().frame_formation();
+            }
             step.play_motion_audio(state)?;
+            for (source, melee) in &step.melees {
+                for hit in &melee.hits {
+                    let target = hit.recipient.unwrap_or(hit.target);
+                    let value = DamageValue::physical(hit);
+                    self.show_damage(target, value);
+                    if hit.hp_change < 0 {
+                        self.impacts[target] = 0.26;
+                    }
+                    if hit.charge_interrupted {
+                        self.show_damage(target, DamageValue::ChargeInterrupted);
+                        log::info!("PAL3 melee interrupted preparation on slot {target}");
+                    }
+                    let battle = self.host.commands().battle();
+                    let attacker = battle.actor(*source).unwrap();
+                    let defender = battle.actor(target).unwrap();
+                    log::info!(
+                        "PAL3 melee {source}({:?}) -> {target}: {value:?}, hp_packet={}, hp_delta={}, hp_after_update={}, reflected={}, attack={}, defense={}",
+                        attacker.role_id, hit.hp_delta, hit.hp_change, defender.vitals.current.hp, hit.reflected,
+                        attacker.attributes.attack, defender.attributes.defense,
+                    );
+                }
+            }
+            for (source, cast) in &step.casts {
+                if cast.animation_started || !cast.visuals.is_empty() {
+                    self.spell_flashes[*source] = 0.45;
+                }
+                if let Some(effect) = cast.callback.as_ref().and_then(|step| step.effect.as_ref()) {
+                    let changes_hp = state.asset_mgr().stats_data().magic(cast.spell_id)
+                        .is_some_and(|spell| spell.resource_amounts[0] != 0);
+                    for packet in &effect.targets {
+                        if !packet.missed {
+                            self.spell_flashes[packet.target] = 0.45;
+                        }
+                        if packet.hp_change < 0 {
+                            self.impacts[packet.target] = 0.26;
+                        }
+                        if packet.charge_restarted {
+                            self.show_damage(packet.target, DamageValue::ChargeRestarted);
+                            log::info!("PAL3 spell restarted preparation on slot {}", packet.target);
+                        }
+                        if packet.missed || packet.hp_change != 0 || changes_hp {
+                            let value = if packet.missed { DamageValue::Missed }
+                                else { DamageValue::Hp(if packet.hp_delta > 0 { packet.hp_change } else { packet.hp_delta }) };
+                            self.show_damage(packet.target, value);
+                            log::info!("PAL3 spell {} {source} -> {}: {value:?}", cast.spell_id, packet.target);
+                        }
+                    }
+                }
+            }
+            if let Some(turns) = &step.turns {
+                for turn in &turns.turns {
+                    for poison in &turn.poison {
+                        if poison.hp_change != 0 {
+                            self.show_damage(turn.source, DamageValue::Hp(poison.hp_change));
+                            log::info!("PAL3 poison slot {}: hp_delta={}", turn.source, poison.hp_change);
+                        }
+                    }
+                }
+            }
+            for (source, cast) in &step.casts {
+                if *source < 5 && cast.callback.as_ref().is_some_and(|step| step.effect.is_some()) {
+                    state.persistent_state_mut().magic_mut().record_cast(*source, cast.spell_id);
+                    log::info!("PAL3 party action resolved: slot {source}, spell {}", cast.spell_id);
+                }
+            }
             if let Some(Err(error)) = step.ui_command {
                 log::warn!("PAL3 trial command rejected: {error:?}");
             }
@@ -284,7 +559,13 @@ impl ActiveTrial {
                 bail!("Battle animation stopped: {reason}");
             }
             if self.terminal.phase() != TerminalPhase::Fighting {
-                self.host.set_turns_allowed(false);
+                if self.host.has_pending_presentations() {
+                    if delta > 0. {
+                        scene.update(delta);
+                    }
+                    scene.set_active(false);
+                    return Ok(None);
+                }
                 let outcome = match self.terminal.phase() {
                     TerminalPhase::Victory => BattleOutcome::Victory,
                     TerminalPhase::Defeat => BattleOutcome::Defeat,
@@ -298,17 +579,67 @@ impl ActiveTrial {
                     true,
                 )
                 .map_err(|error| anyhow::anyhow!("Cannot settle combat trial: {error:?}"))?;
+                let report = (outcome == BattleOutcome::Victory).then(|| plan.report());
+                self.animated_ending = match self.host.begin_ending(
+                    &state.asset_mgr(), &self.terminal, report, EndingMusicState::default(),
+                ) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        log::warn!("PAL3 ending presentation unavailable: {error:#}");
+                        false
+                    }
+                };
                 self.result = Some((outcome, plan));
                 super::weapons::synchronize(&scene);
                 scene.set_active(false);
                 log::info!(
-                    "PAL3 combat trial result staged: {:?}, {outcome:?}; awaiting confirmation",
-                    self.id
+                    "PAL3 combat trial result staged: {:?}, {outcome:?}, animated={}",
+                    self.id, self.animated_ending,
                 );
+                return Ok(None);
             } else {
                 self.host
                     .queue_ready_trial_enemies(&state.asset_mgr().stats_data())?;
-                self.host.draw_trial_ui(ui, &self.names);
+                self.host
+                    .draw_trial_ui(ui, &self.names, self.encounter_role.is_some());
+                self.draw_combat_feedback(ui);
+                self.draw_recovery_items(state, ui, item_page_step);
+                self.draw_party_actions(state, ui);
+                if self.escape_failure_secs > 0. {
+                    self.escape_failure_secs -= delta;
+                    let _font = radiance::imgui::game_font(radiance::imgui::GameFontSize::LARGE)
+                        .map(|font| ui.push_font(font));
+                    ui.window("PAL3 escape notice")
+                        .title_bar(false)
+                        .movable(false)
+                        .no_inputs()
+                        .always_auto_resize(true)
+                        .position(
+                            [ui.io().display_size[0] * 0.5, 92.],
+                            imgui::Condition::Always,
+                        )
+                        .position_pivot([0.5, 0.])
+                        .build(|| ui.text("逃跑失败，已消耗本次行动"));
+                } else if self.opening != Opening::Normal
+                    && self.opening_notice_secs > 0.
+                    && self.host.entry_finished()
+                {
+                    self.opening_notice_secs -= delta;
+                    let _font = radiance::imgui::game_font(radiance::imgui::GameFontSize::LARGE)
+                        .map(|font| ui.push_font(font));
+                    ui.window("PAL3 encounter opening")
+                        .title_bar(false)
+                        .movable(false)
+                        .no_inputs()
+                        .always_auto_resize(true)
+                        .position([ui.io().display_size[0] * 0.5, 92.], imgui::Condition::Always)
+                        .position_pivot([0.5, 0.])
+                        .build(|| ui.text(match self.opening {
+                            Opening::PartyReady => "偷袭成功，我方先手",
+                            Opening::EnemiesReady => "遭到偷袭，敌方先手",
+                            Opening::Normal => "",
+                        }));
+                }
                 if delta > 0. {
                     // Arena playback must share the trial clock, not renderer wall time.
                     scene.update(delta);
@@ -317,31 +648,44 @@ impl ActiveTrial {
                 return Ok(None);
             }
         }
-        let (outcome, plan) = self.result.as_ref().unwrap();
-        let mut confirmed = false;
-        ui.window("PAL3 combat trial result")
-            .always_auto_resize(true)
-            .build(|| {
-                ui.text(if *outcome == BattleOutcome::Victory {
-                    "战斗胜利"
-                } else {
-                    "战斗失败"
-                });
-                ui.text(format!("获得金钱 {}", plan.report().money_gained));
-                for (role, experience) in plan.report().applied_experience.iter().enumerate() {
-                    if self.host.commands().battle().actor(role).is_some() {
-                        ui.text(format!("{}: +{experience} EXP", self.names[role]));
-                    }
+        let outcome = self.result.as_ref().unwrap().0;
+        self.ending_elapsed += delta;
+        let mut panel_ready = false;
+        if self.animated_ending {
+            scene.set_active(true);
+            let presentation = self.advance_ending(
+                state, delta, confirm && self.ending_elapsed >= 0.8 && self.result_elapsed.is_none(),
+            );
+            if presentation.is_ok() && delta > 0. {
+                scene.update(delta);
+            }
+            scene.set_active(false);
+            match presentation {
+                Ok(ready) => panel_ready = ready,
+                Err(error) => {
+                    log::warn!("PAL3 result animation stopped: {error:#}");
+                    self.animated_ending = false;
+                    self.ending_banner = false;
+                    self.ending_fade = [0; 4];
                 }
-                for (id, count) in &plan.report().items {
-                    ui.text(format!("Item {id}: +{count}"));
-                }
-                confirmed = ui.button("继续") || ui.is_key_pressed_no_repeat(imgui::Key::Enter);
-            });
-        if !confirmed {
+            }
+        }
+        if !self.animated_ending {
+            panel_ready = self.ending_elapsed >= 0.85;
+        }
+        if let Some(age) = &mut self.result_elapsed {
+            *age += delta;
+        } else if panel_ready {
+            self.result_elapsed = Some(0.);
+        } else {
+            self.draw_ending_transition(ui, outcome);
             return Ok(None);
         }
-        // The trial owns a basic result screen, not native group23.
+        let (_, plan) = self.result.as_ref().unwrap();
+        let clicked = self.draw_result(ui, state, outcome, plan, item_page_step);
+        if !can_confirm_result || !(clicked || confirm) {
+            return Ok(None);
+        }
         let (outcome, plan) = self.result.take().unwrap();
         state
             .story_battle_mut()
@@ -357,6 +701,12 @@ impl ActiveTrial {
         if matches!(action, BattleReturn::ContinueStory { .. }) {
             scenes.pop_scene();
             self.adventure.set_active(self.adventure_active);
+            if outcome == BattleOutcome::Victory
+                && let Some(role) = self.encounter_role
+                && let Some(scene) = scenes.scn_scene()
+            {
+                scene.inner::<ScnScene>().clear_defeated_encounter(role);
+            }
         }
         log::info!(
             "PAL3 combat trial settled: {:?}, {outcome:?}, return={action:?}",
@@ -364,6 +714,433 @@ impl ActiveTrial {
         );
         Ok(Some(action))
     }
+
+    fn advance_ending(&mut self, state: &mut GlobalState, delta: f32, pressed: bool) -> Result<bool> {
+        let step = self.host.advance_trial_ending(
+            delta, EndingUiInput { pressed, ..Default::default() }, state.has_battle_bgm(),
+        )?;
+        step.play_motion_audio(state)?;
+        let Some(ending) = &step.ending else { bail!("Missing battle ending frame") };
+        ending.play_audio(state)?;
+        let mut apply = |step: &EndingUiStep| {
+            if let Some((_, visible)) = step.banner {
+                self.ending_banner = visible;
+            }
+            if let Some(fade) = step.fade {
+                self.ending_fade = fade;
+            }
+        };
+        match &ending.group {
+            EndingGroupStep::Victory(group) => {
+                for event in &group.events {
+                    if let VictoryEvent::Ui(step) = event {
+                        apply(step);
+                    }
+                }
+                Ok(self.host.ending().and_then(|ending| ending.victory_presentation())
+                    .is_some_and(|victory| victory.panel().visible()))
+            }
+            EndingGroupStep::Defeat(group) => {
+                for event in &group.events {
+                    if let EndingEvent::Ui(step) = event {
+                        apply(step);
+                    }
+                }
+                Ok(!group.active)
+            }
+        }
+    }
+
+    fn draw_ending_transition(&self, ui: &Ui, outcome: BattleOutcome) {
+        let [width, height] = ui.io().display_size;
+        if self.ending_fade[3] > 0 {
+            ui.get_background_draw_list()
+                .add_rect([0., 0.], [width, height], self.ending_fade.map(|value| f32::from(value) / 255.))
+                .filled(true)
+                .build();
+        }
+        if self.ending_banner || !self.animated_ending {
+            let banner = if outcome == BattleOutcome::Victory { "战斗胜利" } else { "战斗失败" };
+            let _font = radiance::imgui::game_font(radiance::imgui::GameFontSize::LARGE)
+                .map(|font| ui.push_font(font));
+            ui.window("##PAL3 ending banner")
+                .title_bar(false)
+                .always_auto_resize(true)
+                .no_inputs()
+                .position([width * 0.5, height * 0.2], imgui::Condition::Always)
+                .position_pivot([0.5, 0.5])
+                .bg_alpha((self.ending_elapsed * 2.).min(0.8))
+                .build(|| ui.text_colored([1., 0.85, 0.53, 1.], banner));
+        }
+    }
+
+    fn draw_result(
+        &self,
+        ui: &Ui,
+        state: &GlobalState,
+        outcome: BattleOutcome,
+        settlement: &BattleSettlement,
+        scroll_step: i32,
+    ) -> bool {
+        let [width, height] = ui.io().display_size;
+        let victory = outcome == BattleOutcome::Victory;
+        let game_over = !victory && self.game_over_on_defeat;
+        let size: [f32; 2] = if victory { [680., 432.] } else { [500., 220.] };
+        let age = self.result_elapsed.unwrap_or_default();
+        let reveal = (age / 0.4).clamp(0., 1.);
+        let native_panel = self.animated_ending.then(|| self.host.ending()).flatten()
+            .and_then(|ending| ending.victory_presentation())
+            .map(|victory| victory.panel());
+        let _font = radiance::imgui::game_font(radiance::imgui::GameFontSize::LARGE)
+            .map(|font| ui.push_font(font));
+        ui.get_background_draw_list()
+            .add_rect([0., 0.], [width, height], [0.03, 0.04, 0.07, 0.78 * reveal])
+            .filled(true)
+            .build();
+        let _alpha = ui.push_style_var(imgui::StyleVar::Alpha(reveal));
+        ui.window("##PAL3 battle result")
+            .position([width * 0.5, height * 0.5 + (1. - reveal) * 28.], imgui::Condition::Always)
+            .position_pivot([0.5, 0.5])
+            .size([size[0].min(width * 0.94), size[1].min(height * 0.94)], imgui::Condition::Always)
+            .title_bar(false)
+            .movable(false)
+            .resizable(false)
+            .collapsible(false)
+            .scroll_bar(false)
+            .build(|| {
+                let title = if victory { "战斗结算" } else { "战斗失败" };
+                ui.text_colored([1., 0.85, 0.53, 1.], title);
+                ui.separator();
+                if victory {
+                    let report = settlement.report();
+                    let data = state.asset_mgr().stats_data();
+                    ui.child_window("##PAL3 rewards").size([0., -48.]).build(|| {
+                        if scroll_step != 0 {
+                            ui.set_scroll_y((ui.scroll_y() + scroll_step as f32 * 64.)
+                                .clamp(0., ui.scroll_max_y()));
+                        }
+                        ui.text(format!("获得金钱  {}", report.money_gained));
+                        ui.separator();
+                        for (role, card) in report.result_cards.iter().enumerate() {
+                            let Some(card) = card else { continue };
+                            let level = report.levels[role];
+                            let row = native_panel.and_then(|panel| panel.rows().iter().find(|row| row.role == role));
+                            let experience = row.map_or(report.applied_experience[role], |row| row.experience.unwrap_or(0));
+                            let resources = row.map_or([card.current.hp, card.current.qi, card.current.mp],
+                                |row| row.gauges.map(|gauge| gauge.displayed_value()));
+                            ui.text(format!(
+                                "{}   {}级   经验 +{}{}",
+                                self.names[role],
+                                level,
+                                experience,
+                                if self.host.commands().battle().actor(role)
+                                    .is_some_and(|actor| level > actor.level) { "   升级" } else { "" },
+                            ));
+                            ui.text_disabled(format!(
+                                "精 {}/{}    气 {}/{}    神 {}/{}",
+                                resources[0], card.maximum.hp,
+                                resources[1], card.maximum.qi,
+                                resources[2], card.maximum.mp,
+                            ));
+                        }
+                        ui.separator();
+                        ui.text("获得道具");
+                        if report.items.is_empty() {
+                            ui.text_disabled("无");
+                        }
+                        for (id, count) in &report.items {
+                            let name = data
+                                .item(*id)
+                                .map_or_else(|| id.to_string(), |item| item.name.clone());
+                            ui.text(format!("{name} ×{count}"));
+                        }
+                        for (role, id) in &report.learned_spells {
+                            let name = data
+                                .magic(*id)
+                                .map_or_else(|| id.to_string(), |spell| spell.name.clone());
+                            ui.text(format!("{} 习得 {name}", self.names[*role as usize]));
+                        }
+                    });
+                } else if game_over {
+                    ui.dummy([0., 18.]);
+                    ui.text("胜败乃兵家常事，大侠请重新再来");
+                    ui.dummy([0., 18.]);
+                }
+                let _disabled = ui.begin_disabled(reveal < 1.);
+                ui.button_with_size(if game_over { "返回标题" } else { "继续" }, [136., 36.])
+            })
+            .unwrap_or(false)
+    }
+
+    fn show_damage(&mut self, slot: usize, value: DamageValue) {
+        let numbers = &mut self.damage_numbers[slot];
+        if numbers.len() == 5 {
+            numbers.pop_front();
+        }
+        numbers.push_back(DamageNumber { value, elapsed: 0. });
+    }
+
+    fn draw_combat_feedback(&self, ui: &Ui) {
+        if !self.impacts.iter().chain(&self.spell_flashes).any(|&time| time > 0.)
+            && self.damage_numbers.iter().all(VecDeque::is_empty)
+        {
+            return;
+        }
+        let arena = self.host.arena();
+        let camera = arena.scene.camera();
+        let matrix = Mat44::multiplied(
+            camera.projection_matrix(), &Mat44::inversed(&camera.transform().matrix()),
+        );
+        let draw = ui.get_background_draw_list();
+        for (slot, &time) in self.spell_flashes.iter().enumerate().filter(|(_, time)| **time > 0.) {
+            let Some(actor) = arena.actor(slot) else { continue };
+            let mut position: Vec3 = actor.world_transform().position();
+            position.y += 36.;
+            let Some(center) = crate::scripting::sce::project_world_point(
+                &matrix, position, ui.io().display_size,
+            ) else { continue };
+            let alpha = time / 0.45;
+            draw.add_circle(center, 14. + (1. - alpha) * 26., [0.44, 0.86, 1., alpha])
+                .thickness(2.5)
+                .build();
+        }
+        for (slot, &time) in self.impacts.iter().enumerate().filter(|(_, time)| **time > 0.) {
+            let Some(actor) = arena.actor(slot) else { continue };
+            let mut position: Vec3 = actor.world_transform().position();
+            position.y += 48.;
+            let Some([x, y]) = crate::scripting::sce::project_world_point(
+                &matrix, position, ui.io().display_size,
+            ) else { continue };
+            let alpha = time / 0.26;
+            let radius = 8. + (1. - alpha) * 22.;
+            draw.add_circle([x, y], radius, [1., 0.68, 0.22, alpha]).thickness(2.).build();
+            for [dx, dy] in [[-1., -0.7], [0.8, -1.], [1., 0.55], [-0.5, 1.]] {
+                draw.add_line(
+                    [x + dx * radius * 0.32, y + dy * radius * 0.32],
+                    [x + dx * radius, y + dy * radius],
+                    [1., 0.94, 0.64, alpha],
+                ).thickness(2.).build();
+            }
+        }
+        let draw = ui.get_foreground_draw_list();
+        let _font = radiance::imgui::game_font(radiance::imgui::GameFontSize::LARGE)
+            .map(|font| ui.push_font(font));
+        for (slot, numbers) in self.damage_numbers.iter().enumerate().filter(|(_, list)| !list.is_empty()) {
+            let Some(actor) = arena.actor(slot) else { continue };
+            let mut position = actor.world_transform().position();
+            let height = crate::openpal3::scene::RoleController::get_role_controller(actor)
+                .and_then(|role| role.inner::<crate::openpal3::scene::RoleController>().collision_bounds())
+                .map_or(75., |(_, top)| top.y);
+            position.y += height + 16.;
+            let Some([x, y]) = crate::scripting::sce::project_world_point(
+                &matrix, position, ui.io().display_size,
+            ) else { continue };
+            for (index, number) in numbers.iter().rev().enumerate() {
+                let (label, [r, g, b]) = number.value.label();
+                let alpha = ((DAMAGE_NUMBER_SECS - number.elapsed) / 0.35).clamp(0., 1.);
+                let [width, line] = ui.calc_text_size(&label);
+                let x = x - width * 0.5;
+                let y = y - line * (1. + index as f32) - 24. * number.elapsed;
+                for [dx, dy] in [[-1., 0.], [1., 0.], [0., -1.], [0., 1.]] {
+                    draw.add_text([x + dx, y + dy], [0.04, 0.025, 0.018, alpha], &label);
+                }
+                draw.add_text([x, y], [r, g, b, alpha], &label);
+            }
+        }
+    }
+
+    fn draw_recovery_items(&mut self, state: &mut GlobalState, ui: &Ui, page_step: i32) {
+        if self.host.trial_item_source().is_none() {
+            self.showing_recovery = false;
+            self.recovery_touch_y = None;
+            return;
+        }
+        if !std::mem::replace(&mut self.showing_recovery, true) {
+            self.recovery_page = 0;
+        }
+        let data = state.asset_mgr().stats_data();
+        let mut choice = None;
+        let [width, height] = ui.io().display_size;
+        let _font = radiance::imgui::game_font(radiance::imgui::GameFontSize::LARGE)
+            .map(|font| ui.push_font(font));
+        ui.window("恢复道具##battle-recovery")
+            .position([12., 102.], imgui::Condition::Always)
+            .size(
+                [width.min(960.) * 0.4, height.min(544.) * 0.53],
+                imgui::Condition::Always,
+            )
+            .resizable(false)
+            .movable(false)
+            .collapsible(false)
+            .bg_alpha(0.96)
+            .build(|| {
+                let persistent = state.persistent_state();
+                let mut rows = Vec::new();
+                for stack in persistent.inventory().stacks() {
+                    if stack.count <= 0 {
+                        continue;
+                    }
+                    let Some(item) = data.item(stack.id) else {
+                        continue;
+                    };
+                    let Some(effect) = recovery_effect(item) else {
+                        continue;
+                    };
+                    let targets: Vec<_> = (0..5)
+                        .filter(|&target| self.host.can_use_trial_recovery(target, effect)).collect();
+                    if !targets.is_empty() {
+                        rows.push((stack.id, stack.count, &item.name, effect, targets));
+                    }
+                }
+                if rows.is_empty() {
+                    ui.text("当前没有可用的恢复道具");
+                    return;
+                }
+                const ITEMS_PER_PAGE: usize = 2;
+                let pages = rows.len().div_ceil(ITEMS_PER_PAGE);
+                let mut step = page_step;
+                let wheel = ui.io().mouse_wheel;
+                if ui.is_window_hovered() && wheel != 0. {
+                    step -= wheel.signum() as i32;
+                }
+                if ui.button("上一页") { step -= 1; }
+                ui.same_line();
+                if ui.button("下一页") { step += 1; }
+                let controls_bottom = ui.item_rect_max()[1];
+                let pointer_y = ui.io().mouse_pos[1];
+                if ui.is_window_hovered() && pointer_y > controls_bottom
+                    && ui.is_mouse_clicked(imgui::MouseButton::Left)
+                {
+                    self.recovery_touch_y = Some(pointer_y);
+                }
+                let swipe = if ui.is_mouse_released(imgui::MouseButton::Left) {
+                    self.recovery_touch_y.take().map_or(0, |start| {
+                        let distance = start - pointer_y;
+                        if distance.abs() >= 28. { distance.signum() as i32 } else { 0 }
+                    })
+                } else {
+                    0
+                };
+                step += swipe;
+                self.recovery_page = self.recovery_page.saturating_add_signed(step as isize).min(pages - 1);
+                ui.same_line();
+                ui.text(format!("{}/{}", self.recovery_page + 1, pages));
+                for (id, count, name, effect, targets) in rows.into_iter()
+                    .skip(self.recovery_page * ITEMS_PER_PAGE).take(ITEMS_PER_PAGE)
+                {
+                    ui.separator();
+                    ui.text(format!("{name}  数量 {count}"));
+                    for (index, target) in targets.into_iter().enumerate() {
+                        if index % 3 != 0 {
+                            ui.same_line();
+                        }
+                        if ui.button(format!("{}##{id}-{target}", self.names[target])) && swipe == 0 {
+                            choice = Some((id, target, effect));
+                        }
+                    }
+                }
+            });
+        if let Some((id, target, effect)) = choice
+            && self.host.use_trial_recovery(target, effect)
+        {
+            state.persistent_state_mut().consume_battle_item(id);
+            log::info!("PAL3 combat recovery item {id} used on party slot {target}");
+        }
+    }
+
+    fn draw_party_actions(&mut self, state: &GlobalState, ui: &Ui) {
+        let Some((source, skill)) = self.host.trial_party_action_source() else { return };
+        let persistent = state.persistent_state();
+        let data = state.asset_mgr().stats_data();
+        let battle = self.host.commands().battle();
+        let current = battle.actor(source).unwrap().vitals.current;
+        let [width, height] = ui.io().display_size;
+        let _font = radiance::imgui::game_font(radiance::imgui::GameFontSize::LARGE)
+            .map(|font| ui.push_font(font));
+        let mut choice = None;
+        ui.window(if skill { "特技##battle-party-action" } else { "仙术##battle-party-action" })
+            .position([12., 102.], imgui::Condition::Always)
+            .size(
+                [width.min(960.) * 0.4, height.min(544.) * 0.42],
+                imgui::Condition::Always,
+            )
+            .resizable(false)
+            .movable(false)
+            .collapsible(false)
+            .bg_alpha(0.96)
+            .build(|| {
+                let mut any = false;
+                for spell in data.magics().filter(|spell| skill == (spell.kind == 0)) {
+                    let Some(progress) = persistent.magic().progress(source as i32, spell.id) else {
+                        continue;
+                    };
+                    if party_hp_effect(spell).is_none() || !self.host.has_party_spell_timing(spell.id) {
+                        continue;
+                    }
+                    if any {
+                        ui.separator();
+                    }
+                    any = true;
+                    ui.text(format!("{}  气 {}  神 {}", spell.name, spell.qi_cost, spell.mp_cost));
+                    let rank = progress.level.min(3) + 1;
+                    let mask = battle.party_spell_target_mask(spell);
+                    let _disabled = ui.begin_disabled(
+                        current.qi < spell.qi_cost || current.mp < spell.mp_cost || !mask.contains(&true),
+                    );
+                    if matches!(spell.target_mode, 2 | 4) {
+                        if ui.button(format!("{}##party-spell-{}", if spell.target_mode == 2 { "我方全体" } else { "敌方全体" }, spell.id)) {
+                            choice = Some((spell, rank, SpellTargets::Group(mask)));
+                        }
+                        continue;
+                    }
+                    let mut visible = 0;
+                    for (slot, name) in self.names.iter().enumerate().filter(|(slot, _)| mask[*slot]) {
+                        if visible % 3 != 0 {
+                            ui.same_line();
+                        }
+                        visible += 1;
+                        if ui.button(format!("{name}##party-spell-{}-{slot}", spell.id)) {
+                            choice = Some((spell, rank, SpellTargets::Single(slot)));
+                        }
+                    }
+                    if visible == 0 {
+                        ui.text_disabled("当前没有适用目标");
+                    }
+                }
+                if !any {
+                    ui.text("当前没有可用招式");
+                }
+            });
+        if let Some((spell, rank, targets)) = choice
+            && let Err(error) = self.host.use_trial_party_spell(spell, rank, targets)
+        {
+            log::warn!("PAL3 party action {} rejected: {error:?}", spell.id);
+        }
+    }
+}
+
+fn recovery_effect(item: &ItemDefinition) -> Option<RecoveryEffect> {
+    if item.category != 1
+        || item.use_kind != 0
+        || item.use_scope != 1
+        || item.use_context & 1 == 0
+        || item.modes[..3].iter().any(|&mode| !matches!(mode, 0 | 1))
+        || item.amounts[3..].iter().any(|&amount| amount != 0)
+        || item.conditions[..5].iter().any(|&value| !matches!(value, 0 | 2))
+        || item.conditions.iter().enumerate().skip(5).any(|(index, &value)| index != 23 && value != 0)
+    {
+        return None;
+    }
+    let amounts = [item.amounts[0], item.amounts[1], item.amounts[2]].map(i32::from);
+    let clear_poison = std::array::from_fn(|index| item.conditions[index] == 2);
+    (amounts.iter().all(|&amount| amount >= 0)
+        && (amounts.iter().any(|&amount| amount > 0) || clear_poison.contains(&true)))
+        .then_some(RecoveryEffect {
+            amounts,
+            clear_poison,
+            percent_of_maximum: std::array::from_fn(|index| item.modes[index] == 1),
+            revive: matches!(item.id, 6211..=6213),
+        })
 }
 
 #[cfg(test)]
@@ -543,7 +1320,7 @@ mod tests {
                 })
                 .unwrap();
             let mut driver = StoryBattleTrial::default();
-            assert!(driver.update(&mut state, &scenes, context.frame(), 0.));
+            assert!(driver.update(&mut state, &scenes, context.frame(), 0., 0, false));
             context.render();
             assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
             assert!(!adventure.is_active());
@@ -669,7 +1446,7 @@ mod tests {
                         attacks += 1;
                     }
                 }
-                driver.update(&mut state, &scenes, context.frame(), 1. / 60.);
+                driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false);
                 context.render();
                 assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
                 scenes.scene().unwrap().update(1. / 60.);
@@ -685,7 +1462,7 @@ mod tests {
                         animation.inner::<radiance::components::mesh::AnimatedMeshComponent>();
                     if role.active_animation_name() == "z01" && !mesh.is_to_end() {
                         for _ in 0..3 {
-                            driver.update(&mut state, &scenes, context.frame(), 0.);
+                            driver.update(&mut state, &scenes, context.frame(), 0., 0, false);
                             context.render();
                             scenes.scene().unwrap().update(10.);
                         }
@@ -734,7 +1511,7 @@ mod tests {
                         .enabled
                 );
                 if cast_stage.is_some() {
-                    assert!(active.host.has_pending_presentations(), "{cast_stage:?}");
+                    assert!(!active.host.has_pending_presentations(), "{cast_stage:?}");
                     assert!(round_armed);
                 }
                 let resources = active
@@ -754,7 +1531,7 @@ mod tests {
                     .poison
                     .clone();
                 for _ in 0..240 {
-                    driver.update(&mut state, &scenes, context.frame(), 1. / 60.);
+                    driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false);
                     context.render();
                     scenes.scene().unwrap().update(1. / 60.);
                 }
@@ -832,8 +1609,16 @@ mod tests {
                 .1
                 .report()
                 .clone();
+            for _ in 0..600 {
+                if driver.active.as_ref().unwrap().result_elapsed.is_some_and(|age| age >= 0.4) {
+                    break;
+                }
+                driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false);
+                context.render();
+            }
+            assert!(driver.active.as_ref().unwrap().result_elapsed.is_some_and(|age| age >= 0.4));
             context.io_mut().add_key_event(imgui::Key::Enter, true);
-            driver.update(&mut state, &scenes, context.frame(), 1. / 60.);
+            driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false);
             context.render();
             assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
             assert!(driver.active.is_none());
@@ -856,7 +1641,7 @@ mod tests {
             let settled = persistent.borrow().battle_fields();
             context.io_mut().add_key_event(imgui::Key::Enter, false);
             assert_eq!(
-                driver.update(&mut state, &scenes, context.frame(), 1. / 60.),
+                driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false),
                 !returned
             );
             context.render();
@@ -867,6 +1652,7 @@ mod tests {
                 assert_eq!(state.take_battle_return(id).unwrap(), None);
                 assert!(driver.game_over);
             }
+            assert_eq!(driver.take_return_to_title(), !returned);
             assert_eq!(state.story_battle().settings(), BattleSettings::default());
         }
         let camera = adventure.camera().transform().position();

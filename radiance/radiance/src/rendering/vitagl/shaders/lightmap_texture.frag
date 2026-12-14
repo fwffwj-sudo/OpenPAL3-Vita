@@ -12,7 +12,10 @@ float4 main(
     if (color.a < lightmapParams.x) {
         discard;
     }
-    float3 rgb = (light * lightmapParams.y + lightmapParams.z) * color.rgb * lightmapTint.rgb;
+    float3 baked = light * lightmapParams.y + lightmapParams.z;
+    float3 mid = saturate(baked);
+    baked += mid * (1.0 - mid) * 0.42;
+    float3 rgb = baked * color.rgb * lightmapTint.rgb;
     float alpha = lightmapParams.w > 0.5 ? 1.0 : color.a * lightmapTint.a;
     return float4(rgb * lightmapTint.a, alpha);
 }

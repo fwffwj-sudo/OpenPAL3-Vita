@@ -31,6 +31,31 @@ impl OrientedBox {
         Self { center, axes, half }
     }
 
+    pub(super) fn blocks_walk(&self, from: &Vec3, to: &Vec3) -> bool {
+        let relative = Vec3::sub(from, &self.center);
+        let movement = Vec3::sub(to, from);
+        let mut enter: f32 = 0.;
+        let mut exit: f32 = 1.;
+        let mut starting_inside = true;
+        for (i, axis) in self.axes.iter().enumerate() {
+            let half = self.half[i] + 3.;
+            let origin = Vec3::dot(&relative, axis);
+            let direction = Vec3::dot(&movement, axis);
+            starting_inside &= origin.abs() <= half;
+            if direction.abs() <= f32::EPSILON {
+                if origin.abs() > half { return false; }
+                continue;
+            }
+            let a = (-half - origin) / direction;
+            let b = (half - origin) / direction;
+            enter = enter.max(a.min(b));
+            exit = exit.min(a.max(b));
+            if enter > exit { return false; }
+        }
+        // Allow an actor restored inside a blocker to move out.
+        !starting_inside
+    }
+
     // Original gbOBBox::IsColOBB includes face contact. Test the 15 SAT axes,
     // not the world AABB, so rotated swinging hazards retain their narrow shape.
     pub fn intersects(&self, other: &Self) -> bool {
@@ -75,6 +100,15 @@ mod tests {
             transform.matrix(),
             scale,
         )
+    }
+
+    #[test]
+    fn gate_blocks_crossing_but_allows_sideways_motion_and_exiting() {
+        let gate = bounds(Vec3::new(0., 0., 0.), Vec3::new(30., 48., 2.), 0., 1.);
+        assert!(gate.blocks_walk(&Vec3::new(0., 0., -30.), &Vec3::new(0., 0., 30.)));
+        assert!(!gate.blocks_walk(&Vec3::new(25., 0., -30.), &Vec3::new(25., 0., 30.)));
+        assert!(!gate.blocks_walk(&Vec3::new(0., 0., 0.), &Vec3::new(0., 0., 30.)));
+        assert!(!gate.blocks_walk(&Vec3::new(0., 40., -30.), &Vec3::new(0., 40., 30.)));
     }
 
     #[test]

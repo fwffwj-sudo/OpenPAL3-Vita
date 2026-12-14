@@ -17,6 +17,7 @@ pub struct CombatVitals {
 
 pub(super) struct HpMutation {
     pub nominal: i32,
+    pub display_delta: i32,
     pub applied: bool,
 }
 
@@ -61,12 +62,14 @@ impl CombatVitals {
             self.current.hp = 0;
             return HpMutation {
                 nominal: 0,
+                display_delta: 0,
                 applied: false,
             };
         }
         if self.removed || self.invulnerable {
             return HpMutation {
                 nominal: 0,
+                display_delta: 0,
                 applied: false,
             };
         }
@@ -78,6 +81,7 @@ impl CombatVitals {
                 *money = money.wrapping_add(delta).max(0);
                 return HpMutation {
                     nominal: 0,
+                    display_delta: 0,
                     applied: false,
                 };
             }
@@ -103,6 +107,7 @@ impl CombatVitals {
         };
         HpMutation {
             nominal,
+            display_delta: delta,
             applied: true,
         }
     }

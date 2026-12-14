@@ -164,6 +164,28 @@ pub struct BattleArena {
 }
 
 impl BattleArena {
+    /// Pull the ordinary gameplay camera back along its original viewing axis.
+    /// Measure the actual occupied formation, including headroom for tall actors.
+    pub(super) fn frame_formation(&self) {
+        let mut camera = self.scene.camera_mut();
+        let matrix = camera.transform().matrix();
+        let view = radiance::math::Mat44::inversed(&matrix);
+        let view = view.floats();
+        let projection = camera.projection_matrix().floats();
+        let mut retreat = 125.0f32;
+        for point in self.rest_positions.iter().flatten() {
+            for height in [0., 105.] {
+                let p = [point.x, point.y + height, point.z, 1.];
+                let eye = view.map(|row| row.into_iter().zip(p).map(|(a, b)| a * b).sum::<f32>());
+                let depth = (eye[0].abs() + 32.) * projection[0][0].abs() / 0.78;
+                let depth = depth.max((eye[1].abs() + 20.) * projection[1][1].abs() / 0.69);
+                retreat = retreat.max(depth + eye[2]);
+            }
+        }
+        let back = Vec3::new(matrix[0][2], matrix[1][2], matrix[2][2]);
+        let eye = camera.transform().position();
+        camera.transform_mut().set_position(&Vec3::add(&eye, &Vec3::scalar_mul(retreat, &back)));
+    }
     pub fn load_ordinary_entry(
         assets: &AssetManager,
         config: &ArenaConfig,

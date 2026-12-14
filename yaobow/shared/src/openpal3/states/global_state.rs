@@ -1,6 +1,5 @@
 use std::{
     cell::{Ref, RefCell, RefMut},
-    collections::HashMap,
     rc::Rc,
     sync::Arc,
 };
@@ -21,12 +20,17 @@ use crate::openpal3::{
 
 use super::persistent_state::PersistentState;
 use common::store_ext::StoreExt2;
+use fileformats::pal3::scene_names::SceneNames;
 use radiance::{
     audio::{AudioEngine, AudioMemorySource, AudioSource, AudioSourceState, Codec as AudioCodec},
     rendering::VideoPlayer,
     video::Codec as VideoCodec,
 };
-use regex::Regex;
+
+struct BattleBgm {
+    source: Box<dyn AudioMemorySource>,
+    resume_field: bool,
+}
 
 pub struct GlobalState {
     audio_engine: Rc<dyn AudioEngine>,
@@ -37,11 +41,12 @@ pub struct GlobalState {
 
     asset_mgr: Rc<AssetManager>,
     bgm_source: Box<dyn AudioMemorySource>,
+    battle_bgm: Option<BattleBgm>,
     sound_sources: Vec<Rc<RefCell<Box<dyn AudioMemorySource>>>>,
     combat_audio: CombatAudioBank,
     ending_music: EndingMusicState,
     story_battle: StoryBattleLifecycle,
-    default_scene_bgm: HashMap<String, String>,
+    music_mapping: SceneNames,
     video_player: Box<VideoPlayer>,
     audio_mix: Arc<Pal3AudioMix>,
 
@@ -63,8 +68,8 @@ impl GlobalState {
         let video_player = asset_mgr.component_factory().create_video_player();
         let sound_sources = vec![];
         let music_path = "/basedata/basedata/datascript/music.txt";
-        let default_scene_bgm =
-            parse_music_mapping(asset_mgr.vfs().read_to_end_from_gbk(music_path).unwrap());
+        let music_mapping =
+            SceneNames::parse(&asset_mgr.vfs().read_to_end_from_gbk(music_path).unwrap());
 
         let role_controlled = if asset_mgr.game() == crate::GameType::PAL3 {
             persistent_state.borrow().role_controlled()
@@ -79,11 +84,12 @@ impl GlobalState {
             role_controlled,
             asset_mgr,
             bgm_source,
+            battle_bgm: None,
             sound_sources,
             combat_audio: CombatAudioBank::default(),
             ending_music: Default::default(),
             story_battle: StoryBattleLifecycle::default(),
-            default_scene_bgm,
+            music_mapping,
             video_player,
             audio_mix,
             pass_through_wall: false,
@@ -107,13 +113,46 @@ impl GlobalState {
         Ok(id)
     }
 
+    pub(crate) fn request_encounter(
+        &mut self,
+        role: u8,
+        enemies: [i32; 6],
+        opening: crate::openpal3::combat::timeline::Opening,
+    ) -> Result<BattleId, LifecycleError> {
+        let id = self
+            .story_battle
+            .request_encounter(role, enemies, self.adv_input_enabled, opening)?;
+        self.adv_input_enabled = false;
+        Ok(id)
+    }
+
+    pub(crate) fn cancel_encounter(&mut self, id: BattleId) -> Result<(), LifecycleError> {
+        self.adv_input_enabled = self.story_battle.cancel_encounter(id)?;
+        Ok(())
+    }
+
+    pub(crate) fn escape_encounter(
+        &mut self,
+        id: BattleId,
+        battle: &BattleState,
+    ) -> Result<(), lifecycle::SettlementError<SettlementFailure>> {
+        let persistent = &self.persistent_state;
+        self.story_battle.escape_encounter(id, || {
+            crate::openpal3::combat::settlement::copy_escape_resources(
+                battle,
+                &mut persistent.borrow_mut(),
+            )
+        })
+    }
+
     pub fn take_battle_return(
         &mut self,
         id: BattleId,
     ) -> Result<Option<BattleReturn>, LifecycleError> {
         let action = self.story_battle.take_return(id)?;
-        if action.is_some() {
+        if let Some(action) = action {
             self.stop_combat_travel_sounds();
+            self.end_battle_bgm(matches!(action, BattleReturn::ContinueStory { .. }));
         }
         if let Some(BattleReturn::ContinueStory { restore_input }) = action {
             self.adv_input_enabled = restore_input;
@@ -178,6 +217,65 @@ impl GlobalState {
         self.bgm_source.play(true);
     }
 
+    pub(crate) fn start_battle_bgm(&mut self, scene: &str, block: &str) {
+        if self.battle_bgm.is_some() {
+            return;
+        }
+        let mapped = self.music_mapping.lookup("combat", &format!("{scene}_{block}"))
+            .or_else(|| self.music_mapping.lookup("combat", scene));
+        // Some scripted encounters have no scene entry in the original table.
+        let track = mapped.unwrap_or("PI24");
+        if track.eq_ignore_ascii_case("NONE") {
+            return;
+        }
+        let data = match self.asset_mgr.load_music_data(track) {
+            Ok(data) => data,
+            Err(error) => {
+                log::warn!("PAL3 battle music {track} unavailable in {scene}/{block}: {error}");
+                return;
+            }
+        };
+        let mut source = mixed_source(
+            self.audio_engine.create_source(),
+            self.audio_mix.clone(),
+            AudioChannel::Music,
+        );
+        source.set_data(data, AudioCodec::Mp3);
+        source.play(true);
+        if source.state() != AudioSourceState::Playing {
+            log::warn!("PAL3 battle music {track} could not start");
+            return;
+        }
+        let resume_field = self.bgm_source.state() == AudioSourceState::Playing;
+        if resume_field {
+            self.bgm_source.pause();
+        }
+        log::info!("PAL3 battle music {track} in {scene}/{block}");
+        self.battle_bgm = Some(BattleBgm { source, resume_field });
+    }
+
+    pub(crate) fn has_battle_bgm(&self) -> bool {
+        self.battle_bgm.is_some()
+    }
+
+    pub(crate) fn ending_bgm_source(&mut self) -> &mut dyn AudioSource {
+        match self.battle_bgm.as_mut() {
+            Some(battle) => battle.source.as_mut(),
+            None => self.bgm_source.as_mut(),
+        }
+    }
+
+    pub(crate) fn end_battle_bgm(&mut self, restore_field: bool) {
+        let Some(mut battle) = self.battle_bgm.take() else {
+            return;
+        };
+        battle.source.stop();
+        if restore_field && battle.resume_field {
+            self.bgm_source.resume();
+            log::info!("PAL3 field music resumed after battle");
+        }
+    }
+
     pub fn play_default_bgm(&mut self) {
         if self.bgm_source.state() != AudioSourceState::Stopped {
             return;
@@ -192,9 +290,9 @@ impl GlobalState {
         };
 
         if let Some(name) = self
-            .default_scene_bgm
-            .get(&format!("{}_{}", scene_name, sub_scene_name))
-            .or(self.default_scene_bgm.get(&scene_name))
+            .music_mapping
+            .lookup("scene", &format!("{scene_name}_{sub_scene_name}"))
+            .or_else(|| self.music_mapping.lookup("scene", &scene_name))
         {
             let name = name.to_string();
             if name != "NONE" {
@@ -367,6 +465,9 @@ impl GlobalState {
         if self.bgm_source.state() == AudioSourceState::Playing {
             self.bgm_source.update();
         }
+        if let Some(battle) = self.battle_bgm.as_mut() {
+            battle.source.update();
+        }
 
         self.remove_stopped_sound_sources();
         for source in &mut self.sound_sources {
@@ -428,34 +529,4 @@ impl FopState {
     pub fn value(&self) -> Option<bool> {
         self.lhs
     }
-}
-
-fn parse_music_mapping(mapping: String) -> HashMap<String, String> {
-    let mut scene_mapping = HashMap::new();
-    let scene_begin_regex = Regex::new(r"BEGIN,\s*scene").unwrap();
-    let scene_end_regex = Regex::new(r"END").unwrap();
-    let music_mapping_regex = Regex::new(r"(.+?)\s*\$(.+?)&").unwrap();
-    let mut scene_mapping_state = 0;
-    for line in mapping.split('\n') {
-        match scene_mapping_state {
-            0 => {
-                if scene_begin_regex.is_match(line) {
-                    scene_mapping_state = 1;
-                }
-            }
-            1 => {
-                if scene_end_regex.is_match(line) {
-                    scene_mapping_state = 2;
-                } else {
-                    let capture = music_mapping_regex.captures_iter(line).next();
-                    if let Some(c) = capture {
-                        scene_mapping.insert(c[1].to_lowercase(), c[2].to_string());
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    scene_mapping
 }

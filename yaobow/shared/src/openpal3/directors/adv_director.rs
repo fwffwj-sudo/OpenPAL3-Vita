@@ -9,7 +9,7 @@ use crate::{
         combat::trial::{self, StoryBattleTrial},
         directors::SceneManagerExtensions,
         loaders::stats::StatsData,
-        scene::{LadderTestResult, RoleController},
+        scene::{FieldJump, LadderTestResult, RoleAnimationRepeatMode, RoleController, ScnScene},
         states::{global_state::GlobalState, persistent_state::PersistentState},
     },
     scripting::sce::vm::{SceExecutionOptions, SceVm},
@@ -21,8 +21,9 @@ use log::debug;
 use radiance::{
     audio::AudioEngine,
     comdef::{IDirector, IDirectorImpl, IEntityExt, ISceneExt, ISceneManager},
+    components::mesh::AnimatedMeshComponent,
     input::{InputEngine, Key},
-    math::Vec3,
+    math::{Mat44, Vec3},
     radiance::UiManager,
 };
 
@@ -150,6 +151,7 @@ impl AdventureDirector {
                 sce_vm,
                 ui,
                 combat_trial: StoryBattleTrial::default(),
+                field_jump: None,
                 camera_rotation: 0.,
                 layer_switch_triggered: false,
                 hazard_cooldown: 0.,
@@ -226,6 +228,7 @@ impl AdventureDirector {
                 sce_vm,
                 ui,
                 combat_trial: StoryBattleTrial::default(),
+                field_jump: None,
                 camera_rotation: 0.,
                 layer_switch_triggered: false,
                 hazard_cooldown: 0.,
@@ -277,6 +280,13 @@ impl AdventureDirector {
             .global_state()
             .story_battle()
             .suspended()
+    }
+
+    pub(crate) fn can_save_here(&self) -> bool {
+        let props = self.props.borrow();
+        props.pending_load.is_none()
+            && props.field_jump.is_none()
+            && props.sce_vm.state().can_save_here(&props.scene_manager)
     }
 
     /// Resolve the currently-controlled role entity (player slot
@@ -394,11 +404,10 @@ impl IDirectorImpl for AdventureDirector {
     }
 
     fn deactivate(&self) {
-        self.props
-            .borrow_mut()
-            .sce_vm
-            .global_state_mut()
-            .stop_combat_travel_sounds();
+        let mut props = self.props.borrow_mut();
+        let state = props.sce_vm.global_state_mut();
+        state.stop_combat_travel_sounds();
+        state.end_battle_bgm(false);
     }
 }
 
@@ -408,6 +417,7 @@ struct AdventureDirectorProps {
     sce_vm: SceVm,
     ui: Rc<UiManager>,
     combat_trial: StoryBattleTrial,
+    field_jump: Option<FieldJump>,
     camera_rotation: f32,
     layer_switch_triggered: bool,
     hazard_cooldown: f32,
@@ -427,14 +437,31 @@ enum SaveLoadPhase {
 
 impl AdventureDirectorProps {
     fn update_combat_trial(&mut self, delta_sec: f32) -> bool {
+        let (item_page_step, confirm_pressed) = if delta_sec > 0. {
+            let input = self.input_engine.borrow();
+            (
+                i32::from(input.get_key_state(Key::GamePadDPadDown).pressed())
+                    - i32::from(input.get_key_state(Key::GamePadDPadUp).pressed()),
+                input.get_key_state(Key::GamePadSouth).pressed(),
+            )
+        } else {
+            (0, false)
+        };
         let active = self.combat_trial.update(
             self.sce_vm.global_state_mut(),
             &self.scene_manager,
             self.ui.ui(),
             delta_sec,
+            item_page_step,
+            confirm_pressed,
         );
         if self.combat_trial.take_return_to_title() {
             self.sce_vm.state().request_menu_exit();
+        }
+        if self.combat_trial.take_encounter_rejection() {
+            self.sce_vm
+                .state_mut()
+                .show_mechanism_notice("此场战斗暂时无法开始。".into());
         }
         active
     }
@@ -475,16 +502,17 @@ impl AdventureDirectorProps {
                     .min(scn.nav().layer_count().saturating_sub(1)),
             );
         }
-        role_entity
-            .transform()
-            .borrow_mut()
-            .set_position(&global_state.persistent_state_mut().position());
+        let mut position = global_state.persistent_state_mut().position();
+        if let Some(bank) = scn.restore_jump_bank(role.inner::<RoleController>().nav_layer(), position) {
+            log::info!("PAL3 restored legacy creek position {position:?} to {bank:?}");
+            position = bank;
+            global_state.persistent_state_mut().set_position(position);
+        }
+        role_entity.transform().borrow_mut().set_position(&position);
         global_state.play_default_bgm();
         if global_state.asset_mgr().game() == crate::GameType::PAL3 {
-            if global_state.persistent_state().huaying_mode()
-                == crate::openpal3::states::persistent_state::HuayingMode::Following
-            {
-                scn.follow_with_huaying(&role_entity, role.inner::<RoleController>().nav_layer(), 0.);
+            if global_state.persistent_state().huaying_at_first_meeting() {
+                scn.restore_huaying_first_meeting();
             }
             self.sce_vm.state_mut().show_scene_title(scn.name(), scn.sub_name());
         }
@@ -515,10 +543,9 @@ impl AdventureDirectorProps {
             -1
         };
 
-        self.sce_vm
-            .global_state()
-            .persistent_state()
-            .save(save_slot);
+        if save_slot > 0 && self.sce_vm.state().can_save_here(&self.scene_manager) {
+            self.sce_vm.global_state().persistent_state().save(save_slot);
+        }
     }
 
     fn move_role(
@@ -534,28 +561,17 @@ impl AdventureDirectorProps {
         let mut position = role.transform().borrow().position();
 
         let nav_layer = role_controller.inner::<RoleController>().nav_layer();
-        let speed = 175.;
-        let mut target_position = Vec3::add(
-            &position,
-            &Vec3::scalar_mul(speed * delta_sec, &moving_direction),
-        );
-        let (target_nav_coord, height, distance_to_border) = {
-            let scn = scene_manager.scn_scene().unwrap();
-            let scene = scn.inner::<crate::openpal3::scene::ScnScene>();
-            let tnc = scene.scene_coord_to_nav_coord(nav_layer, &target_position);
-            let h = scene.get_height(nav_layer, tnc);
-            let d = scene.get_distance_to_border_by_scene_coord(nav_layer, &target_position);
-            (tnc, h, d)
+        let travel = Vec3::scalar_mul(175. * delta_sec.clamp(0., 0.2), moving_direction);
+        let requested = Vec3::add(&position, &travel);
+        let scn = scene_manager.scn_scene().unwrap();
+        let scene = scn.inner::<crate::openpal3::scene::ScnScene>();
+        let target_position = if self.sce_vm.global_state().pass_through_wall() {
+            requested
+        } else {
+            scene.walk_player(nav_layer, position, requested)
         };
-        let _ = target_nav_coord;
-        target_position.y = height;
-
-        let role = scene_manager
-            .get_resolved_role(self.sce_vm.state(), -1)
-            .unwrap();
         if moving_direction.norm() > 0.5
-            && (self.sce_vm.global_state().pass_through_wall()
-                || distance_to_border > std::f32::EPSILON)
+            && (target_position.x != position.x || target_position.z != position.z)
         {
             role_controller.inner::<RoleController>().run();
             let look_at = Vec3::new(target_position.x, position.y, target_position.z);
@@ -574,24 +590,98 @@ impl AdventureDirectorProps {
             role_controller.inner::<RoleController>().idle();
         }
 
-        {
-            let scene = scene_manager.scene().unwrap();
-            if !scene_manager.scn_scene().is_some_and(|scn| {
-                scn.inner::<crate::openpal3::scene::ScnScene>()
-                    .treasure_mouse_active()
-            }) {
-                scene
-                    .camera_mut()
-                    .transform_mut()
-                    .set_position(&Vec3::new(400., 400., 400.))
-                    .rotate_axis_angle(&Vec3::UP, self.camera_rotation)
-                    .translate(&position)
-                    .look_at(&position);
-            }
+        if !scene.treasure_mouse_active() {
+            self.track_field_camera(&position);
         }
     }
 
+    fn track_field_camera(&self, position: &Vec3) {
+        if let Some(scene) = self.scene_manager.scene() {
+            let offset = if cfg!(target_os = "vita") { 464. } else { 400. };
+            scene
+                .camera_mut()
+                .transform_mut()
+                .set_position(&Vec3::new(offset, offset, offset))
+                .rotate_axis_angle(&Vec3::UP, self.camera_rotation)
+                .translate(position)
+                .look_at(position);
+        }
+    }
+
+    fn advance_field_jump(&mut self, delta_sec: f32) -> bool {
+        let Some(mut jump) = self.field_jump.take() else { return false };
+        let Some(role) = self.scene_manager.get_resolved_role(self.sce_vm.state(), -1) else {
+            return false;
+        };
+        let (position, ground, landed) = jump.advance(delta_sec);
+        role.transform().borrow_mut().set_position(&position);
+        self.track_field_camera(&ground);
+        if landed {
+            if let Some(controller) = RoleController::get_role_controller(role) {
+                controller.inner::<RoleController>().idle();
+            }
+            self.sce_vm.global_state_mut().persistent_state_mut().set_position(ground);
+            log::info!("PAL3 field jump landed at {ground:?}");
+        } else {
+            self.field_jump = Some(jump);
+        }
+        true
+    }
+
+    fn offer_field_jump(&mut self, scene: &ScnScene, layer: usize, from: Vec3, heading: Vec3) -> bool {
+        let Some(landing) = scene.field_jump_landing(layer, from, heading) else { return false };
+        let ui = self.ui.ui();
+        let jump_pressed = self.input_engine.borrow().get_key_state(Key::GamePadNorth).pressed();
+        let right_click = !ui.io().want_capture_mouse
+            && ui.is_mouse_clicked(imgui::MouseButton::Right);
+        let world = self.scene_manager.scene().unwrap();
+        let camera = world.camera();
+        let view_projection = Mat44::multiplied(
+            camera.projection_matrix(),
+            &Mat44::inversed(&camera.transform().matrix()),
+        );
+        let head = Vec3::add(&from, &Vec3::new(0., 98., 0.));
+        let tapped = crate::scripting::sce::project_world_point(
+            &view_projection, head, ui.io().display_size,
+        ).and_then(|screen| {
+            let _font = radiance::imgui::game_font(radiance::imgui::GameFontSize::SMALL)
+                .map(|font| ui.push_font(font));
+            ui.window("##PAL3 field jump")
+                .position(screen, imgui::Condition::Always)
+                .position_pivot([0.5, 1.])
+                .title_bar(false)
+                .movable(false)
+                .always_auto_resize(true)
+                .bg_alpha(0.)
+                .build(|| ui.button(if cfg!(target_os = "vita") { "跳跃（三角键）" } else { "跳跃" }))
+        }).unwrap_or(false);
+        if !(jump_pressed || right_click || tapped) {
+            return false;
+        }
+        let Some(role) = self.scene_manager.get_resolved_role(self.sce_vm.state(), -1) else {
+            return false;
+        };
+        let Some(controller) = RoleController::get_role_controller(role.clone()) else {
+            return false;
+        };
+        role.transform().borrow_mut().look_at(&Vec3::new(landing.x, from.y, landing.z));
+        let controller = controller.inner::<RoleController>();
+        let animation_length = controller
+            .try_play_anim("c04", RoleAnimationRepeatMode::Repeat(1))
+            .then(|| controller.active_animation().inner::<AnimatedMeshComponent>().morph_animation_length())
+            .flatten();
+        if animation_length.is_none() {
+            controller.idle();
+        }
+        self.field_jump = Some(FieldJump::new(from, landing, animation_length));
+        log::info!("PAL3 field jump {}/{} from {from:?} to {landing:?}", scene.name(), scene.sub_name());
+        true
+    }
+
     fn do_update(&mut self, delta_sec: f32) -> Option<ComRc<IDirector>> {
+        if self.advance_field_jump(delta_sec) {
+            return None;
+        }
         if self.update_combat_trial(delta_sec) {
             return None;
         }
@@ -609,22 +699,6 @@ impl AdventureDirectorProps {
         // transforms all hold their pose; we also skip the world sim
         // below so movement/triggers stop too.
         let adv_enabled = self.sce_vm.global_state().adv_input_enabled();
-        #[cfg(target_os = "vita")]
-        if let Some(scene) = self.scene_manager.scn_scene() {
-            let scn = scene.inner::<crate::openpal3::scene::ScnScene>();
-            if scn.name().eq_ignore_ascii_case("Q01") && scn.scene_type() == 0 {
-                // Bound outdoor draw distance during exploration. Scripted cameras
-                // retain their original range for wide shots and scene transitions.
-                let far_clip = if adv_enabled && !self.sce_vm.is_busy() {
-                    2200.
-                } else {
-                    radiance::scene::Camera::DEFAULT_FAR_CLIP
-                };
-                if let Some(world) = self.scene_manager.scene() {
-                    world.camera_mut().set_far_clip(far_clip);
-                }
-            }
-        }
         #[cfg(target_os = "vita")]
         if adv_enabled
             && !was_loading
@@ -759,41 +833,32 @@ impl AdventureDirectorProps {
         );
         self.move_role(self.scene_manager.clone(), delta_sec, &moving_direction);
 
-        // Advance ambient NPC patrols (non-scripted townsfolk walking their
-        // authored loop). Scripted roles are untouched.
-        {
-            let scene_rc = self.scene_manager.scn_scene().unwrap();
-            scene_rc
-                .inner::<crate::openpal3::scene::ScnScene>()
-                .step_patrols(delta_sec);
-        }
-
         self.camera_rotation =
             get_camera_rotation(self.input_engine.clone(), self.camera_rotation, delta_sec);
 
-        let (position, nav_layer) = {
+        let (position, nav_layer, player_forward) = {
             let role = self
                 .scene_manager
                 .get_resolved_role(self.sce_vm.state(), -1)
                 .unwrap();
             let r = RoleController::get_role_controller(role.clone()).unwrap();
+            let transform = role.transform();
+            let transform = transform.borrow();
+            let matrix = transform.matrix();
             (
-                role.transform().borrow().position(),
+                transform.position(),
                 r.inner::<RoleController>().nav_layer(),
+                Vec3::new(-matrix[0][2], 0., -matrix[2][2]),
             )
         };
 
         let scene_rc = self.scene_manager.scn_scene().unwrap();
-        if self.sce_vm.state().asset_mgr().game() == crate::GameType::PAL3
-            && self.sce_vm.global_state().persistent_state().huaying_mode()
-            == crate::openpal3::states::persistent_state::HuayingMode::Following
-            && let Some(leader) = self.scene_manager.get_resolved_role(self.sce_vm.state(), -1)
-        {
-            scene_rc.inner::<crate::openpal3::scene::ScnScene>()
-                .follow_with_huaying(&leader, nav_layer, delta_sec);
-        }
         if !self.sce_vm.is_busy() {
             let scene = scene_rc.inner::<crate::openpal3::scene::ScnScene>();
+            let heading = if moving_direction.norm() > 0.5 { moving_direction } else { player_forward };
+            if self.offer_field_jump(scene, nav_layer, position, heading) {
+                return None;
+            }
             if let Some(guard) = scene.detect_warehouse_guard(nav_layer, &position) {
                 // The main-story variable has value 30901 while looking for clothes.
                 let searching = self.sce_vm.global_state().persistent_state().get_global(i16::MIN)
@@ -823,6 +888,33 @@ impl AdventureDirectorProps {
         if let Some(proc_id) = proc_id_opt {
             debug!("New proc triggerd by nav: {}", proc_id);
             self.sce_vm.call_proc(proc_id);
+        }
+
+        #[cfg(vita)]
+        let beta_encounters = crate::ydirs::VITA_BETA_BUILD.is_some();
+        #[cfg(not(vita))]
+        let beta_encounters = false;
+        let encounters_enabled = !self.sce_vm.is_busy()
+            && self.sce_vm.state().asset_mgr().game() == crate::GameType::PAL3
+            && (beta_encounters || self.sce_vm.global_state().story_battle().trial_enabled());
+        let scene = scene_rc.inner::<crate::openpal3::scene::ScnScene>();
+        scene.step_patrols(delta_sec, encounters_enabled.then_some((nav_layer, position)));
+        if encounters_enabled {
+            if let Some((role, enemies, opening)) =
+                scene.detect_encounter(nav_layer, &position, &player_forward)
+                && self
+                    .sce_vm
+                    .global_state_mut()
+                    .request_encounter(role, enemies, opening)
+                    .is_ok()
+            {
+                log::info!(
+                    "PAL3 map encounter {}/{} role {role}, enemies={enemies:?}, opening={opening:?}",
+                    scene.name(),
+                    scene.sub_name()
+                );
+                return None;
+            }
         }
 
         let nav_layer_triggered = {

@@ -3,4 +3,5 @@ pub mod inventory;
 pub mod magic;
 pub mod party;
 pub mod persistent_state;
+mod save_file;
 pub mod stats;

@@ -214,7 +214,7 @@ impl MenuPreview {
     }
 }
 
-fn item_paths(item: &ItemDefinition) -> Option<(String, String)> {
+pub(super) fn item_paths(item: &ItemDefinition) -> Option<(String, String)> {
     if item.model.is_empty() || item.model.eq_ignore_ascii_case("NONE") {
         return None;
     }

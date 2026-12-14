@@ -143,6 +143,7 @@ pub struct SceState {
     reward_notices: Vec<RewardNotice>,
     hazard_damage_feedback: Vec<HazardDamageFeedback>,
     appraisal_succeeded: bool,
+    save_marker_press: Option<[f32; 2]>,
 }
 
 #[derive(Clone, Debug)]
@@ -170,6 +171,15 @@ fn project_damage_number(
         role_position.y + 64. + elapsed * 20.,
         role_position.z,
     );
+    let [x, y] = project_world_point(view_projection, position, [width, height])?;
+    Some((x - 0.05 * width, y))
+}
+
+pub(crate) fn project_world_point(
+    view_projection: &Mat44,
+    position: Vec3,
+    [width, height]: [f32; 2],
+) -> Option<[f32; 2]> {
     let m = view_projection.floats();
     let clip_x = m[0][0] * position.x + m[0][1] * position.y + m[0][2] * position.z + m[0][3];
     let clip_y = m[1][0] * position.x + m[1][1] * position.y + m[1][2] * position.z + m[1][3];
@@ -180,7 +190,8 @@ fn project_damage_number(
 
     let ndc_x = clip_x / clip_w;
     let ndc_y = clip_y / clip_w;
-    Some(((ndc_x * 0.5 + 0.45) * width, (1. - ndc_y) * 0.5 * height))
+    (ndc_x.is_finite() && ndc_y.is_finite())
+        .then_some([(ndc_x * 0.5 + 0.5) * width, (1. - ndc_y) * 0.5 * height])
 }
 
 fn damage_number_alpha(elapsed: f32) -> f32 {
@@ -202,6 +213,9 @@ impl SceState {
     ) -> Self {
         let ext = HashMap::<String, Box<dyn Any>>::new();
         let menu_state = global_state.menu_state();
+        status_renderer.set_save_input(radiance_scripting::services::input::InputService::create(
+            input_engine.clone(),
+        ));
 
         Self {
             asset_mgr: asset_mgr.clone(),
@@ -222,6 +236,7 @@ impl SceState {
             reward_notices: vec![],
             hazard_damage_feedback: vec![],
             appraisal_succeeded: false,
+            save_marker_press: None,
         }
     }
 
@@ -352,6 +367,20 @@ impl SceState {
         self.dialog_renderer.clear_avatar();
     }
 
+    pub(crate) fn can_save_here(&self, scenes: &ComRc<ISceneManager>) -> bool {
+        if self.context.is_running() || self.global_state.story_battle().suspended() {
+            return false;
+        }
+        let Some(scene) = scenes.scn_scene() else { return false };
+        let Some(role) = scenes.get_resolved_role(self, -1) else { return false };
+        let Some(controller) = crate::openpal3::scene::RoleController::get_role_controller(role.clone()) else {
+            return false;
+        };
+        let layer = controller.inner::<crate::openpal3::scene::RoleController>().nav_layer();
+        scene.inner::<crate::openpal3::scene::ScnScene>()
+            .allows_saving(layer, role.transform().borrow().position())
+    }
+
     /// Compose the top-right status indicator for this frame. Called only
     /// when the player has control (no SCE proc running).
     pub fn render_status(&mut self, delta_sec: f32, scene_manager: ComRc<ISceneManager>) {
@@ -360,6 +389,7 @@ impl SceState {
             .set_battle_trial_enabled(self.global_state.story_battle().trial_enabled());
         let menu = self.menu_state.clone();
         let menu = menu.inner::<crate::openpal3::menu_state::Pal3MenuState>();
+        menu.set_save_allowed(self.can_save_here(&scene_manager));
         let role_position = scene_manager
             .get_resolved_role(self, -1)
             .map(|role| role.transform().borrow().position());
@@ -395,6 +425,51 @@ impl SceState {
                 &Mat44::inversed(&camera.transform().matrix()),
             )
         });
+        if !renderer.is_menu_open()
+            && let (Some(matrix), Some(scene), Some(role), Some(position)) = (
+                view_projection.as_ref(), scene_manager.scn_scene(),
+                scene_manager.get_resolved_role(self, -1),
+                role_position,
+            )
+            && let Some(controller) = crate::openpal3::scene::RoleController::get_role_controller(role)
+        {
+            let scene = scene.inner::<crate::openpal3::scene::ScnScene>();
+            let layer = controller.inner::<crate::openpal3::scene::RoleController>().nav_layer();
+            let ui = self.ui.ui();
+            let draw = ui.get_background_draw_list();
+            let pointer = ui.io().mouse_pos;
+            let mut over_save_point = false;
+            let mut near_save_point = false;
+            let _font = radiance::imgui::game_font(radiance::imgui::GameFontSize::LARGE)
+                .map(|font| ui.push_font(font));
+            for mut point in scene.save_points(layer) {
+                let near = crate::openpal3::scene::ScnScene::within_save_point(position, point);
+                near_save_point |= near;
+                point.y += 34.;
+                if let Some([x, y]) = project_world_point(matrix, point, ui.io().display_size) {
+                    let tint = if near { [1., 0.86, 0.45, 1.] } else { [0.42, 1., 0.85, 0.9] };
+                    draw.add_circle([x, y + 22.], 12., tint).thickness(3.).build();
+                    draw.add_rect([x - 38., y - 12.], [x + 38., y + 15.], [0.04, 0.14, 0.15, 0.93])
+                        .rounding(5.).filled(true).build();
+                    draw.add_text([x - 30., y - 11.], tint, "存档点");
+                    over_save_point |= near && (pointer[0] - x).abs() <= 40.
+                        && pointer[1] >= y - 15. && pointer[1] <= y + 36.;
+                }
+            }
+            if ui.is_mouse_clicked(imgui::MouseButton::Left) {
+                self.save_marker_press = (over_save_point && !ui.io().want_capture_mouse).then_some(pointer);
+            }
+            let tapped = ui.is_mouse_released(imgui::MouseButton::Left)
+                && self.save_marker_press.take().is_some_and(|start| {
+                    over_save_point && (start[0] - pointer[0]).hypot(start[1] - pointer[1]) < 18.
+                });
+            let pressed = self.input().get_key_state(radiance::input::Key::GamePadWest).pressed();
+            if near_save_point && self.can_save_here(&scene_manager) && (tapped || pressed) {
+                renderer.open_save_menu();
+            }
+        } else {
+            self.save_marker_press = None;
+        }
         let show_scene_title = self.curtain.abs() <= f32::EPSILON
             && self.mechanism_notice.is_none()
             && self.reward_notices.is_empty();
@@ -563,22 +638,25 @@ impl SceState {
             .take_requested_load()
     }
 
-    #[cfg(not(target_os = "vita"))]
     pub fn install_menu_preview(
         &self,
         cache: Rc<RefCell<radiance_scripting::services::texture_cache::ImguiTextureCache>>,
     ) {
-        self.menu_state
-            .inner::<crate::openpal3::menu_state::Pal3MenuState>()
-            .install_thumbnail_uploader(radiance_scripting::services::sprite::SpriteUploader::new(
-                &cache.borrow(),
-            ));
-        self.menu_state
-            .inner::<crate::openpal3::menu_state::Pal3MenuState>()
-            .install_preview(crate::openpal3::menu_preview::MenuPreview::new(
+        let menu = self.menu_state.inner::<crate::openpal3::menu_state::Pal3MenuState>();
+        let uploader = radiance_scripting::services::sprite::SpriteUploader::new(&cache.borrow());
+        menu.install_thumbnail_uploader(uploader.clone());
+        #[cfg(not(target_os = "vita"))]
+        menu.install_preview(crate::openpal3::menu_preview::MenuPreview::new(
                 self.asset_mgr.clone(),
                 cache,
             ));
+        #[cfg(target_os = "vita")]
+        menu.install_equipment_preview(
+            crate::openpal3::menu_equipment_preview::EquipmentPreview::new(
+                self.asset_mgr.clone(),
+                uploader,
+            ),
+        );
     }
 
     pub fn render_menu_preview(&self, engine: &mut dyn radiance::rendering::RenderingEngine) {

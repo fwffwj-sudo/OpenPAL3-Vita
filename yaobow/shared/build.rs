@@ -39,6 +39,7 @@ fn out_path(out_file: &str) -> PathBuf {
 
 fn generate_comdef(idl_file: &str, out_file: &str) {
     let idl_path = idl_path(idl_file);
+    println!("cargo:rerun-if-changed={}", idl_path.display());
     let out_path = out_path(out_file);
     let dependencies = crosscom_ccidl::generate_to_file(&idl_path, &out_path)
         .unwrap_or_else(|err| panic!("Failed to generate {}: {}", out_file, err));

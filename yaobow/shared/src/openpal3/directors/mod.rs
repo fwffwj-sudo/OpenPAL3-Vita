@@ -13,9 +13,13 @@ pub trait SceneManagerExtensions {
 
     fn get_resolved_role(&self, state: &SceState, role_id: i32) -> Option<ComRc<IEntity>> {
         let resolved = resolve_role_id(state, role_id);
-        self.scn_scene()?
-            .inner::<crate::openpal3::scene::ScnScene>()
-            .get_role_entity(resolved)
+        let component = self.scn_scene()?;
+        let scene = component.inner::<crate::openpal3::scene::ScnScene>();
+        if resolved == 5 && state.asset_mgr().game() == crate::GameType::PAL3 {
+            scene.load_huaying_actor()
+        } else {
+            scene.get_role_entity(resolved)
+        }
     }
 
     fn resolve_role_do<T, F: Fn(ComRc<IEntity>, &RoleController) -> T>(

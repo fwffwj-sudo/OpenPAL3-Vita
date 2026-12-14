@@ -1,3 +1,5 @@
+use fileformats::pal3::gdb::MagicDefinition;
+
 use super::{CombatRng, native_integer, timeline::ACTOR_SLOTS};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,7 +29,9 @@ pub struct SpellTargetReport {
     pub target: usize,
     pub missed: bool,
     pub hp_change: i32,
+    pub hp_delta: i32,
     pub poison_changed: bool,
+    pub charge_restarted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +39,37 @@ pub struct SpellReport {
     pub targets: Vec<SpellTargetReport>,
     pub qi_change: i32,
     pub mp_change: i32,
+}
+
+pub(super) fn enemy_hp_recovery(spell: &MagicDefinition) -> bool {
+    spell.kind == 3
+        && matches!(spell.target_mode, 1 | 2)
+        && spell.qi_cost == 0
+        && spell.mp_cost >= 0
+        && spell.resource_amounts[0] > 0
+        && spell.resource_modes[0] == 0
+        && spell.resource_amounts[1..].iter().all(|&amount| amount == 0)
+        && spell.conditions.iter().all(|&condition| condition == 0)
+}
+
+/// Party actions whose entire packet is the authored HP effect.
+pub(super) fn party_hp_effect(spell: &MagicDefinition) -> Option<i32> {
+    let hp = i32::from(spell.resource_amounts[0]);
+    let supported = match spell.kind {
+        2 => hp < 0 && matches!(spell.target_mode, 3 | 4),
+        3 => hp > 0 && matches!(spell.target_mode, 1 | 2),
+        0 => (hp > 0 && matches!(spell.target_mode, 1 | 2))
+            || (hp < 0 && matches!(spell.target_mode, 3 | 4)),
+        _ => false,
+    };
+    (supported
+        && spell.prerequisite == -1
+        && spell.qi_cost >= 0
+        && spell.mp_cost >= 0
+        && spell.resource_modes[0] == 0
+        && spell.resource_amounts[1..].iter().all(|&amount| amount == 0)
+        && spell.conditions.iter().all(|&condition| condition == 0))
+        .then_some(hp)
 }
 
 /// Native 0x4f98b0 case 2, enemy caster branch. Enemy damage uses 0.1+0.05*Lv,
@@ -48,7 +83,15 @@ pub fn enemy_spell_delta(level: i32, amount: i16, rng: &mut CombatRng) -> i32 {
         } else {
             0
         };
-    let mut magnitude = truncated.wrapping_abs();
+    let magnitude = vary_spell_magnitude(truncated.wrapping_abs(), rng);
+    if amount <= 0 {
+        magnitude.wrapping_neg()
+    } else {
+        magnitude
+    }
+}
+
+fn vary_spell_magnitude(mut magnitude: i32, rng: &mut CombatRng) -> i32 {
     let spread = native_integer((f64::from(magnitude) * f64::from(0.1f32)) as f32).unsigned_abs();
     if spread != 0 {
         let offset = (rng.next_u15() % spread) as i32;
@@ -58,11 +101,29 @@ pub fn enemy_spell_delta(level: i32, amount: i16, rng: &mut CombatRng) -> i32 {
             magnitude.wrapping_sub(offset)
         };
     }
-    if amount <= 0 {
-        magnitude.wrapping_neg()
-    } else {
-        magnitude
+    magnitude
+}
+
+/// GDB values use twentieths of the per-level coefficient for elemental damage.
+pub(super) fn party_spell_delta(
+    level: i32,
+    amount: i32,
+    elements: [bool; 5],
+    position_element: Option<usize>,
+    rng: &mut CombatRng,
+) -> i32 {
+    let value = i64::from(amount.unsigned_abs()) * (i64::from(level) + 20);
+    let magnitude = if value > 0 { (value - 1) / 20 } else { value.abs() / 20 };
+    let mut magnitude = vary_spell_magnitude(magnitude.min(i64::from(i32::MAX / 4)) as i32, rng);
+    if let Some(element) = position_element {
+        if elements[element] {
+            magnitude = magnitude * 3 / 2;
+        }
+        if elements[[1, 3, 4, 2, 0][element]] {
+            magnitude = (magnitude + 1) / 2;
+        }
     }
+    -magnitude
 }
 
 #[cfg(test)]
@@ -77,6 +138,43 @@ mod tests {
         loaders::stats::{StatsData, test_data_with_magic},
         states::stats::{Attributes, Resources},
     };
+
+    #[test]
+    fn elemental_damage_uses_caster_level_and_the_formation_multiplier() {
+        let wind = [false, false, true, false, false];
+        for seed in 0..32 {
+            let mut rng = CombatRng::new(seed);
+            let neutral = -party_spell_delta(4, -25, wind, None, &mut rng);
+            let mut rng = CombatRng::new(seed);
+            let matched = -party_spell_delta(4, -25, wind, Some(2), &mut rng);
+            let mut rng = CombatRng::new(seed);
+            let opposed = -party_spell_delta(4, -25, wind, Some(3), &mut rng);
+            assert_eq!(matched, neutral * 3 / 2);
+            assert_eq!(opposed, (neutral + 1) / 2);
+            assert!((27..=31).contains(&neutral));
+        }
+    }
+
+    #[test]
+    fn enemy_group_heal_targets_its_own_side_and_spends_mp_once() {
+        let mut spell = MagicDefinition {
+            id: 228, kind: 3, target_mode: 2, mp_cost: 32,
+            prerequisite: -1, ..MagicDefinition::default()
+        };
+        spell.resource_amounts[0] = 200;
+        let data = test_data_with_magic(&[spell]);
+        let profile = EnemyAiProfile { role_id: 7303, spells: [228, 0, 0, 0], uses_items: false };
+        let mut actors = std::array::from_fn(|slot| [0, 5, 6].contains(&slot).then(|| actor(3)));
+        for slot in [0, 5, 6] {
+            actors[slot].as_mut().unwrap().vitals.current.hp = 9900;
+        }
+        let mut battle = BattleState::new(actors, Opening::Normal, 1, 0);
+        let targets = SpellTargets::Group(std::array::from_fn(|slot| matches!(slot, 5 | 6)));
+        let report = battle.resolve_enemy_spell(5, &profile, 228, targets, [true; ACTOR_SLOTS], &data).unwrap();
+        assert_eq!(report.targets.iter().map(|target| target.hp_change).collect::<Vec<_>>(), [100, 100]);
+        assert_eq!(battle.actor(0).unwrap().vitals.current.hp, 9900);
+        assert_eq!(report.mp_change, -32);
+    }
     use fileformats::pal3::gdb::MagicDefinition;
 
     fn actor(level: i32) -> PhysicalActor {
@@ -109,6 +207,52 @@ mod tests {
         };
         spell.resource_amounts[0] = -25;
         spell
+    }
+
+    #[test]
+    fn warm_mist_heals_living_enemy_allies_without_reviving_or_overflowing_hp() {
+        let mut spell = definition(202, 1);
+        spell.kind = 3;
+        spell.mp_cost = 6;
+        spell.resource_amounts[0] = 40;
+        let data = test_data_with_magic(&[spell]);
+        let profile = EnemyAiProfile { role_id: 7303, spells: [202, 0, 0, 0], uses_items: false };
+        let mut actors = std::array::from_fn(|_| None);
+        for slot in [0, 5, 6] {
+            actors[slot] = Some(actor(3));
+        }
+        actors[0].as_mut().unwrap().vitals.current.hp = 9970;
+        actors[6].as_mut().unwrap().vitals.current.hp = 9980;
+        let mut battle = BattleState::new(actors, Opening::Normal, 1, 0);
+        let draws_before_cast = battle.rng().draws();
+        assert_eq!(
+            battle.resolve_enemy_spell(5, &profile, 202, SpellTargets::Single(0), [true; ACTOR_SLOTS], &data),
+            Err(SpellError::InvalidTarget)
+        );
+        let report = battle.resolve_enemy_spell(5, &profile, 202, SpellTargets::Single(6), [false; ACTOR_SLOTS], &data).unwrap();
+        assert_eq!(report.targets[0].hp_change, 20);
+        assert_eq!(report.mp_change, -6);
+        assert_eq!(battle.actor(6).unwrap().vitals.current.hp, 10000);
+        assert_eq!(battle.actor(0).unwrap().vitals.current.hp, 9970);
+        assert_eq!(battle.rng().draws(), draws_before_cast);
+        assert_eq!(
+            battle.resolve_enemy_spell(5, &profile, 202, SpellTargets::Single(6), [true; ACTOR_SLOTS], &data),
+            Err(SpellError::InvalidTarget)
+        );
+        assert_eq!(battle.actor(5).unwrap().vitals.current.mp, 94);
+
+        let mut actors = std::array::from_fn(|_| None);
+        actors[5] = Some(actor(3));
+        let mut fallen = actor(3);
+        fallen.vitals.current.hp = 0;
+        fallen.vitals.enabled = false;
+        actors[6] = Some(fallen);
+        let mut battle = BattleState::new(actors, Opening::Normal, 1, 0);
+        let report = battle.resolve_enemy_spell_packet(
+            5, &profile, 202, SpellTargets::Single(6), [true; ACTOR_SLOTS], &data,
+        ).unwrap();
+        assert!(report.targets[0].missed);
+        assert_eq!(battle.actor(6).unwrap().vitals.current.hp, 0);
     }
 
     #[test]

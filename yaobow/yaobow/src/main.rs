@@ -21,7 +21,11 @@ pub fn main() {
     #[cfg(vita)]
     {
         init_vita_logger();
-        log::info!("OpenPAL3 Vita test 23 (v0.1.0-alpha.1)");
+        if let Some(build) = shared::ydirs::VITA_BETA_BUILD {
+            log::info!("OpenPAL3 Vita beta build {build}");
+        } else {
+            log::info!("OpenPAL3 Vita test 23 (v0.1.0-alpha.1)");
+        }
         register_opengb_video_decoders();
         run_openpal3();
     }
@@ -198,7 +202,12 @@ fn init_logger(agent_sink: Option<AgentLogSink>) {
 
 #[cfg(vita)]
 fn init_vita_logger() {
-    if let Ok(file) = std::fs::File::create("ux0:data/pal3-vita.log") {
+    let path = if shared::ydirs::VITA_BETA_BUILD.is_some() {
+        "ux0:data/pal3-vita-beta.log"
+    } else {
+        "ux0:data/pal3-vita.log"
+    };
+    if let Ok(file) = std::fs::File::create(path) {
         let logger = simplelog::WriteLogger::new(
             simplelog::LevelFilter::Info,
             simplelog::Config::default(),

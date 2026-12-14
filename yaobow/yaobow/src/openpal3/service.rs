@@ -71,6 +71,7 @@ pub struct Pal3Service {
     /// instance so a `New Game` after browsing the menu doesn't
     /// re-mount the vfs or re-decode assets.
     asset_managers: RefCell<HashMap<String, Rc<AssetManager>>>,
+    ui_atlas: RefCell<Option<(Rc<AssetManager>, ComRc<IPal3UiAtlas>)>>,
     /// Imgui texture cache shared by the generic sprite/atlas loaders
     /// (`create_sprite_service` / `create_ui_atlas`) and the dialog
     /// renderer to upload + frame-gate UI textures. Installed once at
@@ -122,6 +123,7 @@ impl Pal3Service {
         ComRc::from_object(Self {
             app,
             asset_managers: RefCell::new(HashMap::new()),
+            ui_atlas: RefCell::new(None),
             texture_cache: RefCell::new(None),
             thumbnail_uploader: RefCell::new(None),
             script_factory: RefCell::new(None),
@@ -139,6 +141,7 @@ impl Pal3Service {
     /// Install the imgui texture cache so the sprite/atlas loaders and
     /// dialog renderer can upload UI textures. Called once at boot.
     pub fn set_texture_cache(&self, cache: Rc<RefCell<ImguiTextureCache>>) {
+        self.ui_atlas.borrow_mut().take();
         *self.thumbnail_uploader.borrow_mut() = Some(
             radiance_scripting::services::sprite::SpriteUploader::new(&cache.borrow()),
         );
@@ -154,6 +157,7 @@ impl Pal3Service {
     /// service ↔ host-context ↔ script-CCW reference cycle at teardown.
     pub fn clear_script_factory(&self) {
         *self.script_factory.borrow_mut() = None;
+        self.ui_atlas.borrow_mut().take();
     }
 
     /// Build the scripted-dialog-box dependencies threaded into a fresh
@@ -206,9 +210,14 @@ impl Pal3Service {
     /// into the status renderer so the in-game menu screen can resolve
     /// `ui/GameMainUI/*` sprites). Requires the texture cache.
     fn build_ui_atlas(&self, asset_mgr: Rc<AssetManager>) -> Option<ComRc<IPal3UiAtlas>> {
+        if let Some((assets, atlas)) = self.ui_atlas.borrow().as_ref()
+            && Rc::ptr_eq(assets, &asset_mgr)
+        {
+            return Some(atlas.clone());
+        }
         let cache = self.texture_cache.borrow().clone()?;
         let sprites = SpriteService::create(asset_mgr.vfs_rc(), cache);
-        let kind = match self.last_game.get() {
+        let kind = match asset_mgr.game() {
             GameType::PAL3A => AtlasManifest::Plug,
             _ => AtlasManifest::Tli,
         };
@@ -217,7 +226,9 @@ impl Pal3Service {
             Pal3UiAtlas::manifest_path(kind),
         )
         .ok()?;
-        Some(Pal3UiAtlas::create(sprites, &manifest, kind))
+        let atlas = Pal3UiAtlas::create(sprites, &manifest, kind);
+        *self.ui_atlas.borrow_mut() = Some((asset_mgr, atlas.clone()));
+        Some(atlas)
     }
 
     /// Returns the cached `AssetManager` for `asset_path`, mounting
@@ -296,7 +307,6 @@ impl Pal3Service {
             let path = self.last_asset_path.borrow().clone();
             let factory = self.script_factory.borrow().clone();
             if let (Some(path), Some(factory)) = (path, factory) {
-                let menu = factory.make_pal3_start_menu(&path);
                 current
                     .inner::<AdventureDirector>()
                     .sce_vm_mut()
@@ -304,8 +314,12 @@ impl Pal3Service {
                     .bgm_source()
                     .stop();
                 let scene_manager = self.app.engine().borrow().scene_manager().clone();
+                scene_manager.unset_director();
                 scene_manager.unload_all_scenes();
+                drop(current);
+                let menu = factory.make_pal3_start_menu(&path);
                 scene_manager.set_director(menu);
+                log::info!("PAL3 returned to the start menu");
             } else {
                 log::error!("Cannot return to the PAL3 menu: launch context is unavailable");
             }
@@ -582,7 +596,6 @@ impl IPal3ServiceImpl for Pal3Service {
         if let Some(bridge) = self.agent_bridge.borrow().as_ref() {
             adv.set_agent_bridge(bridge.clone());
         }
-        #[cfg(not(target_os = "vita"))]
         if let Some(cache) = self.texture_cache.borrow().as_ref() {
             adv.sce_vm().state().install_menu_preview(cache.clone());
         }
@@ -619,7 +632,6 @@ impl IPal3ServiceImpl for Pal3Service {
         if let Some(bridge) = self.agent_bridge.borrow().as_ref() {
             adv.set_agent_bridge(bridge.clone());
         }
-        #[cfg(not(target_os = "vita"))]
         if let Some(cache) = self.texture_cache.borrow().as_ref() {
             adv.sce_vm().state().install_menu_preview(cache.clone());
         }
@@ -675,19 +687,7 @@ impl IPal3ServiceImpl for Pal3Service {
     }
 
     fn create_ui_atlas(&self, asset_path: &str) -> Option<ComRc<IPal3UiAtlas>> {
-        let sprites = self.create_sprite_service(asset_path)?;
-        let asset_mgr = self.asset_manager_for(asset_path);
-        // PAL3A replaces PAL3's text UI_opt.tli with the UIArtist.plug
-        // manifest. Pick the format by the active game variant.
-        let kind = match self.last_game.get() {
-            GameType::PAL3A => AtlasManifest::Plug,
-            _ => AtlasManifest::Tli,
-        };
-        let path = Pal3UiAtlas::manifest_path(kind);
-        let manifest = common::store_ext::StoreExt2::read_to_end(asset_mgr.vfs(), path)
-            .inspect_err(|error| log::warn!("Cannot read PAL3 menu manifest {path}: {error}"))
-            .ok()?;
-        Some(Pal3UiAtlas::create(sprites, &manifest, kind))
+        self.build_ui_atlas(self.asset_manager_for(asset_path))
     }
 
     fn exit_app(&self) {

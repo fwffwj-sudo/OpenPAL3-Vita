@@ -15,6 +15,8 @@
 
 这个分支基于 [OpenPAL3](https://github.com/dontpanic92/OpenPAL3) 开发 Vita 实机移植，保留上游项目和许可证。VPK 安装方式、开发进度和实测范围见 [Vita 测试说明](docs/VITA_ALPHA.md)。
 
+下一轮私有测试的主线通关路线、系统补全顺序和实机验收条件见 [Vita Beta 项目规划](docs/VITA_BETA_PLAN.md)。
+
 ## 📢 声明
 
 - 仙三开源版不附带任何《仙剑奇侠传三》的游戏数据，因此您必须拥有《仙剑奇侠传三》的正版拷贝才可以正常运行仙三开源版。

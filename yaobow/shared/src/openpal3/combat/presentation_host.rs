@@ -1215,6 +1215,8 @@ pub struct BattlePresentationHost {
         std::rc::Rc<crate::openpal3::loaders::stats::StatsData>,
         std::rc::Rc<fileformats::pal3::effect_link::EffectLinks>,
     )>,
+    trial_enemy_profiles: [Option<EnemyAiProfile>; ACTOR_SLOTS],
+    trial_enemy_retry_at: [f32; ACTOR_SLOTS],
     actor_tasks: [ActorTaskQueue<Phase>; ACTOR_SLOTS],
     reaction_playback: [Option<(u64, u64)>; ACTOR_SLOTS],
     idle_reactions: [Option<HitReaction>; ACTOR_SLOTS],
@@ -1266,6 +1268,8 @@ impl BattlePresentationHost {
             guards: std::array::from_fn(|_| None),
             casts: std::array::from_fn(|_| None),
             trial_casting: None,
+            trial_enemy_profiles: [None; ACTOR_SLOTS],
+            trial_enemy_retry_at: [0.; ACTOR_SLOTS],
             actor_tasks: std::array::from_fn(|_| ActorTaskQueue::default()),
             reaction_playback: [None; ACTOR_SLOTS],
             idle_reactions: std::array::from_fn(|_| None),
@@ -1299,7 +1303,40 @@ impl BattlePresentationHost {
             let role = data
                 .combat_role(actor.role_id.context("Missing enemy role")?)
                 .context("Unknown enemy role")?;
-            let profile = EnemyAiProfile::from_role(role);
+            let mut profile = EnemyAiProfile::from_role(role);
+            for i in 0..profile.spells.len() {
+                let spell_id = profile.spells[i];
+                if spell_id == 0 {
+                    continue;
+                }
+                let candidate = EnemyAiProfile { spells: [spell_id, 0, 0, 0], ..profile };
+                let Some(spell) = data.magic(spell_id) else {
+                    profile.spells[i] = 0;
+                    continue;
+                };
+                let targets = match spell.target_mode {
+                    1 => super::magic::SpellTargets::Single(source),
+                    2 => super::magic::SpellTargets::Group(std::array::from_fn(|slot| {
+                        slot >= 5 && actors[slot].is_some()
+                    })),
+                    3 => super::magic::SpellTargets::Single(
+                        (0..5).find(|&slot| actors[slot].is_some()).context("Missing player")?,
+                    ),
+                    _ => super::magic::SpellTargets::Group(std::array::from_fn(|slot| {
+                        slot < 5 && actors[slot].is_some()
+                    })),
+                };
+                let supported = candidate.validate_trial_spells(&data).is_ok()
+                    && self.commands.battle()
+                        .validate_enemy_spell(source, &candidate, spell_id, targets, &data, false)
+                        .is_ok()
+                    && links.get(spell_id).is_some();
+                if !supported {
+                    profile.spells[i] = 0;
+                    log::warn!("PAL3 enemy {} carries an unsupported spell {spell_id}", role.id);
+                }
+            }
+            self.trial_enemy_profiles[source] = Some(profile);
             super::ai::choose_offensive_action(
                 &actors,
                 source,
@@ -1311,14 +1348,19 @@ impl BattlePresentationHost {
             .map_err(|error| anyhow::anyhow!("Unsupported trial AI {}: {error:?}", role.id))?;
             for spell_id in profile.spells.into_iter().filter(|&id| id != 0) {
                 let spell = data.magic(spell_id).context("Unknown trial spell")?;
-                if actors[..5]
-                    .iter()
-                    .flatten()
-                    .any(|actor| actor.vitals.money_shield)
+                if matches!(spell.target_mode, 3 | 4)
+                    && actors[..5]
+                        .iter()
+                        .flatten()
+                        .any(|actor| actor.vitals.money_shield)
                 {
                     bail!("Unsupported trial spell money-shield presentation");
                 }
                 let targets = match spell.target_mode {
+                    1 => super::magic::SpellTargets::Single(source),
+                    2 => super::magic::SpellTargets::Group(std::array::from_fn(|slot| {
+                        slot >= 5 && actors[slot].is_some()
+                    })),
                     3 => super::magic::SpellTargets::Single(
                         (0..5)
                             .find(|&slot| actors[slot].is_some())
@@ -1353,8 +1395,12 @@ impl BattlePresentationHost {
                 .context("Missing caster controller")?;
                 let animation = enemy_cast_animation(&data, profile.role_id, spell_id)
                     .map_err(|error| anyhow::anyhow!("Unsupported trial cast pose: {error:?}"))?;
-                CastingAnimation::new(controller, animation)
-                    .map_err(|error| anyhow::anyhow!("Cannot preload trial casting: {error:?}"))?;
+                if CastingAnimation::prepare_optional(controller, animation)
+                    .map_err(|error| anyhow::anyhow!("Cannot preload trial casting: {error:?}"))?
+                    .is_none()
+                {
+                    log::info!("PAL3 enemy {} uses spell {spell_id} without a cast pose", role.id);
+                }
             }
         }
         self.trial_casting = Some((data, links));
@@ -1443,17 +1489,99 @@ impl BattlePresentationHost {
         self.ui.cancel();
     }
 
-    pub fn draw_ui(&mut self, ui: &imgui::Ui, names: &[String; ACTOR_SLOTS]) {
-        self.draw_controls(ui, names, true);
+    pub(super) fn trial_item_source(&self) -> Option<usize> {
+        let source = self.ui.recovery_source()?;
+        self.actor_idle()[source].then_some(source)
     }
 
-    pub(crate) fn draw_trial_ui(&mut self, ui: &imgui::Ui, names: &[String; ACTOR_SLOTS]) {
-        if let Some((data, _)) = &self.trial_casting {
-            ui.window("PAL3 spell trial")
+    pub(super) fn trial_party_action_source(&self) -> Option<(usize, bool)> {
+        let (source, skill) = self.ui.party_action_source()?;
+        self.actor_idle()[source].then_some((source, skill))
+    }
+
+    pub(super) fn has_party_spell_timing(&self, spell: u32) -> bool {
+        self.trial_casting
+            .as_ref()
+            .and_then(|(_, links)| links.get(spell))
+            .is_some_and(|link| SpellTiming {
+                first_visual: link.stages[0].start_time,
+                second_visual: link.stages[1].start_time,
+                effect: link.effect_time,
+            }.valid())
+    }
+
+    pub(super) fn use_trial_party_spell(
+        &mut self,
+        spell: &fileformats::pal3::gdb::MagicDefinition,
+        rank: u8,
+        targets: super::magic::SpellTargets,
+    ) -> Result<(), CommandError> {
+        let (source, skill) = self.trial_party_action_source().ok_or(CommandError::NotReady)?;
+        if skill != (spell.kind == 0) || !self.has_party_spell_timing(spell.id) {
+            return Err(CommandError::UnknownEffectLink);
+        }
+        let id = self.commands.queue_party_spell(source, spell, rank, targets)?;
+        self.queued[source] = Some(id);
+        self.ui.cancel();
+        Ok(())
+    }
+
+    pub(super) fn use_trial_recovery(&mut self, target: usize, effect: super::battle::RecoveryEffect) -> bool {
+        let Some(source) = self.trial_item_source() else {
+            return false;
+        };
+        if !self.can_use_trial_recovery(target, effect) {
+            return false;
+        }
+        if !self.commands.use_recovery(source, target, effect) {
+            return false;
+        }
+        self.ui.cancel();
+        true
+    }
+
+    pub(super) fn can_use_trial_recovery(&self, target: usize, effect: super::battle::RecoveryEffect) -> bool {
+        target < 5
+            && self.commands.battle().can_receive_recovery(target, effect)
+            && (!effect.revive
+                || (self.actor_idle()[target] && self.idle_reactions[target].is_none()))
+    }
+
+    pub(super) fn try_trial_escape(&mut self) -> Option<bool> {
+        let source = self.ui.take_escape_source()?;
+        if !self.turns_allowed || !self.actor_idle()[source] {
+            return None;
+        }
+        self.commands.try_player_escape(source)
+    }
+
+    pub fn draw_ui(&mut self, ui: &imgui::Ui, names: &[String; ACTOR_SLOTS]) {
+        self.draw_controls(ui, names, false, false, false);
+    }
+
+    pub(crate) fn draw_trial_ui(
+        &mut self,
+        ui: &imgui::Ui,
+        names: &[String; ACTOR_SLOTS],
+        escape_supported: bool,
+    ) {
+        if self.trial_item_source().is_none()
+            && self.trial_party_action_source().is_none()
+            && let Some((data, _)) = &self.trial_casting
+            && (self.casts.iter().any(Option::is_some)
+                || (0..ACTOR_SLOTS).any(|slot| {
+                    self.commands.battle().actor(slot).is_some_and(|actor| {
+                        actor.vitals.enabled && actor.poison.active.contains(&true)
+                    })
+                }))
+        {
+            let _font = radiance::imgui::game_font(radiance::imgui::GameFontSize::LARGE)
+                .map(|font| ui.push_font(font));
+            ui.window("战斗状态##pal3-spell-status")
+                .position([12., 12.], imgui::Condition::Always)
+                .movable(false)
                 .always_auto_resize(true)
                 .build(|| {
-                    ui.text("Experimental spell presentation");
-                    ui.text("VFX, tint and spell audio are not rendered.");
                     for (slot, cast) in self.casts.iter().enumerate() {
                         if let Some(spell) = cast.as_ref().and_then(CastingPresentation::name_spell)
                         {
@@ -1465,23 +1593,33 @@ impl BattlePresentationHost {
                         }
                     }
                     for (slot, name) in names.iter().enumerate() {
-                        if let Some(actor) = self.commands.battle().actor(slot) {
-                            for (index, poison) in ["wind", "thunder", "water", "fire", "earth"]
+                        if let Some(actor) = self.commands.battle().actor(slot)
+                            && actor.vitals.enabled
+                            && !actor.vitals.removed
+                        {
+                            for (index, poison) in ["风毒", "雷毒", "水毒", "火毒", "土毒"]
                                 .into_iter()
                                 .enumerate()
                             {
                                 if actor.poison.active[index] {
-                                    ui.text(format!("{name}: {poison} poison"));
+                                    ui.text(format!("{name}  {poison}"));
                                 }
                             }
                         }
                     }
                 });
         }
-        self.draw_controls(ui, names, false);
+        self.draw_controls(ui, names, true, escape_supported, false);
     }
 
-    fn draw_controls(&mut self, ui: &imgui::Ui, names: &[String; ACTOR_SLOTS], allow_defend: bool) {
+    fn draw_controls(
+        &mut self,
+        ui: &imgui::Ui,
+        names: &[String; ACTOR_SLOTS],
+        recovery: bool,
+        escape_supported: bool,
+        resolving_action: bool,
+    ) {
         if !self.entry_finished
             || self.blocked.is_some()
             || self.ending.is_some()
@@ -1492,17 +1630,20 @@ impl BattlePresentationHost {
             self.ui.cancel();
             return;
         }
-        let guard_supported = allow_defend
-            && self
-                .ui
-                .selected_source()
-                .is_some_and(|source| self.guard_supported(source));
+        let guard_supported = self
+            .ui
+            .selected_source()
+            .is_some_and(|source| self.guard_supported(source));
         self.ui.draw_with_actor_idle(
             ui,
             &self.commands,
             names,
             self.actor_idle(),
+            &self.arena.rest_positions,
             guard_supported,
+            recovery,
+            escape_supported,
+            resolving_action,
         );
     }
 
@@ -1674,8 +1815,7 @@ impl BattlePresentationHost {
             || self.idle_reactions.iter().any(Option::is_some)
     }
 
-    /// Native 0x4f7910 does not wait for enemy group14. The basic trial
-    /// freezes the scene at settlement capture; native ending admission is separate.
+    /// Native 0x4f7910 can select the result while enemy group14 is active.
     fn trial_terminal_blocked(&self) -> bool {
         !self.entry_finished
             || self.queued.iter().flatten().any(|&id| {
@@ -1817,43 +1957,30 @@ impl BattlePresentationHost {
         {
             return Ok(());
         }
-        let ready: Vec<_> = self
-            .commands
-            .ready_actors()
-            .filter(|&slot| slot >= 5)
-            .collect();
-        for source in ready {
-            if self.actor_idle()[source]
-                && self.queued[source].is_none()
-                && self.melees[source].is_none()
-                && self.guards[source].is_none()
-                && self.casts[source].is_none()
-                && self.arena.actor_at_rest(source)?
-            {
-                if self.trial_casting.is_none() {
-                    bail!("Trial offensive AI has not been admitted");
-                }
-                let role = self
-                    .commands
-                    .battle()
-                    .actor(source)
-                    .unwrap()
-                    .role_id
-                    .unwrap();
-                let profile = EnemyAiProfile::from_role(data.combat_role(role).unwrap());
-                let at_rest = self.at_rest()?;
-                self.queued[source] = self
-                    .commands
-                    .queue_enemy_offensive_with_markers(
-                        source,
-                        &profile,
-                        at_rest,
-                        data,
-                        Some(AttackMarkers::NATIVE),
-                    )
-                    .map_err(|error| {
-                        anyhow::anyhow!("Cannot queue trial offensive AI: {error:?}")
-                    })?;
+        if self.trial_casting.is_none() {
+            bail!("Trial offensive AI has not been admitted");
+        }
+        let rest = self.at_rest()?;
+        let mut eligible = self.actor_idle();
+        for slot in 5..ACTOR_SLOTS {
+            eligible[slot] &= rest[slot] && self.time >= self.trial_enemy_retry_at[slot];
+        }
+        let mut targets = rest;
+        for (slot, eligible) in targets.iter_mut().enumerate().take(5) {
+            // A moving attacker can be selected. The hit marker samples its
+            // position again, so two actors who leave formation can both evade.
+            *eligible |= self.melees[slot].is_some();
+        }
+        while let Some(source) = self.commands.first_ready(eligible).filter(|&slot| slot >= 5) {
+            eligible[source] = false;
+            let profile = self.trial_enemy_profiles[source].context("Missing trial enemy profile")?;
+            self.queued[source] = self.commands
+                .queue_enemy_offensive_with_markers(
+                    source, &profile, targets, data, Some(AttackMarkers::NATIVE),
+                )
+                .map_err(|error| anyhow::anyhow!("Cannot queue trial offensive AI: {error:?}"))?;
+            if self.queued[source].is_none() {
+                self.trial_enemy_retry_at[source] = self.time + 0.15;
             }
         }
         Ok(())
@@ -1890,6 +2017,20 @@ impl BattlePresentationHost {
         terminal: &mut BattleTerminal,
     ) -> Result<PresentationHostStep> {
         self.advance_with_terminal(delta_sec, EndingUiInput::default(), true, Some(terminal))
+    }
+
+    pub(super) fn advance_trial_ending(
+        &mut self,
+        delta: f32,
+        input: EndingUiInput,
+        manage_music: bool,
+    ) -> Result<PresentationHostStep> {
+        let step = self.advance_with_ending_input(f64::from(delta), input, manage_music)?;
+        if self.ending.as_ref().and_then(BattleEndingHost::victory_presentation).is_some() {
+            self.advance_ending_rows_to(self.time)?;
+            self.advance_ending_gauges(delta)?;
+        }
+        Ok(step)
     }
 
     fn advance_with_terminal(
@@ -1996,16 +2137,18 @@ impl BattlePresentationHost {
                     self.queue_attack_command(source, target)
                 }
                 BattleUiCommand::Defend { source } => self.queue_defend_command(source),
+                BattleUiCommand::Escape { .. } => Err(CommandError::NotActive),
             });
         }
         self.commands
             .set_paused(self.ui.is_open() || self.round_limit_reached);
         let mut events = self.commands.expire_defends_for_mode(self.turns_allowed);
-        events.extend(
-            self.commands
-                .advance_to(now)
-                .map_err(|error| anyhow::anyhow!("Cannot advance battle clock: {error:?}"))?,
-        );
+        let tick = if terminal.is_some() {
+            self.commands.advance_trial_clock(now, true)
+        } else {
+            self.commands.advance_to(now)
+        };
+        events.extend(tick.map_err(|error| anyhow::anyhow!("Cannot advance battle clock: {error:?}"))?);
         let mut expired_guards = vec![];
         for event in events {
             match event {
@@ -2059,8 +2202,10 @@ impl BattlePresentationHost {
                     self.guard_idle_playback[source] = None;
                 }
                 CommandEvent::DefendEnded { source, .. } => expired_guards.push(source),
-                CommandEvent::SpellPreparing { id, source, .. }
-                    if self.queued[source] == Some(id) && self.trial_casting.is_some() => {}
+                CommandEvent::SpellPreparing { id, source, spell_id }
+                    if self.queued[source] == Some(id) && self.trial_casting.is_some() => {
+                        log::info!("PAL3 spell preparing slot {source}: {spell_id}");
+                    }
                 CommandEvent::SpellReady { id, source, .. }
                     if self.queued[source] == Some(id) && self.trial_casting.is_some() =>
                 {
@@ -2116,6 +2261,17 @@ impl BattlePresentationHost {
                     active_presentations: 0,
                 },
             ) {
+                self.turns_allowed = false;
+                self.ui.cancel();
+                self.commands.set_running(false);
+                for queued in self.queued.iter_mut().filter_map(Option::take) {
+                    self.commands.cancel(queued).map_err(|error| {
+                        anyhow::anyhow!("Cannot cancel preparation at battle end: {error:?}")
+                    })?;
+                }
+                for cast in self.casts.iter_mut().flatten() {
+                    cast.cancel_for_ending();
+                }
                 if phase == TerminalPhase::Defeat {
                     self.restore_defeat_opacity()?;
                 } else if phase == TerminalPhase::Victory {
@@ -2199,6 +2355,17 @@ impl BattlePresentationHost {
                 report.disabled[slot] |= disabled;
             }
             for turn in &turns.turns {
+                if turn.escaped {
+                    let slot = turn.source;
+                    let entity = self.arena.actor(slot).context("Missing escaping actor")?;
+                    let controller = RoleController::get_role_controller(entity)
+                        .context("Missing escaping actor controller")?;
+                    controller.inner::<RoleController>().set_active(false);
+                    self.idle_reactions[slot] = None;
+                    self.reaction_playback[slot] = None;
+                    let role = self.commands.battle().actor(slot).and_then(|actor| actor.role_id);
+                    log::info!("PAL3 enemy escaped: slot {slot}, role {role:?}, turn {}", turn.processed);
+                }
                 for tick in &turn.poison {
                     if tick.hp_change < 0 {
                         self.receive_damage(turn.source)?;
@@ -2223,6 +2390,11 @@ impl BattlePresentationHost {
             {
                 self.advance_unowned(slot, report)?;
             }
+        }
+        // Use the same snapshot for both sides during a single marker scan.
+        if self.melees.iter().any(Option::is_some) {
+            let positions = self.at_rest()?;
+            self.commands.set_target_positions(positions);
         }
         for slot in 0..ACTOR_SLOTS {
             if self.casts[slot].is_some() {
@@ -2252,14 +2424,16 @@ impl BattlePresentationHost {
                     .as_ref()
                     .and_then(|callback| callback.effect.as_ref())
                     .map(|effect| {
-                        effect
-                            .targets
-                            .iter()
+                        effect.targets.iter().filter_map(|target| {
+                            if target.hp_change > 0 {
+                                log::info!(
+                                    "PAL3 combat spell {} restored {} HP to slot {}",
+                                    step.spell_id, target.hp_change, target.target
+                                );
+                            }
                             // 0x4f2eef adds the actor callback only for negative damage.
-                            // Poison application alone does not play a hit animation.
-                            .filter(|target| !target.missed && target.hp_change < 0)
-                            .map(|target| target.target)
-                            .collect()
+                            (!target.missed && target.hp_change < 0).then_some(target.target)
+                        }).collect()
                     })
                     .unwrap_or_default();
                 for (slot, disabled) in self.commands.normalize_resources().into_iter().enumerate()

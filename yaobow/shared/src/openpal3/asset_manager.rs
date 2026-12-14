@@ -8,6 +8,7 @@ use ini::Ini;
 use mini_fs::MiniFs;
 use mini_fs::prelude::*;
 use radiance::comdef::{IAnimatedMeshComponent, IEntity, IScene};
+use radiance::components::mesh::AnimatedMeshComponent;
 use radiance::math::Vec3;
 use radiance::rendering::ComponentFactory;
 use radiance::scene::{CoreScene, ISceneExt, SceneLight, SceneLighting};
@@ -32,6 +33,11 @@ use super::scene::ScnScene;
 use super::scene::create_animated_mesh_from_mv3;
 use super::scene::create_entity_from_cvd_model;
 use super::scene::create_mv3_entity;
+
+pub(super) fn pal3_actor_frame_delta(elapsed: f32) -> f32 {
+    // The PC graphics clock substitutes one 100 ms step for a frame of 500 ms or longer.
+    if elapsed >= 0.5 { 0.1 } else { elapsed }
+}
 
 pub struct AssetManager {
     factory: Rc<dyn ComponentFactory>,
@@ -440,14 +446,18 @@ impl AssetManager {
             .join(action_name)
             .with_extension("mv3");
 
-        create_animated_mesh_from_mv3(entity.clone(), &self.factory, &self.vfs, &path)
+        let animation = create_animated_mesh_from_mv3(entity.clone(), &self.factory, &self.vfs, &path)
             .or_else(|_| {
                 let folder = path.parent().ok_or_else(|| anyhow::anyhow!("Missing actor folder"))?;
                 super::scene::create_animation_from_msh(
                     entity, &self.factory, &self.vfs, folder, action_name,
                 )
             })
-            .ok()
+            .ok()?;
+        if self.game == GameType::PAL3 {
+            animation.inner::<AnimatedMeshComponent>().set_frame_delta(pal3_actor_frame_delta);
+        }
+        Some(animation)
     }
 
     pub fn mv3_path(&self, role_name: &str, action_name: &str) -> PathBuf {

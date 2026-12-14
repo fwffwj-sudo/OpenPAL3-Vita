@@ -1,6 +1,7 @@
 param(
     [string]$ToolsDirectory = (Join-Path (Split-Path -Parent $PSScriptRoot) '.pal3-tools'),
-    [switch]$Offline
+    [switch]$Offline,
+    [ValidateRange(1, 9999)][int]$BetaBuild
 )
 
 $ErrorActionPreference = 'Stop'
@@ -25,14 +26,24 @@ $vitaSysroot = Join-Path $env:VITASDK 'arm-vita-eabi'
 $clangHeaders = Join-Path $toolsPath 'libclang/include'
 $env:BINDGEN_EXTRA_CLANG_ARGS = "--target=armv7-none-eabihf -D__vita__ --sysroot=`"$vitaSysroot`" -I`"$vitaSysroot/include`" -isystem `"$clangHeaders`""
 
+$beta = $PSBoundParameters.ContainsKey('BetaBuild')
+$previousBetaBuild = $env:OPENPAL3_VITA_BETA_BUILD
 $outputPath = Join-Path $PSScriptRoot 'target/vita-test-23'
-New-Item -ItemType Directory -Force -Path $outputPath | Out-Null
+$titleId = 'PAL3V0001'
+$appVersion = '01.22'
+$title = 'OpenPAL3 Vita Test'
+$packageName = 'OpenPAL3-Vita-v0.1.0-alpha.1.vpk'
 $elf = Join-Path $env:CARGO_TARGET_DIR "$target/$profile/yaobow.elf"
-$strippedElf = Join-Path $outputPath 'pal3-vita.elf'
-$velf = Join-Path $outputPath 'pal3-vita.velf'
-$eboot = Join-Path $outputPath 'eboot.bin'
-$sfo = Join-Path $outputPath 'param.sfo'
-$vpk = Join-Path $outputPath 'OpenPAL3-Vita-v0.1.0-alpha.1.vpk'
+if ($beta) {
+    $outputPath = Join-Path $PSScriptRoot "target/vita-beta-$BetaBuild"
+    if (Test-Path -LiteralPath $outputPath) {
+        throw "Beta build $BetaBuild already exists. Use a new build number."
+    }
+    $titleId = 'PAL3V0002'
+    $appVersion = $BetaBuild.ToString('D4').Insert(2, '.')
+    $title = 'OpenPAL3 Vita Beta'
+    $packageName = "OpenPAL3-Vita-beta-$BetaBuild.vpk"
+}
 
 function Invoke-BuildTool {
     param([string]$Tool, [string[]]$Arguments)
@@ -86,6 +97,13 @@ function Apply-RegistryPatch {
 
 Push-Location $PSScriptRoot
 try {
+    $workPath = $outputPath
+    $env:OPENPAL3_VITA_BETA_BUILD = $null
+    if ($beta) {
+        $env:OPENPAL3_VITA_BETA_BUILD = $BetaBuild.ToString()
+        $workPath = Join-Path $PSScriptRoot "target/.vita-beta-$BetaBuild-$([guid]::NewGuid().ToString('N'))"
+    }
+    New-Item -ItemType Directory -Force -Path $workPath | Out-Null
     Apply-CargoPatch 'p7' (Join-Path $PSScriptRoot 'radiance/protosept') 'vita-protosept.patch'
     Apply-RegistryPatch 'libffi-sys' '4.2.2' 'vita-libffi.patch'
     Apply-RegistryPatch 'xxhash-rust' '0.8.16' 'vita-xxhash.patch'
@@ -96,13 +114,46 @@ try {
         '--target', $target, '--profile', $profile, '-p', 'yaobow', '--bin', 'yaobow'
     )
     if ($Offline) { $cargoArgs += '--offline' }
+    if ($beta) {
+        $cargoArgs += @('-Z', 'unstable-options', '--artifact-dir', $workPath)
+        $elf = Join-Path $workPath 'yaobow.elf'
+    }
     Invoke-BuildTool 'cargo.exe' $cargoArgs
+
+    $strippedElf = Join-Path $workPath 'pal3-vita.elf'
+    $velf = Join-Path $workPath 'pal3-vita.velf'
+    $eboot = Join-Path $workPath 'eboot.bin'
+    $sfo = Join-Path $workPath 'param.sfo'
+    $vpk = Join-Path $workPath $packageName
     Invoke-BuildTool 'arm-vita-eabi-strip.exe' @('-g', '-o', $strippedElf, $elf)
     Invoke-BuildTool 'vita-elf-create.exe' @($strippedElf, $velf)
     Invoke-BuildTool 'vita-make-fself.exe' @('-s', $velf, $eboot)
-    Invoke-BuildTool 'vita-mksfoex.exe' @('-s', 'TITLE_ID=PAL3V0001', '-s', 'APP_VER=01.22', 'OpenPAL3 Vita Test', $sfo)
+    Invoke-BuildTool 'vita-mksfoex.exe' @('-s', "TITLE_ID=$titleId", '-s', "APP_VER=$appVersion", $title, $sfo)
     Invoke-BuildTool 'vita-pack-vpk.exe' @('-s', $sfo, '-b', $eboot, $vpk)
-    Get-FileHash -LiteralPath $vpk -Algorithm SHA256
+    if ($beta) {
+        $patchHashes = [ordered]@{}
+        foreach ($name in 'vita-protosept.patch', 'vita-libffi.patch', 'vita-xxhash.patch', 'vita-imgui-platform.patch') {
+            $patchHashes[$name] = (Get-FileHash -LiteralPath "tools/$name").Hash
+        }
+        $manifest = [ordered]@{
+            build = $BetaBuild
+            titleId = $titleId
+            appVersion = $appVersion
+            sourceCommit = (Invoke-BuildTool 'git' @('rev-parse', 'HEAD'))
+            sourceStatus = @(Invoke-BuildTool 'git' @('status', '--porcelain', '--untracked-files=all'))
+            protoseptCommit = (Invoke-BuildTool 'git' @('-C', 'radiance/protosept', 'rev-parse', 'HEAD'))
+            cargoLockSha256 = (Get-FileHash -LiteralPath 'Cargo.lock').Hash
+            patchesSha256 = $patchHashes
+            vpk = $packageName
+            vpkSha256 = (Get-FileHash -LiteralPath $vpk).Hash
+            debugElf = 'yaobow.elf'
+            debugElfSha256 = (Get-FileHash -LiteralPath $elf).Hash
+        }
+        $manifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $workPath 'build-manifest.json') -Encoding utf8
+        [System.IO.Directory]::Move($workPath, $outputPath)
+    }
+    Get-FileHash -LiteralPath (Join-Path $outputPath $packageName) -Algorithm SHA256
 } finally {
+    $env:OPENPAL3_VITA_BETA_BUILD = $previousBetaBuild
     Pop-Location
 }

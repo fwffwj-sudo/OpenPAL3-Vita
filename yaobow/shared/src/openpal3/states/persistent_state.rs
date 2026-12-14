@@ -1,7 +1,8 @@
 use radiance::math::Vec3;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 
 use crate::openpal3::loaders::stats::StatsData;
 use crate::openpal3::scene::MechanismState;
@@ -10,6 +11,7 @@ use crate::ydirs;
 use super::inventory::{InventoryState, linked_items};
 use super::magic::MagicState;
 use super::party::PartyState;
+use super::save_file;
 use super::stats::{Resource, StatsState};
 use crate::openpal3::combat::settlement::{BattleFields, SettlementFailure};
 
@@ -18,7 +20,8 @@ pub const PAL3_APP_NAME: &str = "OpenPAL3";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum HuayingMode {
     Hidden,
-    Following,
+    #[serde(alias = "Following")]
+    WithParty,
     Scripted,
 }
 
@@ -101,18 +104,30 @@ impl PersistentState {
         let path = Self::get_data_dir(app_name)
             .join("Save")
             .join(format!("{}.json", slot));
-        Self::load_from_path(app_name, &path)
+        Ok(Self::load_from_path(app_name, &path)?)
     }
 
-    pub(crate) fn load_from_path(app_name: &str, path: &std::path::Path) -> anyhow::Result<Self> {
-        let content = std::fs::read_to_string(path)?;
-        let mut state: Self = serde_json::from_str(&content)?;
-        anyhow::ensure!(
-            state.scene.as_ref().is_some_and(|s| !s.is_empty())
-                && state.sub_scene.as_ref().is_some_and(|s| !s.is_empty()),
-            "Save has no scene"
-        );
+    pub(crate) fn load_from_path(app_name: &str, path: &Path) -> io::Result<Self> {
+        let mut state = save_file::load(path, Self::read_save)?;
         state.app_name = app_name.to_owned();
+        Ok(state)
+    }
+
+    fn read_save(path: &Path) -> io::Result<Self> {
+        let content = std::fs::read_to_string(path)?;
+        let mut state: Self = serde_json::from_str(&content)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        if state.scene.as_deref().is_none_or(str::is_empty)
+            || state.sub_scene.as_deref().is_none_or(str::is_empty)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Save has no scene",
+            ));
+        }
+        if state.app_name == PAL3_APP_NAME {
+            state.restore_huaying_mode();
+        }
         Ok(state)
     }
 
@@ -130,15 +145,11 @@ impl PersistentState {
         self.thumbnail_png.as_deref()
     }
 
-    pub(crate) fn save_to_path(&self, path: &std::path::Path) -> anyhow::Result<()> {
+    pub(crate) fn save_to_path(&self, path: &Path) -> anyhow::Result<()> {
         let content = serde_json::to_string_pretty(self)?;
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        let temporary = path.with_extension(format!("json.{}.tmp", std::process::id()));
-        std::fs::write(&temporary, content)?;
-        if let Err(error) = std::fs::rename(&temporary, path) {
-            let _ = std::fs::remove_file(&temporary);
-            return Err(error.into());
-        }
+        save_file::save(path, content.as_bytes(), |path| {
+            Self::read_save(path).is_ok()
+        })?;
         Ok(())
     }
 
@@ -167,9 +178,8 @@ impl PersistentState {
 
     pub(crate) fn huaying_mode(&self) -> HuayingMode {
         self.huaying_mode.unwrap_or_else(|| {
-            // First recruitment in Q05, then the return to Yuzhou in Q01.
             if self.huaying_joined() {
-                HuayingMode::Following
+                HuayingMode::WithParty
             } else {
                 HuayingMode::Hidden
             }
@@ -177,14 +187,34 @@ impl PersistentState {
     }
 
     pub(crate) fn set_huaying_mode(&mut self, mode: HuayingMode) {
-        self.huaying_joined |= mode == HuayingMode::Following || self.huaying_joined();
+        self.huaying_joined |= mode == HuayingMode::WithParty || self.huaying_joined();
         self.huaying_mode = Some(mode);
     }
 
     pub(crate) fn huaying_joined(&self) -> bool {
         self.huaying_joined
-            || self.huaying_mode == Some(HuayingMode::Following)
-            || matches!(self.get_global(i16::MIN), Some(10400 | 10401))
+            || self.huaying_mode == Some(HuayingMode::WithParty)
+            || self.get_global(i16::MIN).is_some_and(|plot| plot >= 10400)
+    }
+
+    pub(crate) fn huaying_at_first_meeting(&self) -> bool {
+        self.get_global(i16::MIN) == Some(10301)
+            && self.scene.as_deref().is_some_and(|scene| scene.eq_ignore_ascii_case("Q05"))
+            && self.sub_scene.as_deref().is_some_and(|block| block.eq_ignore_ascii_case("n04"))
+    }
+
+    fn restore_huaying_mode(&mut self) {
+        if self.get_global(i16::MIN).is_some_and(|plot| plot < 10400) {
+            self.huaying_joined = false;
+            self.huaying_mode = Some(if self.huaying_at_first_meeting() {
+                HuayingMode::Scripted
+            } else {
+                HuayingMode::Hidden
+            });
+        } else if self.huaying_mode == Some(HuayingMode::Scripted) {
+            // An in-flight cutscene entity is not serialized in the save.
+            self.huaying_mode = None;
+        }
     }
 
     pub fn position(&mut self) -> Vec3 {
@@ -278,6 +308,10 @@ impl PersistentState {
         &self.inventory
     }
 
+    pub(crate) fn consume_battle_item(&mut self, id: u32) {
+        self.inventory.remove_one(id);
+    }
+
     pub(crate) fn battle_fields(&self) -> BattleFields {
         BattleFields {
             stats: self.stats.clone(),
@@ -355,6 +389,10 @@ impl PersistentState {
             return false;
         }
         let current = self.stats.character(role).unwrap().equipment()[slot as usize];
+        // Returning an equipped item to a full stack would drop a copy.
+        if current.is_some_and(|id| self.inventory.quantity(id) >= super::inventory::STACK_LIMIT) {
+            return false;
+        }
         if id == 0 {
             return current.is_some();
         }
@@ -363,7 +401,7 @@ impl PersistentState {
         };
         item.category == [7, 8, 9, 10, 10, 11][slot as usize]
             && item.usable_by[role as usize]
-            && self.inventory.contains(item.id)
+            && self.inventory.quantity(item.id) > 0
             && current != Some(item.id)
     }
 
@@ -600,6 +638,36 @@ mod gameplay_tests {
     };
     use fileformats::pal3::gdb::ItemDefinition;
 
+    #[test]
+    fn huaying_save_migration_preserves_the_first_meeting_and_clears_premature_following() {
+        let mut state = PersistentState::new(PAL3_APP_NAME.into());
+        assert_eq!(state.huaying_mode(), HuayingMode::Hidden);
+        state.set_scene_name("Q01".into(), "yn02".into());
+        state.set_global(i16::MIN, 10200);
+        let mut old_save = serde_json::to_value(&state).unwrap();
+        old_save["huaying_mode"] = serde_json::json!("Following");
+        old_save["huaying_joined"] = serde_json::json!(true);
+        let mut restored: PersistentState = serde_json::from_value(old_save).unwrap();
+        assert_eq!(restored.huaying_mode(), HuayingMode::WithParty);
+        restored.restore_huaying_mode();
+        assert_eq!(restored.huaying_mode(), HuayingMode::Hidden);
+        assert!(!restored.huaying_joined());
+
+        restored.set_scene_name("q05".into(), "N04".into());
+        restored.set_global(i16::MIN, 10301);
+        restored.restore_huaying_mode();
+        assert_eq!(restored.huaying_mode(), HuayingMode::Scripted);
+        assert!(restored.huaying_at_first_meeting());
+        assert!(!restored.huaying_joined());
+
+        restored.set_scene_name("Q01".into(), "yn02".into());
+        restored.set_global(i16::MIN, 10400);
+        restored.restore_huaying_mode();
+        assert_eq!(restored.huaying_mode(), HuayingMode::WithParty);
+        assert!(restored.huaying_joined());
+        assert!(!restored.huaying_at_first_meeting());
+    }
+
     fn inventory_data() -> StatsData {
         let medicine = ItemDefinition {
             id: 6201,
@@ -735,6 +803,29 @@ mod gameplay_tests {
         assert!(state.equip_item(0, 5, 0, &data));
         assert_eq!(state.stats.character(0).unwrap().equipment()[5], None);
         assert_eq!(state.inventory.quantity(6601), 1);
+    }
+
+    #[test]
+    fn swapping_or_unequipping_a_weapon_preserves_a_full_stack() {
+        use super::super::inventory::STACK_LIMIT;
+
+        let data = inventory_data();
+        let mut state = PersistentState::new(PAL3_APP_NAME.into());
+        state.inventory.add_stack(6601, 1);
+        assert!(state.equip_item(0, 5, 6601, &data));
+        state.inventory.add_stack(6601, STACK_LIMIT);
+        state.inventory.add_stack(6603, 1);
+
+        assert!(!state.equip_item(0, 5, 0, &data));
+        assert!(!state.equip_item(0, 5, 6603, &data));
+        assert_eq!(state.inventory.quantity(6601), STACK_LIMIT);
+        assert_eq!(state.inventory.quantity(6603), 1);
+        assert_eq!(state.stats.character(0).unwrap().equipment()[5], Some(6601));
+
+        state.inventory.remove_one(6601);
+        assert!(state.equip_item(0, 5, 6603, &data));
+        assert_eq!(state.inventory.quantity(6601), STACK_LIMIT);
+        assert_eq!(state.stats.character(0).unwrap().equipment()[5], Some(6603));
     }
 
     #[test]

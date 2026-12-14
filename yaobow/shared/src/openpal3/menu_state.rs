@@ -34,9 +34,12 @@ pub struct Pal3MenuState {
     mouse_available: Cell<bool>,
     pending_mouse: Cell<bool>,
     load_failed: Cell<bool>,
+    save_allowed: Cell<bool>,
     audio_mix: Arc<Pal3AudioMix>,
     audio_persistence: AudioPersistence,
     preview: RefCell<Option<super::menu_preview::MenuPreview>>,
+    #[cfg(target_os = "vita")]
+    equipment_preview: RefCell<Option<super::menu_equipment_preview::EquipmentPreview>>,
     effects: RefCell<super::menu_effects::ItemEffects>,
     sounds: RefCell<Vec<&'static str>>,
     menu_was_open: Cell<bool>,
@@ -143,9 +146,12 @@ impl Pal3MenuState {
             mouse_available: Cell::new(false),
             pending_mouse: Cell::new(false),
             load_failed: Cell::new(false),
+            save_allowed: Cell::new(false),
             audio_mix,
             audio_persistence,
             preview: RefCell::new(None),
+            #[cfg(target_os = "vita")]
+            equipment_preview: RefCell::new(None),
             effects: RefCell::new(super::menu_effects::ItemEffects::default()),
             sounds: RefCell::new(Vec::new()),
             menu_was_open: Cell::new(false),
@@ -186,6 +192,10 @@ impl Pal3MenuState {
                     _ => false,
                 }
             })
+    }
+
+    pub(crate) fn set_save_allowed(&self, allowed: bool) {
+        self.save_allowed.set(allowed);
     }
 
     pub(crate) fn set_earth_pearl_context(
@@ -256,6 +266,14 @@ impl Pal3MenuState {
         *self.preview.borrow_mut() = Some(preview);
     }
 
+    #[cfg(target_os = "vita")]
+    pub(crate) fn install_equipment_preview(
+        &self,
+        preview: super::menu_equipment_preview::EquipmentPreview,
+    ) {
+        *self.equipment_preview.borrow_mut() = Some(preview);
+    }
+
     pub(crate) fn install_thumbnail_uploader(
         &self,
         uploader: radiance_scripting::services::sprite::SpriteUploader,
@@ -283,6 +301,10 @@ impl Pal3MenuState {
         }
         if let Some(preview) = self.preview.borrow_mut().as_mut() {
             preview.render(open, engine);
+        }
+        #[cfg(target_os = "vita")]
+        if let Some(preview) = self.equipment_preview.borrow_mut().as_mut() {
+            preview.update(open);
         }
     }
 
@@ -366,6 +388,11 @@ impl IPal3MenuStateImpl for Pal3MenuState {
     }
 
     fn item_preview_texture(&self, id: i32, equipment: bool) -> i32 {
+        #[cfg(target_os = "vita")]
+        if equipment && matches!(self.item_category(id), 7..=11) {
+            return self.equipment_preview.borrow().as_ref()
+                .map_or(0, |preview| preview.request(id as u32));
+        }
         self.preview
             .borrow()
             .as_ref()
@@ -621,8 +648,12 @@ impl IPal3MenuStateImpl for Pal3MenuState {
         )
     }
 
+    fn can_save_here(&self) -> bool {
+        self.available() && self.save_allowed.get()
+    }
+
     fn save_slot(&self, slot: i32) -> bool {
-        if !self.available() || !(1..=super::save_slots::SAVE_SLOT_COUNT).contains(&slot) {
+        if !self.can_save_here() || !(1..=super::save_slots::SAVE_SLOT_COUNT).contains(&slot) {
             return false;
         }
         let state = self.state.borrow();
@@ -662,7 +693,7 @@ impl IPal3MenuStateImpl for Pal3MenuState {
         use super::states::persistent_state::HuayingMode;
         let state = self.state.borrow();
         match state.huaying_mode() {
-            HuayingMode::Following => 1,
+            HuayingMode::WithParty => 1,
             HuayingMode::Scripted => 2,
             HuayingMode::Hidden if state.huaying_joined() => 3,
             HuayingMode::Hidden => 0,

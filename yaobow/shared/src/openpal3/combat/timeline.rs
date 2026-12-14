@@ -10,6 +10,18 @@ pub enum Opening {
     EnemiesReady,
 }
 
+impl Opening {
+    pub(crate) fn from_contact(party_facing_enemy: f32, enemy_facing_party: f32) -> Self {
+        if party_facing_enemy >= 0.5 && enemy_facing_party <= -0.5 {
+            Self::PartyReady
+        } else if enemy_facing_party >= 0.5 && party_facing_enemy <= -0.5 {
+            Self::EnemiesReady
+        } else {
+            Self::Normal
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InitiativeMeter {
     pub ready: i32,
@@ -29,6 +41,7 @@ impl InitiativeMeter {
 
 pub struct InitiativeTimeline {
     meters: [Option<InitiativeMeter>; ACTOR_SLOTS],
+    ready_since: [Option<f64>; ACTOR_SLOTS],
     time: f32,
     running: bool,
     paused: bool,
@@ -72,6 +85,7 @@ impl InitiativeTimeline {
         });
         Self {
             meters,
+            ready_since: meters.map(|m| m.filter(|m| m.ready >= READY_THRESHOLD).map(|_| 0.)),
             time: 0.0,
             running: false,
             paused: false,
@@ -80,6 +94,10 @@ impl InitiativeTimeline {
 
     pub fn meter(&self, slot: usize) -> Option<&InitiativeMeter> {
         self.meters.get(slot)?.as_ref()
+    }
+
+    pub(super) fn ready_since(&self, slot: usize) -> f64 {
+        self.ready_since[slot].unwrap_or(f64::from(self.time))
     }
 
     pub fn running(&self) -> bool {
@@ -135,6 +153,7 @@ impl InitiativeTimeline {
         meter.ready = 0;
         meter.preparing = true;
         meter.action_rate = rate;
+        self.ready_since[slot] = None;
         true
     }
 
@@ -145,6 +164,8 @@ impl InitiativeTimeline {
         meter.ready = ready;
         meter.action = action;
         meter.preparing = preparing;
+        self.ready_since[slot] =
+            (!preparing && ready >= READY_THRESHOLD).then_some(f64::from(self.time));
         true
     }
 
@@ -157,6 +178,7 @@ impl InitiativeTimeline {
             meter.action = 0;
             meter.ready = 5750;
             meter.preparing = false;
+            self.ready_since[slot] = None;
         }
         true
     }
@@ -169,10 +191,20 @@ impl InitiativeTimeline {
     /// Paused, held and disabled actors do not accumulate elapsed time.
     /// The battle dispatcher must use a consistent tick cadence, not merge ticks.
     pub fn advance_to(&mut self, now: f32, enabled: [bool; ACTOR_SLOTS]) -> bool {
+        self.advance_with_readiness(now, enabled, true)
+    }
+
+    pub(super) fn advance_with_readiness(
+        &mut self,
+        now: f32,
+        enabled: [bool; ACTOR_SLOTS],
+        advance_readiness: bool,
+    ) -> bool {
         if !now.is_finite() || now < self.time {
             return false;
         }
-        let elapsed = now - self.time;
+        let start = self.time;
+        let elapsed = now - start;
         self.time = now;
         for (slot, meter) in self.meters.iter_mut().enumerate() {
             let Some(meter) = meter else { continue };
@@ -187,12 +219,17 @@ impl InitiativeTimeline {
             if meter.preparing {
                 meter.action =
                     advance_meter(meter.action, elapsed, meter.action_rate).min(READY_THRESHOLD);
-            } else {
+            } else if advance_readiness {
                 let old = meter.ready;
                 meter.ready = advance_meter(old, elapsed, meter.ready_rate);
                 if meter.ready >= READY_THRESHOLD {
                     if old < READY_THRESHOLD {
                         meter.ready_crossings = meter.ready_crossings.wrapping_add(1);
+                        self.ready_since[slot] = Some(
+                            f64::from(start)
+                                + (f64::from(READY_THRESHOLD) - f64::from(old))
+                                    / (50. * f64::from(meter.ready_rate)),
+                        );
                     }
                     meter.ready = READY_THRESHOLD;
                 }
@@ -242,6 +279,30 @@ fn advance_meter(progress: i32, elapsed: f32, rate: u8) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rear_contact_gives_only_the_attacking_side_a_ready_meter() {
+        let mut speeds = [None; ACTOR_SLOTS];
+        speeds[0] = Some(3);
+        speeds[5] = Some(3);
+        for (party_facing, enemy_facing, opening, first) in [
+            (0.9, -0.9, Opening::PartyReady, Some(0)),
+            (-0.9, 0.9, Opening::EnemiesReady, Some(5)),
+            (1., 1., Opening::Normal, None),
+            (0.9, -0.2, Opening::Normal, None),
+            (0., 0., Opening::Normal, None),
+        ] {
+            let actual = Opening::from_contact(party_facing, enemy_facing);
+            assert_eq!(actual, opening);
+            let timeline = InitiativeTimeline::new(speeds, actual, &mut CombatRng::new(1));
+            for slot in [0, 5] {
+                assert_eq!(
+                    timeline.meter(slot).unwrap().ready >= READY_THRESHOLD,
+                    first == Some(slot)
+                );
+            }
+        }
+    }
 
     #[test]
     fn pause_hold_and_disable_discard_time_without_resume_catchup() {

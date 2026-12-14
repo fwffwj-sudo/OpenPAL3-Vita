@@ -84,6 +84,7 @@ fn party_attack_sound(
 #[derive(Default)]
 pub struct MeleeStep {
     pub hits: Vec<AttackReport>,
+    pub intended_target: Option<usize>,
     pub attack_sounds: Vec<&'static str>,
     pub travel: Option<TravelStep>,
     pub travel_particle: Option<(u32, Vec3)>,
@@ -650,8 +651,7 @@ impl MeleePresentation {
                         ) {
                             result.attack_sounds.push(sound);
                         }
-                        result.hits.extend(
-                            commands
+                        let hits = commands
                                 .hit_frame_with_theft_notice(
                                     self.id,
                                     marker,
@@ -659,8 +659,11 @@ impl MeleePresentation {
                                 )
                                 .map_err(|error| {
                                     anyhow::anyhow!("Melee hit callback failed: {error:?}")
-                                })?,
-                        );
+                                })?;
+                        if !hits.is_empty() {
+                            result.intended_target = Some(self.target);
+                            result.hits.extend(hits);
+                        }
                     }
                 }
                 self.phase = if step.finished {

@@ -122,6 +122,34 @@ pub struct ScnRole {
 }
 
 impl ScnRole {
+    pub(crate) fn encounter_enemies(&self) -> Option<[i32; 6]> {
+        if self.b1 != 2 || self.dw74 == 0 {
+            return None;
+        }
+        let [Ok(first), Ok(second), Ok(third)] = [self.dw74, self.dw78, self.dw7c].map(i32::try_from)
+        else {
+            return None;
+        };
+        let types = [first, second, third];
+        let available = types.into_iter().filter(|&id| id != 0);
+        // 0x80 is the encounter size for type 2. Its next byte is the
+        // patrol mode. An old record can have several types but only one slot.
+        let fallback = available.clone().count();
+        let count = match (self.path_mode & 0xff) as usize {
+            0 => fallback,
+            count => count.min(6),
+        };
+        let mut lineup = [0; 6];
+        for (slot, id) in lineup.iter_mut().zip(available.cycle().take(count)) {
+            *slot = id;
+        }
+        Some(lineup)
+    }
+
+    pub(crate) fn patrol_mode(&self) -> u32 {
+        if self.b1 == 2 && self.dw74 != 0 { self.path_mode >> 8 } else { self.path_mode }
+    }
+
     pub fn is_warehouse_patrol(&self) -> bool {
         self.b1 == 4
     }
@@ -356,6 +384,24 @@ fn decode_node_path(count: u32, bytes: &[u8]) -> Vec<Vec3> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn role_records_use_three_dwords_for_the_encounter_group() {
+        let mut record = [0; 456];
+        record[1] = 2;
+        for (offset, id) in [(0x74, 7301u32), (0x78, 7303), (0x7c, 7304)] {
+            record[offset..offset + 4].copy_from_slice(&id.to_le_bytes());
+        }
+        record[0x80] = 5;
+        record[0x81] = 1;
+        let role = read_scn_role(&mut Cursor::new(record));
+        assert_eq!(role.encounter_enemies(), Some([7301, 7303, 7304, 7301, 7303, 0]));
+        assert_eq!(role.patrol_mode(), 1);
+
+        record[1] = 4;
+        let guard = read_scn_role(&mut Cursor::new(record));
+        assert_eq!(guard.encounter_enemies(), None);
+    }
 
     #[test]
     fn mechanism_node_id_is_not_packed_with_active_flag() {

@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{io::ErrorKind, path::Path};
 
 use crosscom::ComRc;
 use fileformats::pal3::scene_names::SceneNames;
@@ -85,8 +85,8 @@ impl Pal3SaveSlots {
                             uploader.upload(rgba.into_raw(), 160, 120)
                         }),
                     },
-                    Err(_) => Slot {
-                        status: if path.exists() { 2 } else { 0 },
+                    Err(error) => Slot {
+                        status: if error.kind() == ErrorKind::NotFound { 0 } else { 2 },
                         ..Slot::default()
                     },
                 }
@@ -319,14 +319,19 @@ mod tests {
         assert_eq!(loaded.party().members().collect::<Vec<_>>(), vec![0, 1]);
         assert!(PersistentState::load_from_path("test", &directory.join("1.json")).is_err());
 
+        std::fs::write(&path, b"{interrupted").unwrap();
+        let recovered = Pal3SaveSlots::snapshot_in("test", &directory);
+        assert_eq!(recovered.status(36), 1);
+        assert_eq!(recovered.money(36), 321);
+
         let blocked = directory.join("blocked.json");
         std::fs::create_dir(&blocked).unwrap();
         assert!(state.save_to_path(&blocked).is_err());
         assert!(blocked.is_dir());
         assert!(
-            !blocked
-                .with_extension(format!("json.{}.tmp", std::process::id()))
-                .exists()
+            std::fs::read_dir(&directory)
+                .unwrap()
+                .all(|entry| entry.unwrap().path().extension().is_none_or(|ext| ext != "tmp"))
         );
         std::fs::remove_dir_all(&directory).unwrap();
     }

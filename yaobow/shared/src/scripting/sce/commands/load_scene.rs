@@ -68,6 +68,8 @@ impl SceCommand for SceCommandLoadScene {
                 state.asset_mgr().load_scn(&self.name, &self.sub_name)
             };
             scene_manager.push_scene(scene);
+            #[cfg(target_os = "vita")]
+            log::info!("vita: registered PAL3 scene {}/{}", self.name, self.sub_name);
             self.started = true;
             if staged {
                 state.render_loading(0., 0.);
@@ -90,6 +92,8 @@ impl SceCommand for SceCommandLoadScene {
                 .inner::<crate::openpal3::scene::ScnScene>()
                 .restore_mechanisms(&state.global_state().persistent_state());
         }
+        #[cfg(target_os = "vita")]
+        log::info!("vita: restored PAL3 scene mechanisms {}/{}", self.name, self.sub_name);
         let e = scene_manager.get_resolved_role(state, -1).unwrap();
         let r = RoleController::get_role_controller(e.clone()).unwrap();
         r.inner::<RoleController>().set_active(true);

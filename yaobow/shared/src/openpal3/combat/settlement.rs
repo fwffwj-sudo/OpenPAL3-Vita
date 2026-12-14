@@ -59,6 +59,26 @@ pub struct BattleSettlement {
     report: SettlementReport,
 }
 
+pub(crate) fn copy_escape_resources(
+    battle: &BattleState,
+    state: &mut PersistentState,
+) -> Result<(), SettlementFailure> {
+    let before = state.battle_fields();
+    let mut after = before.clone();
+    for role in 0..5 {
+        let actor = battle.actor(role);
+        if before.members[role] != actor.is_some() {
+            return Err(SettlementFailure::RosterChanged);
+        }
+        if let Some(actor) = actor {
+            let mut resources = actor.vitals.current;
+            resources.hp = resources.hp.max(1);
+            after.stats.set_battle_resources(role, resources);
+        }
+    }
+    state.commit_battle_fields(&before, after)
+}
+
 impl BattleSettlement {
     /// Authored victory/defeat settlement. Escape admission/settlement is separate.
     /// Native reward-group allocation gates EXP application and loot, but not
@@ -457,6 +477,24 @@ mod tests {
         let changed = state.battle_fields();
         assert_eq!(plan.commit(&mut state), Err(SettlementFailure::StaleWorld));
         assert_eq!(state.battle_fields(), changed);
+    }
+
+    #[test]
+    fn fled_enemies_contribute_no_money_experience_or_drops_to_victory() {
+        let (state, fixture, data) = fixture();
+        let mut actors = std::array::from_fn(|slot| fixture.actor(slot).cloned());
+        let enemy = actors[5].as_mut().unwrap();
+        enemy.vitals.enabled = true;
+        enemy.vitals.current.hp = 50;
+        enemy.death_credit = None;
+        enemy.turn_escape_chance = 100.;
+        let mut battle = BattleState::new(actors, Opening::PartyReady, 1, 123);
+        assert!(battle.try_enemy_escape(5));
+        let plan = BattleSettlement::prepare(&battle, &state, &data, BattleOutcome::Victory, true)
+            .unwrap();
+        assert_eq!(plan.report().pending_experience, [0; 5]);
+        assert_eq!(plan.report().money_gained, 0);
+        assert!(plan.report().items.is_empty());
     }
 
     #[test]

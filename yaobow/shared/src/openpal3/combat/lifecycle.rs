@@ -1,7 +1,7 @@
 use super::{
     battle::BattleState,
     resources::{CombatSide, DefeatCheck, side_defeated},
-    timeline::ACTOR_SLOTS,
+    timeline::{ACTOR_SLOTS, Opening},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +119,8 @@ pub struct StoryBattleRequest {
     pub enemies: [Option<u32>; 6],
     pub settings: BattleSettings,
     pub restore_input: bool,
+    pub encounter_role: Option<u8>,
+    pub opening: Opening,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,7 +161,7 @@ pub struct StoryBattleLifecycle {
     request: Option<StoryBattleRequest>,
     phase: StoryPhase,
     next_id: u64,
-    last_result: bool,
+    last_result: Option<bool>,
 }
 
 impl Default for StoryBattleLifecycle {
@@ -170,7 +172,7 @@ impl Default for StoryBattleLifecycle {
             request: None,
             phase: StoryPhase::Idle,
             next_id: 0,
-            last_result: false,
+            last_result: None,
         }
     }
 }
@@ -199,10 +201,10 @@ impl StoryBattleLifecycle {
         self.request.as_ref()
     }
     pub fn last_result(&self) -> bool {
-        self.last_result
+        self.last_result.unwrap_or(false)
     }
     pub fn script_result(&self) -> Option<bool> {
-        (self.next_id != 0).then_some(self.last_result)
+        self.last_result
     }
     pub fn suspended(&self) -> bool {
         self.phase != StoryPhase::Idle
@@ -221,6 +223,28 @@ impl StoryBattleLifecycle {
         enemies: [i32; 6],
         restore_input: bool,
     ) -> Result<BattleId, LifecycleError> {
+        let id = self.request_battle(enemies, restore_input, None, Opening::Normal)?;
+        self.last_result.get_or_insert(false);
+        Ok(id)
+    }
+
+    pub(crate) fn request_encounter(
+        &mut self,
+        role: u8,
+        enemies: [i32; 6],
+        restore_input: bool,
+        opening: Opening,
+    ) -> Result<BattleId, LifecycleError> {
+        self.request_battle(enemies, restore_input, Some(role), opening)
+    }
+
+    fn request_battle(
+        &mut self,
+        enemies: [i32; 6],
+        restore_input: bool,
+        encounter_role: Option<u8>,
+        opening: Opening,
+    ) -> Result<BattleId, LifecycleError> {
         if self.suspended() {
             return Err(LifecycleError::Busy);
         }
@@ -236,11 +260,28 @@ impl StoryBattleLifecycle {
         self.request = Some(StoryBattleRequest {
             id,
             enemies: enemies.map(|id| (id != 0).then_some(id as u32)),
-            settings: self.settings,
+            settings: if encounter_role.is_some() {
+                BattleSettings::default()
+            } else {
+                self.settings
+            },
             restore_input,
+            encounter_role,
+            opening,
         });
         self.phase = StoryPhase::Requested;
         Ok(id)
+    }
+
+    pub(crate) fn cancel_encounter(&mut self, id: BattleId) -> Result<bool, LifecycleError> {
+        self.check(id)?;
+        let request = self.request.unwrap();
+        if self.phase != StoryPhase::Requested || request.encounter_role.is_none() {
+            return Err(LifecycleError::WrongPhase);
+        }
+        self.request = None;
+        self.phase = StoryPhase::Idle;
+        Ok(request.restore_input)
     }
 
     pub fn begin(&mut self, id: BattleId) -> Result<(), LifecycleError> {
@@ -261,7 +302,7 @@ impl StoryBattleLifecycle {
         if self.phase != StoryPhase::Active {
             return Err(LifecycleError::WrongPhase);
         }
-        self.last_result = outcome == BattleOutcome::Victory;
+        self.last_result = Some(outcome == BattleOutcome::Victory);
         self.phase = StoryPhase::AwaitingSettlement(outcome);
         Ok(())
     }
@@ -272,6 +313,26 @@ impl StoryBattleLifecycle {
             StoryPhase::AwaitingSettlement(outcome) => Ok(outcome),
             _ => Err(LifecycleError::WrongPhase),
         }
+    }
+
+    pub(crate) fn escape_encounter<E>(
+        &mut self,
+        id: BattleId,
+        commit: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), SettlementError<E>> {
+        self.check(id).map_err(SettlementError::Lifecycle)?;
+        let request = self.request.unwrap();
+        if self.phase != StoryPhase::Active || request.encounter_role.is_none() {
+            return Err(SettlementError::Lifecycle(LifecycleError::WrongPhase));
+        }
+        commit().map_err(SettlementError::Commit)?;
+        self.phase = StoryPhase::Ready {
+            action: BattleReturn::ContinueStory {
+                restore_input: request.restore_input,
+            },
+            taken: false,
+        };
+        Ok(())
     }
 
     /// commit must apply an atomic, prevalidated settlement plan. An error
@@ -294,7 +355,9 @@ impl StoryBattleLifecycle {
                 restore_input: request.restore_input,
             }
         };
-        self.settings = BattleSettings::default();
+        if request.encounter_role.is_none() {
+            self.settings = BattleSettings::default();
+        }
         self.phase = StoryPhase::Ready {
             action,
             taken: false,
@@ -473,6 +536,59 @@ mod tests {
         assert_eq!(
             lifecycle.finish_presentation(id, BattleOutcome::Defeat),
             Err(LifecycleError::UnknownBattle)
+        );
+    }
+
+    #[test]
+    fn rejected_map_encounter_restores_input_without_consuming_story_settings() {
+        let mut lifecycle = StoryBattleLifecycle::default();
+        let settings = BattleSettings { max_rounds: 3, ..Default::default() };
+        lifecycle.configure(settings).unwrap();
+        let formation = [7301, 7303, 0, 0, 0, 0];
+        let id = lifecycle.request_encounter(12, formation, true, Opening::PartyReady).unwrap();
+        let request = lifecycle.current().unwrap();
+        assert_eq!(request.encounter_role, Some(12));
+        assert_eq!(request.opening, Opening::PartyReady);
+        assert_eq!(request.enemies, [Some(7301), Some(7303), None, None, None, None]);
+        assert_eq!(request.settings, BattleSettings::default());
+        assert_eq!(lifecycle.cancel_encounter(id), Ok(true));
+        assert!(!lifecycle.suspended());
+        assert_eq!(lifecycle.script_result(), None);
+
+        let story = lifecycle.request(formation, true).unwrap();
+        assert_ne!(story, id);
+        assert_eq!(lifecycle.current().unwrap().settings, settings);
+        assert_eq!(lifecycle.current().unwrap().opening, Opening::Normal);
+        assert_eq!(lifecycle.cancel_encounter(story), Err(LifecycleError::WrongPhase));
+    }
+
+    #[test]
+    fn player_escape_delivers_one_map_return_and_protects_story_battles() {
+        let mut lifecycle = StoryBattleLifecycle::default();
+        let settings = BattleSettings { max_rounds: 3, ..Default::default() };
+        lifecycle.configure(settings).unwrap();
+        let formation = [7301, 0, 0, 0, 0, 0];
+        let id = lifecycle.request_encounter(12, formation, true, Opening::EnemiesReady).unwrap();
+        assert_eq!(
+            lifecycle.escape_encounter(id, || Ok::<_, ()>(())),
+            Err(SettlementError::Lifecycle(LifecycleError::WrongPhase))
+        );
+        lifecycle.begin(id).unwrap();
+        assert_eq!(lifecycle.escape_encounter(id, || Err(())), Err(SettlementError::Commit(())));
+        assert!(lifecycle.suspended());
+        assert_eq!(lifecycle.escape_encounter(id, || Ok::<_, ()>(())), Ok(()));
+        assert_eq!(lifecycle.take_return(id).unwrap(), Some(BattleReturn::ContinueStory {
+            restore_input: true,
+        }));
+        assert_eq!(lifecycle.take_return(id), Err(LifecycleError::UnknownBattle));
+        assert_eq!(lifecycle.settings(), settings);
+        assert_eq!(lifecycle.script_result(), None);
+
+        let story = lifecycle.request(formation, true).unwrap();
+        lifecycle.begin(story).unwrap();
+        assert_eq!(
+            lifecycle.escape_encounter(story, || -> Result<(), ()> { unreachable!() }),
+            Err(SettlementError::Lifecycle(LifecycleError::WrongPhase))
         );
     }
 

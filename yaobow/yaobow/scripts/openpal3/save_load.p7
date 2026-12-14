@@ -1,5 +1,6 @@
 import radiance;
 import shared.openpal3;
+import scripting_services;
 import radiance_scripting.ui as gui;
 
 let ROOT: string = "ui/GameMainUI/System/";
@@ -40,6 +41,15 @@ pub struct Browser(
     pub feedback: string,
     action: int,
     selected: int = 0,
+    pub save_allowed: bool = true,
+    drag_active: bool = false,
+    dragged: bool = false,
+    drag_y: float = 0.0,
+    nav_step: int = 0,
+    mode_step: int = 0,
+    confirm_pressed: bool = false,
+    back_pressed: bool = false,
+    confirm_yes_selected: bool = false,
 ) {
     pub fn begin(self: &Self, slots: &openpal3.IPal3SaveSlots, saving: bool) {
         self.slots = slots;
@@ -48,7 +58,20 @@ pub struct Browser(
         self.held = -1;
         self.confirmation = 0;
         self.feedback = "";
-        self.selected = 0;
+        self.selected = 1;
+        self.drag_active = false;
+        self.dragged = false;
+        self.nav_step = 0; self.mode_step = 0;
+        self.confirm_pressed = false; self.back_pressed = false;
+    }
+
+    pub fn read_controls(self: &Self, input: &scripting_services.IInputService) {
+        self.nav_step = (if input.key_pressed(48) || input.key_pressed(42) { 1 } else { 0 })
+            - (if input.key_pressed(47) || input.key_pressed(40) { 1 } else { 0 });
+        self.mode_step = (if input.key_pressed(50) || input.key_pressed(41) { 1 } else { 0 })
+            - (if input.key_pressed(49) || input.key_pressed(39) { 1 } else { 0 });
+        self.confirm_pressed = input.key_pressed(44) || input.key_pressed(0);
+        self.back_pressed = input.key_pressed(43) || input.key_pressed(38);
     }
 
     fn button(self: &Self, id: int, over: bool, press: bool, release: bool) -> bool {
@@ -78,6 +101,37 @@ pub struct Browser(
         let background_input = !modal && !blocked;
         if blocked { self.held = -1; }
         self.action = 0;
+        if background_input {
+            if press {
+                self.drag_active = inside(nx, ny, 12.0 + dx, top, 609.0, bottom - top);
+                self.drag_y = ny;
+                self.dragged = false;
+            }
+            if self.drag_active && (down || release) {
+                let diff = ny - self.drag_y;
+                if diff > 32.0 || diff < -32.0 {
+                    self.first = self.first + if diff < 0.0 { 1 } else { -1 };
+                    self.drag_y = ny;
+                    self.dragged = true;
+                    self.held = -1;
+                }
+            }
+            if self.nav_step != 0 {
+                if self.selected <= self.first || self.selected > self.first + 5 {
+                    self.selected = self.first + 1;
+                } else { self.selected = self.selected + self.nav_step; }
+                if self.selected < 1 { self.selected = 1; }
+                if self.selected > slots.slot_count() { self.selected = slots.slot_count(); }
+                if self.selected <= self.first { self.first = self.selected - 1; }
+                if self.selected > self.first + 5 { self.first = self.selected - 5; }
+            }
+            if !standalone && self.mode_step != 0 {
+                self.saving = self.mode_step < 0 && self.save_allowed;
+                self.feedback = "";
+            }
+            if self.back_pressed { self.action = -1; }
+        }
+        if release || blocked || modal { self.drag_active = false; }
         ui.clip_rect(rect.x, rect.y, rect.right(), rect.bottom(), () => {
             if standalone {
                 c.blit("ui/Menu/JDHY/background.tga", 0.0, 0.0, 800.0, 600.0);
@@ -87,13 +141,13 @@ pub struct Browser(
             c.blit(ROOT + "TopBar.tga", 40.0 + dx, if standalone { 46.0 } else { 23.0 }, 584.0, 18.0);
             c.blit(ROOT + "BottomBar.tga", 41.0 + dx, bottom, 583.0, 35.0);
             if !standalone {
-                let save_over = background_input && inside(nx, ny, 146.0, 5.0, 119.0, 32.0);
+                let save_over = background_input && self.save_allowed && inside(nx, ny, 146.0, 5.0, 119.0, 32.0);
                 let load_over = background_input && inside(nx, ny, 398.0, 5.0, 119.0, 32.0);
                 c.blit(ROOT + if self.saving { "Saveon.tga" } else { if save_over { "Save1.tga" } else { "Save0.tga" } },
                     146.0, 5.0, 119.0, 32.0);
                 c.blit(ROOT + if !self.saving { "Loadon.tga" } else { if load_over { "Load1.tga" } else { "Load0.tga" } },
                     398.0, 5.0, 119.0, 32.0);
-                if background_input && self.button(100, save_over, press, release) {
+                if background_input && self.save_allowed && self.button(100, save_over, press, release) {
                     self.saving = true; self.feedback = "";
                 }
                 if background_input && self.button(101, load_over, press, release) {
@@ -128,13 +182,14 @@ pub struct Browser(
                         let over = background_input && inside(nx, ny, x, y, 609.0, 92.0) && ny < bottom;
                         let status = slots.status(slot);
                         let enabled = self.saving || status == 1;
-                        let variant = if enabled && over && down { "2" } else { if enabled && over { "1" } else { "0" } };
+                        let variant = if enabled && over && down && !self.dragged { "2" } else {
+                            if (enabled && over) || self.selected == slot { "1" } else { "0" }
+                        };
                         c.blit(ROOT + "Note" + variant + ".tga", x, y, 609.0, 92.0);
                         c.text(x + 29.0, y + 30.0, number(slot), false);
                         c.blit(ROOT + if self.saving { "cc.tga" } else { "dq.tga" },
                             x + 62.0, y + 12.0, 29.0, 64.0);
                         if status == 1 {
-                            if background_input && over { self.selected = slot; }
                             let names: array<string> = ["jt", "xj", "lk", "zx", "cq"];
                             for i in Range(0, 5) {
                                 let role = slots.member_role(slot, i);
@@ -162,10 +217,13 @@ pub struct Browser(
                         } else {
                             c.text(x + 312.0, y + 29.0, if status == 0 { "空存档" } else { "存档损坏或不完整" }, false);
                         }
-                        if background_input && enabled && self.button(slot, over, press, release) {
+                        if background_input && enabled &&
+                            ((!self.dragged && self.button(slot, over, press, release))
+                                || (self.confirm_pressed && self.selected == slot)) {
                             self.feedback = "";
-                            if self.saving && status != 0 { self.confirmation = slot; }
-                            else { self.action = slot; }
+                            self.selected = slot;
+                            self.confirmation = slot;
+                            self.confirm_yes_selected = false;
                         }
                     }
                 }
@@ -181,16 +239,26 @@ pub struct Browser(
                 if background_input && self.button(104, back, press, release) { self.action = -1; }
             }
             if modal {
-                paint_confirmation(c, nx, ny, down, "覆盖存档 " + number(self.confirmation) + "？");
-                if !blocked && self.button(105, confirmation_yes(nx, ny), press, release) {
+                if self.mode_step != 0 { self.confirm_yes_selected = self.mode_step < 0; }
+                let verb = if !self.saving { "读取存档 " } else {
+                    if slots.status(self.confirmation) == 0 { "保存到存档 " } else { "覆盖存档 " }
+                };
+                let prompt_x = if confirmation_yes(nx, ny) || confirmation_no(nx, ny) { nx }
+                    else { if self.confirm_yes_selected { 310.0 } else { 475.0 } };
+                let prompt_y = if confirmation_yes(nx, ny) || confirmation_no(nx, ny) { ny } else { 287.0 };
+                paint_confirmation(c, prompt_x, prompt_y, down, verb + number(self.confirmation) + "？");
+                if !blocked && (self.button(105, confirmation_yes(nx, ny), press, release)
+                    || (self.confirm_pressed && self.confirm_yes_selected)) {
                     self.action = self.confirmation; self.confirmation = 0;
                 }
-                if !blocked && self.button(106, confirmation_no(nx, ny), press, release) {
+                if !blocked && (self.button(106, confirmation_no(nx, ny), press, release)
+                    || self.back_pressed || (self.confirm_pressed && !self.confirm_yes_selected)) {
                     self.confirmation = 0;
                 }
             }
         });
         if !down { self.held = -1; }
+        self.confirm_pressed = false; self.back_pressed = false;
         return self.action;
     }
 }

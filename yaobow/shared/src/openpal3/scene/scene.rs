@@ -7,6 +7,7 @@ use super::{
     },
 };
 use crate::openpal3::asset_manager::AssetManager;
+use crate::openpal3::combat::timeline::Opening;
 use crate::openpal3::comdef::IRoleController;
 use crate::openpal3::loaders::nav_loader::{NavFile, NavMapPoint};
 use crate::openpal3::loaders::scn_loader::{ScnFile, ScnNode, ScnRole};
@@ -22,6 +23,21 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy)]
+struct EncounterPursuit {
+    anchor: Vec3,
+    chasing: bool,
+}
+
+fn horizontal_facing_cosine(forward: &Vec3, direction: &Vec3) -> f32 {
+    let length = forward.x.hypot(forward.z) * direction.x.hypot(direction.z);
+    if length > f32::EPSILON {
+        (forward.x * direction.x + forward.z * direction.z) / length
+    } else {
+        0.
+    }
+}
 
 pub struct ScnScene {
     scene: ComRc<IScene>,
@@ -41,6 +57,9 @@ pub struct ScnScene {
     broken_chest_models: RefCell<HashSet<u16>>,
     mechanism_script_running: Cell<bool>,
     warehouse_guard_detected: Cell<bool>,
+    encounter_contact: Cell<Option<u8>>,
+    encounter_pursuits: RefCell<BTreeMap<u8, EncounterPursuit>>,
+    escaped_encounters: RefCell<HashSet<u8>>,
     mechanism_player: RefCell<Option<(ComRc<IEntity>, usize)>>,
     party_count: Cell<usize>,
     mechanism_notices: RefCell<Vec<String>>,
@@ -57,30 +76,6 @@ enum PickupWalk {
     Moving,
     Arrived,
     Blocked,
-}
-
-fn huaying_follow_target(leader: &Vec3, camera: &Vec3, clear: impl Fn(&Vec3) -> bool) -> (Vec3, Vec3) {
-    let dx = camera.x - leader.x;
-    let dz = camera.z - leader.z;
-    let distance = dx.hypot(dz);
-    let toward = if distance >= 10. {
-        Vec3::new(dx / distance, 0., dz / distance)
-    } else {
-        Vec3::new(std::f32::consts::FRAC_1_SQRT_2, 0., std::f32::consts::FRAC_1_SQRT_2)
-    };
-    let right = Vec3::new(toward.z, 0., -toward.x);
-    let offset = |side, forward, lift| {
-        let mut p = Vec3::add(leader, &Vec3::add(
-            &Vec3::scalar_mul(side, &right), &Vec3::scalar_mul(forward, &toward),
-        ));
-        p.y += lift;
-        p
-    };
-    let target = [52., -52., 32., -32.].into_iter()
-        .map(|side| offset(side, 22., 42.))
-        .find(clear)
-        .unwrap_or_else(|| offset(25., 15., 69.));
-    (target, toward)
 }
 
 fn warehouse_guard_in_range(guard: &Vec3, forward: &Vec3, player: &Vec3) -> bool {
@@ -125,13 +120,24 @@ impl ScnScene {
         } else {
             vec![]
         };
+        let mut nav = Nav::new(nav_file, asset_mgr.game() == crate::GameType::PAL3);
+        if nav.native && cpk_name.eq_ignore_ascii_case("M01") {
+            nav.jump_areas.extend(scn_file.nodes.iter().filter_map(|node| {
+                (node.node_type == ScnNodeTypes::FIELD_JUMP_AREA && node.active != 0)
+                    .then_some((
+                        usize::from(node.nav_layer),
+                        node.nav_trigger_coord_min,
+                        node.nav_trigger_coord_max,
+                    ))
+            }));
+        }
         Self {
             scene,
             asset_mgr: asset_mgr.clone(),
             cpk_name: cpk_name.to_string(),
             scn_name: scn_name.to_string(),
             scn_file,
-            nav: Nav::new(nav_file, asset_mgr.game() == crate::GameType::PAL3),
+            nav,
             nav_triggers: RefCell::new(vec![]),
             aabb_triggers: RefCell::new(vec![]),
             item_triggers: RefCell::new(vec![]),
@@ -143,6 +149,9 @@ impl ScnScene {
             broken_chest_models: RefCell::new(HashSet::new()),
             mechanism_script_running: Cell::new(false),
             warehouse_guard_detected: Cell::new(false),
+            encounter_contact: Cell::new(None),
+            encounter_pursuits: RefCell::new(BTreeMap::new()),
+            escaped_encounters: RefCell::new(HashSet::new()),
             mechanism_player: RefCell::new(None),
             party_count: Cell::new(1),
             mechanism_notices: RefCell::new(vec![]),
@@ -206,7 +215,8 @@ impl ScnScene {
             return 0.8;
         }
         let objects_end = 2 + self.scn_file.nodes.len();
-        let total = objects_end + 6 + self.scn_file.roles.len();
+        let players_end = objects_end + self.player_slots();
+        let total = players_end + self.scn_file.roles.len();
         let start = Instant::now();
         // Native progress callbacks present at most once per 50ms. Yield at
         // those intervals and at phase boundaries, never to fill an animation.
@@ -224,10 +234,10 @@ impl ScnScene {
                 self.load_background()
             } else if cursor < objects_end {
                 self.load_object(&self.scn_file.nodes[cursor - 2])
-            } else if cursor < objects_end + 6 {
+            } else if cursor < players_end {
                 Some(self.load_player((cursor - objects_end) as i32))
             } else {
-                self.load_role(&self.scn_file.roles[cursor - objects_end - 6])
+                self.load_role(&self.scn_file.roles[cursor - players_end])
             };
             if let Some(entity) = entity {
                 self.scene.add_entity(entity);
@@ -238,16 +248,33 @@ impl ScnScene {
             }
         }
         self.loading_cursor.set(Some(cursor));
+        #[cfg(target_os = "vita")]
+        if cursor == objects_end {
+            log::info!(
+                "vita: loaded scene background and {} object records for {}/{}",
+                self.scn_file.nodes.len(),
+                self.cpk_name,
+                self.scn_name
+            );
+        }
         if cursor == total {
             #[cfg(target_os = "vita")]
-            self.scene.inner::<radiance::scene::CoreScene>().set_visible(true);
+            {
+                self.scene.inner::<radiance::scene::CoreScene>().set_visible(true);
+                log::info!(
+                    "vita: loaded scene players and {} role records for {}/{}",
+                    self.scn_file.roles.len(),
+                    self.cpk_name,
+                    self.scn_name
+                );
+            }
             1.
         } else if cursor < objects_end {
             // The main POL is the native 0..80% phase. Placed objects and
             // trigger setup occupy 80..85%; actors occupy the final 15%.
             0.8 + 0.05 * (cursor - 1) as f32 / (1 + self.scn_file.nodes.len()) as f32
         } else {
-            0.85 + 0.15 * (cursor - objects_end) as f32 / (6 + self.scn_file.roles.len()) as f32
+            0.85 + 0.15 * (cursor - objects_end) as f32 / (total - objects_end) as f32
         }
     }
 
@@ -748,7 +775,7 @@ impl ScnScene {
         );
         let radius = (height * 0.045).clamp(16., 32.);
         let selected = self.mechanisms.borrow().iter().filter_map(|mechanism| {
-            if !matches!(mechanism.kind, 24 | 26 | 41)
+            if !(matches!(mechanism.kind, 24 | 26 | 41) || mechanism.can_interact_with_gate())
                 || mechanism.layer as usize != layer
                 || mechanism.state.remaining == 0
                 || mechanism.pickup_claimed()
@@ -801,14 +828,16 @@ impl ScnScene {
         let mut mechanisms = self.mechanisms.borrow_mut();
         let mut candidates: Vec<_> = mechanisms.iter_mut().filter_map(|mechanism| {
             if selected.is_some_and(|id| id != mechanism.id)
-                || !matches!(mechanism.kind, 5 | 23 | 24 | 26 | 29 | 41)
+                || !(matches!(mechanism.kind, 5 | 23 | 24 | 26 | 29 | 41)
+                    || mechanism.can_interact_with_gate())
                 || mechanism.layer as usize != layer
             { return None; }
             let object = self.get_root_object(mechanism.id as i32);
             let visible = object.as_ref().map_or(mechanism.active, |entity| entity.visible());
             let anchor = object.map_or(mechanism.position, |entity| entity.transform().borrow().position());
             let distance = Vec3::sub(position, &anchor).norm2();
-            (visible && distance < reach * reach).then_some((mechanism, distance))
+            let limit = if mechanism.kind == 31 { 100. } else { reach };
+            (visible && distance < limit * limit).then_some((mechanism, distance))
         }).collect();
         // Only rerank loot. Keep the authored priority of switches and other mechanisms.
         let mut nearest_loot: Vec<_> = candidates.iter().enumerate()
@@ -821,6 +850,14 @@ impl ScnScene {
         }).collect();
         for index in order {
             let mechanism = &mut *candidates[index].0;
+            if mechanism.kind == 31 {
+                if mechanism.activate(true) == Activation::Started {
+                    self.apply_mechanism_pose(mechanism, false);
+                    log::info!("PAL3 opened gate {} in {}/{}", mechanism.id, self.name(), self.sub_name());
+                    return Some(None);
+                }
+                continue;
+            }
             mechanism.active = true;
             if mechanism.kind == 29 {
                 if mechanism.activate(false) != Activation::Interact {
@@ -1303,6 +1340,17 @@ impl ScnScene {
             pickup.approach_waypoints.clear();
             return;
         };
+        if let Some(playback) = mechanism.pickup().and_then(|p| p.pose_playback) {
+            if let Some(controller) = RoleController::get_role_controller(player) {
+                let controller = controller.inner::<RoleController>();
+                if controller.playback_id() == playback && controller.state() == RoleState::PlayingAnimation {
+                    return;
+                }
+                controller.idle();
+            }
+            self.finish_pickup_approach(mechanism, duration);
+            return;
+        }
         let waypoint = mechanism
             .pickup()
             .and_then(|pickup| pickup.approach_waypoints.front().copied())
@@ -1328,19 +1376,32 @@ impl ScnScene {
                 if mechanism.pickup_mut().unwrap().approach_waypoints.pop_front().is_some() {
                     return;
                 }
-                if mechanism.kind == 41 {
-                    mechanism.state.animation_time = Some(0.);
-                    self.mechanism_sounds
-                        .borrow_mut()
-                        .push(mechanism.action_sound(false).into());
-                }
-                if duration == 0. {
-                    self.claim_pickup(mechanism);
+                if let Some(entity) = self.get_root_object(mechanism.id as i32) {
+                    let item = entity.transform().borrow().position();
+                    let from = player.transform().borrow().position();
+                    if (item.x - from.x).hypot(item.z - from.z) > 0.01 {
+                        player.transform().borrow_mut().look_at(&Vec3::new(item.x, from.y, item.z));
+                    }
                 }
                 if let Some(controller) = RoleController::get_role_controller(player) {
-                    controller.inner::<RoleController>().idle();
+                    let controller = controller.inner::<RoleController>();
+                    if controller.try_play_anim("c07", RoleAnimationRepeatMode::Repeat(1)) {
+                        mechanism.pickup_mut().unwrap().pose_playback = Some(controller.playback_id());
+                        return;
+                    }
+                    controller.idle();
                 }
+                self.finish_pickup_approach(mechanism, duration);
             }
+        }
+    }
+
+    fn finish_pickup_approach(&self, mechanism: &mut Mechanism, duration: f32) {
+        if mechanism.kind == 41 && duration > 0. {
+            mechanism.state.animation_time = Some(0.);
+            self.mechanism_sounds.borrow_mut().push(mechanism.action_sound(false).into());
+        } else {
+            self.claim_pickup(mechanism);
         }
     }
 
@@ -2028,6 +2089,24 @@ impl ScnScene {
         self.scn_file.scene_type
     }
 
+    pub(crate) fn save_points(&self, layer: usize) -> impl Iterator<Item = Vec3> + '_ {
+        // PAL3 SCN type 42 (+2) places a fixed save point on the authored navigation layer.
+        self.scn_file.nodes.iter().filter_map(move |node| {
+            (node.node_type == 42 && node.active != 0 && usize::from(node.nav_layer) == layer)
+                .then_some(node.position)
+        })
+    }
+
+    pub(crate) fn allows_saving(&self, layer: usize, position: Vec3) -> bool {
+        self.scene_type() != 2 || self.save_points(layer).any(|point| Self::within_save_point(position, point))
+    }
+
+    pub(crate) fn within_save_point(position: Vec3, point: Vec3) -> bool {
+        let distance = Vec3::sub(&position, &point);
+        distance.x * distance.x + distance.z * distance.z <= 50. * 50.
+            && distance.y.abs() <= 45.
+    }
+
     fn treasure_mouse_target(&self) -> Option<(Vec3, usize)> {
         // Native 0x421ea0 chooses the first active type24 with parameter1 == 1.
         self.mechanisms
@@ -2109,41 +2188,90 @@ impl ScnScene {
     }
 
     pub fn get_distance_to_border_by_scene_coord(&self, layer: usize, coord: &Vec3) -> f32 {
-        let nav_coord = self.scene_coord_to_nav_coord(layer, coord);
-        if nav_coord.0.floor() as u32 >= self.nav.nav_file.maps[layer].width
-            || nav_coord.1.floor() as u32 >= self.nav.nav_file.maps[layer].height
-        {
-            return 0.;
+        self.nav.point_at(layer, coord).map_or(0., |point| point.distance_to_border as f32)
+    }
+
+    pub(crate) fn field_jump_landing(&self, layer: usize, from: Vec3, heading: Vec3) -> Option<Vec3> {
+        let &(dx, dz) = self.nav.block_sizes.get(layer)?;
+        super::field_jump::find_landing(from, heading, dx.min(dz), |position| {
+            let (x, z) = self.scene_coord_to_nav_coord(layer, position);
+            let cell = (x.floor() as i32, z.floor() as i32);
+            self.nav.in_jump_area(layer, cell, 1).then_some(())?;
+            self.nav.point_at(layer, position)
+        })
+    }
+
+    /// Older saves can stand on creek cells that were treated as walkable.
+    pub(crate) fn restore_jump_bank(&self, layer: usize, from: Vec3) -> Option<Vec3> {
+        let &(dx, dz) = self.nav.block_sizes.get(layer)?;
+        let (x, z) = self.scene_coord_to_nav_coord(layer, &from);
+        if !x.is_finite() || !z.is_finite() {
+            return None;
         }
+        let (x, z) = (x.floor() as i32, z.floor() as i32);
+        let raw = self.nav.nav_file.maps.get(layer)?.map.get(usize::try_from(z).ok()?)?
+            .get(usize::try_from(x).ok()?)?;
+        if !self.nav.is_jump_gap(layer, (x, z), raw.distance_to_border) {
+            return None;
+        }
+        let (max_x, max_z) = ((156. / dx).ceil() as i32, (156. / dz).ceil() as i32);
+        let mut best = None;
+        let mut nearest = 156.;
+        for cell_z in z - max_z..=z + max_z {
+            for cell_x in x - max_x..=x + max_x {
+                if !self.nav.in_jump_area(layer, (cell_x, cell_z), 2) {
+                    continue;
+                }
+                let Some(point) = self.nav.get(layer, cell_x, cell_z) else { continue };
+                if point.distance_to_border == 0 || (point.height - from.y).abs() > 65. {
+                    continue;
+                }
+                let bank = self.nav_coord_to_scene_coord(layer, cell_x as f32 + 0.5, cell_z as f32 + 0.5);
+                let distance = (bank.x - from.x).hypot(bank.z - from.z);
+                if distance < nearest {
+                    nearest = distance;
+                    best = Some(bank);
+                }
+            }
+        }
+        best
+    }
 
-        let nav_coord_floor = (
-            (nav_coord.0.floor() as usize)
-                .clamp(0, self.nav.nav_file.maps[layer].width as usize - 1),
-            (nav_coord.1.floor() as usize)
-                .clamp(0, self.nav.nav_file.maps[layer].height as usize - 1),
-        );
-
-        let nav_coord_ceil = (
-            (nav_coord.0.ceil() as usize)
-                .clamp(0, self.nav.nav_file.maps[layer].width as usize - 1),
-            (nav_coord.1.ceil() as usize)
-                .clamp(0, self.nav.nav_file.maps[layer].height as usize - 1),
-        );
-        let distance_floor = self
-            .nav
-            .get(layer, nav_coord_floor.0 as i32, nav_coord_floor.1 as i32)
-            .unwrap();
-        let _distance_ceil = &self.nav.nav_file.maps[layer].map[nav_coord_ceil.1][nav_coord_ceil.0];
-        /*std::cmp::min(
-            distance_floor.distance_to_border,
-            distance_ceil.distance_to_border,
-        ) as f32*/
-        distance_floor.distance_to_border as f32
+    pub(crate) fn walk_player(&self, layer: usize, from: Vec3, to: Vec3) -> Vec3 {
+        let Some(&(dx, dz)) = self.nav.block_sizes.get(layer) else { return from };
+        let direction = Vec3::sub(&to, &from);
+        let distance = direction.x.hypot(direction.z);
+        if !distance.is_finite() || distance == 0. { return from; }
+        let steps = (distance / (dx.min(dz) * 0.25).max(1.)).ceil() as usize;
+        let gates: Vec<_> = self.mechanisms.borrow().iter()
+            .filter(|gate| gate.kind == 31 && gate.active && usize::from(gate.layer) == layer)
+            .filter_map(|gate| {
+                let entity = self.get_root_object(i32::from(gate.id))?;
+                let (min, max) = Self::mechanism_bounds(&entity)?;
+                Some(OrientedBox::from_bounds(min, max, entity.transform().borrow().matrix(), 1.))
+            }).collect();
+        let start_trigger = self.test_nav_trigger(layer, &from);
+        let mut last = from;
+        let torso = Vec3::new(0., 24., 0.);
+        for i in 1..=steps {
+            let mut candidate = Vec3::add(&from, &Vec3::scalar_mul(i as f32 / steps as f32, &direction));
+            let Some(point) = self.nav.point_at(layer, &candidate) else { break };
+            if point.distance_to_border == 0 { break; }
+            candidate.y = point.height;
+            if gates.iter().any(|gate| gate.blocks_walk(
+                &Vec3::add(&last, &torso), &Vec3::add(&candidate, &torso),
+            )) { break; }
+            last = candidate;
+            if let Some(proc_id) = self.test_nav_trigger(layer, &candidate)
+                && Some(proc_id) != start_trigger
+            { break; }
+        }
+        last
     }
 
     pub fn test_nav_trigger(&self, layer: usize, coord: &Vec3) -> Option<u32> {
         let nav_coord = self.scene_coord_to_nav_coord(layer, coord);
-        let nav_coord = (nav_coord.0 as i32, nav_coord.1 as i32);
+        let nav_coord = (nav_coord.0.floor() as i32, nav_coord.1.floor() as i32);
 
         // Each layer has its own NAV grid. The same cell numbers can describe
         // unrelated locations, such as the courtyard and a rooftop door.
@@ -2302,6 +2430,76 @@ impl ScnScene {
         }
     }
 
+    pub(crate) fn detect_encounter(
+        &self,
+        layer: usize,
+        position: &Vec3,
+        player_forward: &Vec3,
+    ) -> Option<(u8, [i32; 6], Opening)> {
+        let escaped = self.escaped_encounters.borrow();
+        let contact = self
+            .scn_file
+            .roles
+            .iter()
+            .filter_map(|role| {
+                let enemies = role.encounter_enemies()?;
+                if escaped.contains(&role.index) {
+                    return None;
+                }
+                let entity = self.get_role_entity(i32::from(role.index))?;
+                let controller = RoleController::get_role_controller(entity.clone())?;
+                let controller = controller.inner::<RoleController>();
+                if !entity.visible() || !controller.is_active() || controller.nav_layer() != layer {
+                    return None;
+                }
+                let transform = entity.transform();
+                let transform = transform.borrow();
+                let enemy_position = transform.position();
+                let delta = Vec3::sub(position, &enemy_position);
+                // Use the encounter model bounds and allow room for the leader's body.
+                let radius = controller.collision_bounds().map_or(40., |(min, max)| {
+                    20. + 0.5 * (max.x - min.x).max(max.z - min.z)
+                });
+                let distance = delta.x.hypot(delta.z);
+                if delta.y.abs() > 30.
+                    || distance > radius
+                    || self.nav.walkable_segment_height(layer, position, &enemy_position).is_none()
+                {
+                    return None;
+                }
+                let matrix = transform.matrix();
+                let enemy_forward = Vec3::new(-matrix[0][2], 0., -matrix[2][2]);
+                let player_to_enemy = Vec3::new(-delta.x, 0., -delta.z);
+                let opening = Opening::from_contact(
+                    horizontal_facing_cosine(player_forward, &player_to_enemy),
+                    horizontal_facing_cosine(&enemy_forward, &delta),
+                );
+                Some((distance, role.index, enemies, opening))
+            })
+            .min_by(|left, right| left.0.total_cmp(&right.0))
+            .map(|(_, role, enemies, opening)| (role, enemies, opening));
+        let current_role = contact.map(|(role, _, _)| role);
+        if self.encounter_contact.replace(current_role) == current_role {
+            return None;
+        }
+        contact
+    }
+
+    pub(crate) fn clear_defeated_encounter(&self, role: u8) {
+        self.encounter_pursuits.borrow_mut().remove(&role);
+        if let Some(controller) = self
+            .get_role_entity(i32::from(role))
+            .and_then(RoleController::get_role_controller)
+        {
+            controller.inner::<RoleController>().set_active(false);
+        }
+    }
+
+    pub(crate) fn mark_escaped_encounter(&self, role: u8) {
+        self.escaped_encounters.borrow_mut().insert(role);
+        self.mechanism_notices.borrow_mut().push("逃跑成功".into());
+    }
+
     pub fn test_ladder(&self, layer: usize, coord: &Vec3) -> Option<LadderTestResult> {
         println!("testing ladder layer {} coord {:?}", layer, coord);
         const D: f32 = 100.;
@@ -2420,50 +2618,33 @@ impl ScnScene {
             .collect()
     }
 
-    pub(crate) fn follow_with_huaying(&self, leader: &ComRc<IEntity>, layer: usize, delta: f32) {
-        let Some(pet) = self.get_role_entity(5)
-            .filter(|pet| !std::ptr::eq(&**pet, &**leader)) else {
+    pub(crate) fn load_huaying_actor(&self) -> Option<ComRc<IEntity>> {
+        self.get_role_entity(5).or_else(|| {
+            let actor = self.asset_mgr.load_role("109", "C01", "ROLE_5".into(), false)?;
+            self.scene.add_entity(actor.clone());
+            Some(actor)
+        })
+    }
+
+    pub(crate) fn restore_huaying_first_meeting(&self) {
+        let Some(actor) = self.load_huaying_actor() else {
+            log::warn!("Cannot restore the PAL3 Huaying story actor");
             return;
         };
-        let Some(controller) = RoleController::get_role_controller(pet.clone()) else {
-            return;
-        };
-        let controller = controller.inner::<RoleController>();
-        let lead = leader.transform().borrow().position();
-        let camera = self.scene.camera().transform().position();
-        let (desired, toward_camera) = huaying_follow_target(&lead, &camera, |point| {
-            self.nav.point_at(layer, point).is_some_and(|cell| {
-                cell.distance_to_border > 0 && (cell.height - lead.y).abs() <= 24.
-            })
-        });
-        let transform = pet.transform();
-        let mut transform = transform.borrow_mut();
-        let current = transform.position();
-        let gap = Vec3::sub(&desired, &current);
-        let appearing = !controller.is_active() || !pet.visible();
-        let snap = appearing || delta == 0. || controller.nav_layer() != layer || gap.norm() > 160.;
-        let next = if snap {
-            desired
-        } else {
-            Vec3::add(&current, &Vec3::scalar_mul(1. - (-9. * delta.max(0.)).exp(), &gap))
-        };
-        transform.set_position(&next).look_at(&Vec3::add(&next, &toward_camera));
-        drop(transform);
-        controller.set_nav_layer(layer);
-        if appearing {
-            controller.set_active(true);
-            controller.idle();
-            log::info!(
-                "PAL3 Huaying following in {}/{}: position={next:?}, mesh={}",
-                self.name(), self.sub_name(), pet.get_rendering_component().is_some(),
-            );
+        // Final HY_FLY and RoleSetFace in Q05 procedure 1001, before control returns to Xuejian.
+        let position = Vec3::new(-18.04, 0., -17.79);
+        let facing = Vec3::add(&position, &Vec3::new(1., 0., -1.));
+        actor.transform().borrow_mut().set_position(&position).look_at(&facing);
+        if let Some(controller) = RoleController::get_role_controller(actor) {
+            controller.inner::<RoleController>().set_active(true);
         }
+        log::info!("PAL3 Huaying first meeting restored in {}/{}", self.name(), self.sub_name());
     }
 
     /// Advance ambient NPC patrols by `delta_sec`. Only roles that were given a
     /// patrol path at load time (non-scripted townsfolk) move; scripted roles
     /// are untouched. Movement is ground-snapped via the role's nav layer.
-    pub fn step_patrols(&self, delta_sec: f32) {
+    pub(crate) fn step_patrols(&self, delta_sec: f32, pursuit_target: Option<(usize, Vec3)>) {
         // Default walk speed when the role record carries no per-role speed
         // (0x150 is zero for most patrol roles).
         const DEFAULT_PATROL_SPEED: f32 = 60.;
@@ -2473,7 +2654,17 @@ impl ScnScene {
                 None => continue,
             };
             let controller = rc.inner::<RoleController>();
-            if !controller.has_patrol() {
+            if !controller.is_active() {
+                continue;
+            }
+            if let Some(role) = entity
+                .name()
+                .strip_prefix("ROLE_")
+                .and_then(|index| index.parse::<u8>().ok())
+                .and_then(|index| self.scn_file.roles.iter().find(|role| role.index == index))
+                .filter(|role| role.encounter_enemies().is_some())
+                && self.step_encounter_pursuit(role, &entity, controller, pursuit_target, delta_sec)
+            {
                 continue;
             }
             let target = match controller.patrol_target() {
@@ -2512,6 +2703,96 @@ impl ScnScene {
                 .set_position(&new_position);
             controller.walk();
         }
+    }
+
+    /// Returns whether the encounter owns this role's movement for the frame.
+    fn step_encounter_pursuit(
+        &self,
+        record: &ScnRole,
+        entity: &ComRc<IEntity>,
+        controller: &RoleController,
+        player: Option<(usize, Vec3)>,
+        delta: f32,
+    ) -> bool {
+        const SIGHT_DISTANCE: f32 = 120.;
+        const LEASH_DISTANCE: f32 = 200.;
+        const CHASE_SPEED: f32 = 110.;
+        const RETURN_SPEED: f32 = 65.;
+
+        let role = record.index;
+        let mut pursuits = self.encounter_pursuits.borrow_mut();
+        let Some((player_layer, player)) = player.filter(|_| entity.visible()) else {
+            return pursuits.contains_key(&role);
+        };
+        let layer = controller.nav_layer();
+        let (position, forward) = {
+            let transform = entity.transform();
+            let transform = transform.borrow();
+            let matrix = transform.matrix();
+            (transform.position(), Vec3::new(-matrix[0][2], 0., -matrix[2][2]))
+        };
+        let previous = pursuits.get(&role).copied();
+        let anchor = previous.map_or(position, |pursuit| pursuit.anchor);
+        let to_player = Vec3::sub(&player, &position);
+        let distance = to_player.x.hypot(to_player.z);
+        let mut escaped = self.escaped_encounters.borrow_mut();
+        if layer != player_layer || distance > SIGHT_DISTANCE {
+            escaped.remove(&role);
+        }
+        if record.sce_proc_id != 0 {
+            return false;
+        }
+        let pursue = layer == player_layer
+            && !escaped.contains(&role)
+            && to_player.y.abs() <= 30.
+            && distance <= SIGHT_DISTANCE
+            && (previous.is_some_and(|pursuit| pursuit.chasing)
+                || horizontal_facing_cosine(&forward, &to_player) >= 0.25)
+            && (player.x - anchor.x).hypot(player.z - anchor.z) <= LEASH_DISTANCE
+            && self
+                .nav
+                .walkable_segment_height(layer, &position, &player)
+                .is_some_and(|height| (player.y - height).abs() <= 30.);
+        let (target, speed) = if pursue {
+            if !previous.is_some_and(|pursuit| pursuit.chasing) {
+                log::debug!("PAL3 encounter pursuit {}/{} role {role}", self.name(), self.sub_name());
+            }
+            pursuits.insert(role, EncounterPursuit { anchor, chasing: true });
+            (player, CHASE_SPEED)
+        } else if let Some(pursuit) = pursuits.get_mut(&role) {
+            pursuit.chasing = false;
+            (anchor, RETURN_SPEED)
+        } else {
+            return false;
+        };
+        let to = Vec3::sub(&target, &position);
+        let distance = to.x.hypot(to.z);
+        let step = speed * delta.clamp(0., 0.1);
+        if distance <= 1. && !pursue {
+            pursuits.remove(&role);
+            controller.idle();
+            return true;
+        }
+        if distance <= f32::EPSILON || step <= 0. {
+            return true;
+        }
+        let amount = (step / distance).min(1.);
+        let mut next = Vec3::new(position.x + to.x * amount, position.y, position.z + to.z * amount);
+        if let Some(height) = self.nav.walkable_segment_height(layer, &position, &next)
+            && (!pursue || self.nav.walkable_segment_height(layer, &next, &anchor).is_some())
+        {
+            next.y = height;
+            let look_at = Vec3::new(next.x + to.x, next.y, next.z + to.z);
+            entity.transform().borrow_mut().look_at(&look_at).set_position(&next);
+            if pursue {
+                controller.run();
+            } else {
+                controller.walk();
+            }
+        } else {
+            controller.idle();
+        }
+        true
     }
 
     fn test_sphere_aabb(s: &Vec3, r: f32, aabb1: &Vec3, aabb2: &Vec3) -> bool {
@@ -2767,9 +3048,13 @@ impl ScnScene {
         }
     }
 
+    fn player_slots(&self) -> usize {
+        if self.asset_mgr.game() == crate::GameType::PAL3 { 5 } else { 6 }
+    }
+
     fn load_roles(&self) {
-        for i in &[0, 1, 2, 3, 4, 5] {
-            self.scene.add_entity(self.load_player(*i));
+        for i in 0..self.player_slots() {
+            self.scene.add_entity(self.load_player(i as i32));
         }
         let entities: Vec<_> = self
             .scn_file
@@ -2841,7 +3126,11 @@ impl ScnScene {
                 if role.sce_proc_id == 0 && role.patrol_path.len() >= 2 {
                     rc.set_patrol(
                         role.patrol_path.clone(),
-                        role.path_mode,
+                        if self.asset_mgr.game() == crate::GameType::PAL3 {
+                            role.patrol_mode()
+                        } else {
+                            role.path_mode
+                        },
                         role.move_speed as f32,
                     );
                     rc.set_active(true);
@@ -2853,6 +3142,12 @@ impl ScnScene {
                     rc.set_active(true);
                     rc.set_proc_id(role.sce_proc_id as i32);
                 };
+            }
+            if self.asset_mgr.game() == crate::GameType::PAL3
+                && role.flag_0x54 != 0
+                && role.encounter_enemies().is_some()
+            {
+                role_controller.inner::<RoleController>().set_active(true);
             }
 
             Some(entity)
@@ -2874,12 +3169,14 @@ impl ScnNodeTypes {
 
     // Elevators
     pub const LADDER2: u16 = 40;
+    pub const FIELD_JUMP_AREA: u16 = 44;
 }
 
 pub struct Nav {
     nav_file: NavFile,
     block_sizes: Vec<(f32, f32)>,
     native: bool,
+    jump_areas: Vec<(usize, (i32, i32), (i32, i32))>,
     enabled_groups: RefCell<HashSet<u8>>,
     floors: RefCell<BTreeMap<u16, MechanismFloor>>,
 }
@@ -2972,10 +3269,11 @@ impl Nav {
     fn point_at(&self, layer: usize, position: &Vec3) -> Option<NavMapPoint> {
         let map = self.nav_file.maps.get(layer)?;
         let block = *self.block_sizes.get(layer)?;
+        if !position.x.is_finite() || !position.z.is_finite() { return None; }
         self.get(
             layer,
-            ((position.x - map.min_coord.x) / block.0) as i32,
-            ((position.z - map.min_coord.z) / block.1) as i32,
+            ((position.x - map.min_coord.x) / block.0).floor() as i32,
+            ((position.z - map.min_coord.z) / block.1).floor() as i32,
         )
     }
 
@@ -3117,6 +3415,7 @@ impl Nav {
             nav_file,
             block_sizes,
             native,
+            jump_areas: Vec::new(),
             enabled_groups: RefCell::new(HashSet::new()),
             floors: RefCell::new(BTreeMap::new()),
         }
@@ -3142,6 +3441,16 @@ impl Nav {
         )
     }
 
+    fn in_jump_area(&self, layer: usize, cell: (i32, i32), padding: i32) -> bool {
+        self.jump_areas.iter().any(|&(area_layer, min, max)| {
+            area_layer == layer && super::field_jump::contains_cell(cell, min, max, padding)
+        })
+    }
+
+    fn is_jump_gap(&self, layer: usize, cell: (i32, i32), flags: u32) -> bool {
+        (flags as u8) < 2 && (flags >> 8) as u8 == 1 && self.in_jump_area(layer, cell, 2)
+    }
+
     pub fn get(&self, layer: usize, nav_coord_x: i32, nav_coord_z: i32) -> Option<NavMapPoint> {
         let map = self.nav_file.maps.get(layer)?;
         if nav_coord_x < 0
@@ -3157,7 +3466,9 @@ impl Nav {
                 let clearance = point.distance_to_border as u8;
                 let group = (point.distance_to_border >> 8) as u8;
                 point.distance_to_border =
-                    if group == 1 || self.enabled_groups.borrow().contains(&group) {
+                    if self.is_jump_gap(layer, (nav_coord_x, nav_coord_z), point.distance_to_border) {
+                        0
+                    } else if group == 1 || self.enabled_groups.borrow().contains(&group) {
                         clearance.max(2) as u32
                     } else if clearance < 2 {
                         0

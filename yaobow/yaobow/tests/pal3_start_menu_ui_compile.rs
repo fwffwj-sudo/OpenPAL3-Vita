@@ -877,7 +877,7 @@ fn dream_routes_unlocked_movies_defers_player_creation_and_restores_cover_audio(
 }
 
 #[test]
-fn save_browser_pages_to_slot_36_rejects_bad_loads_and_confirms_overwrites() {
+fn save_browser_pages_to_slot_36_and_confirms_every_save_and_load() {
     let host = ScriptHost::new();
     host.set_script_assets(install_script_assets());
     host.load_source(
@@ -953,13 +953,14 @@ fn save_browser_pages_to_slot_36_rejects_bad_loads_and_confirms_overwrites() {
             .iter()
             .any(|c| matches!(c, UiCall::TextAt { s, .. } if s == "01:01:01"))
     );
-    assert_eq!(click(true, 200.0, 82.0), Data::Int(1));
+    assert_eq!(click(true, 200.0, 82.0), Data::Int(0));
     assert!(
         recorder.calls.borrow().iter().any(|call| matches!(call,
         UiCall::ImageRect { texture_com_id: -12345, x0, y0, x1, y1, .. }
         if (*x0,*y0,*x1,*y1)==(970.,74.,1063.,143.))),
         "standalone previews use the original row's 93x69 rectangle and letterboxing"
     );
+    assert_eq!(click(true, 321.0, 290.0), Data::Int(1));
     assert_eq!(click(true, 200.0, 174.0), Data::Int(0));
     assert_eq!(click(true, 200.0, 266.0), Data::Int(0));
     frame(true, 200.0, 82.0, true, false, true);
@@ -967,11 +968,20 @@ fn save_browser_pages_to_slot_36_rejects_bad_loads_and_confirms_overwrites() {
     for _ in 0..8 {
         assert_eq!(click(true, 710.0, 540.0), Data::Int(0));
     }
-    assert_eq!(click(true, 200.0, 450.0), Data::Int(36));
+    assert_eq!(click(true, 200.0, 450.0), Data::Int(0));
+    assert_eq!(click(true, 321.0, 290.0), Data::Int(36));
     assert_eq!(click(true, 760.0, 560.0), Data::Int(-1));
 
     host.call_void("saving", vec![browser.clone(), slots])
         .unwrap();
+    assert_eq!(frame(false, 200.0, 160.0, true, false, true), Data::Int(0));
+    assert_eq!(frame(false, 200.0, 120.0, false, false, true), Data::Int(0));
+    assert_eq!(frame(false, 200.0, 120.0, false, true, false), Data::Int(0));
+    assert_eq!(host.call_returning_data("confirmation", vec![browser.clone()]).unwrap(), Data::Int(0));
+    assert_eq!(host.call_returning_data("first", vec![browser.clone()]).unwrap(), Data::Int(1));
+    recorder.set_mouse_wheel(1.0);
+    frame(false, 200.0, 244.0, false, false, false);
+    recorder.set_mouse_wheel(0.0);
     assert_eq!(click(false, 200.0, 60.0), Data::Int(0));
     assert!(
         recorder.calls.borrow().iter().any(|call| matches!(call,
@@ -1016,7 +1026,8 @@ fn save_browser_pages_to_slot_36_rejects_bad_loads_and_confirms_overwrites() {
     recorder.set_mouse_wheel(0.0);
     click(false, 200.0, 60.0);
     assert_eq!(click(false, 321.0, 290.0), Data::Int(1));
-    assert_eq!(click(false, 200.0, 244.0), Data::Int(3));
+    assert_eq!(click(false, 200.0, 244.0), Data::Int(0));
+    assert_eq!(click(false, 321.0, 290.0), Data::Int(3));
     click(false, 200.0, 152.0);
     assert_eq!(
         host.call_returning_data("confirmation", vec![browser.clone()])
@@ -1026,7 +1037,8 @@ fn save_browser_pages_to_slot_36_rejects_bad_loads_and_confirms_overwrites() {
     click(false, 487.0, 290.0);
     click(false, 450.0, 20.0);
     assert_eq!(click(false, 200.0, 152.0), Data::Int(0));
-    assert_eq!(click(false, 200.0, 60.0), Data::Int(1));
+    assert_eq!(click(false, 200.0, 60.0), Data::Int(0));
+    assert_eq!(click(false, 321.0, 290.0), Data::Int(1));
 }
 
 #[test]

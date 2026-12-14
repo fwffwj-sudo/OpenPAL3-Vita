@@ -137,6 +137,8 @@ pub struct PickupState {
     pub approach_waypoints: VecDeque<Vec3>,
     #[serde(skip)]
     pub waiting_for_script: bool,
+    #[serde(skip)]
+    pub pose_playback: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -326,6 +328,7 @@ impl Mechanism {
                         interaction: None,
                         approach_waypoints: VecDeque::new(),
                         waiting_for_script: false,
+                        pose_playback: None,
                     }),
                     transport: (node.node_type == 5).then_some(TransportState {
                         phase: TransportPhase::Start,
@@ -430,6 +433,7 @@ impl Mechanism {
                     interaction: None,
                     approach_waypoints: VecDeque::new(),
                     waiting_for_script: false,
+                    pose_playback: None,
                 }),
                 transport: None,
             });
@@ -805,6 +809,10 @@ impl Mechanism {
         (matches!(self.kind, 24 | 29 | 31 | 41) && self.proc_id != 0).then_some(self.proc_id)
     }
 
+    pub(super) fn can_interact_with_gate(&self) -> bool {
+        self.kind == 31 && self.active && self.proc_id == 0 && self.state.remaining == 1
+    }
+
     pub fn set_active(&mut self, active: bool) {
         self.active = active;
         if let Some(native) = &mut self.state.native {
@@ -868,6 +876,7 @@ impl Mechanism {
         pickup.interaction = None;
         pickup.approach_waypoints.clear();
         pickup.waiting_for_script = false;
+        pickup.pose_playback = None;
         self.active = false;
         true
     }

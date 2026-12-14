@@ -44,6 +44,19 @@ impl CastingAnimation {
         })
     }
 
+    pub(super) fn prepare_optional(
+        controller: ComRc<IRoleController>,
+        name: &'static str,
+    ) -> Result<Option<Self>, ActorAnimationError> {
+        match Self::new(controller, name) {
+            Ok(animation) => Ok(Some(animation)),
+            // Some retail roles ship the spell link without an x1/x2/x3 pose.
+            // The timed effect still runs while the caster holds its current pose.
+            Err(ActorAnimationError::MissingAnimation) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     pub fn advance(
         &mut self,
         initialized: &mut bool,
@@ -262,6 +275,31 @@ impl SpellPresentation {
 mod tests {
     use super::*;
     use crate::openpal3::combat::{CombatRng, timeline::Opening};
+
+    #[test]
+    #[ignore = "requires original assets via PAL3_ASSET_PATH"]
+    fn retail_enemy_304_can_cast_ice_without_an_authored_cast_pose() {
+        use crate::openpal3::{asset_manager::AssetManager, scene::create_mv3_entity};
+        use std::rc::Rc;
+
+        let assets = Rc::new(AssetManager::new(
+            crate::openpal3::scene::alpha_test_factory(),
+            Rc::new(packfs::init_virtual_fs(std::env::var("PAL3_ASSET_PATH").unwrap(), None)),
+        ));
+        let entity = create_mv3_entity(assets, "304", "z1", "ice caster".into(), true).unwrap();
+        let controller = RoleController::get_role_controller(entity).unwrap();
+        controller.inner::<RoleController>().set_active(true);
+        controller.inner::<RoleController>().set_auto_play_idle(false);
+
+        assert!(matches!(
+            CastingAnimation::new(controller.clone(), "x1"),
+            Err(ActorAnimationError::MissingAnimation)
+        ));
+        assert!(matches!(
+            CastingAnimation::prepare_optional(controller, "x1"),
+            Ok(None)
+        ));
+    }
 
     #[test]
     #[ignore = "requires original assets and PAL3_VISUAL_CATALOG_ORACLE"]
