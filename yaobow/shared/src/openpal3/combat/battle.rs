@@ -219,7 +219,7 @@ impl PhysicalActor {
 
     pub(super) fn supports_enemy_normal_attack(&self) -> bool {
         !(901..=929).contains(&self.normal_attack)
-            || (922..=925).contains(&self.normal_attack)
+            || matches!(self.normal_attack, 922..=925 | 929)
             || TimedStatus::from_attack(self.normal_attack).is_some()
             || self.normal_attack_poison.is_some()
     }
@@ -707,8 +707,9 @@ impl BattleState {
                 report.qi_change = actor.vitals.current.qi.wrapping_sub(before);
             }
             if source >= 5 {
-                // Native case 4 consumes RNG even when IDs 922..925 have no
-                // additional effect. It uses target luck, not the case-3
+                // Native case 4 consumes RNG even for 922..925 and for 929
+                // (0x4f1fa0 case 30 returns without applying a status).
+                // It uses target luck, not the case-3
                 // party-level/minimum-luck formula.
                 let chance = attack_stats
                     .luck
@@ -1454,6 +1455,42 @@ mod tests {
         assert!(battle.actor(4).unwrap().item_sealed());
         battle.apply_hp(4, -10000, 10);
         assert!(!battle.actor(4).unwrap().item_sealed());
+    }
+
+    #[test]
+    fn m24_attack_929_is_single_target_and_keeps_the_effect_roll() {
+        // 732 in M24, slot 10. The first seed reaches case 30, the
+        // second misses. Both leave the adjacent party member untouched.
+        for (seed, hp, draws, end) in [
+            (1_161_830_751, -681, 6, 1_083_876_581),
+            (3_668_339_987, 0, 4, 1_194_365_895),
+        ] {
+            let mut actors = std::array::from_fn(|_| None);
+            for slot in [0, 1] {
+                let mut hero = actor();
+                hero.attributes.defense = 100;
+                hero.attributes.speed = 8;
+                hero.attributes.luck = 1;
+                actors[slot] = Some(hero);
+            }
+            let mut boss = actor();
+            boss.role_id = Some(732);
+            boss.level = 14;
+            boss.normal_attack = 929;
+            boss.attributes.attack = 700;
+            boss.attributes.speed = 1;
+            boss.attributes.luck = 13;
+            actors[10] = Some(boss);
+            let mut battle = BattleState::new(actors, Opening::PartyReady, seed, 0);
+            let hits = battle.resolve_physical_batch(10, 0, 1, [true; ACTOR_SLOTS], || true).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!((hits[0].target, hits[0].hp_change), (0, hp));
+            let target = battle.actor(0).unwrap();
+            assert_eq!(target.turn_effects, TurnEffects::default());
+            assert!(!target.poison.active.contains(&true));
+            assert_eq!(battle.actor(1).unwrap().vitals.current.hp, 10000);
+            assert_eq!((battle.rng.draws(), battle.rng.state()), (draws, end));
+        }
     }
 
     #[test]

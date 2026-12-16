@@ -1365,16 +1365,43 @@ mod tests {
     // Only one imgui context may be current across the scene trials.
     static TRIAL_UI: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    struct StoryCase {
+        scene: &'static str,
+        area: &'static str,
+        procedure: u32,
+        offset: u32,
+        boss: i32,
+        attack: u32,
+        level: i32,
+        reward: i32,
+    }
+
     #[test]
     #[ignore = "requires original assets via PAL3_ASSET_PATH; CPU scene and battle callbacks"]
     fn shipped_m15_mogu_settles_once_and_routes_both_outcomes() {
+        check_story_case(StoryCase {
+            scene: "m15", area: "a", procedure: 1004, offset: 2866,
+            boss: 717, attack: 928, level: 70, reward: 1100,
+        });
+    }
+
+    #[test]
+    #[ignore = "requires original assets via PAL3_ASSET_PATH; CPU scene and battle callbacks"]
+    fn shipped_m24_attack_929_reaches_both_endings() {
+        check_story_case(StoryCase {
+            scene: "m24", area: "4", procedure: 1001, offset: 1826,
+            boss: 732, attack: 929, level: 99, reward: 4500,
+        });
+    }
+
+    fn check_story_case(case: StoryCase) {
         let _ui = TRIAL_UI.lock().unwrap_or_else(|error| error.into_inner());
         for outcome in [BattleOutcome::Victory, BattleOutcome::Defeat] {
-            run_m15_mogu(outcome);
+            run_story_case(&case, outcome);
         }
     }
 
-    fn run_m15_mogu(expected: BattleOutcome) {
+    fn run_story_case(case: &StoryCase, expected: BattleOutcome) {
         let victory = expected == BattleOutcome::Victory;
         let assets = Rc::new(AssetManager::new(
             Rc::new(UnusedFactory),
@@ -1386,12 +1413,13 @@ mod tests {
         let data = assets.stats_data();
         let persistent = Rc::new(RefCell::new(PersistentState::new("OpenPAL3".into())));
         // Exercise the actual battle scene with a controlled roster and stats.
-        // The M15 script restores member 4 immediately before requesting 717.
+        // Keep the M15 roster for both fixtures to isolate the enemy change.
         for slot in [0, 1, 4] {
             let mut save = persistent.borrow_mut();
             save.party_mut().set_in_team(slot, true);
             if victory {
-                for _ in 0..69 {
+                let level = save.stats().character(slot).unwrap().level();
+                for _ in level..case.level {
                     assert!(save.advance_level(slot, &data));
                 }
             }
@@ -1399,7 +1427,7 @@ mod tests {
         persistent.borrow_mut().stats_mut().fill_all_resources(&data);
         let mut state = GlobalState::new(assets.clone(), Rc::new(SilentAudio), persistent.clone());
         let scenes: ComRc<ISceneManager> = ComRc::from_object(DefaultSceneManager::new());
-        let adventure = assets.load_scn("m15", "a");
+        let adventure = assets.load_scn(case.scene, case.area);
         scenes.push_scene(adventure.clone());
         adventure.set_active(true);
         let mut context = imgui::Context::create();
@@ -1411,24 +1439,25 @@ mod tests {
         // Decode the actual combat command and resume point. The CPU harness
         // submits its six slots directly, without the director or dialog UI.
         let mut script = crate::scripting::sce::vm::SceExecutionContext::new(
-            Rc::new(assets.load_sce("m15")),
-            "m15".into(),
+            Rc::new(assets.load_sce(case.scene)),
+            case.scene.into(),
             None,
         );
-        script.call_proc(1004, &mut state);
-        script.jump_to(2866);
+        script.call_proc(case.procedure, &mut state);
+        script.jump_to(case.offset);
         let boss_command = script.get_next_cmd(&mut state).unwrap();
         assert!(boss_command.blocks_script());
+        let enemies = [0, 0, 0, 0, 0, case.boss];
         assert_eq!(
             boss_command.debug(),
-            "SceCommandCombatBoss { enemies: [0, 0, 0, 0, 0, 717], waiting: false, error: None }"
+            format!("SceCommandCombatBoss {{ enemies: {enemies:?}, waiting: false, error: None }}")
         );
         let before = persistent.borrow().battle_fields();
-        let id = state.request_story_battle([0, 0, 0, 0, 0, 717]).unwrap();
+        let id = state.request_story_battle(enemies).unwrap();
         let mut driver = StoryBattleTrial::default();
         let mut confirmed = false;
         let mut money = None;
-        let mut barrier_opened = false;
+        let mut opening_checked = false;
         let mut barrier_expired = false;
         let mut normal_attack = false;
         let mut sealed = false;
@@ -1443,13 +1472,13 @@ mod tests {
                 assert_eq!(persistent.borrow().battle_fields(), before);
                 let battle = active.host.commands().battle();
                 let boss = battle.actor(10).unwrap();
-                assert_eq!(boss.role_id, Some(717));
-                assert_eq!(boss.normal_attack, 928);
-                if !barrier_opened {
-                    assert!(boss.has_magic_barrier());
-                    barrier_opened = true;
+                assert_eq!(boss.role_id, Some(case.boss as u32));
+                assert_eq!(boss.normal_attack, case.attack);
+                if !opening_checked {
+                    assert_eq!(boss.has_magic_barrier(), case.boss == 717);
+                    opening_checked = true;
                 }
-                barrier_expired |= boss.vitals.enabled && !boss.has_magic_barrier();
+                barrier_expired |= case.boss == 717 && boss.vitals.enabled && !boss.has_magic_barrier();
                 let role = RoleController::get_role_controller(
                     active.host.arena().actor(10).unwrap(),
                 ).unwrap();
@@ -1465,7 +1494,7 @@ mod tests {
                     }
                     money = Some(plan.report().money_gained);
                     if active.result_panel.interactive() && !confirmed {
-                        eprintln!("M15 {expected:?}, frame {frame}, attacks {attacks}, money {money:?}");
+                        eprintln!("{} {expected:?}, frame {frame}, attacks {attacks}, money {money:?}", case.scene);
                         press = true;
                         confirmed = true;
                     }
@@ -1487,19 +1516,23 @@ mod tests {
             }
             scenes.scene().unwrap().update(dt);
         }
-        assert!(driver.active.is_none(), "M15 still active after {attacks} attacks");
+        assert!(driver.active.is_none(), "{} still active after {attacks} attacks", case.scene);
         assert!(confirmed && normal_attack);
         assert_eq!(adventure.is_active(), victory);
         assert_eq!(std::ptr::eq(&*scenes.scene().unwrap(), &*adventure), victory);
         assert!(!state.adv_input_enabled());
         assert_eq!(state.story_battle().suspended(), !victory);
         assert_eq!(state.story_battle().script_result(), Some(victory));
-        assert_eq!(money, Some(if victory { 1100 } else { 0 }));
+        assert_eq!(money, Some(if victory { case.reward } else { 0 }));
         assert_eq!(persistent.borrow().money(), before.money + money.unwrap());
         if victory {
             assert!(attacks > 0);
-            assert!(barrier_expired, "opening magic barrier lasted until death");
-            assert!(sealed, "928 never sealed item use");
+            if case.boss == 717 {
+                assert!(barrier_expired, "opening magic barrier lasted until death");
+                assert!(sealed, "928 never sealed item use");
+            } else {
+                assert!(!sealed);
+            }
             let next = script.get_next_cmd(&mut state).unwrap();
             assert!(next.debug().starts_with("SceCommandStopMusic"));
             assert!(state.take_battle_return(id).is_err());
