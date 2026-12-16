@@ -1,7 +1,7 @@
 use super::{
     CombatRng,
     ai::EnemyAiProfile,
-    battle::{AttackPattern, BattleState, PhysicalActor},
+    battle::{AttackPattern, TurnEffects, BattleState, PhysicalActor},
     loot::StealPool,
     sword::MagicSwordCharge,
     timeline::{ACTOR_SLOTS, Opening},
@@ -48,12 +48,13 @@ impl BattleSetup {
         for (index, id) in enemies.into_iter().enumerate() {
             let Some(id) = id else { continue };
             let definition = data.combat_role(id).ok_or(SetupError::UnknownRole(id))?;
-            if matches!(id, 738 | 739) {
+            // 717's opening barrier is supported, but attack 928 still
+            // requires condition 16. Story battles bypass the map checks.
+            if matches!(id, 717 | 738 | 739) {
                 return Err(SetupError::UnsupportedBoss);
             }
-            if definition.initial_conditions.contains(&true) {
-                return Err(SetupError::UnsupportedConditions);
-            }
+            let effects = TurnEffects::from_initial(&definition.initial_conditions)
+                .ok_or(SetupError::UnsupportedConditions)?;
             let [
                 hp,
                 qi,
@@ -82,6 +83,7 @@ impl BattleSetup {
                 },
                 Resources { hp, qi, mp },
             );
+            actor.turn_effects = effects;
             actor.normal_attack = definition.normal_attack;
             attack_patterns[5 + index] = match data.magic(definition.normal_attack).map(|attack| attack.target_mode) {
                 Some(5) => AttackPattern::Row,
@@ -271,6 +273,47 @@ mod tests {
             Err(SetupError::UnsupportedConditions)
         ));
         assert_eq!(stats, before);
+    }
+
+    #[test]
+    fn setup_uses_initial_speed_before_opening_and_rejects_mixed_unknown_statuses() {
+        use fileformats::pal3::gdb::RoleDefinition;
+        let (party, stats) = states(1, &std::array::from_fn(|_| Character {
+            level: 1,
+            base: [100, 10, 10, 12, 10, 3, 1, 0, 0, 0, 0, 0],
+            current: [100, 10, 10],
+            equipment: [None; 6],
+        }));
+        let mut enemy = RoleDefinition {
+            id: 7313,
+            level: 6,
+            normal_attack: 903,
+            attributes: [80, 0, 0, 77, 26, 3, 2, 0, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        let build = |enemy: RoleDefinition| {
+            let data = crate::openpal3::loaders::stats::test_data_with_combat(&[enemy], &[]);
+            BattleSetup::new(
+                &party,
+                &stats,
+                &data,
+                [None, None, None, None, None, Some(7313)],
+                Opening::Normal,
+                CombatRng::new(1),
+                0,
+            )
+        };
+        let plain = build(enemy.clone()).unwrap();
+        enemy.initial_conditions[11] = true;
+        let quick = build(enemy.clone()).unwrap();
+        let actor = quick.battle.actor(10).unwrap();
+        assert_eq!(actor.attributes.speed, 3);
+        assert_eq!(actor.effective_attributes().speed, 4);
+        let meter = quick.battle.timeline().meter(10).unwrap();
+        assert_eq!(meter.ready - plain.battle.timeline().meter(10).unwrap().ready, 638);
+        assert_eq!((meter.ready_rate, meter.action_rate), (40, 40));
+        enemy.initial_conditions[15] = true;
+        assert!(matches!(build(enemy), Err(SetupError::UnsupportedConditions)));
     }
 
     #[derive(Deserialize)]

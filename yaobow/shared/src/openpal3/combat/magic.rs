@@ -83,7 +83,7 @@ pub fn enemy_spell_delta(level: i32, amount: i16, rng: &mut CombatRng) -> i32 {
         } else {
             0
         };
-    let magnitude = vary_spell_magnitude(truncated.wrapping_abs(), rng);
+    let magnitude = vary_spell_value(truncated.wrapping_abs(), rng);
     if amount <= 0 {
         magnitude.wrapping_neg()
     } else {
@@ -91,17 +91,18 @@ pub fn enemy_spell_delta(level: i32, amount: i16, rng: &mut CombatRng) -> i32 {
     }
 }
 
-fn vary_spell_magnitude(mut magnitude: i32, rng: &mut CombatRng) -> i32 {
-    let spread = native_integer((f64::from(magnitude) * f64::from(0.1f32)) as f32).unsigned_abs();
+/// 0x104 varies a signed value, whereas 0x105 varies the absolute magnitude.
+pub(super) fn vary_spell_value(mut value: i32, rng: &mut CombatRng) -> i32 {
+    let spread = native_integer((f64::from(value) * f64::from(0.1f32)) as f32).unsigned_abs();
     if spread != 0 {
         let offset = (rng.next_u15() % spread) as i32;
-        magnitude = if rng.next_u15() % 1024 >= 512 {
-            magnitude.wrapping_add(offset)
+        value = if rng.next_u15() % 1024 >= 512 {
+            value.wrapping_add(offset)
         } else {
-            magnitude.wrapping_sub(offset)
+            value.wrapping_sub(offset)
         };
     }
-    magnitude
+    value
 }
 
 /// GDB values use twentieths of the per-level coefficient for elemental damage.
@@ -113,8 +114,8 @@ pub(super) fn party_spell_delta(
     rng: &mut CombatRng,
 ) -> i32 {
     let value = i64::from(amount.unsigned_abs()) * (i64::from(level) + 20);
-    let magnitude = if value > 0 { (value - 1) / 20 } else { value.abs() / 20 };
-    let mut magnitude = vary_spell_magnitude(magnitude.min(i64::from(i32::MAX / 4)) as i32, rng);
+    let magnitude = value.abs() / 20;
+    let mut magnitude = vary_spell_value(magnitude.min(i64::from(i32::MAX / 4)) as i32, rng);
     if let Some(element) = position_element {
         if elements[element] {
             magnitude = magnitude * 3 / 2;
@@ -151,7 +152,7 @@ mod tests {
             let opposed = -party_spell_delta(4, -25, wind, Some(3), &mut rng);
             assert_eq!(matched, neutral * 3 / 2);
             assert_eq!(opposed, (neutral + 1) / 2);
-            assert!((27..=31).contains(&neutral));
+            assert!((28..=32).contains(&neutral));
         }
     }
 
@@ -171,7 +172,7 @@ mod tests {
         let mut battle = BattleState::new(actors, Opening::Normal, 1, 0);
         let targets = SpellTargets::Group(std::array::from_fn(|slot| matches!(slot, 5 | 6)));
         let report = battle.resolve_enemy_spell(5, &profile, 228, targets, [true; ACTOR_SLOTS], &data).unwrap();
-        assert_eq!(report.targets.iter().map(|target| target.hp_change).collect::<Vec<_>>(), [100, 100]);
+        assert_eq!(report.targets.iter().map(|target| target.hp_change).collect::<Vec<_>>(), [50, 46]);
         assert_eq!(battle.actor(0).unwrap().vitals.current.hp, 9900);
         assert_eq!(report.mp_change, -32);
     }
@@ -222,7 +223,7 @@ mod tests {
             actors[slot] = Some(actor(3));
         }
         actors[0].as_mut().unwrap().vitals.current.hp = 9970;
-        actors[6].as_mut().unwrap().vitals.current.hp = 9980;
+        actors[6].as_mut().unwrap().vitals.current.hp = 9995;
         let mut battle = BattleState::new(actors, Opening::Normal, 1, 0);
         let draws_before_cast = battle.rng().draws();
         assert_eq!(
@@ -230,11 +231,11 @@ mod tests {
             Err(SpellError::InvalidTarget)
         );
         let report = battle.resolve_enemy_spell(5, &profile, 202, SpellTargets::Single(6), [false; ACTOR_SLOTS], &data).unwrap();
-        assert_eq!(report.targets[0].hp_change, 20);
+        assert_eq!(report.targets[0].hp_change, 5);
         assert_eq!(report.mp_change, -6);
         assert_eq!(battle.actor(6).unwrap().vitals.current.hp, 10000);
         assert_eq!(battle.actor(0).unwrap().vitals.current.hp, 9970);
-        assert_eq!(battle.rng().draws(), draws_before_cast);
+        assert_eq!(battle.rng().draws(), draws_before_cast + 2);
         assert_eq!(
             battle.resolve_enemy_spell(5, &profile, 202, SpellTargets::Single(6), [true; ACTOR_SLOTS], &data),
             Err(SpellError::InvalidTarget)

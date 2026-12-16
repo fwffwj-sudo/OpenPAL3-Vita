@@ -684,7 +684,7 @@ impl BattleCommands {
                 });
                 return;
             }
-            let speed = self.battle.actor(command.source).unwrap().attributes.speed;
+            let speed = self.battle.actor(command.source).unwrap().effective_attributes().speed;
             begin_preparation(
                 self.battle.timeline_mut(),
                 command.source,
@@ -953,7 +953,7 @@ impl BattleCommands {
                 if slot == 10 {
                     self.rounds = self.rounds.wrapping_add(1);
                 }
-                let poison = self.battle.process_poison_turn(slot).unwrap();
+                let poison = self.battle.process_turn_effects(slot).unwrap();
                 let escaped = self.battle.actor(slot).unwrap().turn_escape_chance > 0.
                     && poison.iter().all(|tick| tick.hp_change >= 0)
                     && !self.queue.iter().flatten().any(|command| {
@@ -1476,7 +1476,7 @@ mod tests {
         let animating = SpellAnimationSignals { actor_idle: false, ..signals };
         let report = commands.advance_spell_presentation(id, 1., animating, [true; ACTOR_SLOTS], &data)
             .unwrap().effect.unwrap();
-        assert_eq!(report.targets[0].hp_change, -48);
+        assert_eq!(report.targets[0].hp_change, -49);
         assert_eq!(report.mp_change, -4);
         assert_eq!(commands.battle().actor(0).unwrap().vitals.current.mp, 96);
         assert!(commands.advance_spell_presentation(id, 1., signals, [true; ACTOR_SLOTS], &data)
@@ -2061,6 +2061,32 @@ mod tests {
             32767
         );
         assert_eq!(commands.battle().actor(0).unwrap().vitals.current.hp, 10000);
+    }
+
+    #[test]
+    fn initial_speed_expires_only_on_the_fifth_accepted_turn() {
+        use crate::openpal3::combat::battle::TurnEffects;
+        let mut flags = [false; 23];
+        flags[11] = true;
+        let mut enemy = battle().actor(5).unwrap().clone();
+        enemy.turn_effects = TurnEffects::from_initial(&flags).unwrap();
+        let mut actors = std::array::from_fn(|_| None);
+        actors[5] = Some(enemy);
+        let mut commands = BattleCommands::new(BattleState::new(actors, Opening::Normal, 1, 0));
+        commands.set_running(true);
+        let mut gates = idle_turns();
+        for turn in 1..=5 {
+            commands.battle.timeline_mut().set_progress(5, READY_THRESHOLD - 1, 0, false);
+            commands.advance_to(turn as f32).unwrap();
+            gates.actor_idle[5] = false;
+            assert!(commands.accept_turns(gates).unwrap().turns.is_empty());
+            gates.actor_idle[5] = true;
+            assert_eq!(commands.battle.timeline().meter(5).unwrap().ready_rate, 40);
+            assert_eq!(commands.accept_turns(gates).unwrap().turns.len(), 1);
+            assert!(commands.accept_turns(gates).unwrap().turns.is_empty());
+        }
+        assert_eq!(commands.battle.timeline().meter(5).unwrap().ready_rate, 35);
+        assert_eq!(commands.processed_turns()[5], 5);
     }
 
     #[test]

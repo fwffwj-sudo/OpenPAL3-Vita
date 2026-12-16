@@ -8,13 +8,72 @@ use super::{
     },
     loot::{StealPool, TheftReport},
     magic::{SpellError, SpellReport, SpellTargetReport, SpellTargets, enemy_hp_recovery, enemy_spell_delta, party_hp_effect, party_spell_delta},
-    native_integer, physical_base_delta,
+    modified_attribute, native_integer, physical_base_delta,
     poison::{PoisonState, PoisonTick},
     resources::CombatVitals,
     settlement::DeathCredit,
     sword::MagicSwordCharge,
     timeline::{ACTOR_SLOTS, InitiativeTimeline, Opening, READY_THRESHOLD},
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Barrier {
+    Physical,
+    Magic,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct TurnEffects {
+    /// Conditions 6..=13 in attack, defense, luck, speed order. The sign
+    /// selects the effect, the magnitude counts remaining accepted turns.
+    attributes: [i8; 4],
+    barrier: Option<(Barrier, u8)>,
+}
+
+impl TurnEffects {
+    pub(super) fn from_initial(flags: &[bool; 23]) -> Option<Self> {
+        let mut effects = Self::default();
+        // 0x4ed250 applies flags in ascending order, so the later flag wins.
+        for (index, &enabled) in flags.iter().enumerate() {
+            if !enabled {
+                continue;
+            }
+            match index + 1 {
+                condition @ 6..=13 => {
+                    effects.attributes[(condition - 6) / 2] = if condition % 2 == 0 { 5 } else { -5 };
+                }
+                21 => effects.barrier = Some((Barrier::Physical, 4)),
+                22 => effects.barrier = Some((Barrier::Magic, 4)),
+                _ => return None,
+            }
+        }
+        Some(effects)
+    }
+
+    fn apply(self, mut base: Attributes) -> Attributes {
+        let [attack, defense, luck, speed] = self.attributes;
+        base.attack = modified_attribute(base.attack, attack > 0, attack < 0);
+        base.defense = modified_attribute(base.defense, defense > 0, defense < 0);
+        base.luck = modified_attribute(base.luck, luck > 0, luck < 0);
+        base.speed = modified_attribute(base.speed, speed > 0, speed < 0);
+        base
+    }
+
+    /// Only expiring speed effects reset the two cached meter rates.
+    fn advance(&mut self) -> bool {
+        let speed_expires = self.attributes[3].abs() == 1;
+        for turns in &mut self.attributes {
+            *turns -= turns.signum();
+        }
+        if let Some((_, turns)) = &mut self.barrier {
+            *turns -= 1;
+            if *turns == 0 {
+                self.barrier = None;
+            }
+        }
+        speed_expires
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct PhysicalActor {
@@ -25,6 +84,7 @@ pub struct PhysicalActor {
     pub extra_drop: u32,
     pub level: i32,
     pub attributes: Attributes,
+    pub(super) turn_effects: TurnEffects,
     pub vitals: CombatVitals,
     pub normal_attack: u32,
     pub(super) normal_attack_poison: Option<[bool; 5]>,
@@ -40,7 +100,6 @@ pub struct PhysicalActor {
     pub reduced_pattern: bool,
     pub double_damage: bool,
     pub reflect: bool,
-    pub physical_barrier: bool,
     pub cannot_evade: bool,
     pub counter: bool,
     pub critical_bonus_percent: f32,
@@ -62,6 +121,7 @@ impl PhysicalActor {
             extra_drop: 0,
             level,
             attributes,
+            turn_effects: TurnEffects::default(),
             vitals: CombatVitals::new(
                 Resources {
                     hp: attributes.hp,
@@ -84,7 +144,6 @@ impl PhysicalActor {
             reduced_pattern: false,
             double_damage: false,
             reflect: false,
-            physical_barrier: false,
             cannot_evade: false,
             counter: false,
             critical_bonus_percent: 0.0,
@@ -94,6 +153,18 @@ impl PhysicalActor {
             steal_pool: StealPool::default(),
             element_table: [0; 5],
         }
+    }
+
+    pub(super) fn effective_attributes(&self) -> Attributes {
+        self.turn_effects.apply(self.attributes)
+    }
+
+    pub(super) fn has_physical_barrier(&self) -> bool {
+        matches!(self.turn_effects.barrier, Some((Barrier::Physical, _)))
+    }
+
+    fn has_magic_barrier(&self) -> bool {
+        matches!(self.turn_effects.barrier, Some((Barrier::Magic, _)))
     }
 
     pub(super) fn supports_enemy_normal_attack(&self) -> bool {
@@ -206,7 +277,9 @@ impl BattleState {
         mut rng: CombatRng,
         money: i32,
     ) -> Self {
-        let speeds = std::array::from_fn(|slot| actors[slot].as_ref().map(|a| a.attributes.speed));
+        let speeds = std::array::from_fn(|slot| {
+            actors[slot].as_ref().map(|actor| actor.effective_attributes().speed)
+        });
         let timeline = InitiativeTimeline::new(speeds, opening, &mut rng);
         Self {
             actors,
@@ -412,7 +485,7 @@ impl BattleState {
     }
 
     /// Resolves effects after preparation, not player-command submission.
-    /// Actor attributes are effective stats; weapon on-hit effects are not supported.
+    /// Read effective stats at the hit marker. Weapon on-hit effects are not supported.
     pub fn resolve_physical(
         &mut self,
         source: usize,
@@ -472,24 +545,25 @@ impl BattleState {
             .actor(target)
             .ok_or(AttackError::InvalidTarget)?
             .clone();
-        let critical_chance = if attacker.attributes.luck > 0 {
-            (f64::from(attacker.attributes.luck / 2).sqrt() * 10.0) as i32
+        let attack_stats = attacker.effective_attributes();
+        let defense_stats = defender.effective_attributes();
+        let critical_chance = if attack_stats.luck > 0 {
+            (f64::from(attack_stats.luck / 2).sqrt() * 10.0) as i32
         } else {
             0
         };
         let critical = self.roll_percent(critical_chance);
         let mut report = AttackReport::blocked(target);
         report.critical = critical;
-        if !defender.vitals.enabled || defender.physical_barrier {
+        if !defender.vitals.enabled || defender.has_physical_barrier() {
             return Ok(report);
         }
         // Native enemies do not make the party's speed-based evasion roll.
         let mut evaded = target < 5
             && self.roll_percent(
-                defender
-                    .attributes
+                defense_stats
                     .speed
-                    .wrapping_sub(attacker.attributes.speed)
+                    .wrapping_sub(attack_stats.speed)
                     .wrapping_mul(5)
                     .max(0),
             );
@@ -502,8 +576,8 @@ impl BattleState {
         } else {
             let mut delta = physical_base_delta(
                 attacker.level,
-                attacker.attributes.attack,
-                defender.attributes.defense,
+                attack_stats.attack,
+                defense_stats.defense,
                 Some(&mut self.rng),
             );
             if attacker.reduced_pattern {
@@ -565,10 +639,9 @@ impl BattleState {
                 // Native case 4 consumes RNG even when IDs 922..925 have no
                 // additional effect. It uses target luck, not the case-3
                 // party-level/minimum-luck formula.
-                let chance = attacker
-                    .attributes
+                let chance = attack_stats
                     .luck
-                    .wrapping_sub(defender.attributes.luck)
+                    .wrapping_sub(defense_stats.luck)
                     .wrapping_add(5);
                 // 0x4f1cc0 runs after lethal cleanup. A fresh poison can
                 // survive normalization and appear on the victory card.
@@ -740,10 +813,16 @@ impl BattleState {
             mp_change: 0,
         };
         for target in selected {
+            // 0x4f11a2 skips this target before accuracy and effect rolls,
+            // including allied healing. The caster still pays once below.
+            if self.actor(target).is_some_and(PhysicalActor::has_magic_barrier) {
+                continue;
+            }
             if recovering {
                 let accepted = self.can_receive_enemy_healing(target);
                 let (hp_change, hp_delta) = if accepted {
-                    self.apply_hp_packet(target, i32::from(spell.resource_amounts[0]), source as i32)
+                    let delta = enemy_spell_delta(level, spell.resource_amounts[0], &mut self.rng);
+                    self.apply_hp_packet(target, delta, source as i32)
                 } else {
                     (0, 0)
                 };
@@ -865,11 +944,17 @@ impl BattleState {
             if !chosen {
                 continue;
             }
+            // Kind 0 uses the separate 0x104 skill path.
+            if spell.kind != 0 && self.actor(target).is_some_and(PhysicalActor::has_magic_barrier) {
+                continue;
+            }
             let hit = eligible[target]
                 && (spell.target_mode != 3 || spell.allow_moving_target || at_rest[target]);
             let (hp_change, hp_delta) = if hit {
                 let delta = if spell.kind == 2 && hp < 0 {
                     party_spell_delta(level, hp, spell.elements, element, &mut self.rng)
+                } else if spell.kind == 0 && target >= 5 {
+                    super::magic::vary_spell_value(hp, &mut self.rng)
                 } else {
                     hp
                 };
@@ -893,6 +978,17 @@ impl BattleState {
         report.qi_change = vitals.current.qi - before.qi;
         report.mp_change = vitals.current.mp - before.mp;
         Ok(report)
+    }
+
+    /// 0x4f48c0 processes poison before attribute timers. A lethal tick
+    /// clears the effects before this turn can expire a speed modifier.
+    pub(super) fn process_turn_effects(&mut self, slot: usize) -> Result<Vec<PoisonTick>, SpellError> {
+        let poison = self.process_poison_turn(slot)?;
+        let actor = self.actors[slot].as_mut().unwrap();
+        if actor.turn_effects.advance() {
+            self.timeline.set_speed(slot, actor.effective_attributes().speed);
+        }
+        Ok(poison)
     }
 
     /// Native poison phase 0x4f48c0, once per accepted actor-turn boundary.
@@ -967,13 +1063,13 @@ impl BattleState {
     }
 
     pub(super) fn roll_player_escape(&mut self, source: usize) -> Option<bool> {
-        let speed = i64::from(self.actor(source)?.attributes.speed);
+        let speed = i64::from(self.actor(source)?.effective_attributes().speed);
         let fastest_enemy = (5..ACTOR_SLOTS)
             .filter_map(|slot| self.actor(slot))
             .filter(|actor| {
                 actor.vitals.enabled && !actor.vitals.removed && actor.vitals.current.hp > 0
             })
-            .map(|actor| i64::from(actor.attributes.speed))
+            .map(|actor| i64::from(actor.effective_attributes().speed))
             .max()?;
         // Vita trial rule pending verification against the PC executable.
         let chance = (50 + 5 * (speed - fastest_enemy)).clamp(15, 85) as i32;
@@ -1037,9 +1133,9 @@ impl BattleState {
                 time: self.timeline.time(),
             });
             actor.poison.clear_on_death();
+            actor.turn_effects = TurnEffects::default();
             actor.double_damage = false;
             actor.reflect = false;
-            actor.physical_barrier = false;
             actor.cannot_evade = false;
             self.timeline.reset_progress(slot);
         }
@@ -1167,6 +1263,145 @@ mod tests {
             assert_eq!(poison.active[2], !immune);
             assert_eq!(poison.remaining[2], if immune { 0 } else { 5 });
         }
+    }
+
+    #[test]
+    fn initial_stat_pairs_stack_across_attributes_and_reject_unhandled_conditions() {
+        let mut flags = [false; 23];
+        for condition in [6, 7, 8, 11, 12] {
+            flags[condition - 1] = true;
+        }
+        let mut unit = actor();
+        unit.attributes.attack = 10;
+        unit.attributes.defense = 14;
+        unit.attributes.luck = 6;
+        unit.turn_effects = TurnEffects::from_initial(&flags).unwrap();
+        let effective = unit.effective_attributes();
+        // The later attack reduction wins. Round the adjustment to even.
+        assert_eq!((effective.attack, effective.defense), (8, 18));
+        assert_eq!((effective.luck, effective.speed), (4, 4));
+        assert_eq!(unit.attributes.attack, 10);
+        for condition in [1, 5, 14, 20, 23] {
+            let mut mixed = flags;
+            mixed[condition - 1] = true;
+            assert!(TurnEffects::from_initial(&mixed).is_none());
+        }
+    }
+
+    #[test]
+    fn stat_expiry_keeps_charge_progress_and_lethal_cleanup_clears_effects() {
+        let mut flags = [false; 23];
+        flags[5] = true;
+        flags[12] = true;
+        let mut unit = actor();
+        unit.attributes.speed = 22;
+        unit.turn_effects = TurnEffects::from_initial(&flags).unwrap();
+        let mut actors = std::array::from_fn(|_| None);
+        actors[5] = Some(unit.clone());
+        actors[6] = Some(unit);
+        let mut battle = BattleState::new(actors, Opening::Normal, 1, 0);
+        battle.timeline.set_progress(5, 3456, 4321, true);
+        for _ in 0..4 {
+            battle.process_turn_effects(5).unwrap();
+        }
+        let meter = battle.timeline.meter(5).unwrap();
+        assert_eq!((meter.ready_rate, meter.action_rate), (100, 100));
+        battle.process_turn_effects(5).unwrap();
+        let meter = battle.timeline.meter(5).unwrap();
+        assert_eq!((meter.ready_rate, meter.action_rate), (130, 130));
+        assert_eq!((meter.ready, meter.action, meter.preparing), (3456, 4321, true));
+        battle.apply_hp(6, -10000, 0);
+        for slot in [5, 6] {
+            let unit = battle.actor(slot).unwrap();
+            assert_eq!(unit.effective_attributes(), unit.attributes);
+        }
+    }
+
+    #[test]
+    fn attack_skill_uses_signed_variance_through_magic_barrier() {
+        use fileformats::pal3::gdb::MagicDefinition;
+
+        let mut flags = [false; 23];
+        flags[21] = true;
+        let mut enemy = actor();
+        enemy.turn_effects = TurnEffects::from_initial(&flags).unwrap();
+        let mut caster = actor();
+        caster.vitals.current.qi = 100;
+        let mut actors = std::array::from_fn(|_| None);
+        actors[0] = Some(caster);
+        actors[10] = Some(enemy);
+        let mut battle = BattleState::new(actors, Opening::PartyReady, 2_654_435_761, 0);
+        let mut skill = MagicDefinition {
+            id: 4205,
+            kind: 0,
+            target_mode: 3,
+            qi_cost: 25,
+            prerequisite: -1,
+            ..Default::default()
+        };
+        skill.resource_amounts[0] = -600;
+        let report = battle
+            .resolve_party_spell_packet(0, &skill, SpellTargets::Single(10), [true; ACTOR_SLOTS])
+            .unwrap();
+        assert_eq!(report.targets[0].hp_change, -562);
+        assert_eq!((report.qi_change, report.mp_change), (-25, 0));
+        assert_eq!(battle.rng.draws(), 2);
+    }
+
+    #[test]
+    fn barriers_expire_separately_from_attributes_and_magic_still_costs_mp() {
+        use fileformats::pal3::gdb::MagicDefinition;
+
+        let mut flags = [false; 23];
+        flags[7] = true;
+        flags[20] = true;
+        let mut physical = actor();
+        physical.turn_effects = TurnEffects::from_initial(&flags).unwrap();
+        flags[21] = true;
+        let mut magic = actor();
+        magic.turn_effects = TurnEffects::from_initial(&flags).unwrap();
+        assert!(!magic.has_physical_barrier());
+        let mut actors = std::array::from_fn(|_| None);
+        actors[0] = Some(actor());
+        actors[5] = Some(physical);
+        actors[6] = Some(magic);
+        let mut battle = BattleState::new(actors, Opening::PartyReady, 1, 0);
+        assert_eq!(battle.resolve_physical(0, 5).unwrap().outcome, AttackOutcome::Blocked);
+        let mut spell = MagicDefinition {
+            kind: 2,
+            target_mode: 3,
+            mp_cost: 4,
+            prerequisite: -1,
+            ..Default::default()
+        };
+        spell.resource_amounts[0] = -25;
+        let cast = |battle: &mut BattleState, spell: &MagicDefinition, targets| {
+            battle.resolve_party_spell_packet(0, spell, targets, [true; ACTOR_SLOTS]).unwrap()
+        };
+        let before = battle.rng;
+        let blocked = cast(&mut battle, &spell, SpellTargets::Single(6));
+        assert!(blocked.targets.is_empty());
+        assert_eq!(blocked.mp_change, -4);
+        assert_eq!(battle.rng, before);
+        spell.target_mode = 4;
+        let group = SpellTargets::Group(std::array::from_fn(|i| matches!(i, 5 | 6)));
+        let mixed = cast(&mut battle, &spell, group);
+        assert_eq!(mixed.targets.len(), 1);
+        assert_eq!(mixed.targets[0].target, 5);
+        assert!(mixed.targets[0].hp_change < 0);
+        assert_eq!(mixed.mp_change, -4);
+        spell.kind = 0;
+        assert_eq!(cast(&mut battle, &spell, group).targets.len(), 2);
+        for turn in 1..=4 {
+            for slot in [5, 6] {
+                battle.process_turn_effects(slot).unwrap();
+            }
+            assert_eq!(battle.actor(5).unwrap().has_physical_barrier(), turn < 4);
+            assert_eq!(battle.actor(6).unwrap().has_magic_barrier(), turn < 4);
+        }
+        assert_eq!(battle.actor(6).unwrap().effective_attributes().defense, 38);
+        spell.kind = 2;
+        assert_eq!(cast(&mut battle, &spell, group).targets.len(), 2);
     }
 
     #[test]
@@ -1673,7 +1908,7 @@ mod tests {
                     result.cannot_evade = a.cannot_evade;
                     result.double_damage = a.double_damage;
                     result.reflect = a.reflect;
-                    result.physical_barrier = a.barrier;
+                    result.turn_effects.barrier = a.barrier.then_some((Barrier::Physical, 4));
                     result.vitals.invulnerable = a.invulnerable;
                     result.vitals.removed = a.removed;
                     result.vitals.money_shield = a.money_shield;

@@ -155,7 +155,7 @@ fn choose_action(
         }
         if actor.vitals.removed
             || actor.vitals.invulnerable
-            || actor.physical_barrier
+            || (slot < 5 && actor.has_physical_barrier())
             || actor.reflect
             || actor.cannot_evade
             || actor.double_damage

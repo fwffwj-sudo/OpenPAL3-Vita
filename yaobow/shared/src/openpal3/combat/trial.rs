@@ -396,11 +396,11 @@ impl ActiveTrial {
                 None => ["景天", "雪见", "龙葵", "紫萱", "长卿"][slot].to_owned(),
             };
             if let Some(id) = actor.role_id {
+                let effective = actor.effective_attributes();
                 log::info!(
                     "PAL3 enemy slot {slot} id {id}: Lv={} HP={} MP={} ATK={} DEF={} SPD={} LUK={}",
                     actor.level, actor.vitals.maximum.hp, actor.vitals.maximum.mp,
-                    actor.attributes.attack, actor.attributes.defense,
-                    actor.attributes.speed, actor.attributes.luck,
+                    effective.attack, effective.defense, effective.speed, effective.luck,
                 );
             }
             arena.add_actor(
@@ -552,7 +552,7 @@ impl ActiveTrial {
                     log::info!(
                         "PAL3 melee {source}({:?}) -> {target}: {value:?}, hp_packet={}, hp_delta={}, hp_after_update={}, reflected={}, attack={}, defense={}",
                         attacker.role_id, hit.hp_delta, hit.hp_change, defender.vitals.current.hp, hit.reflected,
-                        attacker.attributes.attack, defender.attributes.defense,
+                        attacker.effective_attributes().attack, defender.effective_attributes().defense,
                     );
                 }
             }
