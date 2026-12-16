@@ -137,11 +137,11 @@ impl GlobalState {
         battle: &BattleState,
     ) -> Result<(), lifecycle::SettlementError<SettlementFailure>> {
         let persistent = &self.persistent_state;
+        let data = self.asset_mgr.stats_data();
         self.story_battle.escape_encounter(id, || {
-            crate::openpal3::combat::settlement::copy_escape_resources(
-                battle,
-                &mut persistent.borrow_mut(),
-            )
+            let mut state = persistent.borrow_mut();
+            let plan = BattleSettlement::prepare_escape(battle, &state, &data, true)?;
+            plan.commit(&mut state).map(|_| ())
         })
     }
 

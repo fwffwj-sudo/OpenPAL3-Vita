@@ -4,6 +4,8 @@
 
 比对方块版 PAL3.exe 的 x86 代码、Vita `9ecad86b` 和本地 `origin/master`（`6af11de1`）。地址均为 PC 可执行文件虚拟地址。下文把战斗阶段、战斗结果和脚本布尔值分开。读到一个结果码不能说明场景已恢复。
 
+**2026-12-16 更新。** 本文保留 `9ecad86b` 的对照。后续 Vita 已接入演出完成判定和部分击杀后的撤退奖励，见[演出、结算和回图](PAL3_BATTLE_HANDOFF.md)。撤退概率和地图对象处理仍沿用旧逻辑。
+
 ## 1. 两条入口
 
 | 来源 | PC | Vita |
@@ -38,7 +40,7 @@ PC 在 `0x513330(1)` 写 `[ctx+74h]=1`。普通路径中，`0x4059A8` 所在的�
 - 其余情况继续。若 `[C11754]` 非空，则将对象偏移 `+278h` 清零。这个条件包括 SCE 131 放行的非胜利结果。
 - 两条路径都把 `[C11748]`、`[C11750]` 清零，`[C1171C]` 还原为 `INT_MAX`，`[5833CC]` 还原为 1。结果布尔值保留给 SCE 132。
 
-Vita 将请求、演出结束、结算和回图分为多个状态，见 [lifecycle.rs](../yaobow/shared/src/openpal3/combat/lifecycle.rs) 的 `StoryBattleLifecycle`。Vita 的 `trial.rs` 在结算界面确认后提交，只有 `Victory` 才调用 `clear_defeated_encounter`。地图战强制使用默认开关，PC 的普通碰触同样在 `0x417802` 重置开关。因此“有地图对象且关闭 Game Over”的测试只证明出口条件，尚无证据表明普通接触能自然进入这种组合。`+278h` 为 PC 对象字段，未跟踪后继刷新，不能仅凭清零断言永久删除。
+Vita 将请求、演出结束、结算和回图分为多个状态，见 [lifecycle.rs](../yaobow/shared/src/openpal3/combat/lifecycle.rs) 的 `StoryBattleLifecycle`。旧版 Vita 的 `trial.rs` 在结算界面确认后提交，只有 `Victory` 才调用 `clear_defeated_encounter`。地图战强制使用默认开关，PC 的普通碰触同样在 `0x417802` 重置开关。因此“有地图对象且关闭 Game Over”的测试只证明出口条件，尚无证据表明普通接触能自然进入这种组合。`+278h` 为 PC 对象字段，未跟踪后继刷新，不能仅凭清零断言永久删除。
 
 ## 4. 玩家撤退与敌方自行离场
 
@@ -70,7 +72,7 @@ Vita [battle.rs](../yaobow/shared/src/openpal3/combat/battle.rs) 的 `roll_playe
 
 ## 5. 结算写回的差异
 
-| 路径 | PC 证据 | Vita 现状 |
+| 路径 | PC 证据 | Vita 基线 `9ecad86b` |
 | --- | --- | --- |
 | 一般胜利 | `0x4FA930(1,-1)` 先算经验。成功分配 23 号组后才会调用 `0x4FA930(0,组号)` 应用经验、`0x4FB370` 发钱和物品。未分到组仍调 `0x4ED870` 把我方非正的精修至 1，再由 `0x4ED680` 写回角色、金钱及状态 | `BattleSettlement::prepare` 有奖励组是否可用的参数，两个 Rust 版本的试验入口都传 `true`。Vita 等玩家确认后才提交持久状态 |
 | 失败 | 进入阶段 7 先由 `0x4ED800` 写回一组角色状态字节。该分支没有调用完整胜利写回。必败设置另在 `0x4F2C70` 将槽 10 的精恢复为上限，随后才走死亡判断 | `settlement.rs` 失败不按胜利复制精、气、神、经验、金钱。`battle.rs` 同样仅给槽 10 施加必败的精恢复 |

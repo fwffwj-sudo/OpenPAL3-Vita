@@ -480,6 +480,26 @@ mod tests {
     }
 
     #[test]
+    fn defeat_waits_for_all_remaining_groups_after_the_defeat_banner() {
+        let mut terminal = BattleTerminal::new(BattleSettings::default());
+        let mut active = TerminalSignals {
+            victory_group_active: false,
+            active_presentations: 2,
+            ..signals()
+        };
+        assert_eq!(
+            terminal.select(&battle("disabled", "alive"), active),
+            Some(TerminalPhase::Defeat)
+        );
+        assert_eq!(terminal.finish(active), None);
+        active.active_presentations = 1;
+        assert_eq!(terminal.finish(active), None);
+        active.active_presentations = 0;
+        assert_eq!(terminal.finish(active), Some(BattleOutcome::Defeat));
+        assert_eq!(terminal.finish(active), None);
+    }
+
+    #[test]
     fn story_stays_suspended_until_atomic_settlement_then_restores_prior_input_and_modifiers() {
         let mut lifecycle = StoryBattleLifecycle::default();
         assert_eq!(lifecycle.script_result(), None);
@@ -731,7 +751,7 @@ mod tests {
         let fixtures = fixtures();
         for case in fixtures["scripts"].as_array().unwrap() {
             let mut lifecycle = StoryBattleLifecycle::default();
-            lifecycle.last_result = case["last"].as_bool().unwrap();
+            lifecycle.last_result = Some(case["last"].as_bool().unwrap());
             lifecycle
                 .configure(BattleSettings {
                     max_rounds: case["limit"].as_i64().unwrap() as i32,

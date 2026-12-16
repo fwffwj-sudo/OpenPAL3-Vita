@@ -62,7 +62,7 @@ struct ActiveTrial {
     ending_elapsed: f32,
     ending_banner: bool,
     ending_fade: [u8; 4],
-    result_elapsed: Option<f32>,
+    result_panel: ResultPanel,
     game_over_on_defeat: bool,
     opening: Opening,
     opening_notice_secs: f32,
@@ -77,6 +77,54 @@ struct ActiveTrial {
 }
 
 const DAMAGE_NUMBER_SECS: f32 = 1.2;
+
+/// Confirmation belongs to the trial UI. It can advance one callback, but
+/// must never stand in for the ending group's completion signal.
+#[derive(Default)]
+struct ResultPanel {
+    age: Option<f32>,
+    confirmed: bool,
+    pending_click: bool,
+    notice: Option<usize>,
+}
+
+impl ResultPanel {
+    const REVEAL: f32 = 0.4;
+
+    fn interactive(&self) -> bool {
+        self.age.is_some_and(|age| age >= Self::REVEAL)
+    }
+
+    fn advance(&mut self, visible: bool, delta: f32) {
+        if let Some(age) = &mut self.age {
+            *age += delta;
+        } else if visible {
+            self.age = Some(0.);
+        }
+    }
+
+    fn animation_input(&mut self, pressed: bool, ending_elapsed: f32) -> bool {
+        let click = std::mem::take(&mut self.pending_click);
+        if self.age.is_none() {
+            return pressed && ending_elapsed >= 0.8;
+        }
+        let accepted = pressed && self.interactive();
+        self.confirmed |= accepted;
+        accepted || click
+    }
+
+    fn click(&mut self) {
+        if self.interactive() {
+            // The UI is drawn after this frame's group scan.
+            self.confirmed = true;
+            self.pending_click = true;
+        }
+    }
+
+    fn can_commit(&self, animated: bool, terminal: &BattleTerminal, outcome: BattleOutcome) -> bool {
+        self.confirmed && (!animated || terminal.outcome() == Some(outcome))
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DamageValue {
@@ -413,7 +461,7 @@ impl ActiveTrial {
             ending_elapsed: 0.,
             ending_banner: false,
             ending_fade: [0; 4],
-            result_elapsed: None,
+            result_panel: ResultPanel::default(),
             game_over_on_defeat: request.settings.game_over_enabled,
             opening: request.opening,
             opening_notice_secs: 2.5,
@@ -454,7 +502,6 @@ impl ActiveTrial {
             }
             numbers.retain(|number| number.elapsed < DAMAGE_NUMBER_SECS);
         }
-        let can_confirm_result = self.result_elapsed.is_some_and(|age| age >= 0.4);
         let confirm = confirm_pressed || ui.is_key_pressed_no_repeat(imgui::Key::Enter);
         if self.result.is_none() {
             if let Some(role) = self.encounter_role
@@ -650,13 +697,12 @@ impl ActiveTrial {
         }
         let outcome = self.result.as_ref().unwrap().0;
         self.ending_elapsed += delta;
+        let pressed = self.result_panel.animation_input(confirm, self.ending_elapsed);
         let mut panel_ready = false;
-        if self.animated_ending {
+        if self.animated_ending && self.terminal.outcome().is_none() {
             scene.set_active(true);
-            let presentation = self.advance_ending(
-                state, delta, confirm && self.ending_elapsed >= 0.8 && self.result_elapsed.is_none(),
-            );
-            if presentation.is_ok() && delta > 0. {
+            let presentation = self.advance_ending(state, delta, pressed);
+            if presentation.is_ok() && self.terminal.outcome().is_none() && delta > 0. {
                 scene.update(delta);
             }
             scene.set_active(false);
@@ -673,17 +719,19 @@ impl ActiveTrial {
         if !self.animated_ending {
             panel_ready = self.ending_elapsed >= 0.85;
         }
-        if let Some(age) = &mut self.result_elapsed {
-            *age += delta;
-        } else if panel_ready {
-            self.result_elapsed = Some(0.);
-        } else {
+        self.result_panel.advance(panel_ready, delta);
+        if self.result_panel.age.is_none() {
             self.draw_ending_transition(ui, outcome);
             return Ok(None);
         }
         let (_, plan) = self.result.as_ref().unwrap();
-        let clicked = self.draw_result(ui, state, outcome, plan, item_page_step);
-        if !can_confirm_result || !(clicked || confirm) {
+        // Do not redraw the panel over the completed fade on an early confirm.
+        if !(self.result_panel.confirmed && self.terminal.outcome().is_some())
+            && self.draw_result(ui, state, outcome, plan, item_page_step)
+        {
+            self.result_panel.click();
+        }
+        if !self.result_panel.can_commit(self.animated_ending, &self.terminal, outcome) {
             return Ok(None);
         }
         let (outcome, plan) = self.result.take().unwrap();
@@ -716,6 +764,12 @@ impl ActiveTrial {
     }
 
     fn advance_ending(&mut self, state: &mut GlobalState, delta: f32, pressed: bool) -> Result<bool> {
+        // PC 0x513060 checks 0x4ecb00 before scanning tasks (0x4fca80).
+        // A release during this scan is observed on the next update.
+        let signals = self.host.ending_terminal_signals().context("Missing ending signals")?;
+        if self.terminal.finish(signals).is_some() {
+            return Ok(true);
+        }
         let step = self.host.advance_trial_ending(
             delta, EndingUiInput { pressed, ..Default::default() }, state.has_battle_bgm(),
         )?;
@@ -732,9 +786,19 @@ impl ActiveTrial {
         };
         match &ending.group {
             EndingGroupStep::Victory(group) => {
+                // Each running callback reports a step, even on frames with
+                // no visibility change. A new notice can start in this scan.
+                self.result_panel.notice = None;
                 for event in &group.events {
-                    if let VictoryEvent::Ui(step) = event {
-                        apply(step);
+                    match event {
+                        VictoryEvent::Ui(step) => apply(step),
+                        VictoryEvent::Gain { index, step } if !step.finished => {
+                            self.result_panel.notice = Some(*index);
+                        }
+                        VictoryEvent::Reward { index, step } if !step.finished => {
+                            self.result_panel.notice = Some(*index);
+                        }
+                        _ => {}
                     }
                 }
                 Ok(self.host.ending().and_then(|ending| ending.victory_presentation())
@@ -746,7 +810,7 @@ impl ActiveTrial {
                         apply(step);
                     }
                 }
-                Ok(!group.active)
+                Ok(false)
             }
         }
     }
@@ -786,17 +850,29 @@ impl ActiveTrial {
         let victory = outcome == BattleOutcome::Victory;
         let game_over = !victory && self.game_over_on_defeat;
         let size: [f32; 2] = if victory { [680., 432.] } else { [500., 220.] };
-        let age = self.result_elapsed.unwrap_or_default();
-        let reveal = (age / 0.4).clamp(0., 1.);
-        let native_panel = self.animated_ending.then(|| self.host.ending()).flatten()
-            .and_then(|ending| ending.victory_presentation())
-            .map(|victory| victory.panel());
+        let age = self.result_panel.age.unwrap_or_default();
+        let reveal = (age / ResultPanel::REVEAL).clamp(0., 1.);
+        let animating = self.animated_ending && self.terminal.outcome().is_none();
+        let presentation = animating.then(|| self.host.ending()).flatten()
+            .and_then(|ending| ending.victory_presentation());
+        let native_panel = presentation.map(|victory| victory.panel());
+        let notice = presentation.and_then(|victory| {
+            let index = self.result_panel.notice?;
+            victory.gain_notice(index).map(|gain| gain.text())
+                .or_else(|| victory.reward_notice(index).map(|reward| reward.text()))
+        });
         let _font = radiance::imgui::game_font(radiance::imgui::GameFontSize::LARGE)
             .map(|font| ui.push_font(font));
         ui.get_background_draw_list()
             .add_rect([0., 0.], [width, height], [0.03, 0.04, 0.07, 0.78 * reveal])
             .filled(true)
             .build();
+        if animating && self.result_panel.confirmed && self.ending_fade[3] > 0 {
+            ui.get_foreground_draw_list()
+                .add_rect([0., 0.], [width, height], self.ending_fade.map(|v| f32::from(v) / 255.))
+                .filled(true)
+                .build();
+        }
         let _alpha = ui.push_style_var(imgui::StyleVar::Alpha(reveal));
         ui.window("##PAL3 battle result")
             .position([width * 0.5, height * 0.5 + (1. - reveal) * 28.], imgui::Condition::Always)
@@ -809,7 +885,7 @@ impl ActiveTrial {
             .scroll_bar(false)
             .build(|| {
                 let title = if victory { "战斗结算" } else { "战斗失败" };
-                ui.text_colored([1., 0.85, 0.53, 1.], title);
+                ui.text_colored([1., 0.85, 0.53, 1.], notice.unwrap_or(title));
                 ui.separator();
                 if victory {
                     let report = settlement.report();
@@ -825,7 +901,18 @@ impl ActiveTrial {
                             let Some(card) = card else { continue };
                             let level = report.levels[role];
                             let row = native_panel.and_then(|panel| panel.rows().iter().find(|row| row.role == role));
-                            let experience = row.map_or(report.applied_experience[role], |row| row.experience.unwrap_or(0));
+                            // A defeated killer can have pending EXP that was
+                            // never applied. Never animate an unearned award.
+                            let applied = report.applied_experience[role];
+                            let experience = if applied == card.earned_experience {
+                                row.map_or(applied, |row| row.experience.unwrap_or(0))
+                            } else {
+                                applied
+                            };
+                            let condition = [(2, "水毒"), (3, "火毒"), (1, "雷毒"), (0, "风毒"), (4, "土毒")]
+                                .into_iter()
+                                .find_map(|(index, name)| card.conditions[index].then_some(name))
+                                .unwrap_or("");
                             let resources = row.map_or([card.current.hp, card.current.qi, card.current.mp],
                                 |row| row.gauges.map(|gauge| gauge.displayed_value()));
                             ui.text(format!(
@@ -837,10 +924,11 @@ impl ActiveTrial {
                                     .is_some_and(|actor| level > actor.level) { "   升级" } else { "" },
                             ));
                             ui.text_disabled(format!(
-                                "精 {}/{}    气 {}/{}    神 {}/{}",
+                                "精 {}/{}    气 {}/{}    神 {}/{}    {}",
                                 resources[0], card.maximum.hp,
                                 resources[1], card.maximum.qi,
                                 resources[2], card.maximum.mp,
+                                condition,
                             ));
                         }
                         ui.separator();
@@ -867,7 +955,14 @@ impl ActiveTrial {
                     ui.dummy([0., 18.]);
                 }
                 let _disabled = ui.begin_disabled(reveal < 1.);
-                ui.button_with_size(if game_over { "返回标题" } else { "继续" }, [136., 36.])
+                let label = if game_over {
+                    "返回标题"
+                } else if self.result_panel.confirmed {
+                    "加快演出"
+                } else {
+                    "继续"
+                };
+                ui.button_with_size(label, [136., 36.])
             })
             .unwrap_or(false)
     }
@@ -1160,6 +1255,62 @@ mod tests {
         scene::DefaultSceneManager,
     };
     use std::cell::RefCell;
+
+    #[test]
+    fn result_confirmation_waits_for_the_victory_group_and_sends_only_input_edges() {
+        use crate::openpal3::{
+            combat::{battle::BattleState, battle::PhysicalActor, lifecycle::TerminalSignals},
+            states::stats::{Attributes, Resources},
+        };
+
+        let mut actors = std::array::from_fn(|_| None);
+        actors[0] = Some(PhysicalActor::new(
+            1,
+            Attributes { hp: 10, ..Default::default() },
+            Resources { hp: 10, ..Default::default() },
+        ));
+        let battle = BattleState::new(actors, Opening::PartyReady, 1, 0);
+        let mut terminal = BattleTerminal::new(BattleSettings::default());
+        let mut signals = TerminalSignals {
+            rounds: 0,
+            blocking_hit_group: false,
+            victory_group_active: true,
+            active_presentations: 2,
+        };
+        assert_eq!(terminal.select(&battle, signals), Some(TerminalPhase::Victory));
+
+        let mut panel = ResultPanel::default();
+        assert!(panel.animation_input(true, 1.));
+        panel.advance(true, 0.);
+        panel.click();
+        assert!(!panel.animation_input(true, 1.1));
+        assert!(!panel.confirmed);
+        panel.advance(true, ResultPanel::REVEAL);
+        panel.click();
+        assert!(panel.animation_input(false, 1.5));
+        assert!(!panel.animation_input(false, 1.6));
+        assert_eq!(terminal.finish(signals), None);
+        assert!(!panel.can_commit(true, &terminal, BattleOutcome::Victory));
+        signals.victory_group_active = false;
+        signals.active_presentations = 1;
+        assert_eq!(terminal.finish(signals), Some(BattleOutcome::Victory));
+        assert!(panel.can_commit(true, &terminal, BattleOutcome::Victory));
+        assert!(!panel.can_commit(true, &terminal, BattleOutcome::Defeat));
+        assert_eq!(terminal.finish(signals), None);
+    }
+
+    #[test]
+    fn static_result_still_needs_confirmation_after_reveal() {
+        let mut panel = ResultPanel::default();
+        let terminal = BattleTerminal::new(BattleSettings::default());
+        panel.advance(true, 0.);
+        panel.advance(false, ResultPanel::REVEAL);
+        assert!(!panel.can_commit(false, &terminal, BattleOutcome::Defeat));
+        assert!(panel.animation_input(true, 1.5));
+        assert!(!panel.animation_input(false, 1.6));
+        assert!(!panel.can_commit(true, &terminal, BattleOutcome::Defeat));
+        assert!(panel.can_commit(false, &terminal, BattleOutcome::Defeat));
+    }
 
     struct SilentAudio;
     struct SilentSource;
@@ -1610,16 +1761,31 @@ mod tests {
                 .report()
                 .clone();
             for _ in 0..600 {
-                if driver.active.as_ref().unwrap().result_elapsed.is_some_and(|age| age >= 0.4) {
+                if driver.active.as_ref().unwrap().result_panel.interactive() {
                     break;
                 }
                 driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false);
                 context.render();
             }
-            assert!(driver.active.as_ref().unwrap().result_elapsed.is_some_and(|age| age >= 0.4));
+            let active = driver.active.as_ref().unwrap();
+            assert!(active.result_panel.interactive());
+            let waiting = active.animated_ending && active.terminal.outcome().is_none();
             context.io_mut().add_key_event(imgui::Key::Enter, true);
             driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false);
             context.render();
+            context.io_mut().add_key_event(imgui::Key::Enter, false);
+            if waiting && outcome == BattleOutcome::Victory {
+                assert!(driver.active.is_some(), "confirmation skipped the victory group");
+            }
+            for _ in 0..3600 {
+                let Some(active) = driver.active.as_ref() else { break };
+                assert!(active.animated_ending && active.result_panel.confirmed);
+                assert!(active.terminal.outcome().is_none());
+                assert!(state.story_battle().suspended());
+                assert_eq!(persistent.borrow().battle_fields(), before);
+                driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false);
+                context.render();
+            }
             assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
             assert!(driver.active.is_none());
             let returned = outcome == BattleOutcome::Victory || !game_over;
@@ -1639,7 +1805,6 @@ mod tests {
                 before.money + expected.money_gained
             );
             let settled = persistent.borrow().battle_fields();
-            context.io_mut().add_key_event(imgui::Key::Enter, false);
             assert_eq!(
                 driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false),
                 !returned

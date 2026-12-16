@@ -570,9 +570,10 @@ impl BattleState {
                     .luck
                     .wrapping_sub(defender.attributes.luck)
                     .wrapping_add(5);
+                // 0x4f1cc0 runs after lethal cleanup. A fresh poison can
+                // survive normalization and appear on the victory card.
                 if self.roll_percent(chance)
                     && let Some(poison) = attacker.normal_attack_poison
-                    && self.actor(target).unwrap().vitals.current.hp > 0
                 {
                     for (index, apply) in poison.into_iter().enumerate() {
                         if apply {
@@ -1166,6 +1167,27 @@ mod tests {
             assert_eq!(poison.active[2], !immune);
             assert_eq!(poison.remaining[2], if immune { 0 } else { 5 });
         }
+    }
+
+    #[test]
+    fn lethal_normal_hit_can_apply_poison_after_death_cleanup() {
+        let mut party = actor();
+        party.vitals.current.hp = 1;
+        let mut enemy = actor();
+        enemy.attributes.luck = 200;
+        enemy.normal_attack = 901;
+        enemy.normal_attack_poison = Some([false, false, true, false, false]);
+        let mut actors = std::array::from_fn(|_| None);
+        actors[0] = Some(party);
+        actors[5] = Some(enemy);
+        let mut battle = BattleState::new(actors, Opening::Normal, 1, 0);
+        battle.set_poison(0, 0, true).unwrap();
+        assert_eq!(battle.resolve_physical(5, 0).unwrap().hp_change, -1);
+        assert!(battle.normalize_resources()[0]);
+        let defeated = battle.actor(0).unwrap();
+        assert!(!defeated.vitals.enabled);
+        assert_eq!(defeated.poison.active, [false, false, true, false, false]);
+        assert_eq!(defeated.poison.remaining, [0, 0, 5, 0, 0]);
     }
 
     #[test]

@@ -49,7 +49,7 @@ pub struct SettlementReport {
     pub items: Vec<(u32, i32)>,
     pub learned_spells: Vec<(i32, u32)>,
     pub gains: Vec<Gain>,
-    /// Battle-local snapshots, before exploration copyback repairs KO HP.
+    /// Values seen by group 23 after KO repair, with the original pending EXP.
     pub result_cards: [Option<ExpCharacter>; 5],
 }
 
@@ -59,27 +59,25 @@ pub struct BattleSettlement {
     report: SettlementReport,
 }
 
-pub(crate) fn copy_escape_resources(
-    battle: &BattleState,
-    state: &mut PersistentState,
-) -> Result<(), SettlementFailure> {
-    let before = state.battle_fields();
-    let mut after = before.clone();
-    for role in 0..5 {
-        let actor = battle.actor(role);
-        if before.members[role] != actor.is_some() {
-            return Err(SettlementFailure::RosterChanged);
-        }
-        if let Some(actor) = actor {
-            let mut resources = actor.vitals.current;
-            resources.hp = resources.hp.max(1);
-            after.stats.set_battle_resources(role, resources);
-        }
-    }
-    state.commit_battle_fields(&before, after)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettlementPath {
+    Victory,
+    Defeat,
+    Escape,
 }
 
 impl BattleSettlement {
+    /// Native phase 4 pays for enemies already defeated and immediately
+    /// returns to the map. It is distinct from script result 4.
+    pub(crate) fn prepare_escape(
+        battle: &BattleState,
+        state: &PersistentState,
+        data: &StatsData,
+        reward_group_available: bool,
+    ) -> Result<Self, SettlementFailure> {
+        Self::prepare_for(battle, state, data, SettlementPath::Escape, reward_group_available)
+    }
+
     /// Authored victory/defeat settlement. Escape admission/settlement is separate.
     /// Native reward-group allocation gates EXP application and loot, but not
     /// victory resource copyback. This method never changes the world or RNG.
@@ -90,9 +88,21 @@ impl BattleSettlement {
         outcome: BattleOutcome,
         reward_group_available: bool,
     ) -> Result<Self, SettlementFailure> {
-        if outcome == BattleOutcome::Other {
-            return Err(SettlementFailure::UnsupportedOutcome);
-        }
+        let path = match outcome {
+            BattleOutcome::Victory => SettlementPath::Victory,
+            BattleOutcome::Defeat => SettlementPath::Defeat,
+            BattleOutcome::Other => return Err(SettlementFailure::UnsupportedOutcome),
+        };
+        Self::prepare_for(battle, state, data, path, reward_group_available)
+    }
+
+    fn prepare_for(
+        battle: &BattleState,
+        state: &PersistentState,
+        data: &StatsData,
+        path: SettlementPath,
+        reward_group_available: bool,
+    ) -> Result<Self, SettlementFailure> {
         let before = state.battle_fields();
         for role in 0..5 {
             if before.members[role] != battle.actor(role).is_some() {
@@ -131,7 +141,7 @@ impl BattleSettlement {
             gains: Vec::new(),
             result_cards: [None; 5],
         };
-        if outcome == BattleOutcome::Defeat {
+        if path == SettlementPath::Defeat {
             // Native defeat copies exploration flags, not battle HP/Qi/MP/EXP
             // or its currency. Already-used/granted inventory is in state.
             return Ok(Self {
@@ -158,7 +168,7 @@ impl BattleSettlement {
             if !actor.vitals.enabled {
                 total_exp = total_exp.wrapping_add(definition.experience);
                 base_money = base_money.wrapping_add(i32::from(definition.money));
-                if let Some(credit) = actor.death_credit {
+                if path == SettlementPath::Victory && let Some(credit) = actor.death_credit {
                     if !credit.time.is_finite() {
                         return Err(SettlementFailure::InvalidParameters);
                     }
@@ -357,8 +367,13 @@ impl BattleSettlement {
             let Some(mut resources) = current[role] else {
                 continue;
             };
-            if resources.hp <= 0 {
+            if path == SettlementPath::Victory && resources.hp <= 0 {
                 resources.hp = 1;
+                // 0x4ed870 repairs the battle record before 0x502430 reads
+                // the gauges. Keep the actor and its EXP eligibility unchanged.
+                if let Some(card) = &mut report.result_cards[role] {
+                    card.current = resources;
+                }
                 if battle.actor(0).is_some() && role != 4 {
                     staged.set_battle_favor(role, before.favor[role].wrapping_sub(2).clamp(0, 999));
                 }
@@ -480,6 +495,45 @@ mod tests {
     }
 
     #[test]
+    fn partial_escape_pays_once_without_the_kill_bonus_or_victory_ko_repair() {
+        let (mut state, battle, data) = fixture();
+        state.party_mut().set_in_team(1, true);
+        let mut actors = std::array::from_fn(|slot| battle.actor(slot).cloned());
+        let mut ko = PhysicalActor::new(
+            state.stats().character(1).unwrap().level(),
+            state.stats().attributes(1, &data).unwrap(),
+            Resources { hp: 0, qi: 2, mp: 3 },
+        );
+        ko.vitals.enabled = false;
+        actors[1] = Some(ko);
+        let mut survivor = actors[5].clone().unwrap();
+        survivor.vitals.enabled = true;
+        survivor.vitals.current.hp = 50;
+        survivor.death_credit = None;
+        actors[6] = Some(survivor);
+        let battle = BattleState::new(actors, Opening::PartyReady, 1, 123);
+        let before = state.battle_fields();
+        let plan = BattleSettlement::prepare_escape(&battle, &state, &data, true).unwrap();
+        assert_eq!(state.battle_fields(), before);
+        assert_eq!(plan.report().pending_experience, [100, 0, 0, 0, 0]);
+        assert_eq!(plan.report().items, [(42, 2)]);
+        let mut lifecycle = StoryBattleLifecycle::default();
+        let id = lifecycle.request_encounter(7, [706, 706, 0, 0, 0, 0], true, Opening::Normal).unwrap();
+        lifecycle.begin(id).unwrap();
+        lifecycle.escape_encounter(id, || plan.commit(&mut state).map(|_| ())).unwrap();
+        assert!(lifecycle.escape_encounter(id, || -> Result<(), ()> { unreachable!() }).is_err());
+        assert_eq!(state.money(), 133);
+        assert_eq!(state.inventory().quantity(42), 2);
+        assert_eq!(state.stats().character(0).unwrap().experience(), 100);
+        assert_eq!(state.stats().character(1).unwrap().current().hp, 0);
+        assert_eq!(state.battle_fields().favor, before.favor);
+        assert_eq!(lifecycle.script_result(), None);
+        assert_eq!(lifecycle.take_return(id), Ok(Some(BattleReturn::ContinueStory {
+            restore_input: true,
+        })));
+    }
+
+    #[test]
     fn fled_enemies_contribute_no_money_experience_or_drops_to_victory() {
         let (state, fixture, data) = fixture();
         let mut actors = std::array::from_fn(|slot| fixture.actor(slot).cloned());
@@ -539,7 +593,7 @@ mod tests {
     }
 
     #[test]
-    fn result_cards_preserve_battle_refills_conditions_and_ko_before_world_repair() {
+    fn result_cards_reflect_ko_repair_without_granting_experience_or_reviving_the_actor() {
         let (mut state, battle, _) = fixture();
         let data = test_data_with_combat_items(
             &[RoleDefinition {
@@ -605,7 +659,7 @@ mod tests {
         assert_eq!(live.conditions, [false, false, false, true, false]);
         assert_eq!(live.spell_uses, [0, 0, 0, 15, 0, 0]);
         let ko = plan.report().result_cards[1].unwrap();
-        assert_eq!(ko.current.hp, 0);
+        assert_eq!(ko.current.hp, 1);
         assert_eq!(ko.earned_experience, 0);
         let report = plan.commit(&mut state).unwrap();
         assert_eq!(report.result_cards[1].unwrap(), ko);
@@ -810,7 +864,8 @@ mod tests {
                         );
                         assert_eq!(
                             snapshot.current,
-                            resources(&native["current"]),
+                            // The legacy "cards" capture precedes KO repair.
+                            resources(&case["after"][role]["current"]),
                             "case {case_index} role {role}"
                         );
                         assert_eq!(
