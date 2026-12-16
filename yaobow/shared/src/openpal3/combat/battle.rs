@@ -213,7 +213,7 @@ impl PhysicalActor {
         self.status() == Some(TimedStatus::PhysicalBarrier)
     }
 
-    fn has_magic_barrier(&self) -> bool {
+    pub(super) fn has_magic_barrier(&self) -> bool {
         self.status() == Some(TimedStatus::MagicBarrier)
     }
 

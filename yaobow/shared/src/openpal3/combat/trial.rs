@@ -1362,9 +1362,163 @@ mod tests {
         fn set_data(&mut self, _: Vec<u8>, _: Codec) {}
     }
 
+    // Only one imgui context may be current across the scene trials.
+    static TRIAL_UI: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    #[ignore = "requires original assets via PAL3_ASSET_PATH; CPU scene and battle callbacks"]
+    fn shipped_m15_mogu_settles_once_and_routes_both_outcomes() {
+        let _ui = TRIAL_UI.lock().unwrap_or_else(|error| error.into_inner());
+        for outcome in [BattleOutcome::Victory, BattleOutcome::Defeat] {
+            run_m15_mogu(outcome);
+        }
+    }
+
+    fn run_m15_mogu(expected: BattleOutcome) {
+        let victory = expected == BattleOutcome::Victory;
+        let assets = Rc::new(AssetManager::new(
+            Rc::new(UnusedFactory),
+            Rc::new(packfs::init_virtual_fs(
+                std::env::var("PAL3_ASSET_PATH").unwrap(),
+                None,
+            )),
+        ));
+        let data = assets.stats_data();
+        let persistent = Rc::new(RefCell::new(PersistentState::new("OpenPAL3".into())));
+        // Exercise the actual battle scene with a controlled roster and stats.
+        // The M15 script restores member 4 immediately before requesting 717.
+        for slot in [0, 1, 4] {
+            let mut save = persistent.borrow_mut();
+            save.party_mut().set_in_team(slot, true);
+            if victory {
+                for _ in 0..69 {
+                    assert!(save.advance_level(slot, &data));
+                }
+            }
+        }
+        persistent.borrow_mut().stats_mut().fill_all_resources(&data);
+        let mut state = GlobalState::new(assets.clone(), Rc::new(SilentAudio), persistent.clone());
+        let scenes: ComRc<ISceneManager> = ComRc::from_object(DefaultSceneManager::new());
+        let adventure = assets.load_scn("m15", "a");
+        scenes.push_scene(adventure.clone());
+        adventure.set_active(true);
+        let mut context = imgui::Context::create();
+        context.set_ini_filename(None);
+        context.io_mut().display_size = [960., 544.];
+        context.fonts().build_rgba32_texture();
+        state.story_battle_mut().enable_trial();
+        state.set_adv_input_enabled(false);
+        // Decode the actual combat command and resume point. The CPU harness
+        // submits its six slots directly, without the director or dialog UI.
+        let mut script = crate::scripting::sce::vm::SceExecutionContext::new(
+            Rc::new(assets.load_sce("m15")),
+            "m15".into(),
+            None,
+        );
+        script.call_proc(1004, &mut state);
+        script.jump_to(2866);
+        let boss_command = script.get_next_cmd(&mut state).unwrap();
+        assert!(boss_command.blocks_script());
+        assert_eq!(
+            boss_command.debug(),
+            "SceCommandCombatBoss { enemies: [0, 0, 0, 0, 0, 717], waiting: false, error: None }"
+        );
+        let before = persistent.borrow().battle_fields();
+        let id = state.request_story_battle([0, 0, 0, 0, 0, 717]).unwrap();
+        let mut driver = StoryBattleTrial::default();
+        let mut confirmed = false;
+        let mut money = None;
+        let mut barrier_opened = false;
+        let mut barrier_expired = false;
+        let mut normal_attack = false;
+        let mut sealed = false;
+        let mut attacks = 0;
+        let dt = 1. / 60.;
+        for frame in 0..18000 {
+            let mut press = false;
+            if let Some(active) = &mut driver.active {
+                active.host.arena().scene.set_active(true);
+                assert!(state.story_battle().suspended());
+                assert!(!adventure.is_active());
+                assert_eq!(persistent.borrow().battle_fields(), before);
+                let battle = active.host.commands().battle();
+                let boss = battle.actor(10).unwrap();
+                assert_eq!(boss.role_id, Some(717));
+                assert_eq!(boss.normal_attack, 928);
+                if !barrier_opened {
+                    assert!(boss.has_magic_barrier());
+                    barrier_opened = true;
+                }
+                barrier_expired |= boss.vitals.enabled && !boss.has_magic_barrier();
+                let role = RoleController::get_role_controller(
+                    active.host.arena().actor(10).unwrap(),
+                ).unwrap();
+                normal_attack |= role.inner::<RoleController>().active_animation_name() == "g";
+                sealed |= [0, 1, 4].iter().any(|&slot| {
+                    battle.actor(slot).unwrap().item_sealed()
+                });
+                if let Some((outcome, plan)) = &active.result {
+                    assert_eq!(*outcome, expected);
+                    assert_eq!(boss.vitals.enabled, !victory);
+                    if victory {
+                        assert!(active.animated_ending);
+                    }
+                    money = Some(plan.report().money_gained);
+                    if active.result_panel.interactive() && !confirmed {
+                        eprintln!("M15 {expected:?}, frame {frame}, attacks {attacks}, money {money:?}");
+                        press = true;
+                        confirmed = true;
+                    }
+                } else if active.host.entry_finished() && boss.vitals.enabled {
+                    for slot in [0, 1, 4] {
+                        if active.host.select_source(slot) && active.host.select_attack_target(10) {
+                            attacks += 1;
+                            break;
+                        }
+                    }
+                }
+            }
+            let handled = driver.update(&mut state, &scenes, context.frame(), dt, 0, press);
+            context.render();
+            assert!(driver.blocked.is_none(), "frame {frame}: {:?}", driver.blocked);
+            assert!(handled);
+            if driver.active.is_none() {
+                break;
+            }
+            scenes.scene().unwrap().update(dt);
+        }
+        assert!(driver.active.is_none(), "M15 still active after {attacks} attacks");
+        assert!(confirmed && normal_attack);
+        assert_eq!(adventure.is_active(), victory);
+        assert_eq!(std::ptr::eq(&*scenes.scene().unwrap(), &*adventure), victory);
+        assert!(!state.adv_input_enabled());
+        assert_eq!(state.story_battle().suspended(), !victory);
+        assert_eq!(state.story_battle().script_result(), Some(victory));
+        assert_eq!(money, Some(if victory { 1100 } else { 0 }));
+        assert_eq!(persistent.borrow().money(), before.money + money.unwrap());
+        if victory {
+            assert!(attacks > 0);
+            assert!(barrier_expired, "opening magic barrier lasted until death");
+            assert!(sealed, "928 never sealed item use");
+            let next = script.get_next_cmd(&mut state).unwrap();
+            assert!(next.debug().starts_with("SceCommandStopMusic"));
+            assert!(state.take_battle_return(id).is_err());
+        } else {
+            assert_eq!(state.take_battle_return(id).unwrap(), None);
+            assert!(driver.game_over);
+        }
+        let settled = persistent.borrow().battle_fields();
+        assert_eq!(driver.update(&mut state, &scenes, context.frame(), dt, 0, false), !victory);
+        context.render();
+        assert_eq!(persistent.borrow().battle_fields(), settled);
+        assert_eq!(driver.take_return_to_title(), !victory);
+        scenes.unload_all_scenes();
+    }
+
     #[test]
     #[ignore = "requires original assets via PAL3_ASSET_PATH; CPU scenes, not GPU rendering"]
     fn shipped_trial_fights_settles_once_and_restores_the_original_scene() {
+        let _ui = TRIAL_UI.lock().unwrap_or_else(|error| error.into_inner());
         let assets = Rc::new(AssetManager::new(
             Rc::new(UnusedFactory),
             Rc::new(packfs::init_virtual_fs(
@@ -1528,9 +1682,29 @@ mod tests {
             let mut cast_queued = false;
             let mut round_armed = false;
             let mut checked_pause = false;
+            // Start from a reproducible enemy-first turn. The automatic
+            // player prompt pauses time if the hero wins the opening race.
+            let mut opening_armed = false;
             for _ in 0..18000 {
                 if let Some(active) = &mut driver.active {
                     active.host.arena().scene.set_active(true);
+                    if !opening_armed && max_rounds == i32::MAX {
+                        use crate::openpal3::combat::timeline::READY_THRESHOLD;
+                        let timeline = active
+                            .host
+                            .commands_mut_for_test()
+                            .battle_mut_for_test()
+                            .timeline_mut();
+                        timeline.set_progress(enemy_slot, READY_THRESHOLD - 1, 0, false);
+                        for slot in [0, 1] {
+                            timeline.set_progress(slot, 0, 0, false);
+                        }
+                        // Only the scripted participant can answer a prompt.
+                        if outcome == BattleOutcome::Defeat || xue_trial {
+                            timeline.hold_actor(0, true);
+                        }
+                        opening_armed = true;
+                    }
                     if let Some(stage) = cast_stage {
                         use crate::openpal3::combat::timeline::READY_THRESHOLD;
                         if active.host.entry_finished() && !cast_queued {
