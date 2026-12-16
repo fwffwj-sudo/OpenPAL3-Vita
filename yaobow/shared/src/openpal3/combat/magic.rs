@@ -15,6 +15,7 @@ pub enum SpellError {
     UnknownSpell,
     UnknownRole,
     NotOwned,
+    Silenced,
     InsufficientMp,
     UnsupportedKind,
     UnsupportedResources,

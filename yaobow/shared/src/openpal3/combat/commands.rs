@@ -150,6 +150,7 @@ enum CommandKind {
 #[derive(Clone, Copy)]
 struct PendingSpell {
     profile: Option<EnemyAiProfile>,
+    is_skill: bool,
     spell_id: u32,
     rank: u8,
     targets: SpellTargets,
@@ -255,6 +256,7 @@ impl BattleCommands {
             self.active
                 && self.battle.actor(source).is_some_and(|actor| {
                     actor.vitals.enabled && !actor.vitals.removed && actor.vitals.current.hp > 0
+                        && !actor.cannot_act()
                 })
                 && self.battle.timeline().meter(source).is_some_and(|meter| {
                     meter.ready >= READY_THRESHOLD && !meter.preparing && !meter.held()
@@ -273,6 +275,7 @@ impl BattleCommands {
     pub(super) fn use_recovery(&mut self, source: usize, target: usize, effect: RecoveryEffect) -> bool {
         if source >= 5
             || target >= 5
+            || self.battle.actor(source).is_none_or(|actor| actor.item_sealed())
             || effect.amounts.into_iter().any(|amount| amount < 0)
             || !self.ready_actors().any(|actor| actor == source)
             || !self.battle.can_receive_recovery(target, effect)
@@ -399,6 +402,7 @@ impl BattleCommands {
         let slot = self.find(id)?;
         self.queue[slot].as_mut().unwrap().spell = Some(PendingSpell {
             profile: Some(*profile),
+            is_skill: false,
             spell_id,
             rank,
             targets,
@@ -663,7 +667,7 @@ impl BattleCommands {
         if !self
             .battle
             .actor(command.source)
-            .is_some_and(|actor| actor.vitals.enabled)
+            .is_some_and(|actor| actor.vitals.enabled && !actor.cannot_act())
         {
             self.battle.timeline_mut().reset_progress(command.source);
             self.battle.timeline_mut().hold_actor(command.source, false);
@@ -700,7 +704,7 @@ impl BattleCommands {
         }
         let reason = if self.enemies_disabled() {
             Some(SpellCancelReason::EnemiesDefeated)
-        } else if silenced {
+        } else if silenced || (!spell.is_skill && self.battle.actor(command.source).unwrap().silenced()) {
             self.battle.timeline_mut().reset_progress(command.source);
             self.battle.timeline_mut().hold_actor(command.source, false);
             Some(SpellCancelReason::Silenced)
@@ -743,6 +747,9 @@ impl BattleCommands {
             return Err(CommandError::NotReady);
         }
         let actor = self.battle.actor(source).unwrap();
+        if spell.kind != 0 && actor.silenced() {
+            return Err(CommandError::Spell(SpellError::Silenced));
+        }
         if actor.vitals.current.mp < spell.mp_cost || actor.vitals.current.qi < spell.qi_cost {
             return Err(CommandError::Spell(SpellError::InsufficientMp));
         }
@@ -759,6 +766,7 @@ impl BattleCommands {
         let slot = self.find(id)?;
         self.queue[slot].as_mut().unwrap().spell = Some(PendingSpell {
             profile: None,
+            is_skill: spell.kind == 0,
             spell_id: spell.id,
             rank,
             targets,
@@ -967,6 +975,15 @@ impl BattleCommands {
                     poison,
                     escaped,
                 });
+            }
+            // 0x513925 tests 17/14 after expiry and poison. A new effect
+            // can also land on an already full meter with no new crossing.
+            if self.battle.actor(slot).unwrap().cannot_act()
+                && self.battle.timeline().meter(slot).is_some_and(|meter| {
+                    meter.ready >= READY_THRESHOLD && !meter.preparing && !meter.held()
+                })
+            {
+                self.battle.timeline_mut().reset_progress(slot);
             }
         }
         Ok(report)
@@ -1198,7 +1215,7 @@ impl BattleCommands {
 
     fn validate_defend(&self, source: usize) -> Result<(), AttackError> {
         let actor = self.battle.actor(source).ok_or(AttackError::InvalidActor)?;
-        if !actor.vitals.enabled || actor.vitals.removed || actor.vitals.current.hp <= 0 {
+        if !actor.vitals.enabled || actor.vitals.removed || actor.vitals.current.hp <= 0 || actor.cannot_act() {
             return Err(AttackError::InvalidActor);
         }
         if actor.unsupported_equipment {
@@ -2087,6 +2104,70 @@ mod tests {
         }
         assert_eq!(commands.battle.timeline().meter(5).unwrap().ready_rate, 35);
         assert_eq!(commands.processed_turns()[5], 5);
+    }
+
+    #[test]
+    fn item_seal_allows_attacks_and_spells_but_requires_another_item_user() {
+        let fixture = battle();
+        let mut actors = std::array::from_fn(|slot| fixture.actor(slot).cloned());
+        actors[1] = fixture.actor(0).cloned();
+        let enemy = actors[5].as_mut().unwrap();
+        enemy.normal_attack = 928;
+        enemy.attributes.luck = 200;
+        let mut state = BattleState::new(actors, Opening::PartyReady, 1, 0);
+        state.resolve_physical(5, 0).unwrap();
+        let mut commands = BattleCommands::new(state);
+        let cure = RecoveryEffect { clear_control: [false, false, true, false, false, false], ..Default::default() };
+        let other = RecoveryEffect { clear_control: [false, true, false, false, false, false], ..Default::default() };
+        assert!(commands.battle().actor(0).unwrap().item_sealed());
+        assert!(!commands.use_recovery(0, 0, cure));
+        assert!(!commands.use_recovery(1, 0, other));
+        assert!(commands.validate_attack_command(0, 5, None).is_ok());
+        let spell = fileformats::pal3::gdb::MagicDefinition {
+            kind: 2, target_mode: 3, prerequisite: -1,
+            resource_amounts: [-25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        assert!(commands.queue_party_spell(0, &spell, 1, SpellTargets::Single(5)).is_ok());
+        assert!(commands.use_recovery(1, 0, cure));
+        assert!(!commands.battle().actor(0).unwrap().item_sealed());
+        assert!(!commands.ready_actors().any(|slot| slot == 1));
+    }
+
+    #[test]
+    fn silence_blocks_magic_but_not_skills_and_immobilization_expires_before_selection() {
+        let attacked = |id| {
+            let fixture = battle();
+            let mut actors = std::array::from_fn(|slot| fixture.actor(slot).cloned());
+            let enemy = actors[5].as_mut().unwrap();
+            enemy.normal_attack = id;
+            enemy.attributes.luck = 200;
+            let mut state = BattleState::new(actors, Opening::PartyReady, 1, 0);
+            state.resolve_physical(5, 0).unwrap();
+            BattleCommands::new(state)
+        };
+        let mut commands = attacked(907);
+        let mut spell = fileformats::pal3::gdb::MagicDefinition {
+            kind: 2, target_mode: 3, prerequisite: -1,
+            resource_amounts: [-25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        let targets = SpellTargets::Single(5);
+        assert_eq!(commands.queue_party_spell(0, &spell, 1, targets), Err(CommandError::Spell(SpellError::Silenced)));
+        spell.kind = 0;
+        assert!(commands.queue_party_spell(0, &spell, 1, targets).is_ok());
+
+        let mut commands = attacked(906);
+        assert!(commands.queue_attack(0, 5).is_err());
+        commands.set_running(true);
+        assert!(commands.accept_turns(idle_turns()).unwrap().turns.is_empty());
+        assert_eq!(commands.battle().timeline().meter(0).unwrap().ready, 0);
+        for turn in 1..=4 {
+            commands.battle.timeline_mut().set_progress(0, READY_THRESHOLD - 1, 0, false);
+            commands.advance_to(turn as f32).unwrap();
+            commands.accept_turns(idle_turns()).unwrap();
+            assert_eq!(commands.ready_actors().any(|slot| slot == 0), turn == 4);
+        }
     }
 
     #[test]

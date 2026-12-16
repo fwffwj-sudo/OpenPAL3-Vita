@@ -48,9 +48,8 @@ impl BattleSetup {
         for (index, id) in enemies.into_iter().enumerate() {
             let Some(id) = id else { continue };
             let definition = data.combat_role(id).ok_or(SetupError::UnknownRole(id))?;
-            // 717's opening barrier is supported, but attack 928 still
-            // requires condition 16. Story battles bypass the map checks.
-            if matches!(id, 717 | 738 | 739) {
+            // 717 uses the ordinary battle path. 738/739 need an in-place transformation.
+            if matches!(id, 738 | 739) {
                 return Err(SetupError::UnsupportedBoss);
             }
             let effects = TurnEffects::from_initial(&definition.initial_conditions)

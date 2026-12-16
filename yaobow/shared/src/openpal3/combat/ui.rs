@@ -182,6 +182,13 @@ impl BattleUi {
         if ui.is_key_pressed(imgui::Key::Escape) {
             self.cancel();
         }
+        if let Some(actor) = self.source.and_then(|slot| commands.battle().actor(slot)) {
+            if (self.selection == Selection::Recovery && actor.item_sealed())
+                || (matches!(self.selection, Selection::PartyAction { skill: false }) && actor.silenced())
+            {
+                self.selection = Selection::Command;
+            }
+        }
         let next = if recovery_supported {
             commands.first_ready(std::array::from_fn(|slot| slot < 5 && actor_idle[slot]))
         } else {
@@ -257,6 +264,8 @@ impl BattleUi {
                     ui.same_line();
                     if !actor.vitals.enabled {
                         ui.text_disabled("倒下");
+                    } else if let Some(label) = actor.control_label() {
+                        ui.text(label);
                     } else if enabled {
                         ui.text("可行动");
                     }
@@ -323,7 +332,8 @@ impl BattleUi {
                     }
                     if recovery_supported {
                         ui.same_line();
-                        let _disabled = ui.begin_disabled(self.pending.is_some());
+                        let sealed = commands.battle().actor(source).is_some_and(|actor| actor.item_sealed());
+                        let _disabled = ui.begin_disabled(self.pending.is_some() || sealed);
                         if ui.button("道具") {
                             self.selection = Selection::Recovery;
                         }
@@ -351,11 +361,15 @@ impl BattleUi {
                         }
                     }
                     if recovery_supported {
-                        let _disabled = ui.begin_disabled(self.pending.is_some());
-                        if ui.button("仙术") {
-                            self.selection = Selection::PartyAction { skill: false };
+                        {
+                            let silenced = commands.battle().actor(source).is_some_and(|actor| actor.silenced());
+                            let _disabled = ui.begin_disabled(self.pending.is_some() || silenced);
+                            if ui.button("仙术") {
+                                self.selection = Selection::PartyAction { skill: false };
+                            }
                         }
                         ui.same_line();
+                        let _disabled = ui.begin_disabled(self.pending.is_some());
                         if ui.button("特技") {
                             self.selection = Selection::PartyAction { skill: true };
                         }

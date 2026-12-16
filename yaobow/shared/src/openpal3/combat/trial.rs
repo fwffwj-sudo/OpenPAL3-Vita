@@ -1222,17 +1222,25 @@ fn recovery_effect(item: &ItemDefinition) -> Option<RecoveryEffect> {
         || item.modes[..3].iter().any(|&mode| !matches!(mode, 0 | 1))
         || item.amounts[3..].iter().any(|&amount| amount != 0)
         || item.conditions[..5].iter().any(|&value| !matches!(value, 0 | 2))
-        || item.conditions.iter().enumerate().skip(5).any(|(index, &value)| index != 23 && value != 0)
+        || item.conditions.iter().enumerate().skip(5).any(|(index, &value)| match index {
+            13..=18 => !matches!(value, 0 | 2),
+            23 => false,
+            _ => value != 0,
+        })
     {
         return None;
     }
     let amounts = [item.amounts[0], item.amounts[1], item.amounts[2]].map(i32::from);
     let clear_poison = std::array::from_fn(|index| item.conditions[index] == 2);
+    let clear_control = std::array::from_fn(|index| item.conditions[13 + index] == 2);
     (amounts.iter().all(|&amount| amount >= 0)
-        && (amounts.iter().any(|&amount| amount > 0) || clear_poison.contains(&true)))
+        && (amounts.iter().any(|&amount| amount > 0)
+            || clear_poison.contains(&true)
+            || clear_control.contains(&true)))
         .then_some(RecoveryEffect {
             amounts,
             clear_poison,
+            clear_control,
             percent_of_maximum: std::array::from_fn(|index| item.modes[index] == 1),
             revive: matches!(item.id, 6211..=6213),
         })
@@ -1255,6 +1263,20 @@ mod tests {
         scene::DefaultSceneManager,
     };
     use std::cell::RefCell;
+
+    #[test]
+    fn control_cures_use_one_based_status_ids_and_reject_mixed_unsupported_effects() {
+        let mut herb = ItemDefinition {
+            id: 6216, category: 1, use_scope: 1, use_context: 3, ..Default::default()
+        };
+        herb.conditions[15] = 2;
+        assert_eq!(recovery_effect(&herb).unwrap().clear_control, [false, false, true, false, false, false]);
+        herb.id = 6223;
+        herb.conditions[13..=15].fill(2);
+        assert_eq!(recovery_effect(&herb).unwrap().clear_control, [true, true, true, false, false, false]);
+        herb.conditions[20] = 2;
+        assert!(recovery_effect(&herb).is_none());
+    }
 
     #[test]
     fn result_confirmation_waits_for_the_victory_group_and_sends_only_input_edges() {

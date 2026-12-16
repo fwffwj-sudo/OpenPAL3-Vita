@@ -1,6 +1,6 @@
 # 仙三战斗状态与敌人普攻附效
 
-> 2026-12-16 更新见[临时属性与屏障](PAL3_TURN_EFFECTS.md)。敌人开场的状态 6 至 13、21、22 已接入，剩余工作从 928 号普攻与状态 16 开始。
+> 2026-12-16 进展见[魔骨与控制状态](PAL3_MOGU_CONTROL.md)。定、封、禁、眠的普攻附效已接入。乱、狂的自动选招仍有限制。下文保留当时的基线。
 
 2026-12-16 · PAL-10 · [进度](PROGRESS.md) · [演出和结算](PAL3_BATTLE_HANDOFF.md) · [状态 22 与施法打断](PAL3_BATTLE_EFFECTS.md) · [遇敌范围](PAL3_ENCOUNTER_CHECKS.md)
 
