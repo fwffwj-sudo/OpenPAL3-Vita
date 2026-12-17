@@ -188,7 +188,7 @@ impl MeleePresentation {
                 ("z02", "z03", "z04")
             }
             5..=10
-                if actor.role_id.is_some() && !matches!(actor.role_id, Some(720 | 738 | 739)) =>
+                if actor.role_id.is_some() && !matches!(actor.role_id, Some(720)) =>
             {
                 ("g", "z3", "z1")
             }

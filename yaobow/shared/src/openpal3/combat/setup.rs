@@ -45,13 +45,8 @@ impl BattleSetup {
         let mut formation_slots = [None; ACTOR_SLOTS];
         let mut attack_patterns = [AttackPattern::Single; ACTOR_SLOTS];
         let mut enemy_profiles = std::array::from_fn(|_| None);
-        for (index, id) in enemies.into_iter().enumerate() {
-            let Some(id) = id else { continue };
+        let build_enemy = |id| -> Result<_, SetupError> {
             let definition = data.combat_role(id).ok_or(SetupError::UnknownRole(id))?;
-            // 717 uses the ordinary battle path. 738/739 need an in-place transformation.
-            if matches!(id, 738 | 739) {
-                return Err(SetupError::UnsupportedBoss);
-            }
             let effects = TurnEffects::from_initial(&definition.initial_conditions)
                 .ok_or(SetupError::UnsupportedConditions)?;
             let [
@@ -84,7 +79,7 @@ impl BattleSetup {
             );
             actor.turn_effects = effects;
             actor.normal_attack = definition.normal_attack;
-            attack_patterns[5 + index] = match data.magic(definition.normal_attack).map(|attack| attack.target_mode) {
+            let pattern = match data.magic(definition.normal_attack).map(|attack| attack.target_mode) {
                 Some(5) => AttackPattern::Row,
                 Some(6) => AttackPattern::Column,
                 _ => AttackPattern::Single,
@@ -120,9 +115,25 @@ impl BattleSetup {
                 let value = value as u32;
                 (value << 16) | value
             });
+            Ok((actor, pattern, EnemyAiProfile::from_role(definition)))
+        };
+        let mut second_form = None;
+        for (index, id) in enemies.into_iter().enumerate() {
+            let Some(id) = id else { continue };
+            // Only M25's authored lone 738 can introduce 739. Construct its
+            // replacement without consuming another set of opening rolls.
+            if id == 739 || (id == 738 && enemies != [None, None, None, None, None, Some(738)]) {
+                return Err(SetupError::UnsupportedBoss);
+            }
+            let (actor, pattern, profile) = build_enemy(id)?;
+            if id == 738 {
+                let (next, pattern, _) = build_enemy(739)?;
+                second_form = Some(Box::new((next, pattern)));
+            }
             actors[5 + index] = Some(actor);
+            attack_patterns[5 + index] = pattern;
             formation_slots[5 + index] = Some(index as u8 + 1);
-            enemy_profiles[index] = Some(EnemyAiProfile::from_role(definition));
+            enemy_profiles[index] = Some(profile);
         }
         // 0x4ed8c0 initializes weapon patterns for all five saved characters,
         // even absent ones, and falls back to the magic sword when unequipped.
@@ -214,6 +225,7 @@ impl BattleSetup {
             formation_slots[role] = party.formation_slot(role as i32);
         }
         let mut battle = BattleState::with_rng(actors, opening, rng, money);
+        battle.zhonglou_second_form = second_form;
         battle.set_formation(formation_slots, attack_patterns);
         Ok(Self {
             battle,

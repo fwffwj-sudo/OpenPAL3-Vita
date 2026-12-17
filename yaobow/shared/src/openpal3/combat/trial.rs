@@ -527,9 +527,17 @@ impl ActiveTrial {
                 log::info!("PAL3 player escape failed: {:?}, map role {role}", self.id);
             }
             scene.set_active(true);
+            let first_form = self.host.commands().battle().actor(10)
+                .is_some_and(|actor| actor.role_id == Some(738));
             let step = self
                 .host
                 .advance_trial(f64::from(delta), &mut self.terminal)?;
+            if first_form && self.host.commands().battle().actor(10)
+                .is_some_and(|actor| actor.role_id == Some(739))
+            {
+                self.names[10] = state.asset_mgr().stats_data().combat_role(739)
+                    .context("Missing second form")?.name.clone();
+            }
             if step.entry_finished && !std::mem::replace(&mut self.framed_formation, true) {
                 self.host.arena().frame_formation();
             }
@@ -1394,6 +1402,15 @@ mod tests {
         });
     }
 
+    #[test]
+    #[ignore = "requires original assets via PAL3_ASSET_PATH; CPU scene and battle callbacks"]
+    fn shipped_m25_zhonglou_changes_once_and_returns_both_results() {
+        check_story_case(StoryCase {
+            scene: "m25", area: "3", procedure: 1004, offset: 1645,
+            boss: 738, attack: 924, level: 99, reward: 9999,
+        });
+    }
+
     fn check_story_case(case: StoryCase) {
         let _ui = TRIAL_UI.lock().unwrap_or_else(|error| error.into_inner());
         for outcome in [BattleOutcome::Victory, BattleOutcome::Defeat] {
@@ -1403,6 +1420,7 @@ mod tests {
 
     fn run_story_case(case: &StoryCase, expected: BattleOutcome) {
         let victory = expected == BattleOutcome::Victory;
+        let m25 = case.boss == 738;
         let assets = Rc::new(AssetManager::new(
             Rc::new(UnusedFactory),
             Rc::new(packfs::init_virtual_fs(
@@ -1413,14 +1431,24 @@ mod tests {
         let data = assets.stats_data();
         let persistent = Rc::new(RefCell::new(PersistentState::new("OpenPAL3".into())));
         // Exercise the actual battle scene with a controlled roster and stats.
-        // Keep the M15 roster for both fixtures to isolate the enemy change.
+        // Keep the M15 roster across fixtures to isolate the enemy change.
         for slot in [0, 1, 4] {
             let mut save = persistent.borrow_mut();
             save.party_mut().set_in_team(slot, true);
-            if victory {
+            if victory || m25 {
                 let level = save.stats().character(slot).unwrap().level();
                 for _ in level..case.level {
                     assert!(save.advance_level(slot, &data));
+                }
+                if m25 {
+                    use crate::openpal3::states::stats::Attributes;
+                    assert!(save.stats_mut().add_base_attributes(
+                        slot, Attributes {
+                            hp: if victory { 5000 } else { 1000 },
+                            attack: 500,
+                            ..Default::default()
+                        }, &data,
+                    ));
                 }
             }
         }
@@ -1444,6 +1472,15 @@ mod tests {
             None,
         );
         script.call_proc(case.procedure, &mut state);
+        let returned = victory || m25;
+        if m25 {
+            script.jump_to(1618);
+            assert!(script.get_next_cmd(&mut state).unwrap().debug().contains("NotGameOver"));
+            state.story_battle_mut().configure(BattleSettings {
+                game_over_enabled: false,
+                ..Default::default()
+            }).unwrap();
+        }
         script.jump_to(case.offset);
         let boss_command = script.get_next_cmd(&mut state).unwrap();
         assert!(boss_command.blocks_script());
@@ -1463,7 +1500,9 @@ mod tests {
         let mut sealed = false;
         let mut attacks = 0;
         let dt = 1. / 60.;
-        for frame in 0..18000 {
+        let mut transformed = false;
+        let mut heart_wave = false;
+        for frame in 0..36000 {
             let mut press = false;
             if let Some(active) = &mut driver.active {
                 active.host.arena().scene.set_active(true);
@@ -1472,7 +1511,26 @@ mod tests {
                 assert_eq!(persistent.borrow().battle_fields(), before);
                 let battle = active.host.commands().battle();
                 let boss = battle.actor(10).unwrap();
-                assert_eq!(boss.role_id, Some(case.boss as u32));
+                if m25 && boss.role_id == Some(739) {
+                    if !transformed {
+                        eprintln!("Changed form at frame {frame}");
+                        assert_eq!(active.names[10], data.combat_role(739).unwrap().name);
+                        assert_eq!(boss.vitals.maximum.hp, 35000);
+                        assert_eq!(boss.vitals.current.mp, 500);
+                        assert!(boss.death_credit.is_none());
+                        assert!(active.result.is_none());
+                        assert_eq!(active.host.arena().actor(10).unwrap().name(), "trial-zhonglou-739");
+                        transformed = true;
+                    }
+                    if !heart_wave && boss.vitals.current.mp != 500 {
+                        assert_eq!(boss.vitals.current.mp, 420);
+                        heart_wave = true;
+                        eprintln!("Heart wave at frame {frame}");
+                    }
+                } else {
+                    assert!(!transformed);
+                    assert_eq!(boss.role_id, Some(case.boss as u32));
+                }
                 assert_eq!(boss.normal_attack, case.attack);
                 if !opening_checked {
                     assert_eq!(boss.has_magic_barrier(), case.boss == 717);
@@ -1487,7 +1545,7 @@ mod tests {
                     battle.actor(slot).unwrap().item_sealed()
                 });
                 if let Some((outcome, plan)) = &active.result {
-                    assert_eq!(*outcome, expected);
+                    assert_eq!(*outcome, expected, "frame {frame}, attacks {attacks}, boss {:?}", boss.role_id);
                     assert_eq!(boss.vitals.enabled, !victory);
                     if victory {
                         assert!(active.animated_ending);
@@ -1517,16 +1575,19 @@ mod tests {
             scenes.scene().unwrap().update(dt);
         }
         assert!(driver.active.is_none(), "{} still active after {attacks} attacks", case.scene);
-        assert!(confirmed && normal_attack);
-        assert_eq!(adventure.is_active(), victory);
-        assert_eq!(std::ptr::eq(&*scenes.scene().unwrap(), &*adventure), victory);
+        assert!(confirmed && (m25 || normal_attack));
+        if m25 {
+            assert!(transformed && heart_wave);
+        }
+        assert_eq!(adventure.is_active(), returned);
+        assert_eq!(std::ptr::eq(&*scenes.scene().unwrap(), &*adventure), returned);
         assert!(!state.adv_input_enabled());
-        assert_eq!(state.story_battle().suspended(), !victory);
+        assert_eq!(state.story_battle().suspended(), !returned);
         assert_eq!(state.story_battle().script_result(), Some(victory));
         assert_eq!(money, Some(if victory { case.reward } else { 0 }));
         assert_eq!(persistent.borrow().money(), before.money + money.unwrap());
-        if victory {
-            assert!(attacks > 0);
+        if returned {
+            assert!(!victory || attacks > 0);
             if case.boss == 717 {
                 assert!(barrier_expired, "opening magic barrier lasted until death");
                 assert!(sealed, "928 never sealed item use");
@@ -1534,17 +1595,55 @@ mod tests {
                 assert!(!sealed);
             }
             let next = script.get_next_cmd(&mut state).unwrap();
-            assert!(next.debug().starts_with("SceCommandStopMusic"));
+            if m25 {
+                assert_eq!(next.debug(), "SceCommandGetCombat { var: 0 }");
+                script.set_local(0, i32::from(state.story_battle().script_result().unwrap()));
+                script.jump_to(1731);
+                for command in [
+                    "SceCommandFop { op: 0 }",
+                    "SceCommandCmp { var: 0, value: 1 }",
+                    "SceCommandTestGoto { addr: 1773 }",
+                ] {
+                    assert_eq!(script.get_next_cmd(&mut state).unwrap().debug(), command);
+                }
+                if script.get_local(0) != Some(1) {
+                    script.jump_to(1773);
+                }
+                let proc_id = if victory { 1005 } else { 1006 };
+                assert_eq!(
+                    script.get_next_cmd(&mut state).unwrap().debug(),
+                    format!("SceCommandCall {{ proc_id: {proc_id} }}")
+                );
+                script.call_proc(proc_id, &mut state);
+                let endings: &[(u32, &str)] = if victory {
+                    &[(3540, "END5")]
+                } else {
+                    &[(3297, "END1"), (3371, "END2")]
+                };
+                for &(offset, clip) in endings {
+                    script.jump_to(offset);
+                    for movie in [clip, "END"] {
+                        let debug = script.get_next_cmd(&mut state).unwrap().debug();
+                        assert!(debug.starts_with("SceCommandMovie"));
+                        assert!(debug.contains(&format!("name: \"{movie}\"")));
+                    }
+                    let menu = script.get_next_cmd(&mut state).unwrap();
+                    assert_eq!(menu.debug(), "SceCommandSwitch2Menu");
+                    assert!(menu.blocks_script());
+                }
+            } else {
+                assert!(next.debug().starts_with("SceCommandStopMusic"));
+            }
             assert!(state.take_battle_return(id).is_err());
         } else {
             assert_eq!(state.take_battle_return(id).unwrap(), None);
             assert!(driver.game_over);
         }
         let settled = persistent.borrow().battle_fields();
-        assert_eq!(driver.update(&mut state, &scenes, context.frame(), dt, 0, false), !victory);
+        assert_eq!(driver.update(&mut state, &scenes, context.frame(), dt, 0, false), !returned);
         context.render();
         assert_eq!(persistent.borrow().battle_fields(), settled);
-        assert_eq!(driver.take_return_to_title(), !victory);
+        assert_eq!(driver.take_return_to_title(), !returned);
         scenes.unload_all_scenes();
     }
 

@@ -1216,6 +1216,7 @@ pub struct BattlePresentationHost {
         std::rc::Rc<fileformats::pal3::effect_link::EffectLinks>,
     )>,
     trial_enemy_profiles: [Option<EnemyAiProfile>; ACTOR_SLOTS],
+    zhonglou_model: Option<crosscom::ComRc<radiance::comdef::IEntity>>,
     trial_enemy_retry_at: [f32; ACTOR_SLOTS],
     actor_tasks: [ActorTaskQueue<Phase>; ACTOR_SLOTS],
     reaction_playback: [Option<(u64, u64)>; ACTOR_SLOTS],
@@ -1269,6 +1270,7 @@ impl BattlePresentationHost {
             casts: std::array::from_fn(|_| None),
             trial_casting: None,
             trial_enemy_profiles: [None; ACTOR_SLOTS],
+            zhonglou_model: None,
             trial_enemy_retry_at: [0.; ACTOR_SLOTS],
             actor_tasks: std::array::from_fn(|_| ActorTaskQueue::default()),
             reaction_playback: [None; ACTOR_SLOTS],
@@ -1291,10 +1293,24 @@ impl BattlePresentationHost {
 
     pub(crate) fn enable_trial_casting(
         &mut self,
-        assets: &crate::openpal3::asset_manager::AssetManager,
+        assets: &std::rc::Rc<crate::openpal3::asset_manager::AssetManager>,
     ) -> Result<()> {
         let data = assets.stats_data();
         let links = assets.combat_effect_links();
+        if self.commands.battle().zhonglou_second_form.is_some() {
+            let role = data.combat_role(739).context("Missing Zhonglou second form")?;
+            self.zhonglou_model = Some(crate::openpal3::scene::create_mv3_entity(
+                assets.clone(), &role.model, "z1", "trial-zhonglou-739".into(), true,
+            ).map_err(|err| anyhow::anyhow!("Cannot load Zhonglou second form: {err:?}"))?);
+        }
+        self.prepare_casts(data, links)
+    }
+
+    fn prepare_casts(
+        &mut self,
+        data: std::rc::Rc<crate::openpal3::loaders::stats::StatsData>,
+        links: std::rc::Rc<fileformats::pal3::effect_link::EffectLinks>,
+    ) -> Result<()> {
         let actors = std::array::from_fn(|slot| self.commands.battle().actor(slot).cloned());
         for source in 5..ACTOR_SLOTS {
             let Some(actor) = &actors[source] else {
@@ -1335,6 +1351,9 @@ impl BattlePresentationHost {
                     profile.spells[i] = 0;
                     log::warn!("PAL3 enemy {} carries an unsupported spell {spell_id}", role.id);
                 }
+            }
+            if role.id == 739 && profile.spells[3] != 7709 {
+                bail!("Zhonglou requires spell 7709 and its authored effect timing");
             }
             self.trial_enemy_profiles[source] = Some(profile);
             super::ai::choose_offensive_action(
@@ -2556,6 +2575,26 @@ impl BattlePresentationHost {
     }
 
     fn apply_death_presentations(&mut self) -> Result<()> {
+        // Called between marker scans. Retire B38 before its old casting or
+        // melee task can act on the newly populated slot in this same frame.
+        if self.zhonglou_model.is_some()
+            && self.commands.battle().actor(10).and_then(|a| a.role_id) == Some(739)
+        {
+            let model = self.zhonglou_model.take().unwrap();
+            self.queued[10] = None;
+            self.casts[10] = None;
+            self.melees[10] = None;
+            self.actor_tasks[10] = ActorTaskQueue::default();
+            self.idle_reactions[10] = None;
+            self.reaction_playback[10] = None;
+            self.trial_enemy_retry_at[10] = 0.;
+            self.arena.replace_actor(10, model.clone())?;
+            MeleePresentation::preflight_actor(self.commands.battle(), 10, &model)?;
+            HitReaction::preflight(self.commands.battle(), 10, &model)?;
+            let (data, links) = self.trial_casting.clone().context("Missing battle data")?;
+            self.prepare_casts(data, links)?;
+            log::info!("PAL3 M25 slot 10 replaced 738 with 739");
+        }
         for (slot, died) in self.commands.take_deaths().into_iter().enumerate() {
             if died {
                 restore_death_opacity(&self.arena.actor(slot).context("Missing death actor")?)?;

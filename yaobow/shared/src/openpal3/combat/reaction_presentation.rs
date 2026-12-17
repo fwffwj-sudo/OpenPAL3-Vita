@@ -245,7 +245,7 @@ impl HitReaction {
         let actor = battle.actor(slot).context("Missing reaction actor")?;
         if !matches!(slot, 0 | 1 | 2 | 4 | 5..=10)
             || (slot >= 5
-                && (actor.role_id.is_none() || matches!(actor.role_id, Some(720 | 738 | 739))))
+                && (actor.role_id.is_none() || matches!(actor.role_id, Some(720))))
             || actor.unsupported_turn_effects
             || actor.vitals.removed
         {

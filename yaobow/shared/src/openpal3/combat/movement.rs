@@ -399,7 +399,7 @@ impl ActorTravel {
     ) -> Result<Self> {
         let clip = match slot {
             0 | 1 | 2 | 4 => "z03",
-            5..=10 if enemy_role.is_some() && !matches!(enemy_role, Some(720 | 738 | 739)) => "z3",
+            5..=10 if enemy_role.is_some() && !matches!(enemy_role, Some(720)) => "z3",
             _ => bail!("Unsupported actor travel callback"),
         };
         let controller = RoleController::get_role_controller(entity.clone())

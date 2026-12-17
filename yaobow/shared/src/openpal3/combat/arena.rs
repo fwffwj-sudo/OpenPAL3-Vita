@@ -281,6 +281,18 @@ impl BattleArena {
         Ok(())
     }
 
+    pub(super) fn replace_actor(&mut self, slot: usize, entity: ComRc<IEntity>) -> Result<()> {
+        let old = self.actors[slot].take().context("Missing actor to replace")?;
+        let name = old.name();
+        if let Err(error) = self.add_actor(slot, entity) {
+            self.actors[slot] = Some(old);
+            return Err(error);
+        }
+        old.set_visible(false);
+        self.scene.remove_entities_by_name(&name);
+        Ok(())
+    }
+
     pub fn actor(&self, slot: usize) -> Option<ComRc<IEntity>> {
         self.actors.get(slot)?.clone()
     }

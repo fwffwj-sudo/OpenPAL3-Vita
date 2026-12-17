@@ -308,6 +308,8 @@ impl RecoveryEffect {
 /// Headless ordinary physical combat state. Command scheduling, enemy decisions,
 /// special/on-hit effects and SCE/world lifecycle are separate integration layers.
 pub struct BattleState {
+    pub(super) zhonglou_second_form: Option<Box<(PhysicalActor, AttackPattern)>>,
+    pub(super) zhonglou_changed: bool,
     actors: [Option<PhysicalActor>; ACTOR_SLOTS],
     formation_slots: [Option<u8>; ACTOR_SLOTS],
     attack_patterns: [AttackPattern; ACTOR_SLOTS],
@@ -340,6 +342,8 @@ impl BattleState {
         });
         let timeline = InitiativeTimeline::new(speeds, opening, &mut rng);
         Self {
+            zhonglou_second_form: None,
+            zhonglou_changed: false,
             actors,
             formation_slots: [None; ACTOR_SLOTS],
             attack_patterns: [AttackPattern::Single; ACTOR_SLOTS],
@@ -776,7 +780,7 @@ impl BattleState {
         self.validate_effect_pair(source, target)
     }
 
-    /// Enemy spell effect stage (native 0x4f1420), not command preparation.
+    /// Enemy spell effect stage (native 0x4f1070), not command preparation.
     /// Explicit target masks remain stable through death and movement. Costs are
     /// paid once after all targets, including when every single-target hit misses.
     pub fn resolve_enemy_spell(
@@ -810,7 +814,7 @@ impl BattleState {
         {
             return Err(SpellError::InvalidActor);
         }
-        if matches!(profile.role_id, 738 | 739) {
+        if profile.stale_form(caster) {
             return Err(SpellError::UnsupportedBoss);
         }
         if !profile.spells.contains(&spell_id) {
@@ -925,7 +929,9 @@ impl BattleState {
                 });
                 continue;
             }
-            let missed = spell.target_mode == 3 && !spell.allow_moving_target && !at_rest[target];
+            // Group spells such as 7709 repeat the movement check for
+            // each selected slot before drawing any damage variance.
+            let missed = !spell.allow_moving_target && !at_rest[target];
             if missed {
                 report.targets.push(SpellTargetReport {
                     target,
@@ -1220,6 +1226,18 @@ impl BattleState {
             actor.turn_effects.status = None;
         }
         if mutation.applied && after == 0 {
+            // 0x4f2c70 runs this after the must-fail refill and before death
+            // credit. Report only the first form's remaining HP to the hit.
+            if slot == 10 && actor.role_id == Some(738) {
+                if let Some(next) = self.zhonglou_second_form.take() {
+                    let (replacement, pattern) = *next;
+                    self.timeline.replace_actor(slot, replacement.effective_attributes().speed);
+                    self.zhonglou_changed = true;
+                    self.attack_patterns[slot] = pattern;
+                    *actor = replacement;
+                    return (-before, -before);
+                }
+            }
             self.pending_deaths[slot] = true;
             actor.death_credit = Some(DeathCredit {
                 source,
@@ -1408,6 +1426,80 @@ mod tests {
             let unit = battle.actor(slot).unwrap();
             assert_eq!(unit.effective_attributes(), unit.attributes);
         }
+    }
+
+    #[test]
+    fn sealed_zhonglou_bypasses_the_spell_filter_only_for_the_priority_order() {
+        use fileformats::pal3::gdb::MagicDefinition;
+        let data = crate::openpal3::loaders::stats::test_data_with_magic(&[MagicDefinition {
+            id: 7709, kind: 2, target_mode: 4, base_effect: -360, mp_cost: 80,
+            prerequisite: -1, ..Default::default()
+        }]);
+        let profile = EnemyAiProfile { role_id: 739, spells: [0, 0, 0, 7709], uses_items: false };
+        for mp in [499, 500] {
+            let mut actors = std::array::from_fn(|_| None);
+            actors[0] = Some(actor());
+            actors[1] = Some(actor());
+            let mut boss = actor();
+            boss.role_id = Some(739);
+            boss.vitals.maximum.mp = 500;
+            boss.vitals.current.mp = mp;
+            actors[10] = Some(boss);
+            let mut battle = BattleState::new(actors, Opening::EnemiesReady, 7, 0);
+            battle.apply_control(10, TimedStatus::Silenced);
+            let action = battle.choose_enemy_offensive_action(10, &profile, [true; 11], &data);
+            let expected = if mp == 500 {
+                EnemyAction::Spell { spell_id: 7709, target: None }
+            } else {
+                EnemyAction::Physical { target: 0 }
+            };
+            assert_eq!(action, Ok(Some(expected)));
+            assert_eq!(battle.rng().draws(), if mp == 500 { 0 } else { 2 });
+        }
+    }
+
+    #[test]
+    fn zhonglou_replaces_the_entire_slot_only_after_a_real_lethal_hit() {
+        let mut actors = std::array::from_fn(|_| None);
+        let mut first = actor();
+        first.role_id = Some(738);
+        first.vitals.maximum.hp = 20000;
+        first.vitals.current.hp = 100;
+        first.vitals.current.mp = 7;
+        actors[10] = Some(first);
+        let mut second = actor();
+        second.role_id = Some(739);
+        second.attributes.speed = 6;
+        second.vitals.maximum.hp = 35000;
+        second.vitals.maximum.mp = 500;
+        second.vitals.current = second.vitals.maximum;
+        let mut battle = BattleState::new(actors, Opening::EnemiesReady, 1, 50);
+        battle.zhonglou_second_form = Some(Box::new((second, AttackPattern::Single)));
+        battle.apply_control(10, TimedStatus::Silenced);
+        battle.timeline.set_progress(10, 8801, 730, true);
+        battle.timeline.hold_actor(10, true);
+        battle.set_must_fail(true);
+        battle.apply_hp(10, -1099, 2);
+        let first = battle.actor(10).unwrap();
+        assert_eq!(first.role_id, Some(738));
+        assert_eq!(first.vitals.current.hp, 20000);
+        assert!(first.silenced() && battle.timeline.meter(10).unwrap().held());
+        battle.set_must_fail(false);
+        battle.apply_hp(10, -19900, 2);
+        assert_eq!(battle.actor(10).unwrap().role_id, Some(738));
+        assert_eq!(battle.apply_hp(10, -1099, 2), -100);
+        let next = battle.actor(10).unwrap();
+        assert_eq!(next.role_id, Some(739));
+        assert_eq!((next.vitals.current.hp, next.vitals.current.mp), (35000, 500));
+        assert!(!next.silenced() && next.death_credit.is_none());
+        assert!(!battle.take_deaths()[10]);
+        let meter = battle.timeline.meter(10).unwrap();
+        assert_eq!((meter.ready, meter.action, meter.ready_crossings), (0, 0, 0));
+        assert_eq!((meter.ready_rate, meter.action_rate), (50, 50));
+        assert!(!meter.held() && !meter.preparing);
+        assert_eq!(battle.apply_hp(10, -35001, 1), -35000);
+        assert!(battle.take_deaths()[10]);
+        assert_eq!(battle.actor(10).unwrap().death_credit.unwrap().source, 1);
     }
 
     #[test]

@@ -216,6 +216,20 @@ impl BattleCommands {
         self.battle.normalize_resources()
     }
 
+    // A replacement keeps the battle clock and global round count. Pending
+    // orders aimed at the slot survive, orders issued by the old actor expire.
+    fn discard_replaced_actor_orders(&mut self) {
+        if std::mem::take(&mut self.battle.zhonglou_changed) {
+            self.processed_turns[10] = 0;
+            self.target_at_rest[10] = true;
+            for command in &mut self.queue {
+                if command.is_some_and(|order| order.source == 10) {
+                    *command = None;
+                }
+            }
+        }
+    }
+
     pub(super) fn clear_victory_invulnerability(&mut self) {
         self.battle.clear_victory_invulnerability();
     }
@@ -455,7 +469,9 @@ impl BattleCommands {
                             if recovering {
                                 slot >= 5 && self.battle.can_receive_enemy_healing(slot)
                             } else {
-                                slot < 5 && self.battle.actor(slot).is_some_and(|a| a.vitals.enabled)
+                                // 0x4f0830 includes fallen team members. Their
+                                // HP stays zero but damage rolls still advance.
+                                slot < 5 && self.battle.actor(slot).is_some_and(|a| !a.vitals.removed)
                             }
                         }))
                     },
@@ -894,6 +910,7 @@ impl BattleCommands {
             None
         };
         self.queue[slot].as_mut().unwrap().spell = Some(spell);
+        self.discard_replaced_actor_orders();
         Ok(CastingReport {
             presentation: step,
             effect,
@@ -962,6 +979,7 @@ impl BattleCommands {
                     self.rounds = self.rounds.wrapping_add(1);
                 }
                 let poison = self.battle.process_turn_effects(slot).unwrap();
+                self.discard_replaced_actor_orders();
                 let escaped = self.battle.actor(slot).unwrap().turn_escape_chance > 0.
                     && poison.iter().all(|tick| tick.hp_change >= 0)
                     && !self.queue.iter().flatten().any(|command| {
@@ -1022,9 +1040,11 @@ impl BattleCommands {
         }
         command.hit_consumed = true;
         self.queue[slot] = Some(command);
-        self.battle
+        let result = self.battle
             .resolve_physical_with_theft_notice(command.source, command.target, allocate_notice)
-            .map_err(CommandError::Attack)
+            .map_err(CommandError::Attack);
+        self.discard_replaced_actor_orders();
+        result
     }
 
     pub fn hit_frame(
@@ -1079,9 +1099,11 @@ impl BattleCommands {
         if count == 0 {
             return Ok(vec![]);
         }
-        self.battle
+        let result = self.battle
             .resolve_physical_batch(command.source, command.target, count, self.target_at_rest, allocate_notice)
-            .map_err(CommandError::Attack)
+            .map_err(CommandError::Attack);
+        self.discard_replaced_actor_orders();
+        result
     }
 
     /// Native group completion releases the actor without resetting meters again.
@@ -1337,6 +1359,35 @@ mod tests {
         actors[0] = Some(actor());
         actors[5] = Some(actor());
         BattleState::new(actors, Opening::PartyReady, 1, 0)
+    }
+
+    #[test]
+    fn zhonglou_discards_first_form_actions_on_replacement() {
+        let original = battle();
+        let mut actors = std::array::from_fn(|_| None);
+        actors[0] = original.actor(0).cloned();
+        let mut first = original.actor(5).unwrap().clone();
+        first.role_id = Some(738);
+        first.cannot_evade = true;
+        first.vitals.current.hp = 1;
+        actors[10] = Some(first);
+        let mut second = original.actor(5).unwrap().clone();
+        second.role_id = Some(739);
+        let mut state = BattleState::new(actors, Opening::PartyReady, 1, 0);
+        state.zhonglou_second_form = Some(Box::new((
+            second, crate::openpal3::combat::battle::AttackPattern::Single,
+        )));
+        state.timeline_mut().set_progress(10, READY_THRESHOLD, 0, false);
+        let mut commands = BattleCommands::new(state);
+        commands.set_running(true);
+        let old = commands.queue_attack(10, 0).unwrap();
+        let hero = commands.queue_attack(0, 10).unwrap();
+        commands.advance_to(0.0).unwrap();
+        commands.hit(hero).unwrap();
+        assert_eq!(commands.battle().actor(10).unwrap().role_id, Some(739));
+        assert_eq!(commands.hit(old), Err(CommandError::UnknownAction));
+        assert!(!commands.source_busy(10));
+        assert!(commands.source_busy(0));
     }
 
     #[test]
@@ -1887,6 +1938,79 @@ mod tests {
             ),
             Err(CommandError::UnknownAction)
         );
+    }
+
+    #[test]
+    fn zhonglou_priority_wave_checks_silence_then_charges_once_at_four_seconds() {
+        use fileformats::pal3::gdb::{MagicDefinition, RoleDefinition};
+        let profile = EnemyAiProfile {
+            role_id: 739, spells: [0, 0, 0, 7709], uses_items: false,
+        };
+        let mut wave = MagicDefinition {
+            id: 7709, kind: 2, target_mode: 4, base_effect: -360, mp_cost: 80,
+            prerequisite: -1, ..Default::default()
+        };
+        wave.resource_amounts[0] = -360;
+        let data = crate::openpal3::loaders::stats::test_data_with_combat(
+            &[RoleDefinition { id: 739, spells: profile.spells, ..Default::default() }],
+            &[wave],
+        );
+        for (sealed, fallen, moving) in [
+            (true, false, false),
+            (false, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let mut actors = std::array::from_fn(|_| None);
+            actors[0] = battle().actor(0).cloned();
+            actors[1] = actors[0].clone();
+            actors[4] = actors[0].clone();
+            if fallen {
+                let target = actors[1].as_mut().unwrap();
+                target.vitals.current.hp = 0;
+                target.vitals.enabled = false;
+            }
+            let mut boss = battle().actor(5).unwrap().clone();
+            boss.role_id = Some(739);
+            boss.level = 9;
+            boss.vitals.maximum.mp = 500;
+            boss.vitals.current.mp = 500;
+            actors[10] = Some(boss);
+            let mut commands = BattleCommands::new(BattleState::new(
+                actors, Opening::EnemiesReady, 1, 0,
+            ));
+            let mut rest = [true; ACTOR_SLOTS];
+            rest[1] = !moving;
+            let id = commands.queue_enemy_offensive_with_rest(10, &profile, rest, &data)
+                .unwrap().unwrap();
+            assert_eq!(commands.spell_action(id), Ok((10, 7709)));
+            assert_eq!(commands.battle.rng().draws(), 0);
+            let mut silence = [false; ACTOR_SLOTS];
+            silence[10] = sealed;
+            let events = commands.advance_to_with_casting_signals(0., [0; ACTOR_SLOTS], silence).unwrap();
+            assert!(matches!(events[0], CommandEvent::SpellPreparing { spell_id: 7709, .. }));
+            if sealed {
+                assert_eq!(events[1], CommandEvent::SpellCancelled { id, reason: SpellCancelReason::Silenced });
+                assert_eq!(commands.battle.actor(10).unwrap().vitals.current.mp, 500);
+                continue;
+            }
+            assert!(matches!(events[1], CommandEvent::SpellReady { spell_id: 7709, .. }));
+            commands.start_spell_presentation(id, SpellTiming { effect: 4., ..spell_timing() }).unwrap();
+            for (elapsed, damage) in [(3.999, false), (4., true), (4.001, false)] {
+                let signals = SpellAnimationSignals { actor_idle: elapsed != 4., ..spell_signals() };
+                let step = commands.advance_spell_presentation(id, elapsed, signals, rest, &data).unwrap();
+                assert_eq!(step.effect.is_some(), damage);
+                let applied = elapsed >= 4.;
+                assert_eq!(commands.battle.actor(10).unwrap().vitals.current.mp, if applied { 420 } else { 500 });
+                assert_eq!(commands.battle.actor(0).unwrap().vitals.current.hp, if applied { 9803 } else { 10000 });
+                if applied {
+                    let hp1 = if fallen { 0 } else if moving { 10000 } else { 9788 };
+                    assert_eq!(commands.battle.actor(1).unwrap().vitals.current.hp, hp1);
+                    assert_eq!(commands.battle.actor(4).unwrap().vitals.current.hp, if moving { 9788 } else { 9811 });
+                }
+                assert_eq!(commands.battle.rng().draws(), if !applied { 0 } else if moving { 4 } else { 6 });
+            }
+        }
     }
 
     #[test]

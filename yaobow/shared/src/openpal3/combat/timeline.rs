@@ -187,6 +187,13 @@ impl InitiativeTimeline {
         self.set_progress(slot, 0, 0, false)
     }
 
+    pub(super) fn replace_actor(&mut self, slot: usize, speed: i32) {
+        self.reset_progress(slot);
+        self.hold_actor(slot, false);
+        self.set_speed(slot, speed);
+        self.meter_mut(slot).unwrap().ready_crossings = 0;
+    }
+
     /// Native 0x4db5c0/0x4dba60 truncate meter progress on every tick.
     /// Paused, held and disabled actors do not accumulate elapsed time.
     /// The battle dispatcher must use a consistent tick cadence, not merge ticks.

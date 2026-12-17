@@ -11,6 +11,11 @@ pub struct EnemyAiProfile {
 }
 
 impl EnemyAiProfile {
+    pub(super) fn stale_form(&self, actor: &PhysicalActor) -> bool {
+        (matches!(self.role_id, 738 | 739) || matches!(actor.role_id, Some(738 | 739)))
+            && actor.role_id != Some(self.role_id)
+    }
+
     pub fn from_role(role: &RoleDefinition) -> Self {
         Self {
             role_id: role.id,
@@ -123,7 +128,7 @@ fn choose_action(
     if !at_rest[source] {
         return Err(AiError::UnsupportedPresentation);
     }
-    if profile.role_id == 739 {
+    if profile.stale_form(actor) {
         return Err(AiError::UnsupportedBoss);
     }
     if data.is_none() && profile.spells.iter().any(|&id| id != 0) {
@@ -194,7 +199,18 @@ fn choose_action(
             / living_party.len() as i32
     };
     let mp = actor.vitals.current.mp;
+    // 0x4db160 precedes even the first ordinary random draw. Silence is
+    // checked by the preparation task after this special order is queued.
+    if profile.role_id == 739 && healthy && mp == actor.vitals.maximum.mp
+        && profile.spells[3] == 7709 && !living_party.is_empty()
+    {
+        return Ok(Some(EnemyAction::Spell { spell_id: 7709, target: None }));
+    }
     let select = |area: bool, hp: i32| {
+        // 0x4f7500 filters sealed casters during ordinary selection.
+        if actor.silenced() {
+            return None;
+        }
         data.and_then(|data| select_offensive_spell(profile, data, mp, area, hp))
     };
     // The original samples each slot in order, including absent slots, rather
@@ -338,6 +354,54 @@ mod tests {
             role_id: 701,
             spells: [0; 4],
             uses_items: false,
+        }
+    }
+
+    #[test]
+    fn zhonglou_full_mp_priority_precedes_normal_area_selection() {
+        use crate::openpal3::loaders::stats::test_data_with_magic;
+        use fileformats::pal3::gdb::MagicDefinition;
+
+        let profile = EnemyAiProfile {
+            role_id: 739,
+            spells: [247, 246, 0, 7709],
+            uses_items: false,
+        };
+        let spells = [(247, 40, -180), (246, 36, -180), (7709, 80, -360)];
+        let data = test_data_with_magic(&spells.map(|(id, mp_cost, base_effect)| MagicDefinition {
+            id,
+            kind: 2,
+            target_mode: 4,
+            base_effect,
+            mp_cost,
+            prerequisite: -1,
+            ..Default::default()
+        }));
+        for (hp, mp, party_hp, expected, draws) in [
+            (17500, 500, 300, 7709, 0),
+            (17499, 500, 300, 247, 2),
+            (35000, 499, 300, 247, 2), // Average 270, tie goes to the first spell.
+            (35000, 499, 302, 7709, 2),
+            (35000, 39, 300, 246, 2),
+        ] {
+            let mut actors = std::array::from_fn(|_| None);
+            for (slot, value) in [(0, party_hp), (1, 240)] {
+                let mut unit = actor();
+                unit.vitals.current.hp = value;
+                unit.vitals.maximum.hp = value;
+                actors[slot] = Some(unit);
+            }
+            let mut boss = actor();
+            boss.role_id = Some(739);
+            boss.vitals.maximum.hp = 35000;
+            boss.vitals.maximum.mp = 500;
+            boss.vitals.current.hp = hp;
+            boss.vitals.current.mp = mp;
+            actors[10] = Some(boss);
+            let mut rng = CombatRng::new(7);
+            let result = choose_offensive_action(&actors, 10, &profile, &mut rng, [true; 11], &data);
+            assert_eq!(result, Ok(Some(EnemyAction::Spell { spell_id: expected, target: None })));
+            assert_eq!(rng.draws(), draws);
         }
     }
 
