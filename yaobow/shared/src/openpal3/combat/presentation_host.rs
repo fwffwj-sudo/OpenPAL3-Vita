@@ -1590,7 +1590,7 @@ impl BattlePresentationHost {
         Ok(())
     }
 
-    pub(super) fn use_trial_recovery(&mut self, target: usize, effect: super::battle::RecoveryEffect) -> bool {
+    pub(super) fn use_trial_recovery(&mut self, id: u32, target: usize, effect: super::battle::RecoveryEffect) -> bool {
         let Some(source) = self.trial_item_source() else {
             return false;
         };
@@ -1600,6 +1600,7 @@ impl BattlePresentationHost {
         if !self.commands.use_recovery(source, target, effect) {
             return false;
         }
+        self.commands.consume_recovery_stack(id);
         self.ui.cancel();
         true
     }

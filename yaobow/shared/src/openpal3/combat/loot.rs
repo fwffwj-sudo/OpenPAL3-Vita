@@ -1,4 +1,78 @@
+use fileformats::pal3::gdb::ItemDefinition;
+
 use super::CombatRng;
+use crate::openpal3::{loaders::stats::StatsData, states::inventory::InventoryState};
+
+/// 0x4f2138 reads the same signed wallet three times. With a nonnegative
+/// balance, 2 * (money / 200) - money / 100 is either 0 or -1. Even for
+/// negative balances the remainder cannot make the final debit positive.
+pub(super) fn enemy_money_attempt(money: i32, rng: &mut CombatRng) {
+    let span = money / 200 - money / 100;
+    if span > 0 {
+        rng.next_u15();
+    }
+}
+
+/// Native 0x40d010, filter 14 counts matching stacks regardless of quantity.
+fn recovery_candidate(item: &ItemDefinition) -> bool {
+    item.category == 1
+        && (item.conditions[24] == 2
+            || item.modes[..3].contains(&2)
+            || item.amounts[..3].iter().any(|&amount| amount > 0))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StackLoss {
+    pub index: usize,
+    pub id: u32,
+    pub count: i32,
+}
+
+struct BagEntry {
+    id: u32,
+    count: i32,
+    candidate: bool,
+}
+
+/// Mirror the main bag in its original order so two hits in a single
+/// animation update see each other's removals before the host gets reports.
+#[derive(Default)]
+pub(super) struct EnemyTheftBag {
+    stacks: Vec<BagEntry>,
+}
+
+impl EnemyTheftBag {
+    pub(super) fn load(&mut self, bag: &InventoryState, data: &StatsData) {
+        self.stacks.clear();
+        self.stacks.extend(bag.stacks().iter().map(|stack| BagEntry {
+            id: stack.id,
+            count: stack.count,
+            candidate: data.item(stack.id).is_some_and(recovery_candidate),
+        }));
+    }
+
+    pub(super) fn consume_one(&mut self, id: u32) {
+        if let Some(index) = self.stacks.iter().position(|s| s.id == id) {
+            if self.stacks[index].count <= 1 {
+                self.stacks.remove(index);
+            } else {
+                self.stacks[index].count -= 1;
+            }
+        }
+    }
+
+    pub(super) fn take(&mut self, rng: &mut CombatRng) -> Option<StackLoss> {
+        let candidates = self.stacks.iter().filter(|s| s.candidate).count();
+        if candidates == 0 {
+            return None;
+        }
+        // 0x4f2269 uses the filtered count, but 0x40cfe0 indexes the
+        // unfiltered vector. 0x40cf60 subtracts the entire copied count.
+        let index = rng.next_u15() as usize % candidates;
+        let BagEntry { id, count, .. } = self.stacks.remove(index);
+        Some(StackLoss { index, id, count })
+    }
+}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct StealPool {
@@ -50,6 +124,49 @@ impl StealPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attack_914_filter_checks_category_revive_modes_and_signed_amounts() {
+        let mut item = ItemDefinition { category: 1, ..Default::default() };
+        item.conditions[0] = 2;
+        item.amounts[0] = -1;
+        item.amounts[3] = 5;
+        assert!(!recovery_candidate(&item));
+        for index in 0..3 {
+            item.modes[index] = 2;
+            assert!(recovery_candidate(&item));
+            item.modes[index] = 0;
+            item.amounts[index] = 1;
+            assert!(recovery_candidate(&item));
+            item.amounts[index] = 0;
+        }
+        item.conditions[24] = 2;
+        assert!(recovery_candidate(&item));
+        item.category = 2;
+        assert!(!recovery_candidate(&item));
+    }
+
+    #[test]
+    fn attack_914_uses_the_bag_after_manual_consumption() {
+        use crate::openpal3::loaders::stats::test_data_with_combat_items;
+        let mut herb = ItemDefinition { id: 6201, category: 1, ..Default::default() };
+        herb.amounts[0] = 100;
+        let data = test_data_with_combat_items(&[], &[], &[herb]);
+        let mut bag = InventoryState::default();
+        bag.add_stack(42, 1);
+        bag.add_stack(6201, 2);
+        let mut mirror = EnemyTheftBag::default();
+        let mut rng = CombatRng::new(0);
+        mirror.load(&bag, &data);
+        mirror.consume_one(42);
+        mirror.consume_one(6201);
+        assert_eq!(mirror.take(&mut rng), Some(StackLoss { index: 0, id: 6201, count: 1 }));
+        mirror.load(&bag, &data);
+        mirror.consume_one(6201);
+        mirror.consume_one(6201);
+        assert_eq!(mirror.take(&mut rng), None);
+        assert_eq!(rng.draws(), 1);
+    }
 
     #[test]
     fn failed_notices_still_deplete_pools_and_item_notice_can_retry() {

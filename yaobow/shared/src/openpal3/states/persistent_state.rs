@@ -312,6 +312,10 @@ impl PersistentState {
         self.inventory.remove_one(id);
     }
 
+    pub(crate) fn lose_battle_stack(&mut self, loss: crate::openpal3::combat::loot::StackLoss) -> bool {
+        self.inventory.remove_matching_stack(loss.index, loss.id, loss.count)
+    }
+
     pub(crate) fn battle_fields(&self) -> BattleFields {
         BattleFields {
             stats: self.stats.clone(),

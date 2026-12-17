@@ -326,6 +326,10 @@ impl BattleCommands {
         })
     }
 
+    pub(super) fn consume_recovery_stack(&mut self, id: u32) {
+        self.battle.enemy_bag.consume_one(id);
+    }
+
     pub(super) fn use_recovery(&mut self, source: usize, target: usize, effect: RecoveryEffect) -> bool {
         if source >= 5
             || target >= 5
@@ -3356,6 +3360,38 @@ mod tests {
             commands.battle().timeline().meter(0).unwrap().ready,
             READY_THRESHOLD
         );
+    }
+
+    #[test]
+    fn attack_914_consumes_one_primary_marker_only() {
+        use crate::openpal3::{loaders::stats::test_data_with_combat_items, states::inventory::InventoryState};
+        use fileformats::pal3::gdb::ItemDefinition;
+        let mut herb = ItemDefinition { id: 6201, category: 1, ..Default::default() };
+        herb.amounts[0] = 100;
+        let data = test_data_with_combat_items(&[], &[], &[herb]);
+        let mut bag = InventoryState::default();
+        bag.add_stack(42, 7);
+        bag.add_stack(6201, 8);
+        let mut actors = std::array::from_fn(|_| None);
+        actors[0] = battle().actor(0).cloned();
+        let mut thief = battle().actor(5).unwrap().clone();
+        thief.normal_attack = 914;
+        thief.attributes.luck = 200;
+        actors[5] = Some(thief);
+        let mut b = BattleState::new(actors, Opening::EnemiesReady, 0, 300);
+        b.enemy_bag.load(&bag, &data);
+        let mut commands = BattleCommands::new(b);
+        let id = commands.queue_attack_with_markers(
+            5, 0, AttackMarkers { primary: 10, secondary: 20 },
+        ).unwrap();
+        commands.advance_to(0.).unwrap();
+        let hits = commands.hit_frame(id, 10).unwrap();
+        let loss = hits[0].stack_loss.unwrap();
+        assert_eq!((loss.id, loss.count), (42, 7));
+        let rng = *commands.battle().rng();
+        assert_eq!(commands.hit_frame(id, 10), Err(CommandError::HitAlreadyConsumed));
+        assert!(commands.hit_frame(id, 20).unwrap().is_empty());
+        assert_eq!(*commands.battle().rng(), rng);
     }
 
     #[test]

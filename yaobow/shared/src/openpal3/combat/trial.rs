@@ -67,6 +67,7 @@ struct ActiveTrial {
     opening: Opening,
     opening_notice_secs: f32,
     escape_failure_secs: f32,
+    theft_notices: VecDeque<(String, f32)>,
     recovery_page: usize,
     showing_recovery: bool,
     recovery_touch_y: Option<f32>,
@@ -184,6 +185,7 @@ fn physical_popup_distinguishes_zero_damage_evasion_and_immunity() {
         mp_change: 0,
         charge_interrupted: false,
         theft: None,
+        stack_loss: None,
     };
     assert_eq!(DamageValue::physical(&hit).label().0, "0");
     hit.evaded = true;
@@ -344,6 +346,9 @@ impl ActiveTrial {
             .map_err(|error| anyhow::anyhow!("Unsupported combat setup: {error:?}"))?
         };
         setup.battle.set_must_fail(request.settings.must_fail);
+        if (5..ACTOR_SLOTS).any(|slot| setup.battle.actor(slot).is_some_and(|a| a.normal_attack == 914)) {
+            setup.battle.enemy_bag.load(state.persistent_state().inventory(), &data);
+        }
         if request.encounter_role.is_some() {
             for (index, profile) in setup.enemy_profiles.iter().enumerate() {
                 let Some(profile) = profile else { continue };
@@ -467,6 +472,7 @@ impl ActiveTrial {
             opening: request.opening,
             opening_notice_secs: 2.5,
             escape_failure_secs: 0.,
+            theft_notices: VecDeque::new(),
             recovery_page: 0,
             showing_recovery: false,
             recovery_touch_y: None,
@@ -545,6 +551,17 @@ impl ActiveTrial {
             step.play_motion_audio(state)?;
             for (source, melee) in &step.melees {
                 for hit in &melee.hits {
+                    if let Some(loss) = hit.stack_loss {
+                        // Like recovery items, losses are already in the live
+                        // bag when victory, defeat or escape is prepared.
+                        if !state.persistent_state_mut().lose_battle_stack(loss) {
+                            bail!("Inventory changed before attack 914 could remove {loss:?}");
+                        }
+                        let data = state.asset_mgr().stats_data();
+                        let name = data.item(loss.id).map_or_else(|| loss.id.to_string(), |item| item.name.clone());
+                        log::info!("PAL3 attack 914 removed {loss:?}");
+                        self.theft_notices.push_back((format!("被偷走了 {name} × {}", loss.count), 2.5));
+                    }
                     let target = hit.recipient.unwrap_or(hit.target);
                     let value = DamageValue::physical(hit);
                     self.show_damage(target, value);
@@ -661,11 +678,17 @@ impl ActiveTrial {
                 self.draw_combat_feedback(ui);
                 self.draw_recovery_items(state, ui, item_page_step);
                 self.draw_party_actions(state, ui);
-                if self.escape_failure_secs > 0. {
-                    self.escape_failure_secs -= delta;
+                if !self.theft_notices.is_empty() || self.escape_failure_secs > 0. {
+                    let notice = if let Some((text, remaining)) = self.theft_notices.front_mut() {
+                        *remaining -= delta;
+                        text.as_str()
+                    } else {
+                        self.escape_failure_secs -= delta;
+                        "逃跑失败，已消耗本次行动"
+                    };
                     let _font = radiance::imgui::game_font(radiance::imgui::GameFontSize::LARGE)
                         .map(|font| ui.push_font(font));
-                    ui.window("PAL3 escape notice")
+                    ui.window("PAL3 combat notice")
                         .title_bar(false)
                         .movable(false)
                         .no_inputs()
@@ -675,7 +698,10 @@ impl ActiveTrial {
                             imgui::Condition::Always,
                         )
                         .position_pivot([0.5, 0.])
-                        .build(|| ui.text("逃跑失败，已消耗本次行动"));
+                        .build(|| ui.text(notice));
+                    if self.theft_notices.front().is_some_and(|(_, time)| *time <= 0.) {
+                        self.theft_notices.pop_front();
+                    }
                 } else if self.opening != Opening::Normal
                     && self.opening_notice_secs > 0.
                     && self.host.entry_finished()
@@ -1145,7 +1171,7 @@ impl ActiveTrial {
                 }
             });
         if let Some((id, target, effect)) = choice
-            && self.host.use_trial_recovery(target, effect)
+            && self.host.use_trial_recovery(id, target, effect)
         {
             state.persistent_state_mut().consume_battle_item(id);
             log::info!("PAL3 combat recovery item {id} used on party slot {target}");
@@ -1645,6 +1671,88 @@ mod tests {
         context.render();
         assert_eq!(persistent.borrow().battle_fields(), settled);
         assert_eq!(driver.take_return_to_title(), !returned);
+        scenes.unload_all_scenes();
+    }
+
+    #[test]
+    #[ignore = "requires PAL3_ASSET_PATH; CPU scene and a forced enemy attack"]
+    fn shipped_7394_attack_914_removes_one_stack_before_defeat_and_returns_to_scene() {
+        use super::super::battle::BattleState;
+        let _ui = TRIAL_UI.lock().unwrap_or_else(|error| error.into_inner());
+        let assets = Rc::new(AssetManager::new(
+            Rc::new(UnusedFactory),
+            Rc::new(packfs::init_virtual_fs(std::env::var("PAL3_ASSET_PATH").unwrap(), None)),
+        ));
+        let data = assets.stats_data();
+        let mut save = PersistentState::new("OpenPAL3".into());
+        assert!(save.add_item(6001, 7, &data));
+        assert!(save.add_item(6201, 8, &data));
+        let persistent = Rc::new(RefCell::new(save));
+        let mut state = GlobalState::new(assets.clone(), Rc::new(SilentAudio), persistent.clone());
+        let scenes: ComRc<ISceneManager> = ComRc::from_object(DefaultSceneManager::new());
+        let adventure = assets.load_scn("q01", "x");
+        scenes.push_scene(adventure.clone());
+        adventure.set_active(true);
+        let mut context = imgui::Context::create();
+        context.set_ini_filename(None);
+        context.io_mut().display_size = [800., 600.];
+        context.fonts().build_rgba32_texture();
+        state.story_battle_mut().configure(BattleSettings {
+            game_over_enabled: false, ..Default::default()
+        }).unwrap();
+        state.request_story_battle([7394, 0, 0, 0, 0, 0]).unwrap();
+        let mut driver = StoryBattleTrial::default();
+        driver.update(&mut state, &scenes, context.frame(), 0., 0, false);
+        context.render();
+        assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
+        for _ in 0..600 {
+            let active = driver.active.as_mut().unwrap();
+            if active.host.entry_finished() {
+                break;
+            }
+            active.host.arena().scene.set_active(true);
+            driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false);
+            context.render();
+            assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
+            scenes.scene().unwrap().update(1. / 60.);
+        }
+        let host = &mut driver.active.as_mut().unwrap().host;
+        assert!(host.entry_finished());
+        let commands = host.commands_mut_for_test();
+        let b = commands.battle_mut_for_test();
+        let mut actors = std::array::from_fn(|i| b.actor(i).cloned());
+        let hero = actors[0].as_mut().unwrap();
+        hero.vitals.current.hp = 1;
+        hero.attributes.speed = 1;
+        let thief = actors[5].as_mut().unwrap();
+        assert_eq!(thief.normal_attack, 914);
+        thief.attributes.luck = 200;
+        thief.vitals.current.mp = 0;
+        let bag = std::mem::take(&mut b.enemy_bag);
+        *b = BattleState::new(actors, Opening::EnemiesReady, 0, b.money());
+        b.enemy_bag = bag;
+        host.queue_ready_trial_orders(&data, persistent.borrow().magic()).unwrap();
+        let mut saw_loss = false;
+        for _ in 0..3600 {
+            let Some(active) = driver.active.as_mut() else { break };
+            active.host.arena().scene.set_active(true);
+            let confirm = active.result_panel.interactive();
+            driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, confirm);
+            context.render();
+            assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
+            scenes.scene().unwrap().update(1. / 60.);
+            if let Some(active) = &driver.active
+                && !active.theft_notices.is_empty() && active.result.is_none()
+            {
+                saw_loss = true;
+                assert_eq!(persistent.borrow().inventory().quantity(6001), 0);
+            }
+            assert_eq!(persistent.borrow().inventory().quantity(6201), 8);
+        }
+        assert!(saw_loss && driver.active.is_none());
+        assert_eq!(state.story_battle().script_result(), Some(false));
+        assert_eq!(persistent.borrow().inventory().quantity(6001), 0);
+        assert!(std::ptr::eq(&*scenes.scene().unwrap(), &*adventure));
         scenes.unload_all_scenes();
     }
 

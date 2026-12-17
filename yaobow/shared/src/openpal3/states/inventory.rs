@@ -46,6 +46,15 @@ impl InventoryState {
             }
         }
     }
+
+    /// Raw bag operation, without script-linked removals or equipment changes.
+    pub(crate) fn remove_matching_stack(&mut self, index: usize, id: u32, count: i32) -> bool {
+        if self.stacks.get(index) != Some(&ItemStack { id, count }) {
+            return false;
+        }
+        self.stacks.remove(index);
+        true
+    }
 }
 
 pub(super) fn linked_items(id: u32) -> &'static [u32] {

@@ -481,6 +481,27 @@ mod tests {
     }
 
     #[test]
+    fn attack_914_loss_survives_all_exits_without_replay_or_linked_item_removal() {
+        use super::super::loot::StackLoss;
+        for path in [SettlementPath::Victory, SettlementPath::Escape, SettlementPath::Defeat] {
+            let (mut state, battle, data) = fixture();
+            assert!(state.add_item(6119, 7, &data));
+            assert!(state.add_item(42, 8, &data));
+            let loss = StackLoss { index: 0, id: 6119, count: 7 };
+            assert!(!state.lose_battle_stack(StackLoss { count: 6, ..loss }));
+            assert!(!state.lose_battle_stack(StackLoss { index: 1, ..loss }));
+            assert!(state.lose_battle_stack(loss));
+            assert!(!state.lose_battle_stack(loss));
+            let plan = BattleSettlement::prepare_for(&battle, &state, &data, path, true).unwrap();
+            let report = plan.commit(&mut state).unwrap();
+            assert!(!state.inventory().contains(6119));
+            assert_eq!(state.inventory().quantity(8146), 1);
+            let drop: i32 = report.items.iter().filter(|(id, _)| *id == 42).map(|(_, n)| n).sum();
+            assert_eq!(state.inventory().quantity(42), 8 + drop);
+        }
+    }
+
+    #[test]
     fn prepared_settlement_is_atomic_and_rejects_stale_world_without_partial_rewards() {
         let (mut state, battle, data) = fixture();
         let before = state.battle_fields();

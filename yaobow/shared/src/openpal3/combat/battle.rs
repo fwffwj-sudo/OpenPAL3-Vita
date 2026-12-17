@@ -6,7 +6,7 @@ use super::{
         AiError, EnemyAction, EnemyAiProfile, choose_noncasting_physical,
         choose_noncasting_physical_with_rest, choose_offensive_action,
     },
-    loot::{StealPool, TheftReport},
+    loot::{EnemyTheftBag, StackLoss, StealPool, TheftReport, enemy_money_attempt},
     magic::{SpellError, SpellReport, SpellTargetReport, SpellTargets, enemy_hp_recovery, enemy_spell_delta, party_hp_effect, party_spell_delta},
     modified_attribute, native_integer, physical_base_delta,
     poison::{PoisonState, PoisonTick},
@@ -232,7 +232,7 @@ impl PhysicalActor {
 
     pub(super) fn supports_enemy_normal_attack(&self) -> bool {
         !(901..=929).contains(&self.normal_attack)
-            || matches!(self.normal_attack, 912 | 915 | 922..=925 | 929)
+            || matches!(self.normal_attack, 912..=915 | 922..=925 | 929)
             || TimedStatus::from_attack(self.normal_attack).is_some()
             || self.normal_attack_poison.is_some()
     }
@@ -270,6 +270,8 @@ pub struct AttackReport {
     pub mp_change: i32,
     pub charge_interrupted: bool,
     pub theft: Option<TheftReport>,
+    /// Party inventory loss from enemy attack 914, distinct from player loot.
+    pub stack_loss: Option<StackLoss>,
 }
 
 impl AttackReport {
@@ -277,7 +279,7 @@ impl AttackReport {
         Self {
             target, outcome: AttackOutcome::Blocked, critical: false, evaded: false,
             reflected: false, recipient: None, hp_delta: 0, hp_change: 0,
-            qi_change: 0, mp_change: 0, charge_interrupted: false, theft: None,
+            qi_change: 0, mp_change: 0, charge_interrupted: false, theft: None, stack_loss: None,
         }
     }
 }
@@ -332,6 +334,7 @@ pub struct BattleState {
     timeline: InitiativeTimeline,
     rng: CombatRng,
     money: i32,
+    pub(super) enemy_bag: EnemyTheftBag,
     must_fail: bool,
     pending_deaths: [bool; ACTOR_SLOTS],
 }
@@ -366,6 +369,7 @@ impl BattleState {
             timeline,
             rng,
             money,
+            enemy_bag: EnemyTheftBag::default(),
             must_fail: false,
             pending_deaths: [false; ACTOR_SLOTS],
         }
@@ -752,16 +756,20 @@ impl BattleState {
                 // 0x4f1cc0 runs after lethal cleanup. A fresh poison can
                 // survive normalization and appear on the victory card.
                 if self.roll_percent(chance) {
-                    if attacker.normal_attack == 912 {
-                        self.drain_on_hit(source, target);
-                    } else if attacker.normal_attack == 915 {
-                        self.random_poison_on_hit(target);
-                    } else if let Some(status) = TimedStatus::from_attack(attacker.normal_attack) {
-                        self.apply_control(target, status);
-                    } else if let Some(poison) = attacker.normal_attack_poison {
-                        for (index, apply) in poison.into_iter().enumerate() {
-                            if apply {
-                                self.set_poison(target, index, true).expect("validated on-hit target");
+                    match attacker.normal_attack {
+                        912 => self.drain_on_hit(source, target),
+                        913 => enemy_money_attempt(self.money, &mut self.rng),
+                        914 => report.stack_loss = self.enemy_bag.take(&mut self.rng),
+                        915 => self.random_poison_on_hit(target),
+                        id => {
+                            if let Some(status) = TimedStatus::from_attack(id) {
+                                self.apply_control(target, status);
+                            } else if let Some(poison) = attacker.normal_attack_poison {
+                                for (index, apply) in poison.into_iter().enumerate() {
+                                    if apply {
+                                        self.set_poison(target, index, true).expect("validated on-hit target");
+                                    }
+                                }
                             }
                         }
                     }
@@ -1491,6 +1499,43 @@ mod tests {
         enemy.normal_attack = attack;
         actors[10] = Some(enemy);
         BattleState::new(actors, Opening::PartyReady, seed, 0)
+    }
+
+    #[test]
+    fn attack_913_preserves_the_wallet_and_only_draws_for_a_positive_span() {
+        for money in [i32::MIN, -200, -100, -99, 0, 99, 100, 199, 200, 300, 999999, i32::MAX] {
+            let mut b = special_hit_fixture(913, 0);
+            b.money = money;
+            let hit = b.resolve_physical(10, 0).unwrap();
+            assert_eq!(hit.hp_change, -537);
+            assert_eq!(b.money(), money);
+            assert!(hit.theft.is_none() && hit.stack_loss.is_none());
+            let expected = if money <= -100 { (7, 548_247_209) } else { (6, 773_150_046) };
+            assert_eq!((b.rng.draws(), b.rng.state()), expected);
+        }
+    }
+
+    #[test]
+    fn attack_914_recounts_after_each_hit_and_stops_drawing_when_empty() {
+        use crate::openpal3::{loaders::stats::test_data_with_combat_items, states::inventory::InventoryState};
+        use fileformats::pal3::gdb::ItemDefinition;
+        let mut herb = ItemDefinition { id: 6201, category: 1, ..Default::default() };
+        herb.amounts[0] = 100;
+        let data = test_data_with_combat_items(&[], &[], &[herb]);
+        let mut bag = InventoryState::default();
+        bag.add_stack(42, 7);
+        bag.add_stack(6201, 8);
+        let mut b = special_hit_fixture(914, 2);
+        b.enemy_bag.load(&bag, &data);
+        for expected in [
+            Some(StackLoss { index: 0, id: 42, count: 7 }),
+            Some(StackLoss { index: 0, id: 6201, count: 8 }),
+            None,
+        ] {
+            let hit = b.resolve_physical(10, 0).unwrap();
+            assert_eq!(hit.stack_loss, expected);
+        }
+        assert_eq!((b.rng.draws(), b.rng.state()), (20, 1_898_022_774));
     }
 
     #[test]
