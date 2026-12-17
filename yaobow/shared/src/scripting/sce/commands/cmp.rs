@@ -1,3 +1,4 @@
+use super::gameplay::read_script_var;
 use crate::scripting::sce::{SceCommand, SceState};
 use crosscom::ComRc;
 use imgui::Ui;
@@ -29,15 +30,7 @@ impl<FCmp: Clone + for<'a, 'b> Fn(&'a i32, &'b i32) -> bool> SceCommand for SceC
         state: &mut SceState,
         _delta_sec: f32,
     ) -> bool {
-        let lhs = if self.var < 0 {
-            state
-                .global_state_mut()
-                .persistent_state_mut()
-                .get_global(self.var)
-                .unwrap_or(0)
-        } else {
-            state.context_mut().get_local(self.var).unwrap_or(0)
-        };
+        let lhs = read_script_var(state, self.var);
 
         let value = (self.cmp)(&lhs, &self.value);
         state.global_state_mut().fop_state_mut().push_value(value);
@@ -124,15 +117,21 @@ pub mod SceCommandGeq {
     }
 }
 
-// TODO: Fix it
-#[allow(non_snake_case)]
-pub mod SceCommandGeq2 {
-    use super::SceCommandCmp;
+#[derive(Clone, Debug)]
+pub struct SceCommandGeq2(i16, i16);
 
-    pub fn new(
-        var: i16,
-        _var2: i16,
-    ) -> SceCommandCmp<impl Clone + for<'a, 'b> Fn(&'a i32, &'b i32) -> bool> {
-        SceCommandCmp::new(var, 0, i32::ge)
+impl SceCommandGeq2 {
+    pub fn new(lhs: i16, rhs: i16) -> Self {
+        Self(lhs, rhs)
+    }
+}
+
+impl SceCommand for SceCommandGeq2 {
+    fn update(&mut self, _: ComRc<ISceneManager>, _: &Ui, state: &mut SceState, _: f32) -> bool {
+        // SCE 10 with two variable operands compares unsigned words (0x436890).
+        let lhs = read_script_var(state, self.0) as u32;
+        let rhs = read_script_var(state, self.1) as u32;
+        state.global_state_mut().fop_state_mut().push_value(lhs >= rhs);
+        true
     }
 }

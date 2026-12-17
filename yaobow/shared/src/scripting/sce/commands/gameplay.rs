@@ -6,11 +6,69 @@ use crosscom::ComRc;
 use imgui::Ui;
 use radiance::comdef::ISceneManager;
 
+/// SCE 147 follows the ending movies. The adventure director owns the
+/// current scene until the menu service consumes this one-shot request.
+#[derive(Clone, Debug)]
+pub struct SceCommandSwitch2Menu;
+
+impl SceCommandSwitch2Menu {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl SceCommand for SceCommandSwitch2Menu {
+    fn blocks_script(&self) -> bool {
+        true
+    }
+
+    fn initialize(&mut self, _: ComRc<ISceneManager>, state: &mut SceState) {
+        if state.asset_mgr().game() == GameType::PAL3 {
+            state.global_state_mut().set_adv_input_enabled(false);
+            state.request_menu_exit();
+        }
+    }
+
+    fn update(&mut self, _: ComRc<ISceneManager>, _: &Ui, state: &mut SceState, _: f32) -> bool {
+        state.asset_mgr().game() != GameType::PAL3
+    }
+}
+
+pub(super) fn read_script_var(state: &mut SceState, var: i16) -> i32 {
+    if var < 0 {
+        state.global_state().persistent_state().get_global(var)
+    } else {
+        state.context_mut().get_local(var)
+    }.unwrap_or(0)
+}
+
 fn write_script_var(state: &mut SceState, var: i16, value: i32) {
     if var < 0 {
         state.global_state_mut().persistent_state_mut().set_global(var, value);
     } else {
         state.context_mut().set_local(var, value);
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SceCommandDist(i16, i16);
+
+impl SceCommandDist {
+    pub fn new(dest: i16, other: i16) -> Self {
+        Self(dest, other)
+    }
+}
+
+impl SceCommand for SceCommandDist {
+    fn update(&mut self, _: ComRc<ISceneManager>, _: &Ui, state: &mut SceState, _: f32) -> bool {
+        if state.asset_mgr().game() == GameType::PAL3 {
+            // SCE 130 overwrites the first variable. M24 reloads its favor
+            // before comparing the two original values a second time.
+            let lhs = read_script_var(state, self.0);
+            let rhs = read_script_var(state, self.1);
+            write_script_var(state, self.0, lhs.wrapping_sub(rhs).wrapping_abs());
+        }
+        true
     }
 }
 

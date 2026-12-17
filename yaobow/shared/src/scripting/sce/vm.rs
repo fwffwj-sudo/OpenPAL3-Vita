@@ -774,7 +774,7 @@ impl SceProcContext {
             }
             130 => {
                 // Dist
-                nop_command!(self, Dist, i16, i16)
+                command!(self, SceCommandDist, dest: i16, other: i16)
             }
             131 => Some(Box::new(SceCommandCombatSetting::not_game_over())),
             132 => {
@@ -829,10 +829,7 @@ impl SceProcContext {
                 // AverageLv
                 command!(self, SceCommandAverageLv, role_id: i32, offset: i32)
             }
-            147 => {
-                // Switch2Menu
-                nop_command!(self, Switch2Menu)
-            }
+            147 => command!(self, SceCommandSwitch2Menu),
             148 => {
                 // CEft_Load
                 nop_command!(self, CEft_Load, i32)
@@ -1040,12 +1037,16 @@ mod gameplay_tests {
     #[test]
     fn combat_commands_decode_all_six_slots_and_mark_story_handoff_as_blocking() {
         let mut inst = vec![];
+        for word in [130i16, 3, 1, 0, 10, 3, 1, 0] {
+            inst.extend_from_slice(&word.to_le_bytes());
+        }
         for (opcode, arguments) in [
             (82i16, vec![-7i32]),
             (83, vec![]),
             (131, vec![]),
             (80, vec![706, 0, 703, 0, 701, 0]),
             (48, vec![25]),
+            (147, vec![]),
         ] {
             inst.extend_from_slice(&opcode.to_le_bytes());
             inst.extend_from_slice(&0i16.to_le_bytes());
@@ -1072,6 +1073,8 @@ mod gameplay_tests {
         });
         let mut context = SceProcContext::new_from_id(sce, 500);
         for expected in [
+            "SceCommandDist(0, 1)",
+            "SceCommandGeq2(0, 1)",
             "SceCommandCombatSetting(MaxRounds(-7))",
             "SceCommandCombatSetting(MustFail)",
             "SceCommandCombatSetting(NotGameOver)",
@@ -1096,6 +1099,9 @@ mod gameplay_tests {
             context.get_next_cmd().unwrap().debug(),
             "SceCommandAddMoney { amount: 25 }"
         );
+        let menu = context.get_next_cmd().unwrap();
+        assert_eq!(menu.debug(), "SceCommandSwitch2Menu");
+        assert!(menu.blocks_script());
         assert!(context.get_next_cmd().is_none());
     }
 

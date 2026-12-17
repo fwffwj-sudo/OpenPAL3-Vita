@@ -90,6 +90,7 @@ pub use gameplay::{
     SceCommandAddItem, SceCommandAddMoney, SceCommandAddSkill, SceCommandAverageLv,
     SceCommandFavorAdd, SceCommandFullRoleAtt, SceCommandFullTeamAtt, SceCommandGetFavor,
     SceCommandGetPawnshopRank, SceCommandInTeam, SceCommandLocationNote, SceCommandRemoveItem,
+    SceCommandDist, SceCommandSwitch2Menu,
 };
 pub use get_appr::SceCommandGetAppr;
 pub use get_combat::SceCommandGetCombat;
