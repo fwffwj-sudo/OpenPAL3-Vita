@@ -232,7 +232,7 @@ impl PhysicalActor {
 
     pub(super) fn supports_enemy_normal_attack(&self) -> bool {
         !(901..=929).contains(&self.normal_attack)
-            || matches!(self.normal_attack, 922..=925 | 929)
+            || matches!(self.normal_attack, 912 | 915 | 922..=925 | 929)
             || TimedStatus::from_attack(self.normal_attack).is_some()
             || self.normal_attack_poison.is_some()
     }
@@ -265,7 +265,9 @@ pub struct AttackReport {
     /// Signed hit before the HP gauge caps the actual change.
     pub hp_delta: i32,
     pub hp_change: i32,
+    /// Net changes on the target, including the ordinary hit gain before 912.
     pub qi_change: i32,
+    pub mp_change: i32,
     pub charge_interrupted: bool,
     pub theft: Option<TheftReport>,
 }
@@ -275,7 +277,7 @@ impl AttackReport {
         Self {
             target, outcome: AttackOutcome::Blocked, critical: false, evaded: false,
             reflected: false, recipient: None, hp_delta: 0, hp_change: 0,
-            qi_change: 0, charge_interrupted: false, theft: None,
+            qi_change: 0, mp_change: 0, charge_interrupted: false, theft: None,
         }
     }
 }
@@ -736,9 +738,7 @@ impl BattleState {
             report.charge_interrupted = report.hp_change < 0 && self.recoil_charge(target, false);
             if target < 5 {
                 let actor = self.actors[target].as_mut().unwrap();
-                let before = actor.vitals.current.qi;
                 actor.vitals.change_qi(attacker.qi_gain);
-                report.qi_change = actor.vitals.current.qi.wrapping_sub(before);
             }
             if source >= 5 {
                 // Native case 4 consumes RNG even for 922..925 and for 929
@@ -752,7 +752,11 @@ impl BattleState {
                 // 0x4f1cc0 runs after lethal cleanup. A fresh poison can
                 // survive normalization and appear on the victory card.
                 if self.roll_percent(chance) {
-                    if let Some(status) = TimedStatus::from_attack(attacker.normal_attack) {
+                    if attacker.normal_attack == 912 {
+                        self.drain_on_hit(source, target);
+                    } else if attacker.normal_attack == 915 {
+                        self.random_poison_on_hit(target);
+                    } else if let Some(status) = TimedStatus::from_attack(attacker.normal_attack) {
                         self.apply_control(target, status);
                     } else if let Some(poison) = attacker.normal_attack_poison {
                         for (index, apply) in poison.into_iter().enumerate() {
@@ -763,6 +767,9 @@ impl BattleState {
                     }
                 }
             }
+            let after = self.actor(target).unwrap().vitals.current;
+            report.qi_change = after.qi.wrapping_sub(defender.vitals.current.qi);
+            report.mp_change = after.mp.wrapping_sub(defender.vitals.current.mp);
             if self.roll_percent(attacker.steal_chance_percent) {
                 let theft = self.actors[target]
                     .as_mut()
@@ -774,6 +781,29 @@ impl BattleState {
             }
         }
         Ok(report)
+    }
+
+    fn drain_on_hit(&mut self, source: usize, target: usize) {
+        // 0x4f3380 then 0x4f33d0. Each credit uses the pre-discount
+        // request, even if the debit was discounted or the receiver is full.
+        let available = self.actor(target).unwrap().vitals.current;
+        let mp = available.mp.clamp(0, 10);
+        let qi = available.qi.clamp(0, 10);
+        self.actors[target].as_mut().unwrap().vitals.change_mp(-mp);
+        self.actors[source].as_mut().unwrap().vitals.change_mp(mp);
+        self.actors[target].as_mut().unwrap().vitals.change_qi(-qi);
+        self.actors[source].as_mut().unwrap().vitals.change_qi(qi);
+    }
+
+    fn random_poison_on_hit(&mut self, target: usize) {
+        // 0x4f3d10 checks state 26 and existing poison after HP cleanup.
+        // Rejected applications must not advance the combat RNG.
+        let actor = self.actors[target].as_mut().unwrap();
+        if actor.poison_immune || actor.poison.active.contains(&true) {
+            return;
+        }
+        let index = (self.rng.next_u15() % 5) as usize;
+        actor.poison.set(index, true, actor.vitals.invulnerable, actor.poison_immune);
     }
 
     fn apply_control(&mut self, target: usize, status: TimedStatus) {
@@ -1286,6 +1316,7 @@ impl BattleState {
                 time: self.timeline.time(),
             });
             actor.poison.clear_on_death();
+            actor.poison_immune = false;
             actor.turn_effects = TurnEffects::default();
             actor.double_damage = false;
             actor.reflect = false;
@@ -1415,6 +1446,132 @@ mod tests {
             let poison = &battle.actor(0).unwrap().poison;
             assert_eq!(poison.active[2], !immune);
             assert_eq!(poison.remaining[2], if immune { 0 } else { 5 });
+        }
+    }
+
+    #[test]
+    fn drain_912_uses_post_hit_qi_and_credits_before_equipment_discounts() {
+        // PC slot 10, attack replaced on 717. Victim and source may
+        // observe different amounts because their caps apply independently.
+        for (start, discount, source, invulnerable, net, received) in [
+            ((1, 4), (0., 0.), (0, 0), false, (-1, -4), (9, 4)),
+            ((99, 100), (0., 0.), (99, 99), false, (-9, -10), (1, 1)),
+            ((50, 50), (0., 0.), (100, 100), false, (-2, -10), (0, 0)),
+            ((50, 50), (50., 25.), (0, 0), false, (3, -8), (10, 10)),
+            ((50, 50), (0., 0.), (0, 0), true, (-2, -10), (10, 0)),
+        ] {
+            let mut b = special_hit_fixture(912, 0);
+            let hero = &mut b.actors[0].as_mut().unwrap().vitals;
+            (hero.current.qi, hero.current.mp) = start;
+            (hero.qi_discount_percent, hero.mp_discount_percent) = discount;
+            let enemy = &mut b.actors[10].as_mut().unwrap().vitals;
+            (enemy.current.qi, enemy.current.mp) = source;
+            enemy.invulnerable = invulnerable;
+            let hit = b.resolve_physical(10, 0).unwrap();
+            assert_eq!((hit.qi_change, hit.mp_change), net);
+            let after = b.actor(10).unwrap().vitals.current;
+            assert_eq!((after.qi - source.0, after.mp - source.1), received);
+            assert_eq!((b.rng.draws(), b.rng.state()), (6, 773_150_046));
+        }
+    }
+
+    fn special_hit_fixture(attack: u32, seed: u32) -> BattleState {
+        let mut actors = std::array::from_fn(|_| None);
+        let mut hero = actor();
+        hero.attributes.defense = 100;
+        hero.attributes.speed = 8;
+        hero.attributes.luck = 1;
+        hero.vitals.current = Resources { hp: 10000, qi: 50, mp: 50 };
+        actors[0] = Some(hero);
+        let mut enemy = actor();
+        enemy.level = 5;
+        enemy.attributes.attack = 470;
+        enemy.attributes.speed = 2;
+        enemy.attributes.luck = 200;
+        enemy.normal_attack = attack;
+        actors[10] = Some(enemy);
+        BattleState::new(actors, Opening::PartyReady, seed, 0)
+    }
+
+    #[test]
+    fn special_hits_skip_misses_reflection_and_failed_effect_rolls() {
+        for attack in [912, 915] {
+            for (seed, reflect, draws, gain) in [(1, false, 4, 0), (0, true, 4, 0), (0, false, 6, 8)] {
+                let mut b = special_hit_fixture(attack, seed);
+                b.actors[0].as_mut().unwrap().reflect = reflect;
+                b.actors[10].as_mut().unwrap().attributes.luck = 12;
+                let hit = b.resolve_physical(10, 0).unwrap();
+                assert_eq!((hit.reflected, hit.qi_change, hit.mp_change), (reflect, gain, 0));
+                assert_eq!(b.rng.draws(), draws);
+                assert_eq!(b.actor(0).unwrap().poison, PoisonState::default());
+            }
+        }
+    }
+
+    #[test]
+    fn random_poison_915_checks_immunity_and_existing_poison_after_lethal_cleanup() {
+        for immune in [false, true] {
+            for lethal in [false, true] {
+                let mut b = special_hit_fixture(915, 0);
+                let hero = b.actors[0].as_mut().unwrap();
+                hero.poison_immune = immune;
+                if !immune {
+                    hero.poison.set(2, true, false, false);
+                    hero.poison.remaining[2] = 1;
+                }
+                let before = hero.poison.clone();
+                if lethal {
+                    hero.vitals.current.hp = 1;
+                }
+                b.resolve_physical(10, 0).unwrap();
+                let hero = b.actor(0).unwrap();
+                if lethal {
+                    assert!(!hero.poison_immune && hero.poison.active[0]);
+                    assert_eq!((hero.poison.delay[0], hero.poison.remaining[0]), (3, 5));
+                    assert_eq!((b.rng.draws(), b.rng.state()), (7, 548_247_209));
+                } else {
+                    assert_eq!(hero.poison, before);
+                    assert_eq!((b.rng.draws(), b.rng.state()), (6, 773_150_046));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires PAL3_ASSET_PATH; retail 7398 definition"]
+    fn shipped_7398_attack_915_replays_five_poison_clocks() {
+        use super::super::setup::BattleSetup;
+        use crate::openpal3::{loaders::stats::StatsData, states::persistent_state::PersistentState};
+        use common::store_ext::StoreExt2;
+
+        let vfs = packfs::init_virtual_fs(std::env::var("PAL3_ASSET_PATH").unwrap(), None);
+        let db = vfs.read_to_end("/basedata/basedata/cbdata/PAL3_Softstar.gdb").unwrap();
+        let ini = vfs.read_to_end_from_gbk("/basedata/basedata/datascript/combat.ini").unwrap();
+        let data = StatsData::load(&db, &ini).unwrap();
+        let state = PersistentState::new("OpenPAL3".into());
+        let setup = BattleSetup::new(
+            state.party(), state.stats(), &data, [None, None, None, None, None, Some(7398)],
+            Opening::Normal, CombatRng::new(1), 0,
+        ).unwrap();
+        let enemy = setup.battle.actor(10).unwrap();
+        assert_eq!(enemy.normal_attack, 915);
+        for (seed, index, hp, ticks) in [
+            (27, 0, 9766, [9766, 9766, 9766, 2266, 0]),
+            (21, 1, 9765, [9765, 9765, 9765, 4765, 0]),
+            (33, 2, 9768, [4884, 2442, 1221, 611, 306]),
+            (124, 3, 9753, [9253, 8753, 8253, 7753, 7253]),
+            (15, 4, 9704, [9504, 9204, 8754, 8079, 7067]),
+        ] {
+            let mut b = special_hit_fixture(915, seed);
+            b.actors[10] = Some(enemy.clone());
+            let hit = b.resolve_physical(10, 0).unwrap();
+            assert_eq!((hit.hp_change, hit.qi_change), (hp - 10000, 6));
+            assert!(b.actor(0).unwrap().poison.active[index]);
+            for expected in ticks {
+                b.process_turn_effects(0).unwrap();
+                assert_eq!(b.actor(0).unwrap().vitals.current.hp, expected, "seed {seed}");
+            }
+            assert_eq!(b.rng.draws(), 7);
         }
     }
 

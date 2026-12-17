@@ -181,6 +181,7 @@ fn physical_popup_distinguishes_zero_damage_evasion_and_immunity() {
         hp_delta: 0,
         hp_change: 0,
         qi_change: 0,
+        mp_change: 0,
         charge_interrupted: false,
         theft: None,
     };
