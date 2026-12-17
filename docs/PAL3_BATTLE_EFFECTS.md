@@ -1,5 +1,7 @@
 # 仙三战斗中的状态、施法打断与重楼换形
 
+> 2026-12-17 更新见[重楼换形、心波与结局](PAL3_ZHONGLOU.md)。早期建战限制已在 M25 解除，保留下文的历史测试条件。
+
 2026-12-15 · PAL-08 · [进度](PROGRESS.md) · [战斗时序](PAL3_BATTLE_DIFF.md) · [普通遇敌检查](PAL3_ENCOUNTER_CHECKS.md) · [后续状态与普攻联测](PAL3_STATUS_HITS.md)
 
 方块版 1.04 与 v1.6-cube 补丁，Vita 源码 `eb63115f`。本轮使用与 `01dcbb28` 相同的战斗代码。地址为方块版 PC 虚拟地址。PC 栏来自原版 x86 指令离线仿真，Vita 栏来自 Windows 上的隔离 Rust 测试。两场剧情战在 [Vita 建战检查](../yaobow/shared/src/openpal3/combat/setup.rs#L51) 就会被拒绝，后面的对照分别测试可独立执行的逻辑。
