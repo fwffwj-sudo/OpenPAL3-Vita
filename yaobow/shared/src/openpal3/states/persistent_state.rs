@@ -800,6 +800,10 @@ mod gameplay_tests {
         state.inventory.add_stack(6603, 1);
         state.inventory.add_stack(6601, -2);
         assert!(state.equip_item(0, 5, 6603, &data));
+        assert!(!state.equip_item(0, 5, 6601, &data));
+        assert_eq!(state.stats.character(0).unwrap().equipment()[5], Some(6603));
+        assert_eq!(state.inventory.quantity(6601), -2);
+        state.inventory.add_stack(6601, 3);
         assert!(state.equip_item(0, 5, 6601, &data));
         assert_eq!(state.stats.character(0).unwrap().equipment()[5], Some(6601));
         assert_eq!(state.inventory.quantity(6603), 1);
