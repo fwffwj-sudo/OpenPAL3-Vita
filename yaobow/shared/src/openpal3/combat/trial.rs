@@ -654,7 +654,7 @@ impl ActiveTrial {
                 return Ok(None);
             } else {
                 self.host
-                    .queue_ready_trial_enemies(&state.asset_mgr().stats_data())?;
+                    .queue_ready_trial_orders(&state.asset_mgr().stats_data(), state.persistent_state().magic())?;
                 self.host
                     .draw_trial_ui(ui, &self.names, self.encounter_role.is_some());
                 self.draw_combat_feedback(ui);

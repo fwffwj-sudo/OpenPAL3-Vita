@@ -57,6 +57,47 @@ mod tests {
     };
     use std::rc::Rc;
 
+    #[test]
+    #[ignore = "requires PAL3_ASSET_PATH; controlled party and real battle animations"]
+    fn shipped_auto_party_hits_teammate_with_melee_and_magic() {
+        use crate::openpal3::states::magic::MagicState;
+        let assets = Rc::new(AssetManager::new(
+            Rc::new(UnusedFactory),
+            Rc::new(packfs::init_virtual_fs(std::env::var("PAL3_ASSET_PATH").unwrap(), None)),
+        ));
+        let data = assets.stats_data();
+        for (attack, seed, target) in [(911, 3, 4), (910, 28, 4), (910, 9, 0)] {
+            let mut host = casting_host(assets.clone(), 5);
+            let mut actors = std::array::from_fn(|i| host.commands.battle().actor(i).cloned());
+            let enemy = actors[5].as_mut().unwrap();
+            enemy.attributes.luck = 200;
+            enemy.normal_attack = attack;
+            let mut battle = BattleState::new(actors, Opening::PartyReady, seed, 0);
+            battle.resolve_physical(5, 0).unwrap();
+            assert_eq!(battle.rng().draws(), 5);
+            assert!(battle.actor(0).unwrap().automatic_control().is_some());
+            let hp = battle.actor(target).unwrap().vitals.current.hp;
+            host.commands = BattleCommands::new(battle);
+            host.commands.set_running(true);
+            assert!(!host.select_source(0));
+            host.queue_ready_trial_orders(&data, &MagicState::default()).unwrap();
+            assert!(host.queued[0].is_some());
+            for _ in 0..1500 {
+                host.advance(1. / 60.).unwrap();
+                host.arena().scene.update(1. / 60.);
+                assert!(host.blocked().is_none(), "{:?}", host.blocked());
+                if host.queued[0].is_none() && host.melees[0].is_none() && host.casts[0].is_none() {
+                    break;
+                }
+            }
+            assert!(host.queued[0].is_none() && host.melees[0].is_none() && host.casts[0].is_none());
+            let battle = host.commands.battle();
+            assert!(battle.actor(target).unwrap().vitals.current.hp < hp, "{attack} target {target}");
+            let cost = if attack == 910 { 4 } else { 0 };
+            assert_eq!(battle.actor(0).unwrap().vitals.current.mp, 10000 - cost);
+        }
+    }
+
     fn casting_host(assets: Rc<AssetManager>, source: usize) -> Box<BattlePresentationHost> {
         let mut host = Box::new(live_admission_host(assets.clone(), source, 0));
         let actors = std::array::from_fn(|slot| {
@@ -1521,7 +1562,11 @@ impl BattlePresentationHost {
     pub(super) fn has_party_spell_timing(&self, spell: u32) -> bool {
         self.trial_casting
             .as_ref()
-            .and_then(|(_, links)| links.get(spell))
+            .is_some_and(|(_, links)| Self::valid_spell_timing(links, spell))
+    }
+
+    fn valid_spell_timing(links: &fileformats::pal3::effect_link::EffectLinks, spell: u32) -> bool {
+        links.get(spell)
             .is_some_and(|link| SpellTiming {
                 first_visual: link.stages[0].start_time,
                 second_visual: link.stages[1].start_time,
@@ -1965,9 +2010,10 @@ impl BattlePresentationHost {
         Ok(id)
     }
 
-    pub(crate) fn queue_ready_trial_enemies(
+    pub(crate) fn queue_ready_trial_orders(
         &mut self,
         data: &crate::openpal3::loaders::stats::StatsData,
+        magic: &crate::openpal3::states::magic::MagicState,
     ) -> Result<()> {
         if !self.entry_finished
             || !self.turns_allowed
@@ -1976,11 +2022,16 @@ impl BattlePresentationHost {
         {
             return Ok(());
         }
-        if self.trial_casting.is_none() {
-            bail!("Trial offensive AI has not been admitted");
-        }
+        let (_, links) = self.trial_casting.as_ref().context("Trial offensive AI has not been admitted")?;
         let rest = self.at_rest()?;
         let mut eligible = self.actor_idle();
+        for source in 0..5 {
+            if eligible[source] && rest[source] && self.queued[source].is_none() {
+                self.queued[source] = self.commands.queue_automatic_party_order(
+                    source, rest, magic, data, |id| Self::valid_spell_timing(links, id),
+                ).map_err(|error| anyhow::anyhow!("Cannot queue automatic party action: {error:?}"))?;
+            }
+        }
         for slot in 5..ACTOR_SLOTS {
             eligible[slot] &= rest[slot] && self.time >= self.trial_enemy_retry_at[slot];
         }

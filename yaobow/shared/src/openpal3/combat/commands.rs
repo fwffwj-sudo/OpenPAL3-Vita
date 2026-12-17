@@ -161,6 +161,7 @@ struct PendingSpell {
 #[derive(Clone, Copy)]
 struct PendingCommand {
     id: ActionId,
+    automatic: bool,
     source: usize,
     target: usize,
     started: bool,
@@ -267,16 +268,55 @@ impl BattleCommands {
 
     pub fn ready_actors(&self) -> impl Iterator<Item = usize> + '_ {
         (0..ACTOR_SLOTS).filter(|&source| {
-            self.active
-                && self.battle.actor(source).is_some_and(|actor| {
-                    actor.vitals.enabled && !actor.vitals.removed && actor.vitals.current.hp > 0
-                        && !actor.cannot_act()
-                })
-                && self.battle.timeline().meter(source).is_some_and(|meter| {
-                    meter.ready >= READY_THRESHOLD && !meter.preparing && !meter.held()
-                })
-                && !self.source_busy(source)
+            self.is_ready(source)
+                && (source >= 5 || self.battle.actor(source).unwrap().automatic_control().is_none())
         })
+    }
+
+    fn is_ready(&self, source: usize) -> bool {
+        self.active
+            && self.battle.actor(source).is_some_and(|actor| {
+                actor.vitals.enabled && !actor.vitals.removed && actor.vitals.current.hp > 0
+                    && !actor.cannot_act()
+            })
+            && self.battle.timeline().meter(source).is_some_and(|meter| {
+                meter.ready >= READY_THRESHOLD && !meter.preparing && !meter.held()
+            })
+            && !self.source_busy(source)
+    }
+
+    pub(super) fn queue_automatic_party_order(
+        &mut self,
+        source: usize,
+        rest: [bool; ACTOR_SLOTS],
+        magic: &crate::openpal3::states::magic::MagicState,
+        data: &crate::openpal3::loaders::stats::StatsData,
+        timed: impl Fn(u32) -> bool,
+    ) -> Result<Option<ActionId>, CommandError> {
+        use super::automatic::Order;
+        if source >= 5 || !self.is_ready(source) {
+            return Ok(None);
+        }
+        let Some(order) = self.battle.party_order(source, rest, magic, data, timed) else {
+            return Ok(None);
+        };
+        let id = match order {
+            Order::Attack(target) => {
+                let markers = Some(AttackMarkers::NATIVE);
+                self.check_attack(source, target, markers, true)?;
+                let id = self.insert_command(source, target, CommandKind::Attack)?;
+                let slot = self.find(id)?;
+                self.queue[slot].as_mut().unwrap().markers = markers;
+                id
+            }
+            Order::Cast { id, rank, targets } => {
+                let spell = data.magic(id).ok_or(CommandError::UnknownEffectLink)?;
+                self.insert_party_spell(source, spell, rank, targets, true)?
+            }
+        };
+        let slot = self.find(id)?;
+        self.queue[slot].as_mut().unwrap().automatic = true;
+        Ok(Some(id))
     }
 
     pub(super) fn first_ready(&self, idle: [bool; ACTOR_SLOTS]) -> Option<usize> {
@@ -344,16 +384,29 @@ impl BattleCommands {
         target: usize,
         markers: Option<AttackMarkers>,
     ) -> Result<(), CommandError> {
+        self.check_attack(source, target, markers, false)
+    }
+
+    fn check_attack(
+        &self,
+        source: usize,
+        target: usize,
+        markers: Option<AttackMarkers>,
+        automatic: bool,
+    ) -> Result<(), CommandError> {
         if !self.active {
             return Err(CommandError::NotActive);
         }
         self.battle
-            .validate_physical(source, target)
+            .validate_physical(source, target, automatic)
             .map_err(CommandError::Attack)?;
         if !self.battle.actor(target).unwrap().vitals.enabled {
             return Err(CommandError::Attack(AttackError::InvalidTarget));
         }
         let actor = self.battle.actor(source).unwrap();
+        if source < 5 && actor.automatic_control().is_some() != automatic {
+            return Err(CommandError::NotReady);
+        }
         if markers.is_none() && source < 5 && actor.hit_divisor > 1 {
             return Err(CommandError::UnsupportedMultiHit);
         }
@@ -614,7 +667,7 @@ impl BattleCommands {
             let validation = match command.kind {
                 CommandKind::Attack => self
                     .battle
-                    .validate_physical(command.source, command.target),
+                    .validate_physical(command.source, command.target, command.automatic),
                 CommandKind::Defend => self.validate_defend(command.source),
                 CommandKind::Spell => unreachable!(),
             };
@@ -704,13 +757,19 @@ impl BattleCommands {
                 });
                 return;
             }
-            let speed = self.battle.actor(command.source).unwrap().effective_attributes().speed;
-            begin_preparation(
-                self.battle.timeline_mut(),
-                command.source,
-                speed,
-                spell.rank,
-            );
+            if spell.is_skill {
+                // 0x514d60 holds the actor and enters group 16 directly.
+                // Only magic advances through the rank-based charge meter.
+                self.battle.timeline_mut().hold_actor(command.source, true);
+            } else {
+                let speed = self.battle.actor(command.source).unwrap().effective_attributes().speed;
+                begin_preparation(
+                    self.battle.timeline_mut(),
+                    command.source,
+                    speed,
+                    spell.rank,
+                );
+            }
             command.started = true;
             events.push(CommandEvent::SpellPreparing {
                 id: command.id,
@@ -719,14 +778,17 @@ impl BattleCommands {
             });
         }
         let reason = if self.enemies_disabled() {
+            if spell.is_skill {
+                self.battle.timeline_mut().hold_actor(command.source, false);
+            }
             Some(SpellCancelReason::EnemiesDefeated)
-        } else if silenced || (!spell.is_skill && self.battle.actor(command.source).unwrap().silenced()) {
+        } else if !spell.is_skill && (silenced || self.battle.actor(command.source).unwrap().silenced()) {
             self.battle.timeline_mut().reset_progress(command.source);
             self.battle.timeline_mut().hold_actor(command.source, false);
             Some(SpellCancelReason::Silenced)
         } else {
             let meter = self.battle.timeline().meter(command.source).unwrap();
-            if meter.action >= READY_THRESHOLD {
+            if spell.is_skill || meter.action >= READY_THRESHOLD {
                 spell.ready = true;
                 events.push(CommandEvent::SpellReady {
                     id: command.id,
@@ -762,6 +824,17 @@ impl BattleCommands {
         if source >= 5 || !self.ready_actors().any(|slot| slot == source) {
             return Err(CommandError::NotReady);
         }
+        self.insert_party_spell(source, spell, rank, targets, false)
+    }
+
+    fn insert_party_spell(
+        &mut self,
+        source: usize,
+        spell: &fileformats::pal3::gdb::MagicDefinition,
+        rank: u8,
+        targets: SpellTargets,
+        automatic: bool,
+    ) -> Result<ActionId, CommandError> {
         let actor = self.battle.actor(source).unwrap();
         if spell.kind != 0 && actor.silenced() {
             return Err(CommandError::Spell(SpellError::Silenced));
@@ -771,6 +844,15 @@ impl BattleCommands {
         }
         let eligible = self.battle.party_spell_target_mask(spell);
         let valid = match (spell.target_mode, targets) {
+            (3, SpellTargets::Single(target)) if automatic && target < 5 => {
+                self.battle.actor(target).is_some_and(|a| {
+                    a.vitals.enabled && !a.vitals.removed && a.vitals.current.hp > 0
+                })
+            }
+            (4, SpellTargets::Group(mask)) if automatic => mask.contains(&true)
+                && mask.iter().enumerate().all(|(i, &selected)| {
+                    selected == (i >= 5 && self.battle.actor(i).is_some_and(|a| !a.vitals.removed))
+                }),
             (1 | 3, SpellTargets::Single(target)) => eligible.get(target) == Some(&true),
             (2 | 4, SpellTargets::Group(mask)) => eligible.contains(&true) && mask == eligible,
             _ => false,
@@ -903,7 +985,7 @@ impl BattleCommands {
                         data,
                     ),
                 None => self.battle.resolve_party_spell_packet(
-                    command.source, definition, spell.targets, at_rest,
+                    command.source, definition, spell.targets, at_rest, command.automatic,
                 ),
             }.map_err(CommandError::Spell)?)
         } else {
@@ -1100,7 +1182,9 @@ impl BattleCommands {
             return Ok(vec![]);
         }
         let result = self.battle
-            .resolve_physical_batch(command.source, command.target, count, self.target_at_rest, allocate_notice)
+            .resolve_physical_batch(
+                command.source, command.target, command.automatic, count, self.target_at_rest, allocate_notice,
+            )
             .map_err(CommandError::Attack);
         self.discard_replaced_actor_orders();
         result
@@ -1298,6 +1382,7 @@ impl BattleCommands {
         let id = ActionId(next);
         self.queue[slot] = Some(PendingCommand {
             id,
+            automatic: false,
             source,
             target,
             kind,
@@ -3250,6 +3335,7 @@ mod tests {
         let mut commands = BattleCommands::new(battle());
         commands.queue.fill(Some(PendingCommand {
             id: ActionId(42),
+            automatic: false,
             source: 4,
             target: 5,
             kind: CommandKind::Attack,
@@ -3468,6 +3554,7 @@ mod tests {
             let id = ActionId(1);
             commands.queue[0] = Some(PendingCommand {
                 id,
+                automatic: false,
                 source,
                 target,
                 started: false,

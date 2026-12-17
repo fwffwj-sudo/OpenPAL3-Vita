@@ -3,6 +3,7 @@ pub mod actor_tasks;
 pub mod ai;
 pub mod arena;
 pub mod audio_playback;
+mod automatic;
 pub mod battle;
 pub mod blink_travel;
 pub mod camera;

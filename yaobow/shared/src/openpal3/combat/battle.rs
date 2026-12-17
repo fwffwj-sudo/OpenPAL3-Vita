@@ -23,6 +23,8 @@ enum TimedStatus {
     Silenced = 15,
     ItemSealed = 16,
     Asleep = 17,
+    Confused = 18,
+    Berserk = 19,
     PhysicalBarrier = 21,
     MagicBarrier = 22,
 }
@@ -35,7 +37,8 @@ impl TimedStatus {
             907 | 919 | 921 => Some(Self::Silenced),
             908 | 928 => Some(Self::ItemSealed),
             909 => Some(Self::Asleep),
-            // 18 and 19 require the separate party AI path (0x4d86d0).
+            910 | 916 => Some(Self::Confused),
+            911 | 917 => Some(Self::Berserk),
             _ => None,
         }
     }
@@ -193,6 +196,16 @@ impl PhysicalActor {
             TimedStatus::Silenced => Some("封"),
             TimedStatus::ItemSealed => Some("禁"),
             TimedStatus::Asleep => Some("眠"),
+            TimedStatus::Confused => Some("乱"),
+            TimedStatus::Berserk => Some("狂"),
+            _ => None,
+        }
+    }
+
+    pub(super) fn automatic_control(&self) -> Option<super::automatic::Control> {
+        match self.status()? {
+            TimedStatus::Confused => Some(super::automatic::Control::Confused),
+            TimedStatus::Berserk => Some(super::automatic::Control::Berserk),
             _ => None,
         }
     }
@@ -543,6 +556,22 @@ impl BattleState {
         choose_noncasting_physical_with_rest(&self.actors, source, profile, &mut self.rng, at_rest)
     }
 
+    pub(super) fn party_order(
+        &mut self,
+        source: usize,
+        rest: [bool; ACTOR_SLOTS],
+        magic: &crate::openpal3::states::magic::MagicState,
+        data: &crate::openpal3::loaders::stats::StatsData,
+        timed: impl Fn(u32) -> bool,
+    ) -> Option<super::automatic::Order> {
+        let control = self.actor(source)?.automatic_control()?;
+        // 0x513a3a calls 0x4f7fc0 before every attempt, even on retries.
+        self.rng.next_u15();
+        super::automatic::choose(
+            &self.actors, source, control, rest, &mut self.rng, magic, data, timed,
+        )
+    }
+
     pub fn choose_enemy_offensive_action(
         &mut self,
         source: usize,
@@ -571,7 +600,7 @@ impl BattleState {
         target: usize,
         mut allocate_notice: impl FnMut() -> bool,
     ) -> Result<AttackReport, AttackError> {
-        self.validate_physical(source, target)?;
+        self.validate_physical(source, target, false)?;
         let critical = self.roll_critical(source);
         self.resolve_physical_effect(source, target, critical, &mut allocate_notice)
     }
@@ -582,11 +611,12 @@ impl BattleState {
         &mut self,
         source: usize,
         target: usize,
+        automatic: bool,
         count: usize,
         at_rest: [bool; ACTOR_SLOTS],
         mut allocate_notice: impl FnMut() -> bool,
     ) -> Result<Vec<AttackReport>, AttackError> {
-        self.validate_effect_pair(source, target)?;
+        self.validate_effect_pair(source, target, automatic)?;
         let mut reports = Vec::new();
         let targets = self.attack_targets(source, target);
         for _ in 0..count {
@@ -671,7 +701,7 @@ impl BattleState {
             if source < 5 && attacker.hit_divisor > 1 {
                 delta /= attacker.hit_divisor;
             }
-            if attacker.double_damage {
+            if attacker.double_damage || attacker.status() == Some(TimedStatus::Berserk) {
                 delta = delta.wrapping_mul(2);
             }
             if delta >= 0 {
@@ -750,11 +780,14 @@ impl BattleState {
         let turns = match status {
             TimedStatus::Immobilized => 4,
             TimedStatus::Asleep => 2 + (self.rng.next_u15() % 7) as u16,
-            TimedStatus::Silenced | TimedStatus::ItemSealed => 32767,
+            TimedStatus::Silenced | TimedStatus::ItemSealed
+            | TimedStatus::Confused | TimedStatus::Berserk => 32767,
             _ => unreachable!("barriers are not control effects"),
         };
         self.actors[target].as_mut().unwrap().turn_effects.status = Some((status, turns));
-        if status.stops_action() && self.timeline.meter(target).is_some_and(|meter| meter.preparing) {
+        if (status.stops_action() || matches!(status, TimedStatus::Confused | TimedStatus::Berserk))
+            && self.timeline.meter(target).is_some_and(|meter| meter.preparing)
+        {
             self.timeline.reset_progress(target);
         }
     }
@@ -763,6 +796,7 @@ impl BattleState {
         &self,
         source: usize,
         target: usize,
+        automatic: bool,
     ) -> Result<(), AttackError> {
         let attacker = self.actor(source).ok_or(AttackError::InvalidActor)?;
         let defender = self.actor(target).ok_or(AttackError::InvalidTarget)?;
@@ -771,13 +805,12 @@ impl BattleState {
         {
             return Err(AttackError::InvalidActor);
         }
-        if (source < 5) == (target < 5)
-            || defender.vitals.current.hp <= 0
+        if defender.vitals.current.hp <= 0
             || defender.vitals.removed
         {
             return Err(AttackError::InvalidTarget);
         }
-        self.validate_effect_pair(source, target)
+        self.validate_effect_pair(source, target, automatic)
     }
 
     /// Enemy spell effect stage (native 0x4f1070), not command preparation.
@@ -1025,6 +1058,7 @@ impl BattleState {
         spell: &fileformats::pal3::gdb::MagicDefinition,
         targets: SpellTargets,
         at_rest: [bool; ACTOR_SLOTS],
+        automatic: bool,
     ) -> Result<SpellReport, SpellError> {
         let hp = party_hp_effect(spell).ok_or(SpellError::UnsupportedKind)?;
         let level = self.actor(source).ok_or(SpellError::InvalidActor)?.level;
@@ -1043,13 +1077,21 @@ impl BattleState {
             if spell.kind != 0 && self.actor(target).is_some_and(PhysicalActor::has_magic_barrier) {
                 continue;
             }
-            let hit = eligible[target]
+            let friendly = automatic && target < 5 && hp < 0 && spell.target_mode == 3
+                && self.actor(target).is_some_and(|a| {
+                    a.vitals.enabled && !a.vitals.removed && a.vitals.current.hp > 0
+                });
+            let hit = (eligible[target] || friendly)
                 && (spell.target_mode != 3 || spell.allow_moving_target || at_rest[target]);
             let (hp_change, hp_delta) = if hit {
                 let delta = if spell.kind == 2 && hp < 0 {
                     party_spell_delta(level, hp, spell.elements, element, &mut self.rng)
                 } else if spell.kind == 0 && target >= 5 {
                     super::magic::vary_spell_value(hp, &mut self.rng)
+                } else if friendly && spell.kind == 0 {
+                    // 0x4eef20: single-target skills on a party member are
+                    // percentages of maximum HP, with no damage roll.
+                    self.actor(target).unwrap().vitals.maximum.hp.wrapping_mul(hp) / 100
                 } else {
                     hp
                 };
@@ -1171,10 +1213,10 @@ impl BattleState {
         Some(self.roll_percent(chance))
     }
 
-    fn validate_effect_pair(&self, source: usize, target: usize) -> Result<(), AttackError> {
+    fn validate_effect_pair(&self, source: usize, target: usize, automatic: bool) -> Result<(), AttackError> {
         let attacker = self.actor(source).ok_or(AttackError::InvalidActor)?;
         let defender = self.actor(target).ok_or(AttackError::InvalidTarget)?;
-        if (source < 5) == (target < 5) {
+        if source == target || ((source < 5) == (target < 5) && !(automatic && source < 5)) {
             return Err(AttackError::InvalidTarget);
         }
         if attacker.unsupported_equipment || defender.unsupported_equipment {
@@ -1287,11 +1329,11 @@ mod tests {
         let mut at_rest = [true; ACTOR_SLOTS];
         at_rest[0] = false;
         at_rest[5] = false;
-        let attacks = battle.resolve_physical_batch(0, 5, 1, at_rest, || true).unwrap();
+        let attacks = battle.resolve_physical_batch(0, 5, false, 1, at_rest, || true).unwrap();
         assert_eq!(attacks.iter().map(|hit| hit.target).collect::<Vec<_>>(), [5, 6]);
         assert!(attacks[0].evaded);
         assert!(!attacks[1].evaded);
-        let retaliation = battle.resolve_physical_batch(5, 0, 1, at_rest, || true).unwrap();
+        let retaliation = battle.resolve_physical_batch(5, 0, false, 1, at_rest, || true).unwrap();
         assert!(retaliation[0].evaded);
     }
 
@@ -1459,6 +1501,274 @@ mod tests {
     }
 
     #[test]
+    fn auto_party_orders_match_native_counts_and_resource_changes() {
+        use super::super::automatic::{Order, choose};
+        let (magic, data) = control_spells();
+        for (attack, learned, expected) in [
+            (910, false, [250, 4, 2, 0, 0, 0, 0, 0, 0]),
+            (910, true, [220, 4, 2, 6, 4, 2, 11, 5, 2]),
+            (911, false, [0, 95, 161, 0, 0, 0, 0, 0, 0]),
+            (911, true, [0, 95, 161, 0, 0, 0, 0, 0, 0]),
+        ] {
+            let mut counts = [0; 9];
+            for seed in 0..256 {
+                let mut b = control_fixture(attack, seed);
+                let control = b.actor(0).unwrap().automatic_control().unwrap();
+                let order = choose(&b.actors, 0, control, [true; 11], &mut b.rng, &magic, &data, |_| learned);
+                match order {
+                    None => counts[0] += 1,
+                    Some(Order::Attack(target)) => {
+                        assert!(matches!(target, 1 | 10));
+                        counts[if target == 1 { 1 } else { 2 }] += 1;
+                        assert_eq!(b.resolve_physical(0, 1), Err(AttackError::InvalidTarget));
+                        let hits = b.resolve_physical_batch(0, target, true, 1, [true; 11], || true).unwrap();
+                        if seed == 0 {
+                            assert_eq!(hits[0].hp_change, -846);
+                            assert_eq!(b.rng.state(), 773150046);
+                        }
+                    }
+                    Some(Order::Cast { id, targets: SpellTargets::Single(target), .. }) => {
+                        let base = if id == 301 { 3 } else { 6 };
+                        counts[base + if target == 10 { 2 } else { target }] += 1;
+                        let report = b.resolve_party_spell_packet(
+                            0, data.magic(id).unwrap(), SpellTargets::Single(target), [true; 11], true,
+                        ).unwrap();
+                        if id == 4205 {
+                            assert_eq!(report.qi_change, -25);
+                            if target < 5 {
+                                assert_eq!(report.targets[0].hp_change, -10000);
+                                assert_eq!(b.actor(target).unwrap().death_credit.unwrap().source, 0);
+                                assert!(b.take_deaths()[target]);
+                            }
+                        } else {
+                            assert_eq!(report.mp_change, -4);
+                            if seed == 64 {
+                                assert_eq!(report.targets[0].hp_change, -70);
+                            }
+                            if target == 10 {
+                                assert!(report.targets.is_empty());
+                            }
+                        }
+                    }
+                    _ => panic!("only single-target spells in this fixture"),
+                }
+            }
+            assert_eq!(counts, expected);
+        }
+    }
+
+    #[test]
+    fn auto_party_order_survives_a_cure_but_manual_friendly_fire_stays_blocked() {
+        use super::super::commands::{AttackMarkers, BattleCommands};
+        let (magic, data) = control_spells();
+        let mut commands = BattleCommands::new(control_fixture(911, 1));
+        assert!(!commands.ready_actors().any(|i| i == 0));
+        assert!(commands.queue_attack(0, 1).is_err());
+        assert!(commands.queue_attack(0, 10).is_err());
+        assert!(commands.queue_defend(0).is_err());
+        let id = commands.queue_automatic_party_order(0, [true; 11], &magic, &data, |_| true)
+            .unwrap().unwrap();
+        commands.advance_to(0.).unwrap();
+        assert_eq!(commands.melee_presentation_slots(id), Ok((0, 1)));
+        commands.battle_mut_for_test().apply_recovery(0, RecoveryEffect {
+            clear_control: [false, false, false, false, false, true],
+            ..Default::default()
+        });
+        let hits = commands.hit_frame(id, AttackMarkers::NATIVE.primary).unwrap();
+        assert_eq!(hits[0].recipient, Some(1));
+        assert!(hits[0].hp_change < 0 && hits[0].hp_change > -600);
+        commands.complete(id).unwrap();
+        assert!(commands.queue_attack(1, 0).is_err());
+    }
+
+    #[test]
+    fn auto_party_last_member_skill_can_end_the_battle_once() {
+        use super::super::{
+            casting::{SpellAnimationSignals, SpellTiming},
+            commands::{BattleCommands, CommandEvent},
+            lifecycle::{BattleOutcome, BattleTerminal, TerminalPhase, TerminalSignals},
+        };
+        let (magic, data) = control_spells();
+        let mut b = control_fixture(910, 121);
+        b.apply_hp(1, -10000, 10);
+        b.normalize_resources();
+        b.take_deaths();
+        let mut commands = BattleCommands::new(b);
+        let id = commands.queue_automatic_party_order(0, [true; 11], &magic, &data, |_| true)
+            .unwrap().unwrap();
+        assert_eq!(commands.spell_action(id), Ok((0, 4205)));
+        let events = commands.advance_to(0.).unwrap();
+        assert!(matches!(events.last(), Some(CommandEvent::SpellReady { .. })));
+        assert_eq!(commands.battle().actor(0).unwrap().vitals.current.qi, 100);
+        commands.start_spell_presentation(id, SpellTiming {
+            first_visual: 0., second_visual: 0.5, effect: 1.,
+        }).unwrap();
+        let signals = SpellAnimationSignals { group_valid: true, actor_idle: true, aborted: false };
+        let effect = commands.advance_spell_presentation(id, 1., signals, [true; 11], &data)
+            .unwrap().effect.unwrap();
+        assert_eq!((effect.targets[0].target, effect.targets[0].hp_change, effect.qi_change), (0, -10000, -25));
+        assert_eq!(commands.battle().actor(0).unwrap().death_credit.unwrap().source, 0);
+        assert!(commands.take_deaths()[0]);
+        assert!(!commands.take_deaths()[0]);
+        commands.complete(id).unwrap();
+        assert!(commands.normalize_resources()[0]);
+        let mut terminal = BattleTerminal::new(Default::default());
+        let mut signals = TerminalSignals {
+            rounds: 0, blocking_hit_group: true, victory_group_active: false, active_presentations: 1,
+        };
+        assert_eq!(terminal.select(commands.battle(), signals), None);
+        signals.blocking_hit_group = false;
+        assert_eq!(terminal.select(commands.battle(), signals), Some(TerminalPhase::Defeat));
+        assert_eq!(terminal.finish(signals), None);
+        signals.active_presentations = 0;
+        assert_eq!(terminal.finish(signals), Some(BattleOutcome::Defeat));
+        assert_eq!(terminal.finish(signals), None);
+    }
+
+    #[test]
+    fn auto_party_new_control_cancels_a_preparing_spell_without_cost() {
+        use super::super::commands::{BattleCommands, CommandEvent, SpellCancelReason};
+        let (magic, data) = control_spells();
+        let mut commands = BattleCommands::new(control_fixture(910, 16));
+        let id = commands.queue_automatic_party_order(0, [true; 11], &magic, &data, |_| true)
+            .unwrap().unwrap();
+        assert_eq!(commands.spell_action(id), Ok((0, 301)));
+        commands.advance_to(0.).unwrap();
+        assert!(commands.battle().timeline.meter(0).unwrap().preparing);
+        commands.battle_mut_for_test().apply_control(0, TimedStatus::Berserk);
+        assert_eq!(commands.advance_to(0.).unwrap(), [CommandEvent::SpellCancelled {
+            id, reason: SpellCancelReason::Interrupted,
+        }]);
+        assert_eq!(commands.battle().actor(0).unwrap().vitals.current.mp, 500);
+        assert!(!commands.battle().timeline.meter(0).unwrap().held());
+    }
+
+    #[test]
+    #[ignore = "requires PAL3_ASSET_PATH; original party and enemy definitions"]
+    fn shipped_auto_party_area_choices_and_enemy_attacks() {
+        use super::super::{automatic::{Order, choose}, setup::BattleSetup};
+        use crate::openpal3::{loaders::stats::StatsData, states::persistent_state::PersistentState};
+        use common::store_ext::StoreExt2;
+
+        let vfs = packfs::init_virtual_fs(std::env::var("PAL3_ASSET_PATH").unwrap(), None);
+        let db = vfs.read_to_end("/basedata/basedata/cbdata/PAL3_Softstar.gdb").unwrap();
+        let ini = vfs.read_to_end_from_gbk("/basedata/basedata/datascript/combat.ini").unwrap();
+        let data = StatsData::load(&db, &ini).unwrap();
+        let state = PersistentState::new("OpenPAL3".into());
+        for (id, attack) in [(7359, 910), (7360, 911), (703, 916), (7337, 916), (7411, 910)] {
+            let mut enemies = [None; 6];
+            enemies[5] = Some(id);
+            let setup = BattleSetup::new(
+                state.party(), state.stats(), &data, enemies, Opening::Normal, CombatRng::new(1), 0,
+            ).unwrap();
+            let actor = setup.battle.actor(10).unwrap();
+            assert_eq!(actor.normal_attack, attack);
+            assert!(actor.supports_enemy_normal_attack());
+        }
+        let mut magic = crate::openpal3::states::magic::MagicState::default();
+        assert!(magic.learn(0, 304, &data));
+        assert!(magic.learn(0, 4106, &data));
+        for (seed, expected, draws) in [(16, 4106, 1026), (18, 304, 1025)] {
+            let mut b = control_fixture(910, seed);
+            let control = b.actor(0).unwrap().automatic_control().unwrap();
+            let result = choose(&b.actors, 0, control, [true; 11], &mut b.rng, &magic, &data, |_| true);
+            let Some(Order::Cast { id, targets: SpellTargets::Group(mask), .. }) = result else {
+                panic!("missing group spell {expected}: {result:?}");
+            };
+            assert_eq!(id, expected);
+            assert_eq!(mask, std::array::from_fn(|i| i == 10));
+            assert_eq!(b.rng.draws(), draws);
+        }
+    }
+
+    fn control_fixture(id: u32, seed: u32) -> BattleState {
+        let mut actors = std::array::from_fn(|_| None);
+        for slot in [0, 1, 10] {
+            let mut unit = actor();
+            unit.attributes.attack = 500;
+            unit.attributes.defense = 100;
+            unit.attributes.speed = 8;
+            unit.attributes.luck = 1;
+            unit.vitals.current.qi = 100;
+            unit.vitals.maximum.mp = 500;
+            unit.vitals.current.mp = 500;
+            if slot == 10 {
+                unit.vitals.maximum.hp = 8000;
+                unit.vitals.current.hp = 8000;
+                unit.turn_effects.status = Some((TimedStatus::MagicBarrier, 4));
+            }
+            actors[slot] = Some(unit);
+        }
+        let mut battle = BattleState::new(actors, Opening::PartyReady, seed, 0);
+        battle.formation_slots[0] = Some(3);
+        battle.apply_control(0, TimedStatus::from_attack(id).unwrap());
+        battle
+    }
+
+    fn control_spells() -> (
+        crate::openpal3::states::magic::MagicState,
+        crate::openpal3::loaders::stats::StatsData,
+    ) {
+        use fileformats::pal3::gdb::MagicDefinition;
+        let definitions = [(301, 2, -25, 4, 0), (4205, 0, -600, 0, 25)].map(
+            |(id, kind, base_effect, mp_cost, qi_cost)| {
+                let mut spell = MagicDefinition {
+                    id, kind, base_effect, target_mode: 3, mp_cost, qi_cost, prerequisite: -1,
+                    usable_by: [true; 5], ..Default::default()
+                };
+                spell.resource_amounts[0] = base_effect;
+                spell.elements[2] = id == 301;
+                spell
+            },
+        );
+        let data = crate::openpal3::loaders::stats::test_data_with_magic(&definitions);
+        let mut magic = crate::openpal3::states::magic::MagicState::default();
+        assert!(magic.learn(0, 4205, &data));
+        (magic, data)
+    }
+
+    #[test]
+    fn auto_party_retries_without_spending_ready_turns() {
+        use super::super::automatic::Order;
+        let (magic, data) = control_spells();
+        let mut battle = control_fixture(910, 0);
+        for draws in [1025, 2050, 3075, 4100] {
+            assert!(battle.party_order(0, [true; 11], &magic, &data, |_| true).is_none());
+            assert_eq!(battle.rng.draws(), draws);
+            assert_eq!(battle.timeline.meter(0).unwrap().ready, READY_THRESHOLD);
+            assert_eq!(battle.actor(0).unwrap().turn_effects.status, Some((TimedStatus::Confused, 32767)));
+        }
+        assert!(matches!(
+            battle.party_order(0, [true; 11], &magic, &data, |_| true),
+            Some(Order::Attack(10))
+        ));
+        assert_eq!(battle.rng.draws(), 5126);
+    }
+
+    #[test]
+    fn auto_party_control_interrupts_preparation_and_can_be_cured() {
+        for (attack, label) in [(910, "乱"), (916, "乱"), (911, "狂"), (917, "狂")] {
+            let mut battle = control_fixture(attack, 0);
+            battle.timeline.set_progress(0, 0, 900, true);
+            battle.apply_control(0, TimedStatus::from_attack(attack).unwrap());
+            let meter = battle.timeline.meter(0).unwrap();
+            assert!(!meter.preparing && meter.action == 0);
+            assert_eq!(battle.actor(0).unwrap().control_label(), Some(label));
+            battle.apply_hp(0, -10, 10);
+            assert_eq!(battle.actor(0).unwrap().control_label(), Some(label));
+            let remedy = RecoveryEffect {
+                amounts: [0; 3],
+                clear_control: std::array::from_fn(|i| i == if label == "乱" { 4 } else { 5 }),
+                ..Default::default()
+            };
+            assert!(battle.can_receive_recovery(0, remedy));
+            battle.apply_recovery(0, remedy);
+            assert!(battle.actor(0).unwrap().automatic_control().is_none());
+        }
+    }
+
+    #[test]
+
     fn zhonglou_replaces_the_entire_slot_only_after_a_real_lethal_hit() {
         let mut actors = std::array::from_fn(|_| None);
         let mut first = actor();
@@ -1535,7 +1845,7 @@ mod tests {
             assert_eq!(battle.position_element(0), Some(2));
         }
         battle.set_arena_element(0);
-        let hits = battle.resolve_physical_batch(10, 4, 1, [true; ACTOR_SLOTS], || true).unwrap();
+        let hits = battle.resolve_physical_batch(10, 4, false, 1, [true; ACTOR_SLOTS], || true).unwrap();
         assert_eq!(hits.iter().map(|h| (h.target, h.hp_change)).collect::<Vec<_>>(), [(0, -259), (4, -294)]);
         assert_eq!(hits[0].critical, hits[1].critical);
         assert_eq!((battle.rng.draws(), battle.rng.state()), (15, 745_157_950));
@@ -1574,7 +1884,7 @@ mod tests {
             boss.attributes.luck = 13;
             actors[10] = Some(boss);
             let mut battle = BattleState::new(actors, Opening::PartyReady, seed, 0);
-            let hits = battle.resolve_physical_batch(10, 0, 1, [true; ACTOR_SLOTS], || true).unwrap();
+            let hits = battle.resolve_physical_batch(10, 0, false, 1, [true; ACTOR_SLOTS], || true).unwrap();
             assert_eq!(hits.len(), 1);
             assert_eq!((hits[0].target, hits[0].hp_change), (0, hp));
             let target = battle.actor(0).unwrap();
@@ -1586,7 +1896,7 @@ mod tests {
     }
 
     #[test]
-    fn control_on_lethal_hit_is_new_and_auto_actions_are_still_gated() {
+    fn control_on_lethal_hit_is_new_and_automatic_attacks_are_supported() {
         let mut hero = actor();
         hero.vitals.current.hp = 1;
         let mut enemy = actor();
@@ -1602,7 +1912,7 @@ mod tests {
         for id in [910, 911, 916, 917] {
             let mut enemy = actor();
             enemy.normal_attack = id;
-            assert!(!enemy.supports_enemy_normal_attack());
+            assert!(enemy.supports_enemy_normal_attack());
         }
     }
 
@@ -1650,7 +1960,7 @@ mod tests {
         };
         skill.resource_amounts[0] = -600;
         let report = battle
-            .resolve_party_spell_packet(0, &skill, SpellTargets::Single(10), [true; ACTOR_SLOTS])
+            .resolve_party_spell_packet(0, &skill, SpellTargets::Single(10), [true; ACTOR_SLOTS], false)
             .unwrap();
         assert_eq!(report.targets[0].hp_change, -562);
         assert_eq!((report.qi_change, report.mp_change), (-25, 0));
@@ -1685,7 +1995,7 @@ mod tests {
         };
         spell.resource_amounts[0] = -25;
         let cast = |battle: &mut BattleState, spell: &MagicDefinition, targets| {
-            battle.resolve_party_spell_packet(0, spell, targets, [true; ACTOR_SLOTS]).unwrap()
+            battle.resolve_party_spell_packet(0, spell, targets, [true; ACTOR_SLOTS], false).unwrap()
         };
         let before = battle.rng;
         let blocked = cast(&mut battle, &spell, SpellTargets::Single(6));
