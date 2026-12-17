@@ -59,4 +59,4 @@ cargo test -p shared --lib -- drain_912 random_poison_915 special_hits_skip --te
 cargo test -p shared --lib -- shipped_7398_attack_915 --ignored --test-threads=1
 ```
 
-尚未核对自然遇敌的连续演出、结算回图和 PSV 真机。未打包新 VPK。后续核对 913 金钱、914 背包与乱的道具消耗，优先验证候选下标、数量和战斗退出时的写回次数。
+尚未核对自然遇敌的连续演出、结算回图和 PSV 真机。未打包新 VPK。后续的 [913 金钱与 914 背包](PAL3_ENEMY_THEFT.md)已完成受控对照，乱的攻击道具消耗仍待核对。

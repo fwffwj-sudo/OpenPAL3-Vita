@@ -1,6 +1,6 @@
 # 仙三 Vita 普通遇敌的启动检查与选招差异
 
-> 2026-12-17 进展见[气神转移与随机毒](PAL3_DRAIN_POISON.md)。三项检查通过 861 条，其中 623 条仍标有法术筛减。前两轮分别见[乱、狂与自动友伤](PAL3_AUTO_CONTROL.md)的 846 条和[魔骨与控制状态](PAL3_MOGU_CONTROL.md)的 787 条。
+> 2026-12-17 进展见[金钱与背包](PAL3_ENEMY_THEFT.md)。三项检查通过 903 条，其中 656 条仍标有法术筛减。前三轮分别见[气神转移与随机毒](PAL3_DRAIN_POISON.md)的 861 条、[乱、狂与自动友伤](PAL3_AUTO_CONTROL.md)的 846 条和[魔骨与控制状态](PAL3_MOGU_CONTROL.md)的 787 条。
 
 2026-12-15 · PAL-08 · [项目进度](PROGRESS.md) · [战斗入口与回图](PAL3_BATTLE_FLOW.md) · [状态与效果](PAL3_BATTLE_EFFECTS.md)
 
