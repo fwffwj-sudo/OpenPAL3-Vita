@@ -1,6 +1,6 @@
 # 仙三战斗状态与敌人普攻附效
 
-> 2026-12-17 更新。[魔骨与控制状态](PAL3_MOGU_CONTROL.md)已补充乱、狂从选招到伤害的原版样本。定、封、禁、眠和 929 普攻已接入。下文保留早期基线，929 以本页复测为准。
+> 2026-12-17 更新。继[魔骨与控制状态](PAL3_MOGU_CONTROL.md)之后，[乱、狂与自动友伤](PAL3_AUTO_CONTROL.md)已接入 910、911、916、917。下文保留早期基线，929 以本页复测为准。
 
 2026-12-16 · PAL-10 · [进度](PROGRESS.md) · [演出和结算](PAL3_BATTLE_HANDOFF.md) · [状态 22 与施法打断](PAL3_BATTLE_EFFECTS.md) · [遇敌范围](PAL3_ENCOUNTER_CHECKS.md)
 
