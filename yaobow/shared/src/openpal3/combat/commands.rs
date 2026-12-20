@@ -85,6 +85,10 @@ pub enum CommandEvent {
         id: ActionId,
         source: usize,
     },
+    AttackItemSpent {
+        source: usize,
+        item_id: u32,
+    },
     SpellPreparing {
         id: ActionId,
         source: usize,
@@ -124,6 +128,7 @@ pub struct TurnGates {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TurnError {
     UnsupportedActor(usize),
+    PartyOrder(CommandError),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,10 +160,17 @@ enum CommandKind {
     Spell,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CastKind {
+    Magic,
+    Skill,
+    Item,
+}
+
 #[derive(Clone, Copy)]
 struct PendingSpell {
     profile: Option<EnemyAiProfile>,
-    is_skill: bool,
+    kind: CastKind,
     spell_id: u32,
     rank: u8,
     targets: SpellTargets,
@@ -325,6 +337,20 @@ impl BattleCommands {
                 let spell = data.magic(id).ok_or(CommandError::UnknownEffectLink)?;
                 self.insert_party_spell(source, spell, rank, targets, true)?
             }
+            Order::Throw { id: item_id, targets } => {
+                let id = self.insert_command(source, source, CommandKind::Spell)?;
+                let slot = self.find(id)?;
+                self.queue[slot].as_mut().unwrap().spell = Some(PendingSpell {
+                    profile: None,
+                    kind: CastKind::Item,
+                    spell_id: item_id,
+                    rank: 0,
+                    targets,
+                    ready: false,
+                    presentation: None,
+                });
+                id
+            }
         };
         let slot = self.find(id)?;
         self.queue[slot].as_mut().unwrap().automatic = true;
@@ -338,8 +364,33 @@ impl BattleCommands {
         })
     }
 
+    pub(super) fn has_automatic_party(&self) -> bool {
+        (0..5).any(|slot| self.battle.actor(slot).is_some_and(|a| {
+            a.vitals.enabled && !a.vitals.removed && a.automatic_control().is_some()
+        }))
+    }
+
+    // 0x513b17 opens a manual prompt and returns from the entire slot loop.
+    pub(super) fn stop_for_manual_prompt(&mut self, slot: usize) -> bool {
+        if slot < 5 && self.battle.actor(slot).is_some_and(|a| a.automatic_control().is_none())
+            && self.is_ready(slot)
+        {
+            self.battle.begin_party_decision();
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn first_manual(&self, idle: [bool; ACTOR_SLOTS]) -> Option<usize> {
+        if self.has_automatic_party() {
+            self.ready_actors().find(|&slot| slot < 5 && idle[slot])
+        } else {
+            self.first_ready(std::array::from_fn(|slot| slot < 5 && idle[slot]))
+        }
+    }
+
     pub(super) fn consume_recovery_stack(&mut self, id: u32) {
-        self.battle.enemy_bag.consume_one(id);
+        self.battle.item_bag.consume_one(id);
     }
 
     pub(super) fn use_recovery(&mut self, source: usize, target: usize, effect: RecoveryEffect) -> bool {
@@ -485,7 +536,7 @@ impl BattleCommands {
         let slot = self.find(id)?;
         self.queue[slot].as_mut().unwrap().spell = Some(PendingSpell {
             profile: Some(*profile),
-            is_skill: false,
+            kind: CastKind::Magic,
             spell_id,
             rank,
             targets,
@@ -749,6 +800,23 @@ impl BattleCommands {
         if spell.ready {
             return;
         }
+        if spell.kind == CastKind::Item {
+            // 0x514fe0 creates group 17 before subtracting the item. Two
+            // ready actors may both have chosen the last copy. The second
+            // subtraction fails but does not cancel the already queued hit.
+            let source = command.source;
+            self.battle.timeline_mut().hold_actor(source, true);
+            self.battle.timeline_mut().reset_progress(source);
+            if self.battle.item_bag.spend_attack_item(spell.spell_id) {
+                events.push(CommandEvent::AttackItemSpent { source, item_id: spell.spell_id });
+            }
+            command.started = true;
+            spell.ready = true;
+            command.spell = Some(spell);
+            self.queue[slot] = Some(command);
+            events.push(CommandEvent::SpellReady { id: command.id, source, spell_id: spell.spell_id });
+            return;
+        }
         if !self
             .battle
             .actor(command.source)
@@ -773,7 +841,7 @@ impl BattleCommands {
                 });
                 return;
             }
-            if spell.is_skill {
+            if spell.kind == CastKind::Skill {
                 // 0x514d60 holds the actor and enters group 16 directly.
                 // Only magic advances through the rank-based charge meter.
                 self.battle.timeline_mut().hold_actor(command.source, true);
@@ -794,17 +862,17 @@ impl BattleCommands {
             });
         }
         let reason = if self.enemies_disabled() {
-            if spell.is_skill {
+            if spell.kind == CastKind::Skill {
                 self.battle.timeline_mut().hold_actor(command.source, false);
             }
             Some(SpellCancelReason::EnemiesDefeated)
-        } else if !spell.is_skill && (silenced || self.battle.actor(command.source).unwrap().silenced()) {
+        } else if spell.kind == CastKind::Magic && (silenced || self.battle.actor(command.source).unwrap().silenced()) {
             self.battle.timeline_mut().reset_progress(command.source);
             self.battle.timeline_mut().hold_actor(command.source, false);
             Some(SpellCancelReason::Silenced)
         } else {
             let meter = self.battle.timeline().meter(command.source).unwrap();
-            if spell.is_skill || meter.action >= READY_THRESHOLD {
+            if spell.kind == CastKind::Skill || meter.action >= READY_THRESHOLD {
                 spell.ready = true;
                 events.push(CommandEvent::SpellReady {
                     id: command.id,
@@ -880,7 +948,7 @@ impl BattleCommands {
         let slot = self.find(id)?;
         self.queue[slot].as_mut().unwrap().spell = Some(PendingSpell {
             profile: None,
-            is_skill: spell.kind == 0,
+            kind: if spell.kind == 0 { CastKind::Skill } else { CastKind::Magic },
             spell_id: spell.id,
             rank,
             targets,
@@ -896,7 +964,12 @@ impl BattleCommands {
         Ok((command.source, spell.spell_id))
     }
 
-    /// Start the native 0x514ae0 presentation group after SpellReady. The host
+    pub(super) fn is_attack_item(&self, id: ActionId) -> bool {
+        self.find(id).ok().and_then(|slot| self.queue[slot]?.spell)
+            .is_some_and(|spell| spell.kind == CastKind::Item)
+    }
+
+    /// Start the timed presentation after SpellReady. The host
     /// must provide actual effect-cache timing, not infer it from animation length.
     pub fn start_spell_presentation(
         &mut self,
@@ -938,6 +1011,7 @@ impl BattleCommands {
         let animation = match spell.profile {
             Some(profile) => enemy_cast_animation(data, profile.role_id, spell.spell_id)
                 .map_err(CommandError::Spell)?,
+            None if spell.kind == CastKind::Item => super::weapons::THROW_CLIP,
             None => "z06",
         };
         self.start_spell_presentation(
@@ -957,7 +1031,7 @@ impl BattleCommands {
     }
 
     /// Forward the current group's callback with its real idle/validity signals.
-    /// Damage and costs occur at the effect timestamp, never on completion.
+    /// Magic costs and damage occur here. Group 17 already spent the item at dispatch.
     pub fn advance_spell_presentation(
         &mut self,
         id: ActionId,
@@ -974,9 +1048,11 @@ impl BattleCommands {
             .as_mut()
             .ok_or(CommandError::NotStarted)?;
         let actor = self.battle.actor(command.source).unwrap();
-        let definition = data
-            .magic(spell.spell_id)
-            .ok_or(CommandError::Spell(SpellError::UnknownSpell))?;
+        let definition = if spell.kind == CastKind::Item {
+            None
+        } else {
+            Some(data.magic(spell.spell_id).ok_or(CommandError::Spell(SpellError::UnknownSpell))?)
+        };
         let step = presentation
             .advance(
                 elapsed,
@@ -985,12 +1061,16 @@ impl BattleCommands {
                     actor_idle: signals.actor_idle,
                     aborted: signals.aborted,
                     actor_enabled: actor.vitals.enabled,
-                    affordable: actor.vitals.current.mp >= definition.mp_cost
-                        && (spell.profile.is_some() || actor.vitals.current.qi >= definition.qi_cost),
+                    affordable: definition.is_none_or(|definition| {
+                        actor.vitals.current.mp >= definition.mp_cost
+                            && (spell.profile.is_some() || actor.vitals.current.qi >= definition.qi_cost)
+                    }),
                 },
             )
             .ok_or(CommandError::InvalidClock)?;
-        let effect = if step.apply_effect {
+        let effect = if !step.apply_effect {
+            None
+        } else if let Some(definition) = definition {
             Some(match &spell.profile {
                 Some(profile) => self.battle.resolve_enemy_spell_packet(
                         command.source,
@@ -1005,7 +1085,8 @@ impl BattleCommands {
                 ),
             }.map_err(CommandError::Spell)?)
         } else {
-            None
+            let item = data.item(spell.spell_id).ok_or(CommandError::UnknownEffectLink)?;
+            Some(self.battle.resolve_attack_item(command.source, item, spell.targets, at_rest))
         };
         self.queue[slot].as_mut().unwrap().spell = Some(spell);
         self.discard_replaced_actor_orders();
@@ -1031,6 +1112,16 @@ impl BattleCommands {
     /// 0x513840/0x4ecb20 accept at most one crossing per idle present actor.
     /// The native round counter advances only on accepted slot-10 turns.
     pub fn accept_turns(&mut self, gates: TurnGates) -> Result<TurnReport, TurnError> {
+        self.accept_turns_in_order(gates, |_, _| Ok(true))
+    }
+
+    // 0x5138a7 visits each slot once. A controlled party member selects
+    // before the next slot expires effects or consumes any random draws.
+    pub(super) fn accept_turns_in_order(
+        &mut self,
+        gates: TurnGates,
+        mut dispatch_party: impl FnMut(&mut Self, usize) -> Result<bool, CommandError>,
+    ) -> Result<TurnReport, TurnError> {
         let mut report = TurnReport {
             turns: vec![],
             round_limit_reached: false,
@@ -1106,6 +1197,9 @@ impl BattleCommands {
                 })
             {
                 self.battle.timeline_mut().reset_progress(slot);
+            }
+            if slot < 5 && !dispatch_party(self, slot).map_err(TurnError::PartyOrder)? {
+                break;
             }
         }
         Ok(report)
@@ -3497,7 +3591,7 @@ mod tests {
         thief.attributes.luck = 200;
         actors[5] = Some(thief);
         let mut b = BattleState::new(actors, Opening::EnemiesReady, 0, 300);
-        b.enemy_bag.load(&bag, &data);
+        b.item_bag.load(&bag, &data);
         let mut commands = BattleCommands::new(b);
         let id = commands.queue_attack_with_markers(
             5, 0, AttackMarkers { primary: 10, secondary: 20 },

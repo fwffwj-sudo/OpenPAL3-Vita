@@ -8,9 +8,35 @@ pub struct ItemStack {
     pub count: i32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PearlUses([u8; 7]);
+
+impl Default for PearlUses {
+    fn default() -> Self {
+        // New game 0x40be1d. Keep counters in item ID order in Vita saves.
+        Self([3; 7])
+    }
+}
+
+impl PearlUses {
+    pub(crate) fn remaining(&self, id: u32) -> Option<u8> {
+        self.0.get(id.checked_sub(6119)? as usize).copied()
+    }
+
+    pub(crate) fn spend(&mut self, id: u32) -> bool {
+        let Some(left) = self.remaining(id).and_then(|n| n.checked_sub(1)) else {
+            return false;
+        };
+        self.0[(id - 6119) as usize] = left;
+        true
+    }
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InventoryState {
     stacks: Vec<ItemStack>,
+    #[serde(default)]
+    pub(crate) pearl_uses: PearlUses,
 }
 
 impl InventoryState {

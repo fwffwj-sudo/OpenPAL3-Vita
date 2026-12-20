@@ -26,6 +26,7 @@ use super::{
 #[derive(Default)]
 pub struct CastingStep {
     pub spell_id: u32,
+    pub attack_item: bool,
     pub animation_started: bool,
     pub visuals: Vec<EffectStage>,
     pub callback: Option<CastingReport>,
@@ -33,12 +34,13 @@ pub struct CastingStep {
     pub finished: bool,
 }
 
-/// Trial-only group14 driver. Native actor ownership, callback ordering and
-/// clocks are retained; spell-name UI is basic, tint/VFX/audio are not rendered.
+/// Trial driver for spells, skills and thrown items. Uses authored timing
+/// without the full tint, visual effects or audio.
 pub(super) struct CastingPresentation {
     id: ActionId,
     source: usize,
     spell_id: u32,
+    attack_item: bool,
     role_id: Option<u32>,
     entity: ComRc<IEntity>,
     playback: (u64, u64),
@@ -69,7 +71,13 @@ impl CastingPresentation {
         let playback = Self::playback(&entity)?;
         // Original 0x514ae0: acquire, name, tint, idle, timed spell, idle, release.
         // Zero delays overlap, but activate strictly after predecessor activation.
-        let group = EndingGroup::new(now, &[-1., -1., 0., 0., -1., -1., -1.])?;
+        let attack_item = commands.is_attack_item(id);
+        let group = if attack_item {
+            // 0x514fe0 group 17: acquire, name, timed item, return, release.
+            EndingGroup::new(now, &[-1., -1., 0., -1., -1.])?
+        } else {
+            EndingGroup::new(now, &[-1., -1., 0., 0., -1., -1., -1.])?
+        };
         let plan = commands
             .start_authored_spell_presentation(id, links, data)
             .map_err(|error| anyhow::anyhow!("Cannot start authored casting: {error:?}"))?;
@@ -77,6 +85,7 @@ impl CastingPresentation {
             id,
             source,
             spell_id,
+            attack_item,
             role_id: commands.battle().actor(source).unwrap().role_id,
             entity,
             playback,
@@ -138,11 +147,15 @@ impl CastingPresentation {
         self.validate(commands)?;
         let mut report = CastingStep {
             spell_id: self.spell_id,
+            attack_item: self.attack_item,
             ..Default::default()
         };
         let source = self.source;
         let id = self.id;
-        let spell_id = self.spell_id;
+        let attack_item = self.attack_item;
+        // 0x500550 waits for a live pearl effect handle. This host creates
+        // no such handle, matching the original's no-effect case.
+        let pearl = attack_item && (6119..=6125).contains(&self.spell_id);
         let entity = &self.entity;
         let tasks = &mut self.tasks;
         let acquired = &mut self.acquired;
@@ -155,6 +168,7 @@ impl CastingPresentation {
         let cancelled = ending_cancelled || commands.battle().actor(source).unwrap().vitals.current.hp <= 0;
         self.group
             .advance_to(now, cancelled, true, |index, start, cancelled| {
+                let index = if attack_item { [0, 1, 4, 5, 6][index] } else { index };
                 match index {
                     0 => {
                         *acquired = tasks.acquire_group(id.task_owner());
@@ -162,7 +176,8 @@ impl CastingPresentation {
                     }
                     1 => {
                         // 0x4fd880 uses a strict duration comparison; 0x4fcfb0 does not.
-                        let done = cancelled || f64::from(now) - f64::from(start) > 1.;
+                        let duration = if attack_item { 1.5 } else { 1. };
+                        let done = cancelled || f64::from(now) - f64::from(start) > duration;
                         *name_visible = !done;
                         Ok(done)
                     }
@@ -213,7 +228,7 @@ impl CastingPresentation {
                             .map_err(|error| {
                                 anyhow::anyhow!("Cannot advance casting callback: {error:?}")
                             })?;
-                        if callback.presentation.start_animation {
+                        if callback.presentation.start_animation && !pearl {
                             let controller =
                                 RoleController::get_role_controller(entity.clone()).unwrap();
                             let animation = CastingAnimation::prepare_optional(controller, plan.animation)
@@ -328,8 +343,15 @@ impl CastingPresentation {
         Ok(())
     }
 
-    pub(super) fn name_spell(&self) -> Option<u32> {
-        self.name_visible.then_some(self.spell_id)
+    pub(super) fn action_name<'a>(&self, data: &'a StatsData) -> Option<&'a str> {
+        if !self.name_visible {
+            return None;
+        }
+        if self.attack_item {
+            Some(&data.item(self.spell_id)?.name)
+        } else {
+            Some(&data.magic(self.spell_id)?.name)
+        }
     }
 
     pub(super) fn actor_idle(&self) -> bool {

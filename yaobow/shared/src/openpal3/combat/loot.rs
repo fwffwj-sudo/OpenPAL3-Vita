@@ -1,7 +1,7 @@
 use fileformats::pal3::gdb::ItemDefinition;
 
 use super::CombatRng;
-use crate::openpal3::{loaders::stats::StatsData, states::inventory::InventoryState};
+use crate::openpal3::{loaders::stats::StatsData, states::inventory::{InventoryState, PearlUses}};
 
 /// 0x4f2138 reads the same signed wallet three times. With a nonnegative
 /// balance, 2 * (money / 200) - money / 100 is either 0 or -1. Even for
@@ -37,12 +37,14 @@ struct BagEntry {
 /// Mirror the main bag in its original order so two hits in a single
 /// animation update see each other's removals before the host gets reports.
 #[derive(Default)]
-pub(super) struct EnemyTheftBag {
+pub(super) struct BattleBag {
     stacks: Vec<BagEntry>,
+    pearls: PearlUses,
 }
 
-impl EnemyTheftBag {
+impl BattleBag {
     pub(super) fn load(&mut self, bag: &InventoryState, data: &StatsData) {
+        self.pearls = bag.pearl_uses.clone();
         self.stacks.clear();
         self.stacks.extend(bag.stacks().iter().map(|stack| BagEntry {
             id: stack.id,
@@ -51,14 +53,52 @@ impl EnemyTheftBag {
         }));
     }
 
-    pub(super) fn consume_one(&mut self, id: u32) {
+    /// 0x4f5b70 compares absolute damage against the reference. The first
+    /// matching stack wins ties. No item is reserved during selection.
+    pub(super) fn attack_item(
+        &self, data: &StatsData, area: bool, reference: i32, source_max_hp: i32,
+    ) -> Option<u32> {
+        self.stacks.iter().filter_map(|stack| {
+            if stack.count <= 0 || self.pearls.remaining(stack.id) == Some(0) {
+                return None;
+            }
+            let item = data.item(stack.id)?;
+            if item.category != 2 || item.amounts[0] >= 0 || item.modes[0] > 1
+                || !matches!((area, item.use_scope), (false, 1 | 3) | (true, 2 | 4))
+            {
+                return None;
+            }
+            let amount = i32::from(item.amounts[0]);
+            let estimate = if item.modes[0] == 1 {
+                source_max_hp.wrapping_mul(amount) / 100
+            } else {
+                amount
+            };
+            Some((item.id, estimate.abs().abs_diff(reference)))
+        }).min_by_key(|&(_, distance)| distance).map(|(id, _)| id)
+    }
+
+    /// 0x514fe0 spends one at dispatch, even if the later effect misses.
+    pub(super) fn spend_attack_item(&mut self, id: u32) -> bool {
+        if self.pearls.remaining(id).is_some() {
+            return self.pearls.spend(id);
+        }
+        self.consume_one(id)
+    }
+
+    pub(super) fn consume_one(&mut self, id: u32) -> bool {
         if let Some(index) = self.stacks.iter().position(|s| s.id == id) {
+            if self.stacks[index].count <= 0 {
+                return false;
+            }
             if self.stacks[index].count <= 1 {
                 self.stacks.remove(index);
             } else {
                 self.stacks[index].count -= 1;
             }
+            return true;
         }
+        false
     }
 
     pub(super) fn take(&mut self, rng: &mut CombatRng) -> Option<StackLoss> {
@@ -147,6 +187,46 @@ mod tests {
     }
 
     #[test]
+    fn attack_items_filter_by_scope_break_ties_in_bag_order_and_share_indices_with_914() {
+        use crate::openpal3::loaders::stats::test_data_with_combat_items;
+        let items = [
+            (6109, 2, 3, -600), (6113, 2, 3, 0), (6201, 1, 1, 100),
+            (6106, 2, 3, -40), (6101, 2, 3, -40), (6110, 2, 4, -400),
+            (6119, 2, 4, -1400), (6104, 2, 3, -200),
+        ].map(|(id, category, use_scope, delta)| {
+            let mut item = ItemDefinition { id, category, use_scope, ..Default::default() };
+            item.amounts[0] = delta;
+            item
+        });
+        let data = test_data_with_combat_items(&[], &[], &items);
+        let mut bag = InventoryState::default();
+        for item in &items {
+            bag.add_stack(item.id, i32::from(item.id != 6109));
+        }
+        let mut mirror = BattleBag::default();
+        mirror.load(&bag, &data);
+        assert_eq!(mirror.attack_item(&data, false, 0, 1000), Some(6106));
+        assert_eq!(mirror.attack_item(&data, false, 120, 1000), Some(6106));
+        assert_eq!(mirror.attack_item(&data, false, 600, 1000), Some(6104));
+        assert_eq!(mirror.attack_item(&data, true, 40, 1000), Some(6110));
+        for _ in 0..3 {
+            assert_eq!(mirror.attack_item(&data, true, 1400, 1000), Some(6119));
+            assert!(mirror.spend_attack_item(6119));
+        }
+        assert!(!mirror.spend_attack_item(6119));
+        assert_eq!(mirror.attack_item(&data, true, 1400, 1000), Some(6110));
+        assert!(mirror.spend_attack_item(6106));
+        assert_eq!(mirror.attack_item(&data, false, 40, 1000), Some(6101));
+        let mut bag = InventoryState::default();
+        bag.add_stack(6101, 1);
+        bag.add_stack(6201, 2);
+        mirror.load(&bag, &data);
+        assert!(mirror.spend_attack_item(6101));
+        assert!(!mirror.spend_attack_item(6101));
+        assert_eq!(mirror.take(&mut CombatRng::new(0)), Some(StackLoss { index: 0, id: 6201, count: 2 }));
+    }
+
+    #[test]
     fn attack_914_uses_the_bag_after_manual_consumption() {
         use crate::openpal3::loaders::stats::test_data_with_combat_items;
         let mut herb = ItemDefinition { id: 6201, category: 1, ..Default::default() };
@@ -155,7 +235,7 @@ mod tests {
         let mut bag = InventoryState::default();
         bag.add_stack(42, 1);
         bag.add_stack(6201, 2);
-        let mut mirror = EnemyTheftBag::default();
+        let mut mirror = BattleBag::default();
         let mut rng = CombatRng::new(0);
         mirror.load(&bag, &data);
         mirror.consume_one(42);

@@ -14,7 +14,7 @@ pub struct CastingAnimationStep {
     pub footstep_volume: Option<f32>,
 }
 
-/// Native 0x50ef60 actor callback only. Its caller owns the group, queue and
+/// Native 0x50ef60 and 0x50f200 actor callbacks. The caller owns the group, queue and
 /// timed spell/effect callbacks; animation completion never applies a spell.
 pub struct CastingAnimation {
     controller: ComRc<IRoleController>,
@@ -34,7 +34,9 @@ impl CastingAnimation {
         if role.auto_play_idle() {
             return Err(ActorAnimationError::AutomaticIdle);
         }
-        if !matches!(name, "z06" | "x1" | "x2" | "x3") || !role.prepare_anim(name) {
+        if !matches!(name, "z06" | "x1" | "x2" | "x3" | super::weapons::THROW_CLIP)
+            || !role.prepare_anim(name)
+        {
             return Err(ActorAnimationError::MissingAnimation);
         }
         Ok(Self {
@@ -67,9 +69,9 @@ impl CastingAnimation {
             *initialized = true;
             return Ok(CastingAnimationStep {
                 callback: ActorTaskCallback {
-                    // Unlike a physical attack's marker, 0x50f01e changes the
-                    // dispatched entry, not necessarily the queue's front.
-                    promote_dispatched: true,
+                    // 0x50f01e promotes the spell task. The throw callback
+                    // 0x50f200 leaves that task in its original mode.
+                    promote_dispatched: self.name != super::weapons::THROW_CLIP,
                     ..Default::default()
                 },
                 started: true,

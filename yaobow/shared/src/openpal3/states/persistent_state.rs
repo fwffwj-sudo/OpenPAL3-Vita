@@ -312,6 +312,17 @@ impl PersistentState {
         self.inventory.remove_one(id);
     }
 
+    pub(crate) fn spend_attack_item(&mut self, id: u32) -> bool {
+        if self.inventory.pearl_uses.remaining(id).is_some() {
+            return self.inventory.pearl_uses.spend(id);
+        }
+        if self.inventory.quantity(id) <= 0 {
+            return false;
+        }
+        self.inventory.remove_one(id);
+        true
+    }
+
     pub(crate) fn lose_battle_stack(&mut self, loss: crate::openpal3::combat::loot::StackLoss) -> bool {
         self.inventory.remove_matching_stack(loss.index, loss.id, loss.count)
     }
@@ -970,6 +981,29 @@ mod gameplay_tests {
         assert!(!state.add_item(-1, 1, &data));
         assert!(!state.remove_item(123456, &data));
         assert_eq!(serde_json::to_string(&state).unwrap(), before);
+    }
+
+    #[test]
+    fn attack_items_use_independent_pearl_counters_across_old_and_new_saves() {
+        let mut state = PersistentState::new(PAL3_APP_NAME.into());
+        state.add_item(6119, 1, &test_data());
+        state.inventory.add_stack(6101, 1);
+        let mut old = serde_json::to_value(state).unwrap();
+        old["inventory"].as_object_mut().unwrap().remove("pearl_uses").unwrap();
+        let mut state: PersistentState = serde_json::from_value(old).unwrap();
+        assert_eq!(state.inventory.pearl_uses.remaining(6119), Some(3));
+        assert!(state.spend_attack_item(6101));
+        assert!(!state.spend_attack_item(6101));
+        assert!(!state.inventory.contains(6101));
+        for left in [2, 1, 0] {
+            assert!(state.spend_attack_item(6119));
+            state = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+            assert_eq!(state.inventory.pearl_uses.remaining(6119), Some(left));
+        }
+        assert!(!state.spend_attack_item(6119));
+        assert_eq!(state.inventory.pearl_uses.remaining(6120), Some(3));
+        assert_eq!(state.inventory.quantity(6119), 1);
+        assert_eq!(state.inventory.quantity(8146), 1);
     }
 
     #[test]

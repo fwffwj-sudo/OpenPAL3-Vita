@@ -23,6 +23,9 @@ const CLIPS: [&str; 50] = [
     "z12", "z13", "z14", "z141", "z142", "z15", "z16", "z17", "z18", "z19", "z20",
 ];
 
+// 0x50f200 selects animation 39 for ordinary thrown items.
+pub(super) const THROW_CLIP: &str = CLIPS[0x27];
+
 fn visibility(slot: usize, clip: &str) -> [bool; 2] {
     if matches!(slot, 1 | 3) {
         return [true; 2];

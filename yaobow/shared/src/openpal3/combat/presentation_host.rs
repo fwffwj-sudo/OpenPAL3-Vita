@@ -1,4 +1,5 @@
 use crate::openpal3::scene::RoleController;
+use crate::openpal3::states::magic::MagicState;
 use anyhow::{Context, Result, bail};
 use radiance::{
     comdef::{IEntityExt, ISceneExt},
@@ -36,6 +37,7 @@ use super::{
 #[derive(Default)]
 pub struct PresentationHostStep {
     pub entry_finished: bool,
+    pub spent_items: Vec<u32>,
     pub cleanup_audio: Vec<AudioCue>,
     pub melees: Vec<(usize, MeleeStep)>,
     pub guards: Vec<(usize, GuardStep)>,
@@ -201,7 +203,7 @@ mod tests {
                     host.begin_ending(&assets, &terminal, None, EndingMusicState::default())
                         .unwrap();
                 } else {
-                    let step = host.advance_trial(0., &mut terminal).unwrap();
+                    let step = host.advance_trial(0., &mut terminal, &MagicState::default()).unwrap();
                     assert!(step.cleanup_audio.is_empty());
                 }
                 assert_eq!(
@@ -606,7 +608,7 @@ mod tests {
                         )
                         .unwrap();
                 } else {
-                    let step = host.advance_trial(0., &mut terminal).unwrap();
+                    let step = host.advance_trial(0., &mut terminal, &MagicState::default()).unwrap();
                     assert_eq!(
                         step.cleanup_audio,
                         vec![
@@ -836,7 +838,7 @@ mod tests {
                     ..Default::default()
                 });
                 host.set_max_rounds(0);
-                let step = host.advance_trial(2., &mut boundary).unwrap();
+                let step = host.advance_trial(2., &mut boundary, &MagicState::default()).unwrap();
                 if selected.is_some() {
                     assert_eq!(boundary.phase(), TerminalPhase::Victory);
                     assert!(step.casts.is_empty());
@@ -1239,6 +1241,13 @@ impl PresentationHostStep {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PartyScan {
+    Pending,
+    Complete,
+    Manual,
+}
+
 /// Actual arena/animation driver for supported ordinary presentations.
 /// It neither owns the adventure scene stack nor publishes a battle outcome.
 /// Casting without cosmetic VFX is available only through explicit trial admission.
@@ -1257,6 +1266,7 @@ pub struct BattlePresentationHost {
         std::rc::Rc<fileformats::pal3::effect_link::EffectLinks>,
     )>,
     trial_enemy_profiles: [Option<EnemyAiProfile>; ACTOR_SLOTS],
+    party_scan: PartyScan,
     trial_assets: Option<std::rc::Rc<crate::openpal3::asset_manager::AssetManager>>,
     summon_serial: u32,
     zhonglou_model: Option<crosscom::ComRc<radiance::comdef::IEntity>>,
@@ -1313,6 +1323,7 @@ impl BattlePresentationHost {
             casts: std::array::from_fn(|_| None),
             trial_casting: None,
             trial_enemy_profiles: [None; ACTOR_SLOTS],
+            party_scan: PartyScan::Pending,
             trial_assets: None,
             summon_serial: 0,
             zhonglou_model: None,
@@ -1653,13 +1664,9 @@ impl BattlePresentationHost {
                 .always_auto_resize(true)
                 .build(|| {
                     for (slot, cast) in self.casts.iter().enumerate() {
-                        if let Some(spell) = cast.as_ref().and_then(CastingPresentation::name_spell)
+                        if let Some(action) = cast.as_ref().and_then(|cast| cast.action_name(data))
                         {
-                            ui.text(format!(
-                                "{}: {}",
-                                names[slot],
-                                data.magic(spell).unwrap().name
-                            ));
+                            ui.text(format!("{}: {action}", names[slot]));
                         }
                     }
                     for (slot, name) in names.iter().enumerate() {
@@ -2031,11 +2038,21 @@ impl BattlePresentationHost {
         let (_, links) = self.trial_casting.as_ref().context("Trial offensive AI has not been admitted")?;
         let rest = self.at_rest()?;
         let mut eligible = self.actor_idle();
-        for source in 0..5 {
-            if eligible[source] && rest[source] && self.queued[source].is_none() {
-                self.queued[source] = self.commands.queue_automatic_party_order(
-                    source, rest, magic, data, |id| Self::valid_spell_timing(links, id),
-                ).map_err(|error| anyhow::anyhow!("Cannot queue automatic party action: {error:?}"))?;
+        if self.party_scan == PartyScan::Manual {
+            return Ok(());
+        }
+        if self.party_scan == PartyScan::Pending {
+            // Entry can finish with full opening meters before the first scan.
+            for source in 0..5 {
+                if eligible[source] && rest[source] && self.queued[source].is_none() {
+                    if self.commands.has_automatic_party() && self.commands.stop_for_manual_prompt(source) {
+                        self.party_scan = PartyScan::Manual;
+                        return Ok(());
+                    }
+                    self.queued[source] = self.commands.queue_automatic_party_order(
+                        source, rest, magic, data, |id| Self::valid_spell_timing(links, id),
+                    ).map_err(|error| anyhow::anyhow!("Cannot queue automatic party action: {error:?}"))?;
+                }
             }
         }
         for slot in 5..ACTOR_SLOTS {
@@ -2091,8 +2108,9 @@ impl BattlePresentationHost {
         &mut self,
         delta_sec: f64,
         terminal: &mut BattleTerminal,
+        magic: &MagicState,
     ) -> Result<PresentationHostStep> {
-        self.advance_with_terminal(delta_sec, EndingUiInput::default(), true, Some(terminal))
+        self.advance_with_terminal(delta_sec, EndingUiInput::default(), true, Some((terminal, magic)))
     }
 
     pub(super) fn advance_trial_ending(
@@ -2114,7 +2132,7 @@ impl BattlePresentationHost {
         delta_sec: f64,
         input: EndingUiInput,
         manage_music: bool,
-        terminal: Option<&mut BattleTerminal>,
+        terminal: Option<(&mut BattleTerminal, &MagicState)>,
     ) -> Result<PresentationHostStep> {
         if !delta_sec.is_finite() || delta_sec < 0. {
             bail!("Invalid physical presentation delta");
@@ -2144,7 +2162,7 @@ impl BattlePresentationHost {
         delta_sec: f64,
         input: EndingUiInput,
         manage_music: bool,
-        terminal: Option<&mut BattleTerminal>,
+        terminal: Option<(&mut BattleTerminal, &MagicState)>,
     ) -> Result<PresentationHostStep> {
         if let Some(reason) = &self.blocked {
             bail!("Physical presentation host blocked: {reason}");
@@ -2156,6 +2174,7 @@ impl BattlePresentationHost {
             self.validate_guard_idle(slot)?;
         }
         self.time = now;
+        self.party_scan = PartyScan::Pending;
         let mut report = PresentationHostStep::default();
         if self.ending.is_some() {
             let events = self.commands.advance_to(now).map_err(|error| {
@@ -2278,6 +2297,7 @@ impl BattlePresentationHost {
                     self.guard_idle_playback[source] = None;
                 }
                 CommandEvent::DefendEnded { source, .. } => expired_guards.push(source),
+                CommandEvent::AttackItemSpent { item_id, .. } => report.spent_items.push(item_id),
                 CommandEvent::SpellPreparing { id, source, spell_id }
                     if self.queued[source] == Some(id) && self.trial_casting.is_some() => {
                         log::info!("PAL3 spell preparing slot {source}: {spell_id}");
@@ -2325,9 +2345,9 @@ impl BattlePresentationHost {
         for source in expired_guards {
             self.restore_expired_guard_idle(source)?;
         }
-        if let Some(terminal) = terminal {
+        if let Some((terminal, magic)) = terminal {
             // Native context/terminal update precedes group14 timed packets.
-            self.accept_rendered_turns(&mut report)?;
+            self.accept_rendered_turns(&mut report, Some(magic))?;
             if let Some(phase) = terminal.select(
                 self.commands.battle(),
                 TerminalSignals {
@@ -2359,7 +2379,7 @@ impl BattlePresentationHost {
             self.advance_presentations(delta_sec, &mut report)?;
         } else {
             self.advance_presentations(delta_sec, &mut report)?;
-            self.accept_rendered_turns(&mut report)?;
+            self.accept_rendered_turns(&mut report, None)?;
         }
         report.entry_finished = true;
         Ok(report)
@@ -2414,16 +2434,32 @@ impl BattlePresentationHost {
         Ok(())
     }
 
-    fn accept_rendered_turns(&mut self, report: &mut PresentationHostStep) -> Result<()> {
+    fn accept_rendered_turns(&mut self, report: &mut PresentationHostStep, magic: Option<&MagicState>) -> Result<()> {
         if self.blocked.is_none() {
-            let turns = self
-                .commands
-                .accept_turns(TurnGates {
-                    actor_idle: self.actor_idle(),
-                    ui_open: self.ui.is_open(),
-                    external_mode_allows_turns: self.turns_allowed,
+            let gates = TurnGates {
+                actor_idle: self.actor_idle(),
+                ui_open: self.ui.is_open(),
+                external_mode_allows_turns: self.turns_allowed,
+            };
+            let turns = if let Some(magic) = magic.filter(|_| self.commands.has_automatic_party()) {
+                let rest = self.at_rest()?;
+                let (data, links) = self.trial_casting.as_ref().context("Missing automatic battle data")?;
+                self.party_scan = PartyScan::Complete;
+                self.commands.accept_turns_in_order(gates, |commands, slot| {
+                    if commands.stop_for_manual_prompt(slot) {
+                        self.party_scan = PartyScan::Manual;
+                        return Ok(false);
+                    }
+                    if rest[slot] && self.queued[slot].is_none() {
+                        self.queued[slot] = commands.queue_automatic_party_order(
+                            slot, rest, magic, data, |id| Self::valid_spell_timing(links, id),
+                        )?;
+                    }
+                    Ok(true)
                 })
-                .map_err(|error| anyhow::anyhow!("Cannot accept rendered actor turn: {error:?}"))?;
+            } else {
+                self.commands.accept_turns(gates)
+            }.map_err(|error| anyhow::anyhow!("Cannot accept rendered actor turn: {error:?}"))?;
             self.round_limit_reached |= turns.round_limit_reached;
             for turn in &turns.turns {
                 if let Some(slot) = turn.summoned {

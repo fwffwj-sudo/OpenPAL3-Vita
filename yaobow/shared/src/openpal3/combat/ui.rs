@@ -190,7 +190,7 @@ impl BattleUi {
             }
         }
         let next = if recovery_supported {
-            commands.first_ready(std::array::from_fn(|slot| slot < 5 && actor_idle[slot]))
+            commands.first_manual(actor_idle)
         } else {
             commands.first_ready(actor_idle)
         };

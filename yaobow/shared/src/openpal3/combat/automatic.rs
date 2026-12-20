@@ -14,6 +14,7 @@ pub(super) enum Control {
 pub(super) enum Order {
     Attack(usize),
     Cast { id: u32, rank: u8, targets: SpellTargets },
+    Throw { id: u32, targets: SpellTargets },
 }
 
 pub(super) fn choose(
@@ -24,6 +25,7 @@ pub(super) fn choose(
     rng: &mut CombatRng,
     magic: &MagicState,
     data: &StatsData,
+    bag: &super::loot::BattleBag,
     timed: impl Fn(u32) -> bool,
 ) -> Option<Order> {
     let caster = actors[source].as_ref()?;
@@ -74,13 +76,29 @@ pub(super) fn choose(
     let branch = rng.next_u15() % 11;
     match branch {
         3 | 10 => return attack(target),
-        2 => return None,
-        6 | 9 => {
-            // Single-target item lookup rolls before checking the inventory.
-            if living(target) {
-                rng.next_u15();
-            }
-            return None;
+        2 | 6 | 9 => {
+            // 0x4da900 uses the mean HP of enabled enemies. 0x4da770
+            // keeps the sampled slot, even when it is the user or an ally.
+            let area = branch == 2;
+            let (reference, targets) = if area {
+                let mut count = 0;
+                let mut sum = 0i32;
+                for enemy in actors[5..].iter().flatten().filter(|a| a.vitals.enabled) {
+                    count += 1;
+                    sum = sum.wrapping_add(enemy.vitals.current.hp);
+                }
+                let mask = std::array::from_fn(|i| {
+                    i >= 5 && actors[i].as_ref().is_some_and(|a| !a.vitals.removed)
+                });
+                (sum.checked_div(count).unwrap_or(0), SpellTargets::Group(mask))
+            } else {
+                if !living(target) {
+                    return None;
+                }
+                (rng.next_u15() as i32 % victim.vitals.current.hp, SpellTargets::Single(target))
+            };
+            let id = bag.attack_item(data, area, reference, caster.vitals.maximum.hp)?;
+            return timed(id).then_some(Order::Throw { id, targets });
         }
         _ => {}
     }

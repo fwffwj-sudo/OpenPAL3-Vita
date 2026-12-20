@@ -357,9 +357,7 @@ impl ActiveTrial {
             .map_err(|error| anyhow::anyhow!("Unsupported combat setup: {error:?}"))?
         };
         setup.battle.set_must_fail(request.settings.must_fail);
-        if (5..ACTOR_SLOTS).any(|slot| setup.battle.actor(slot).is_some_and(|a| a.normal_attack == 914)) {
-            setup.battle.enemy_bag.load(state.persistent_state().inventory(), &data);
-        }
+        setup.battle.item_bag.load(state.persistent_state().inventory(), &data);
         if request.encounter_role.is_some() {
             for (index, profile) in setup.enemy_profiles.iter().enumerate() {
                 let Some(profile) = profile else { continue };
@@ -542,7 +540,13 @@ impl ActiveTrial {
                 .is_some_and(|actor| actor.role_id == Some(738));
             let step = self
                 .host
-                .advance_trial(f64::from(delta), &mut self.terminal)?;
+                .advance_trial(f64::from(delta), &mut self.terminal, state.persistent_state().magic())?;
+            // Group 17 dispatch precedes hit callbacks, including attack 914.
+            for &item in &step.spent_items {
+                if !state.persistent_state_mut().spend_attack_item(item) {
+                    bail!("Inventory changed before automatic item {item} could be spent");
+                }
+            }
             if first_form && self.host.commands().battle().actor(10)
                 .is_some_and(|actor| actor.role_id == Some(739))
             {
@@ -608,7 +612,7 @@ impl ActiveTrial {
                     self.spell_flashes[*source] = 0.45;
                 }
                 if let Some(effect) = cast.callback.as_ref().and_then(|step| step.effect.as_ref()) {
-                    let changes_hp = state.asset_mgr().stats_data().magic(cast.spell_id)
+                    let changes_hp = cast.attack_item || state.asset_mgr().stats_data().magic(cast.spell_id)
                         .is_some_and(|spell| spell.resource_amounts[0] != 0);
                     for packet in &effect.targets {
                         if !packet.missed {
@@ -644,7 +648,9 @@ impl ActiveTrial {
                 }
             }
             for (source, cast) in &step.casts {
-                if *source < 5 && cast.callback.as_ref().is_some_and(|step| step.effect.is_some()) {
+                if *source < 5 && !cast.attack_item
+                    && cast.callback.as_ref().is_some_and(|step| step.effect.is_some())
+                {
                     state.persistent_state_mut().magic_mut().record_cast(*source, cast.spell_id);
                     log::info!("PAL3 party action resolved: slot {source}, spell {}", cast.spell_id);
                 }
@@ -1699,6 +1705,138 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires PAL3_ASSET_PATH; two confused party members and the last dart"]
+    fn shipped_confused_party_shares_last_dart_without_double_debit() {
+        run_confused_item_trial(6101, 46, false, [10000, 9960, 9960], (2054, 3718557788));
+    }
+
+    #[test]
+    #[ignore = "requires PAL3_ASSET_PATH; two confused party members and the last water pearl use"]
+    fn shipped_confused_party_shares_last_water_pearl_use_without_losing_the_pearl() {
+        run_confused_item_trial(6121, 788, false, [10000, 10000, 6000], (2052, 1092330008));
+    }
+
+    #[test]
+    #[ignore = "requires PAL3_ASSET_PATH; a manual prompt between two confused party members"]
+    fn shipped_confused_party_waits_for_the_middle_slot_to_choose() {
+        run_confused_item_trial(6101, 46, true, [10000, 10000, 9960], (1028, 1038898002));
+    }
+
+    fn run_confused_item_trial(
+        item: u32, seed: u32, manual_middle: bool, final_hp: [i32; 3], final_rng: (u32, u32),
+    ) {
+        use super::super::battle::BattleState;
+        let _ui = TRIAL_UI.lock().unwrap_or_else(|error| error.into_inner());
+        let assets = Rc::new(AssetManager::new(
+            Rc::new(UnusedFactory),
+            Rc::new(packfs::init_virtual_fs(std::env::var("PAL3_ASSET_PATH").unwrap(), None)),
+        ));
+        let data = assets.stats_data();
+        let mut save = PersistentState::new("OpenPAL3".into());
+        save.party_mut().set_in_team(1, true);
+        if manual_middle {
+            save.party_mut().set_in_team(4, true);
+        }
+        assert!(save.add_item(item as i32, 1, &data));
+        if item == 6121 {
+            assert!(save.spend_attack_item(item));
+            assert!(save.spend_attack_item(item));
+        }
+        assert!(save.add_item(6110, 1, &data));
+        let persistent = Rc::new(RefCell::new(save));
+        let mut state = GlobalState::new(assets.clone(), Rc::new(SilentAudio), persistent.clone());
+        let scenes: ComRc<ISceneManager> = ComRc::from_object(DefaultSceneManager::new());
+        let adventure = assets.load_scn("q01", "x");
+        scenes.push_scene(adventure.clone());
+        adventure.set_active(true);
+        let mut context = imgui::Context::create();
+        context.set_ini_filename(None);
+        context.io_mut().display_size = [960., 544.];
+        context.fonts().build_rgba32_texture();
+        state.request_story_battle([0, 0, 0, 0, 0, 7359]).unwrap();
+        let mut driver = StoryBattleTrial::default();
+        for _ in 0..600 {
+            driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false);
+            context.render();
+            assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
+            let host = &driver.active.as_ref().unwrap().host;
+            if host.entry_finished() {
+                break;
+            }
+            host.arena().scene.set_active(true);
+            scenes.scene().unwrap().update(1. / 60.);
+        }
+        let host = &mut driver.active.as_mut().unwrap().host;
+        assert!(host.entry_finished());
+        let battle = host.commands_mut_for_test().battle_mut_for_test();
+        let time = battle.timeline().time();
+        let mut actors = std::array::from_fn(|i| battle.actor(i).cloned());
+        for actor in actors.iter_mut().flatten() {
+            actor.vitals.maximum.hp = 10000;
+            actor.vitals.current.hp = 10000;
+            actor.cannot_evade = true;
+        }
+        let enemy = actors[10].as_mut().unwrap();
+        assert_eq!(enemy.normal_attack, 910);
+        enemy.attributes.luck = 200;
+        *battle = BattleState::new(actors, Opening::PartyReady, 1, 0);
+        for slot in [0, if manual_middle { 4 } else { 1 }] {
+            battle.resolve_physical(10, slot).unwrap();
+            assert_eq!(battle.actor(slot).unwrap().control_label(), Some("乱"));
+        }
+        let mut actors = std::array::from_fn(|i| battle.actor(i).cloned());
+        for actor in actors.iter_mut().flatten() {
+            actor.vitals.current.hp = 10000;
+        }
+        *battle = BattleState::new(actors, Opening::PartyReady, seed, 0);
+        battle.item_bag.load(persistent.borrow().inventory(), &data);
+        battle.timeline_mut().advance_to(time, [false; ACTOR_SLOTS]);
+        battle.timeline_mut().set_running(true);
+        battle.timeline_mut().hold_actor(10, true);
+        let magic = persistent.borrow().magic().clone();
+        let mut threw = [false; 2];
+        for frame in 0..240 {
+            driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false);
+            context.render();
+            assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
+            let host = &driver.active.as_ref().unwrap().host;
+            let b = host.commands().battle();
+            let bag = persistent.borrow();
+            if manual_middle {
+                assert_eq!(host.command_ui().selected_source(), Some(1));
+                assert_eq!(b.timeline().meter(4).unwrap().ready, super::super::timeline::READY_THRESHOLD);
+                assert_eq!(b.rng().draws(), 1028);
+            }
+            if item == 6121 {
+                assert_eq!(bag.inventory().quantity(item), 1);
+                assert_eq!(bag.inventory().pearl_uses.remaining(item), Some(u8::from(frame == 0)));
+            } else {
+                assert_eq!(bag.inventory().quantity(item), i32::from(frame == 0));
+            }
+            assert_eq!(bag.inventory().quantity(6110), 1);
+            assert_eq!(bag.magic(), &magic);
+            assert_eq!(b.actor(0).unwrap().vitals.current.hp, 10000);
+            let hp = [0, 1, 10].map(|slot| b.actor(slot).unwrap().vitals.current.hp);
+            for (slot, seen) in threw.iter_mut().enumerate() {
+                let role = RoleController::get_role_controller(host.arena().actor(slot).unwrap()).unwrap();
+                *seen |= role.inner::<RoleController>().active_animation_name() == "z12";
+            }
+            if frame == 0 || (item == 6101 && frame <= 80) {
+                assert_eq!(hp, [10000; 3]);
+            }
+            if frame > 90 && !host.has_pending_presentations() {
+                assert_eq!(hp, final_hp);
+                assert_eq!(threw, [item == 6101, item == 6101 && !manual_middle]);
+                assert_eq!((b.rng().draws(), b.rng().state()), final_rng);
+                drop(bag);
+                scenes.unload_all_scenes();
+                return;
+            }
+        }
+        panic!("item actions did not retire");
+    }
+
+    #[test]
     #[ignore = "requires PAL3_ASSET_PATH; CPU scene with controlled turn crossings"]
     fn shipped_special_turns_install_two_independent_enemies_in_the_arena() {
         use super::super::{battle::BattleState, timeline::READY_THRESHOLD};
@@ -1785,7 +1923,7 @@ mod tests {
         host.arena().scene.set_active(true);
         for _ in 0..600 {
             host.queue_ready_trial_orders(&data, persistent.borrow().magic()).unwrap();
-            let step = host.advance_trial(1. / 60., &mut active.terminal).unwrap();
+            let step = host.advance_trial(1. / 60., &mut active.terminal, persistent.borrow().magic()).unwrap();
             host.arena().scene.update(1. / 60.);
             for (slot, melee) in step.melees {
                 acted[slot] |= !melee.hits.is_empty();
@@ -1854,9 +1992,9 @@ mod tests {
         assert_eq!(thief.normal_attack, 914);
         thief.attributes.luck = 200;
         thief.vitals.current.mp = 0;
-        let bag = std::mem::take(&mut b.enemy_bag);
+        let bag = std::mem::take(&mut b.item_bag);
         *b = BattleState::new(actors, Opening::EnemiesReady, 0, b.money());
-        b.enemy_bag = bag;
+        b.item_bag = bag;
         host.queue_ready_trial_orders(&data, persistent.borrow().magic()).unwrap();
         let mut saw_loss = false;
         for _ in 0..3600 {

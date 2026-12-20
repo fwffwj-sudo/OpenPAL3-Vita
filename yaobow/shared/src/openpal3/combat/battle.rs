@@ -6,7 +6,7 @@ use super::{
         AiError, EnemyAction, EnemyAiProfile, choose_noncasting_physical,
         choose_noncasting_physical_with_rest, choose_offensive_action,
     },
-    loot::{EnemyTheftBag, StackLoss, StealPool, TheftReport, enemy_money_attempt},
+    loot::{BattleBag, StackLoss, StealPool, TheftReport, enemy_money_attempt},
     magic::{SpellError, SpellReport, SpellTargetReport, SpellTargets, enemy_hp_recovery, enemy_spell_delta, party_hp_effect, party_spell_delta},
     modified_attribute, native_integer, physical_base_delta,
     poison::{PoisonState, PoisonTick},
@@ -335,7 +335,7 @@ pub struct BattleState {
     timeline: InitiativeTimeline,
     rng: CombatRng,
     money: i32,
-    pub(super) enemy_bag: EnemyTheftBag,
+    pub(super) item_bag: BattleBag,
     must_fail: bool,
     pending_deaths: [bool; ACTOR_SLOTS],
 }
@@ -386,7 +386,7 @@ impl BattleState {
             timeline,
             rng,
             money,
-            enemy_bag: EnemyTheftBag::default(),
+            item_bag: BattleBag::default(),
             must_fail: false,
             pending_deaths: [false; ACTOR_SLOTS],
         }
@@ -579,6 +579,11 @@ impl BattleState {
         choose_noncasting_physical_with_rest(&self.actors, source, profile, &mut self.rng, at_rest)
     }
 
+    // 0x4f7fc0 precedes both the manual prompt and each automatic retry.
+    pub(super) fn begin_party_decision(&mut self) {
+        self.rng.next_u15();
+    }
+
     pub(super) fn party_order(
         &mut self,
         source: usize,
@@ -588,10 +593,9 @@ impl BattleState {
         timed: impl Fn(u32) -> bool,
     ) -> Option<super::automatic::Order> {
         let control = self.actor(source)?.automatic_control()?;
-        // 0x513a3a calls 0x4f7fc0 before every attempt, even on retries.
-        self.rng.next_u15();
+        self.begin_party_decision();
         super::automatic::choose(
-            &self.actors, source, control, rest, &mut self.rng, magic, data, timed,
+            &self.actors, source, control, rest, &mut self.rng, magic, data, &self.item_bag, timed,
         )
     }
 
@@ -776,8 +780,8 @@ impl BattleState {
                     match attacker.normal_attack {
                         912 => self.drain_on_hit(source, target),
                         913 => enemy_money_attempt(self.money, &mut self.rng),
-                        914 => report.stack_loss = self.enemy_bag.take(&mut self.rng),
-                        915 => self.random_poison_on_hit(target),
+                        914 => report.stack_loss = self.item_bag.take(&mut self.rng),
+                        915 => { self.random_poison_on_hit(target); }
                         id => {
                             if let Some(status) = TimedStatus::from_attack(id) {
                                 self.apply_control(target, status);
@@ -820,15 +824,16 @@ impl BattleState {
         self.actors[source].as_mut().unwrap().vitals.change_qi(qi);
     }
 
-    fn random_poison_on_hit(&mut self, target: usize) {
-        // 0x4f3d10 checks state 26 and existing poison after HP cleanup.
+    fn random_poison_on_hit(&mut self, target: usize) -> bool {
+        // 0x4f3d10 checks state 26 and existing poison. Attack 915 calls
+        // this after HP cleanup, item 6125 before applying its damage.
         // Rejected applications must not advance the combat RNG.
         let actor = self.actors[target].as_mut().unwrap();
         if actor.poison_immune || actor.poison.active.contains(&true) {
-            return;
+            return false;
         }
         let index = (self.rng.next_u15() % 5) as usize;
-        actor.poison.set(index, true, actor.vitals.invulnerable, actor.poison_immune);
+        actor.poison.set(index, true, actor.vitals.invulnerable, actor.poison_immune)
     }
 
     fn apply_control(&mut self, target: usize, status: TimedStatus) {
@@ -1105,6 +1110,53 @@ impl BattleState {
                         && (hp < 0 || vitals.current.hp < vitals.maximum.hp)
                 })
         })
+    }
+
+    /// 0x4f1a30 / 0x4f2750 use the captured slots. Poison precedes HP,
+    /// with no spell variance or barrier test. The group already paid.
+    pub(super) fn resolve_attack_item(
+        &mut self,
+        source: usize,
+        item: &fileformats::pal3::gdb::ItemDefinition,
+        targets: SpellTargets,
+        at_rest: [bool; ACTOR_SLOTS],
+    ) -> SpellReport {
+        let mask = match targets {
+            SpellTargets::Single(slot) => std::array::from_fn(|i| i == slot),
+            SpellTargets::Group(mask) => mask,
+        };
+        let mut report = SpellReport { targets: Vec::new(), qi_change: 0, mp_change: 0 };
+        for (target, selected) in mask.into_iter().enumerate() {
+            if !selected {
+                continue;
+            }
+            let Some(actor) = self.actor(target) else { continue };
+            let missed = matches!(targets, SpellTargets::Single(_)) && !at_rest[target];
+            let mut poison_changed = false;
+            let (hp_change, hp_delta) = if missed {
+                (0, 0)
+            } else {
+                let mut delta = i32::from(item.amounts[0]);
+                if item.modes[0] == 1 {
+                    delta = actor.vitals.maximum.hp.wrapping_mul(delta) / 100;
+                }
+                // 6125 first rolls a poison only if no poison is active.
+                if item.use_kind == 1 {
+                    poison_changed = self.random_poison_on_hit(target);
+                }
+                for (index, &value) in item.conditions[..5].iter().enumerate() {
+                    if value == 1 {
+                        poison_changed |= self.set_poison(target, index, true).unwrap();
+                    }
+                }
+                self.apply_hp_packet(target, delta, source as i32)
+            };
+            report.targets.push(SpellTargetReport {
+                target, missed, hp_change, hp_delta, poison_changed,
+                charge_restarted: hp_change < 0 && self.recoil_charge(target, true),
+            });
+        }
+        report
     }
 
     pub(super) fn resolve_party_spell_packet(
@@ -1680,7 +1732,7 @@ mod tests {
         bag.add_stack(42, 7);
         bag.add_stack(6201, 8);
         let mut b = special_hit_fixture(914, 2);
-        b.enemy_bag.load(&bag, &data);
+        b.item_bag.load(&bag, &data);
         for expected in [
             Some(StackLoss { index: 0, id: 42, count: 7 }),
             Some(StackLoss { index: 0, id: 6201, count: 8 }),
@@ -1870,7 +1922,7 @@ mod tests {
             for seed in 0..256 {
                 let mut b = control_fixture(attack, seed);
                 let control = b.actor(0).unwrap().automatic_control().unwrap();
-                let order = choose(&b.actors, 0, control, [true; 11], &mut b.rng, &magic, &data, |_| learned);
+                let order = choose(&b.actors, 0, control, [true; 11], &mut b.rng, &magic, &data, &b.item_bag, |_| learned);
                 match order {
                     None => counts[0] += 1,
                     Some(Order::Attack(target)) => {
@@ -2027,7 +2079,7 @@ mod tests {
         for (seed, expected, draws) in [(16, 4106, 1026), (18, 304, 1025)] {
             let mut b = control_fixture(910, seed);
             let control = b.actor(0).unwrap().automatic_control().unwrap();
-            let result = choose(&b.actors, 0, control, [true; 11], &mut b.rng, &magic, &data, |_| true);
+            let result = choose(&b.actors, 0, control, [true; 11], &mut b.rng, &magic, &data, &b.item_bag, |_| true);
             let Some(Order::Cast { id, targets: SpellTargets::Group(mask), .. }) = result else {
                 panic!("missing group spell {expected}: {result:?}");
             };
@@ -2081,6 +2133,141 @@ mod tests {
         let mut magic = crate::openpal3::states::magic::MagicState::default();
         assert!(magic.learn(0, 4205, &data));
         (magic, data)
+    }
+
+    #[test]
+    fn confused_item_selection_stops_at_the_first_manual_slot_before_any_debit() {
+        use super::super::commands::{BattleCommands, CommandEvent, TurnGates};
+        use crate::openpal3::{loaders::stats::test_data_with_combat_items, states::{inventory::InventoryState, magic::MagicState}};
+        use fileformats::pal3::gdb::ItemDefinition;
+
+        let mut dart = ItemDefinition { id: 6101, category: 2, use_scope: 3, ..Default::default() };
+        dart.amounts[0] = -40;
+        let data = test_data_with_combat_items(&[], &[], &[dart]);
+        let mut bag = InventoryState::default();
+        bag.add_stack(6101, 1);
+        let magic = MagicState::default();
+        let gates = TurnGates { actor_idle: [true; 11], ui_open: false, external_mode_allows_turns: true };
+        for (manual, draws) in [(0, 1), (1, 1028), (2, 2055)] {
+            let mut actors = control_fixture(910, 46).actors;
+            actors[0] = actors[1].clone();
+            actors[2] = actors[1].clone();
+            let mut b = BattleState::new(actors, Opening::PartyReady, 46, 0);
+            for slot in 0..3 {
+                if slot != manual {
+                    b.apply_control(slot, TimedStatus::Confused);
+                }
+            }
+            b.item_bag.load(&bag, &data);
+            let mut commands = BattleCommands::new(b);
+            let mut queued = vec![];
+            commands.accept_turns_in_order(gates, |commands, slot| {
+                if commands.stop_for_manual_prompt(slot) {
+                    return Ok(false);
+                }
+                let id = commands.queue_automatic_party_order(slot, [true; 11], &magic, &data, |_| true)?.unwrap();
+                assert_eq!(commands.spell_action(id), Ok((slot, 6101)));
+                queued.push(slot);
+                Ok(true)
+            }).unwrap();
+            assert_eq!(queued, (0..manual).collect::<Vec<_>>());
+            assert_eq!(commands.battle().rng.draws(), draws);
+            assert_eq!(commands.first_manual([true; 11]), Some(manual));
+            assert_eq!(commands.battle().item_bag.attack_item(&data, false, 0, 10000), Some(6101));
+            let events = commands.advance_to(0.).unwrap();
+            assert_eq!(events.iter().filter(|e| matches!(e, CommandEvent::SpellReady { .. })).count(), manual);
+            assert_eq!(events.iter().filter(|e| matches!(e, CommandEvent::AttackItemSpent {
+                source: 0, item_id: 6101
+            })).count(), usize::from(manual > 0));
+            assert!(commands.advance_to(0.).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn confused_area_item_uses_mean_hp_but_keeps_disabled_slots_in_the_target_mask() {
+        use super::super::automatic::Order;
+        use crate::openpal3::{
+            loaders::stats::test_data_with_combat_items,
+            states::{inventory::InventoryState, magic::MagicState},
+        };
+        use fileformats::pal3::gdb::ItemDefinition;
+        let mut bag = InventoryState::default();
+        let items = [(6105, -30), (6110, -400), (6111, -600), (6123, -1200)].map(|(id, hp)| {
+            bag.add_stack(id, 1);
+            let mut item = ItemDefinition { id, category: 2, use_scope: 4, ..Default::default() };
+            item.amounts[0] = hp;
+            item
+        });
+        let data = test_data_with_combat_items(&[], &[], &items);
+        for (hp, enabled, expected) in [(1500, true, 6123), (0, true, 6105), (0, false, 6110)] {
+            let mut b = control_fixture(910, 133);
+            b.actors[10].as_mut().unwrap().vitals.current.hp = 400;
+            let mut other = b.actor(10).unwrap().clone();
+            other.vitals.current.hp = hp;
+            other.vitals.enabled = enabled;
+            b.actors[5] = Some(other);
+            b.item_bag.load(&bag, &data);
+            let order = b.party_order(0, [true; 11], &MagicState::default(), &data, |_| true);
+            let Some(Order::Throw { id, targets: SpellTargets::Group(mask) }) = order else {
+                panic!("expected group item, got {order:?}");
+            };
+            assert_eq!(id, expected);
+            assert_eq!(mask, std::array::from_fn(|i| i == 5 || i == 10));
+            assert_eq!(b.rng.draws(), 1026);
+        }
+    }
+
+    #[test]
+    fn attack_items_keep_the_captured_target_and_apply_poison_before_hp_cleanup() {
+        use fileformats::pal3::gdb::ItemDefinition;
+        let mut dart = ItemDefinition { id: 6103, ..Default::default() };
+        dart.conditions[4] = 1;
+        dart.amounts[0] = -20;
+        let mut b = control_fixture(910, 1);
+        let victim = SpellTargets::Single(1);
+        let miss = b.resolve_attack_item(0, &dart, victim, [false; 11]);
+        assert!(miss.targets[0].missed);
+        assert_eq!(b.actor(1).unwrap().vitals.current.hp, 10000);
+        assert!(!b.actor(1).unwrap().poison.active[4]);
+        b.actors[1].as_mut().unwrap().vitals.current.hp = 10;
+        let hit = b.resolve_attack_item(0, &dart, victim, [true; 11]);
+        assert_eq!(hit.targets[0].hp_change, -10);
+        assert!(!b.actor(1).unwrap().poison.active[4]);
+        // Same tick, still enabled: the second hit repeats lethal cleanup.
+        b.resolve_attack_item(0, &dart, victim, [true; 11]);
+        assert!(!b.actor(1).unwrap().poison.active[4]);
+        // Next tick, disabled: the HP path stops after the poison write.
+        assert!(b.normalize_resources()[1]);
+        let late = b.resolve_attack_item(0, &dart, victim, [true; 11]);
+        assert_eq!(late.targets[0].hp_change, 0);
+        assert!(b.actor(1).unwrap().poison.active[4]);
+        assert_eq!(b.actor(10).unwrap().vitals.current.hp, 8000);
+        assert_eq!(b.rng.draws(), 0);
+    }
+
+    #[test]
+    fn poison_pearl_skips_immune_or_poisoned_slots_and_restarts_charge_through_magic_barrier() {
+        use fileformats::pal3::gdb::ItemDefinition;
+        let mut pearl = ItemDefinition { id: 6125, use_kind: 1, ..Default::default() };
+        pearl.amounts[0] = -1800;
+        let mut b = control_fixture(910, 1);
+        b.actors[10].as_mut().unwrap().poison_immune = true;
+        b.set_defending(10, true);
+        b.timeline.set_progress(10, 0, 900, true);
+        let mask = SpellTargets::Group(std::array::from_fn(|i| i == 10));
+        let hit = b.resolve_attack_item(0, &pearl, mask, [false; 11]);
+        assert_eq!(hit.targets[0].hp_change, -900);
+        assert!(hit.targets[0].charge_restarted);
+        let meter = b.timeline.meter(10).unwrap();
+        assert!(meter.preparing && meter.action == 0);
+        assert_eq!(b.rng.draws(), 0);
+        b.actors[10].as_mut().unwrap().poison_immune = false;
+        for expected in [true, false] {
+            let hit = b.resolve_attack_item(0, &pearl, mask, [true; 11]);
+            assert_eq!(hit.targets[0].poison_changed, expected);
+            assert_eq!(b.rng.draws(), 1);
+            assert!(b.actor(10).unwrap().poison.active[1]);
+        }
     }
 
     #[test]
