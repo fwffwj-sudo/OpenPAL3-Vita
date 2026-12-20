@@ -82,4 +82,4 @@ cargo test -p shared --lib -- special_turn sword_boost swamp_replacement blood_c
 cargo test -p shared --lib -- shipped_special_turns --ignored --test-threads=1
 ```
 
-下一步优先验证状态 18 乱的攻击道具选择、扣减和多人同时就绪。随后按法术覆盖范围核对 235、229、214，并补测本轮增援在自然战斗下的演出、掉落和回图。
+[状态 18 乱的攻击道具选择、扣减和多人就绪](PAL3_CONFUSED_ITEMS.md)已完成受控对照。随后按法术覆盖范围核对 235、229、214，并补测本轮增援在自然战斗下的演出、掉落和回图。
