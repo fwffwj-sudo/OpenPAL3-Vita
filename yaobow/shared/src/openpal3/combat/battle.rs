@@ -327,6 +327,7 @@ impl RecoveryEffect {
 pub struct BattleState {
     pub(super) zhonglou_second_form: Option<Box<(PhysicalActor, AttackPattern)>>,
     pub(super) zhonglou_changed: bool,
+    summon_templates: Vec<PhysicalActor>,
     actors: [Option<PhysicalActor>; ACTOR_SLOTS],
     formation_slots: [Option<u8>; ACTOR_SLOTS],
     attack_patterns: [AttackPattern; ACTOR_SLOTS],
@@ -359,9 +360,25 @@ impl BattleState {
             actors[slot].as_ref().map(|actor| actor.effective_attributes().speed)
         });
         let timeline = InitiativeTimeline::new(speeds, opening, &mut rng);
+        // 0x4f8bb0 reads the role definition again, including the full steal
+        // pool. Snapshot each summonable species before any combat mutations.
+        let summon_templates = [7378, 7395].into_iter().filter_map(|id| {
+            let base = actors[5..].iter().flatten().find(|a| a.role_id == Some(id))?;
+            let mut summon = PhysicalActor::new(base.level, base.attributes, base.vitals.maximum);
+            summon.role_id = base.role_id;
+            summon.normal_attack = base.normal_attack;
+            summon.normal_attack_poison = base.normal_attack_poison;
+            summon.poison_immune = base.poison_immune;
+            summon.turn_escape_chance = base.turn_escape_chance;
+            summon.steal_pool = base.steal_pool;
+            summon.element_table = base.element_table;
+            // No opening barrier, ordinary qi gain, or random opening meter.
+            Some(summon)
+        }).collect();
         Self {
             zhonglou_second_form: None,
             zhonglou_changed: false,
+            summon_templates,
             actors,
             formation_slots: [None; ACTOR_SLOTS],
             attack_patterns: [AttackPattern::Single; ACTOR_SLOTS],
@@ -1166,6 +1183,39 @@ impl BattleState {
         Ok(poison)
     }
 
+    /// Tail of 0x4ecb20, after poison and expiry, before HP normalization.
+    pub(super) fn special_turn(&mut self, source: usize, processed: i32) -> Option<usize> {
+        if source < 5 {
+            return None;
+        }
+        let actor = self.actors[source].as_mut()?;
+        let role = actor.role_id?;
+        let threshold = match (role, processed) {
+            (7372, 3) if !actor.vitals.invulnerable => {
+                actor.turn_effects.attributes[0] = 5;
+                return None;
+            }
+            (7378, 3..) => 51,
+            (7395, 2) => 205,
+            _ => return None,
+        };
+        // Even a full formation consumes this draw. Only 7378 may overwrite
+        // a disabled actor. Zero HP alone does not free an occupied slot.
+        if self.rng.next_u15() % 1024 >= threshold {
+            return None;
+        }
+        let slot = (5..ACTOR_SLOTS).find(|&i| {
+            self.actor(i).is_none_or(|a| role == 7378 && !a.vitals.enabled)
+        })?;
+        let summon = self.summon_templates.iter().find(|a| a.role_id == Some(role))?.clone();
+        self.timeline.replace_actor(slot, summon.attributes.speed);
+        self.actors[slot] = Some(summon);
+        self.formation_slots[slot] = Some((slot - 4) as u8);
+        self.attack_patterns[slot] = AttackPattern::Single;
+        self.pending_deaths[slot] = false;
+        Some(slot)
+    }
+
     /// Native poison phase 0x4f48c0, once per accepted actor-turn boundary.
     /// The host must honor native idle/UI/round-limit gates; elapsed time and
     /// readiness alone must not synthesize extra poison ticks.
@@ -1411,6 +1461,110 @@ mod tests {
         actor.normal_attack = 924;
         actor.qi_gain = 8;
         actor
+    }
+
+    #[test]
+    fn special_turn_thresholds_and_occupied_slots_match_native_rolls() {
+        // First ten-bit rolls for these seeds are 50, 51, 204 and 205.
+        for (id, turn, seed, expected, draws) in [
+            (7378, 2, 1258, None, 0),
+            (7378, 3, 1258, Some(6), 1),
+            (7378, 4, 4, None, 1),
+            (7378, 5, 1258, Some(6), 1),
+            (7395, 1, 678, None, 0),
+            (7395, 2, 678, Some(7), 1),
+            (7395, 2, 51, None, 1),
+            (7395, 3, 678, None, 0),
+        ] {
+            let mut actors = std::array::from_fn(|i| matches!(i, 5 | 6 | 10).then(actor));
+            actors[5].as_mut().unwrap().vitals.current.hp = 0;
+            let dead = actors[6].as_mut().unwrap();
+            dead.vitals.current.hp = 0;
+            dead.vitals.enabled = false;
+            actors[10].as_mut().unwrap().role_id = Some(id);
+            let mut b = BattleState::new(actors, Opening::PartyReady, seed, 0);
+            assert_eq!(b.special_turn(10, turn), expected);
+            assert_eq!(b.rng.draws(), draws);
+            assert_eq!(b.actor(5).unwrap().vitals.current.hp, 0);
+        }
+        for (id, turn) in [(7378, 3), (7395, 2)] {
+            let mut actors = std::array::from_fn(|i| (i >= 5).then(actor));
+            actors[5].as_mut().unwrap().vitals.removed = true;
+            actors[10].as_mut().unwrap().role_id = Some(id);
+            let mut b = BattleState::new(actors, Opening::PartyReady, 1, 0);
+            assert_eq!(b.special_turn(10, turn), None);
+            assert_eq!(b.rng.draws(), 1);
+        }
+    }
+
+    #[test]
+    fn blood_cloud_summon_can_summon_again_without_inheriting_opening_or_live_effects() {
+        let mut actors = std::array::from_fn(|_| None);
+        let mut cloud = actor();
+        cloud.role_id = Some(7395);
+        cloud.turn_effects.status = Some((TimedStatus::PhysicalBarrier, 4));
+        cloud.steal_pool.money = 33;
+        actors[10] = Some(cloud);
+        let mut b = BattleState::new(actors, Opening::PartyReady, 1, 0);
+        let source = b.actors[10].as_mut().unwrap();
+        source.steal_pool.money = 0;
+        source.vitals.current.hp = 1;
+        source.vitals.invulnerable = true;
+        assert_eq!(b.special_turn(10, 2), Some(5));
+        assert_eq!(b.special_turn(5, 2), Some(6));
+        for slot in [5, 6] {
+            let a = b.actor(slot).unwrap();
+            assert_eq!(a.vitals.current, a.vitals.maximum);
+            assert!(!a.vitals.invulnerable);
+            assert_eq!(a.turn_effects, TurnEffects::default());
+            assert_eq!((a.qi_gain, a.steal_pool.money), (0, 33));
+            assert_eq!(b.formation_slots[slot], Some((slot - 4) as u8));
+        }
+        assert_eq!(b.rng.draws(), 2);
+    }
+
+    #[test]
+    fn settlement_counts_the_current_enemy_in_a_reused_slot_only_once() {
+        use super::super::{lifecycle::BattleOutcome, settlement::BattleSettlement};
+        use crate::openpal3::{
+            loaders::stats::test_data_with_combat_items, states::persistent_state::PersistentState,
+        };
+        use fileformats::pal3::gdb::{ItemDefinition, RoleDefinition};
+        let data = test_data_with_combat_items(
+            &[
+                RoleDefinition { id: 7302, experience: 100, money: 10, ..Default::default() },
+                RoleDefinition {
+                    id: 7378, experience: 20, money: 3, reward_item: 42, reward_item_count: 1,
+                    ..Default::default()
+                },
+            ],
+            &[],
+            &[ItemDefinition { id: 6603, category: 11, ..Default::default() }],
+        );
+        let save = PersistentState::new("OpenPAL3".into());
+        let mut actors = std::array::from_fn(|i| matches!(i, 5 | 10).then(actor));
+        actors[0] = Some(PhysicalActor::new(
+            1, save.stats().attributes(0, &data).unwrap(), Resources { hp: 10, qi: 0, mp: 0 },
+        ));
+        actors[5].as_mut().unwrap().role_id = Some(7302);
+        actors[10].as_mut().unwrap().role_id = Some(7378);
+        let mut b = BattleState::new(actors, Opening::PartyReady, 1, 0);
+        b.apply_hp(5, -10000, 0);
+        assert!(b.normalize_resources()[5]);
+        assert_eq!(b.special_turn(10, 3), Some(5));
+        assert!(b.actor(5).unwrap().death_credit.is_none());
+        assert!(!b.take_deaths()[5]);
+        let escape = BattleSettlement::prepare_escape(&b, &save, &data, true).unwrap();
+        assert_eq!(escape.report().money_gained, 0);
+        assert_eq!(escape.report().pending_experience[0], 0);
+        for slot in [5, 10] {
+            b.apply_hp(slot, -10000, -1);
+        }
+        b.normalize_resources();
+        let win = BattleSettlement::prepare(&b, &save, &data, BattleOutcome::Victory, true).unwrap();
+        assert_eq!(win.report().pending_experience[0], 40);
+        assert_eq!(win.report().money_gained, 6);
+        assert_eq!(win.report().items, [(42, 1), (42, 1)]);
     }
 
     #[test]

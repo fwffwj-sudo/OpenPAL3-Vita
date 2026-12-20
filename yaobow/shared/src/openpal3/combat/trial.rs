@@ -79,6 +79,17 @@ struct ActiveTrial {
 
 const DAMAGE_NUMBER_SECS: f32 = 1.2;
 
+fn number_duplicate_enemies(names: &mut [String; ACTOR_SLOTS]) {
+    let base_names = names.clone();
+    for (slot, name) in names.iter_mut().enumerate().skip(5) {
+        let matches = |other: &&String| other.as_str() == name.as_str();
+        if !name.is_empty() && base_names[5..].iter().filter(matches).count() > 1 {
+            let ordinal = base_names[5..=slot].iter().filter(matches).count();
+            *name = format!("{name} {ordinal}");
+        }
+    }
+}
+
 /// Confirmation belongs to the trial UI. It can advance one callback, but
 /// must never stand in for the ending group's completion signal.
 #[derive(Default)]
@@ -439,14 +450,7 @@ impl ActiveTrial {
                 }
             }
         }
-        let base_names = names.clone();
-        for (slot, name) in names.iter_mut().enumerate().skip(5) {
-            let matches = |other: &&String| other.as_str() == name.as_str();
-            if !name.is_empty() && base_names[5..].iter().filter(matches).count() > 1 {
-                let ordinal = base_names[5..=slot].iter().filter(matches).count();
-                *name = format!("{name} {ordinal}");
-            }
-        }
+        number_duplicate_enemies(&mut names);
         let mut host = Box::new(BattlePresentationHost::new(
             arena,
             BattleCommands::new(setup.battle),
@@ -546,9 +550,26 @@ impl ActiveTrial {
                     .context("Missing second form")?.name.clone();
             }
             if step.entry_finished && !std::mem::replace(&mut self.framed_formation, true) {
-                self.host.arena().frame_formation();
+                self.host.arena().frame_formation(true);
             }
             step.play_motion_audio(state)?;
+            if let Some(turns) = &step.turns
+                && turns.turns.iter().any(|turn| turn.summoned.is_some())
+            {
+                let data = state.asset_mgr().stats_data();
+                for (slot, name) in self.names.iter_mut().enumerate().skip(5) {
+                    if turns.replaced(slot) {
+                        self.damage_numbers[slot].clear();
+                        self.spell_flashes[slot] = 0.;
+                        self.impacts[slot] = 0.;
+                    }
+                    let Some(id) = self.host.commands().battle().actor(slot).and_then(|a| a.role_id)
+                        else { continue };
+                    let role = data.combat_role(id).context("Missing enemy after summon")?;
+                    *name = if role.name.is_empty() { role.model.clone() } else { role.name.clone() };
+                }
+                number_duplicate_enemies(&mut self.names);
+            }
             for (source, melee) in &step.melees {
                 for hit in &melee.hits {
                     if let Some(loss) = hit.stack_loss {
@@ -611,6 +632,9 @@ impl ActiveTrial {
             }
             if let Some(turns) = &step.turns {
                 for turn in &turns.turns {
+                    if turns.replaced(turn.source) {
+                        continue;
+                    }
                     for poison in &turn.poison {
                         if poison.hp_change != 0 {
                             self.show_damage(turn.source, DamageValue::Hp(poison.hp_change));
@@ -1672,6 +1696,108 @@ mod tests {
         assert_eq!(persistent.borrow().battle_fields(), settled);
         assert_eq!(driver.take_return_to_title(), !returned);
         scenes.unload_all_scenes();
+    }
+
+    #[test]
+    #[ignore = "requires PAL3_ASSET_PATH; CPU scene with controlled turn crossings"]
+    fn shipped_special_turns_install_two_independent_enemies_in_the_arena() {
+        use super::super::{battle::BattleState, timeline::READY_THRESHOLD};
+        let _ui = TRIAL_UI.lock().unwrap_or_else(|error| error.into_inner());
+        let assets = Rc::new(AssetManager::new(
+            Rc::new(UnusedFactory),
+            Rc::new(packfs::init_virtual_fs(std::env::var("PAL3_ASSET_PATH").unwrap(), None)),
+        ));
+        let data = assets.stats_data();
+        let persistent = Rc::new(RefCell::new(PersistentState::new("OpenPAL3".into())));
+        let mut state = GlobalState::new(assets.clone(), Rc::new(SilentAudio), persistent.clone());
+        let scenes: ComRc<ISceneManager> = ComRc::from_object(DefaultSceneManager::new());
+        let adventure = assets.load_scn("q01", "x");
+        scenes.push_scene(adventure.clone());
+        adventure.set_active(true);
+        let mut context = imgui::Context::create();
+        context.set_ini_filename(None);
+        context.io_mut().display_size = [960., 544.];
+        context.fonts().build_rgba32_texture();
+        state.request_story_battle([7302, 7378, 7395, 7372, 0, 0]).unwrap();
+        let mut driver = StoryBattleTrial::default();
+        for _ in 0..600 {
+            driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false);
+            context.render();
+            assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
+            let host = &driver.active.as_ref().unwrap().host;
+            if host.entry_finished() {
+                break;
+            }
+            host.arena().scene.set_active(true);
+            scenes.scene().unwrap().update(1. / 60.);
+        }
+        let host = &mut driver.active.as_mut().unwrap().host;
+        assert!(host.entry_finished());
+        let old = host.arena().actor(5).unwrap().name();
+        assert!(host.arena().actor(9).is_none());
+        let battle = host.commands_mut_for_test().battle_mut_for_test();
+        let time = battle.timeline().time();
+        let mut actors = std::array::from_fn(|i| battle.actor(i).cloned());
+        let hero = &mut actors[0].as_mut().unwrap().vitals;
+        hero.current.hp = 10000;
+        hero.maximum.hp = 10000;
+        let ko = &mut actors[5].as_mut().unwrap().vitals;
+        ko.current.hp = 0;
+        ko.enabled = false;
+        // Seed 1 gives 41 then 35. Accumulate crossings without issuing
+        // orders, then let the rendered host accept one per slot per frame.
+        *battle = BattleState::new(actors, Opening::EnemiesReady, 1, battle.money());
+        let timeline = battle.timeline_mut();
+        timeline.set_running(true);
+        for i in 1..=3 {
+            for slot in 6..=8 {
+                timeline.set_progress(slot, READY_THRESHOLD - 1, 0, false);
+            }
+            assert!(timeline.advance_to(i as f32 * 0.01, std::array::from_fn(|s| (6..=8).contains(&s))));
+        }
+        for slot in 5..=8 {
+            timeline.reset_progress(slot);
+        }
+        for slot in [0, 6, 7, 8] {
+            timeline.hold_actor(slot, true);
+        }
+        assert!(timeline.advance_to(time, [false; ACTOR_SLOTS]));
+        for _ in 0..3 {
+            driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false);
+            context.render();
+            assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
+        }
+        let active = driver.active.as_mut().unwrap();
+        let host = &mut active.host;
+        assert_ne!(host.arena().actor(5).unwrap().name(), old);
+        assert_eq!(host.commands().battle().actor(8).unwrap().effective_attributes().attack, 288);
+        assert_eq!(host.commands().battle().rng().draws(), 2);
+        for (slot, id, ordinal) in [(5, 7378, 1), (9, 7395, 2)] {
+            assert!(host.arena().actor_at_rest(slot).unwrap());
+            assert_eq!(active.names[slot], format!("{} {ordinal}", data.combat_role(id).unwrap().name));
+            assert_eq!(host.commands().battle().actor(slot).unwrap().role_id, Some(id));
+            assert_eq!(host.commands().processed_turns()[slot], 0);
+            host.commands_mut_for_test().battle_mut_for_test().timeline_mut()
+                .set_progress(slot, READY_THRESHOLD, 0, false);
+        }
+        assert_eq!(host.commands().ready_actors().collect::<Vec<_>>(), [5, 9]);
+        let mut acted = [false; ACTOR_SLOTS];
+        host.arena().scene.set_active(true);
+        for _ in 0..600 {
+            host.queue_ready_trial_orders(&data, persistent.borrow().magic()).unwrap();
+            let step = host.advance_trial(1. / 60., &mut active.terminal).unwrap();
+            host.arena().scene.update(1. / 60.);
+            for (slot, melee) in step.melees {
+                acted[slot] |= !melee.hits.is_empty();
+            }
+            for (slot, cast) in step.casts {
+                acted[slot] |= cast.callback.is_some_and(|step| step.effect.is_some());
+            }
+            if acted[5] && acted[9] {
+                break;
+            }
+        }
+        assert!(acted[5] && acted[9], "{acted:?}");
     }
 
     #[test]

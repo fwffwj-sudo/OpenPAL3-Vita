@@ -34,6 +34,19 @@ pub struct InitiativeMeter {
 }
 
 impl InitiativeMeter {
+    fn new(speed: i32, ready: i32) -> Self {
+        let rate = speed.wrapping_add(4).wrapping_mul(5) as u8;
+        Self {
+            ready,
+            action: 0,
+            ready_crossings: 0,
+            ready_rate: rate,
+            action_rate: rate,
+            preparing: false,
+            held: false,
+        }
+    }
+
     pub fn held(&self) -> bool {
         self.held
     }
@@ -53,7 +66,6 @@ impl InitiativeTimeline {
     pub fn new(speeds: [Option<i32>; ACTOR_SLOTS], opening: Opening, rng: &mut CombatRng) -> Self {
         let meters = std::array::from_fn(|slot| {
             let speed = speeds[slot]?;
-            let rate = speed.wrapping_add(4).wrapping_mul(5) as u8;
             let ready = match opening {
                 Opening::Normal => speed
                     .wrapping_mul(638)
@@ -73,15 +85,7 @@ impl InitiativeTimeline {
                     }
                 }
             };
-            Some(InitiativeMeter {
-                ready,
-                action: 0,
-                ready_crossings: 0,
-                ready_rate: rate,
-                action_rate: rate,
-                preparing: false,
-                held: false,
-            })
+            Some(InitiativeMeter::new(speed, ready))
         });
         Self {
             meters,
@@ -188,10 +192,8 @@ impl InitiativeTimeline {
     }
 
     pub(super) fn replace_actor(&mut self, slot: usize, speed: i32) {
-        self.reset_progress(slot);
-        self.hold_actor(slot, false);
-        self.set_speed(slot, speed);
-        self.meter_mut(slot).unwrap().ready_crossings = 0;
+        self.meters[slot] = Some(InitiativeMeter::new(speed, 0));
+        self.ready_since[slot] = None;
     }
 
     /// Native 0x4db5c0/0x4dba60 truncate meter progress on every tick.

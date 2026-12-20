@@ -1257,6 +1257,8 @@ pub struct BattlePresentationHost {
         std::rc::Rc<fileformats::pal3::effect_link::EffectLinks>,
     )>,
     trial_enemy_profiles: [Option<EnemyAiProfile>; ACTOR_SLOTS],
+    trial_assets: Option<std::rc::Rc<crate::openpal3::asset_manager::AssetManager>>,
+    summon_serial: u32,
     zhonglou_model: Option<crosscom::ComRc<radiance::comdef::IEntity>>,
     trial_enemy_retry_at: [f32; ACTOR_SLOTS],
     actor_tasks: [ActorTaskQueue<Phase>; ACTOR_SLOTS],
@@ -1311,6 +1313,8 @@ impl BattlePresentationHost {
             casts: std::array::from_fn(|_| None),
             trial_casting: None,
             trial_enemy_profiles: [None; ACTOR_SLOTS],
+            trial_assets: None,
+            summon_serial: 0,
             zhonglou_model: None,
             trial_enemy_retry_at: [0.; ACTOR_SLOTS],
             actor_tasks: std::array::from_fn(|_| ActorTaskQueue::default()),
@@ -1338,6 +1342,7 @@ impl BattlePresentationHost {
     ) -> Result<()> {
         let data = assets.stats_data();
         let links = assets.combat_effect_links();
+        self.trial_assets = Some(assets.clone());
         if self.commands.battle().zhonglou_second_form.is_some() {
             let role = data.combat_role(739).context("Missing Zhonglou second form")?;
             self.zhonglou_model = Some(crate::openpal3::scene::create_mv3_entity(
@@ -2420,12 +2425,21 @@ impl BattlePresentationHost {
                 })
                 .map_err(|error| anyhow::anyhow!("Cannot accept rendered actor turn: {error:?}"))?;
             self.round_limit_reached |= turns.round_limit_reached;
+            for turn in &turns.turns {
+                if let Some(slot) = turn.summoned {
+                    self.install_summon(turn.source, slot)?;
+                    report.disabled[slot] = false;
+                }
+            }
             self.apply_death_presentations()?;
             let disabled = self.commands.normalize_resources();
             for (slot, disabled) in disabled.into_iter().enumerate() {
                 report.disabled[slot] |= disabled;
             }
             for turn in &turns.turns {
+                if turns.replaced(turn.source) {
+                    continue;
+                }
                 if turn.escaped {
                     let slot = turn.source;
                     let entity = self.arena.actor(slot).context("Missing escaping actor")?;
@@ -2626,6 +2640,38 @@ impl BattlePresentationHost {
         }
     }
 
+    fn clear_actor_presentations(&mut self, slot: usize) {
+        self.queued[slot] = None;
+        self.casts[slot] = None;
+        self.melees[slot] = None;
+        self.guards[slot] = None;
+        self.actor_tasks[slot] = ActorTaskQueue::default();
+        self.idle_reactions[slot] = None;
+        self.reaction_playback[slot] = None;
+        self.guard_idle_playback[slot] = None;
+        self.trial_enemy_retry_at[slot] = 0.;
+    }
+
+    fn install_summon(&mut self, source: usize, slot: usize) -> Result<()> {
+        let assets = self.trial_assets.as_ref().context("Missing summon assets")?;
+        let profile = self.trial_enemy_profiles[source].context("Missing summoner profile")?;
+        let data = assets.stats_data();
+        let role = data.combat_role(profile.role_id).context("Missing summon role")?;
+        // Replacing the same species twice must not remove the new entity by name.
+        self.summon_serial += 1;
+        let model = crate::openpal3::scene::create_mv3_entity(
+            assets.clone(), &role.model, "z1",
+            format!("trial-summon-{slot}-{}", self.summon_serial), true,
+        ).map_err(|err| anyhow::anyhow!("Cannot load summon {}: {err:?}", role.id))?;
+        self.clear_actor_presentations(slot);
+        self.arena.install_summon(slot, model.clone())?;
+        MeleePresentation::preflight_actor(self.commands.battle(), slot, &model)?;
+        HitReaction::preflight(self.commands.battle(), slot, &model)?;
+        self.trial_enemy_profiles[slot] = Some(profile);
+        log::info!("PAL3 slot {source} summoned {} in slot {slot}", role.id);
+        Ok(())
+    }
+
     fn apply_death_presentations(&mut self) -> Result<()> {
         // Called between marker scans. Retire B38 before its old casting or
         // melee task can act on the newly populated slot in this same frame.
@@ -2633,13 +2679,7 @@ impl BattlePresentationHost {
             && self.commands.battle().actor(10).and_then(|a| a.role_id) == Some(739)
         {
             let model = self.zhonglou_model.take().unwrap();
-            self.queued[10] = None;
-            self.casts[10] = None;
-            self.melees[10] = None;
-            self.actor_tasks[10] = ActorTaskQueue::default();
-            self.idle_reactions[10] = None;
-            self.reaction_playback[10] = None;
-            self.trial_enemy_retry_at[10] = 0.;
+            self.clear_actor_presentations(10);
             self.arena.replace_actor(10, model.clone())?;
             MeleePresentation::preflight_actor(self.commands.battle(), 10, &model)?;
             HitReaction::preflight(self.commands.battle(), 10, &model)?;

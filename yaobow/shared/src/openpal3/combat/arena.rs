@@ -160,19 +160,20 @@ pub struct BattleArena {
     pub scene: ComRc<IScene>,
     pub selection: ArenaSelection,
     pub rest_positions: [Option<Vec3>; ACTOR_SLOTS],
+    enemy_positions: [Vec3; ACTOR_SLOTS - 5],
     actors: [Option<ComRc<IEntity>>; ACTOR_SLOTS],
 }
 
 impl BattleArena {
     /// Pull the ordinary gameplay camera back along its original viewing axis.
     /// Measure the actual occupied formation, including headroom for tall actors.
-    pub(super) fn frame_formation(&self) {
+    pub(super) fn frame_formation(&self, initial: bool) {
         let mut camera = self.scene.camera_mut();
         let matrix = camera.transform().matrix();
         let view = radiance::math::Mat44::inversed(&matrix);
         let view = view.floats();
         let projection = camera.projection_matrix().floats();
-        let mut retreat = 125.0f32;
+        let mut retreat = if initial { 125.0f32 } else { 0. };
         for point in self.rest_positions.iter().flatten() {
             for height in [0., 105.] {
                 let p = [point.x, point.y + height, point.z, 1.];
@@ -240,6 +241,7 @@ impl BattleArena {
             scene,
             selection,
             rest_positions,
+            enemy_positions: std::array::from_fn(|i| config.positions[5 + i]),
             actors: std::array::from_fn(|_| None),
         })
     }
@@ -278,6 +280,16 @@ impl BattleArena {
         drop(transform);
         self.scene.add_entity(entity.clone());
         self.actors[slot] = Some(entity);
+        Ok(())
+    }
+
+    pub(super) fn install_summon(&mut self, slot: usize, entity: ComRc<IEntity>) -> Result<()> {
+        if self.actors[slot].is_some() {
+            return self.replace_actor(slot, entity);
+        }
+        self.rest_positions[slot] = Some(self.enemy_positions[slot - 5]);
+        self.add_actor(slot, entity)?;
+        self.frame_formation(false);
         Ok(())
     }
 

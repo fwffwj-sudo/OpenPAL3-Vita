@@ -103,8 +103,7 @@ impl BattleSetup {
             actor.poison_immune =
                 definition.status_immune || definition.model.starts_with(['B', 'b']);
             actor.turn_escape_chance = definition.turn_escape_chance;
-            actor.unsupported_turn_effects = !(0.0..=100.0).contains(&actor.turn_escape_chance)
-                || matches!(id, 7372 | 7378 | 7395);
+            actor.unsupported_turn_effects = !(0.0..=100.0).contains(&actor.turn_escape_chance);
             actor.steal_pool = StealPool {
                 money: i32::from(definition.stealable_money),
                 item_id: definition.stealable_item,

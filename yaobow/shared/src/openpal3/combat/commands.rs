@@ -132,12 +132,20 @@ pub struct AcceptedTurn {
     pub processed: i32,
     pub poison: Vec<PoisonTick>,
     pub escaped: bool,
+    pub summoned: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnReport {
     pub turns: Vec<AcceptedTurn>,
     pub round_limit_reached: bool,
+}
+
+impl TurnReport {
+    // A later slot can replace an earlier actor in this same dispatch.
+    pub(super) fn replaced(&self, slot: usize) -> bool {
+        self.turns.iter().any(|turn| turn.summoned == Some(slot))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -221,12 +229,16 @@ impl BattleCommands {
     // orders aimed at the slot survive, orders issued by the old actor expire.
     fn discard_replaced_actor_orders(&mut self) {
         if std::mem::take(&mut self.battle.zhonglou_changed) {
-            self.processed_turns[10] = 0;
-            self.target_at_rest[10] = true;
-            for command in &mut self.queue {
-                if command.is_some_and(|order| order.source == 10) {
-                    *command = None;
-                }
+            self.discard_slot_orders(10);
+        }
+    }
+
+    fn discard_slot_orders(&mut self, slot: usize) {
+        self.processed_turns[slot] = 0;
+        self.target_at_rest[slot] = true;
+        for command in &mut self.queue {
+            if command.is_some_and(|order| order.source == slot) {
+                *command = None;
             }
         }
     }
@@ -1073,11 +1085,17 @@ impl BattleCommands {
                             || (command.kind == CommandKind::Attack && command.target == slot)
                     })
                     && self.battle.try_enemy_escape(slot);
+                let processed = self.processed_turns[slot];
+                let summoned = self.battle.special_turn(slot, processed);
+                if let Some(destination) = summoned {
+                    self.discard_slot_orders(destination);
+                }
                 report.turns.push(AcceptedTurn {
                     source: slot,
-                    processed: self.processed_turns[slot],
+                    processed,
                     poison,
                     escaped,
+                    summoned,
                 });
             }
             // 0x513925 tests 17/14 after expiry and poison. A new effect
@@ -2291,6 +2309,106 @@ mod tests {
             32767
         );
         assert_eq!(commands.battle().actor(0).unwrap().vitals.current.hp, 10000);
+    }
+
+    #[test]
+    fn sword_boost_starts_on_the_third_accepted_turn_and_expires_on_the_eighth() {
+        use crate::openpal3::combat::battle::TurnEffects;
+        for blocked in [false, true] {
+            let mut enemy = battle().actor(5).unwrap().clone();
+            enemy.role_id = Some(7372);
+            enemy.attributes.attack = 230;
+            enemy.vitals.invulnerable = blocked;
+            let mut flags = [false; 23];
+            flags[6] = !blocked;
+            enemy.turn_effects = TurnEffects::from_initial(&flags).unwrap();
+            let mut actors = std::array::from_fn(|_| None);
+            actors[5] = Some(enemy);
+            let mut commands = BattleCommands::new(BattleState::new(actors, Opening::PartyReady, 1, 0));
+            commands.set_running(true);
+            for turn in 1..=9 {
+                commands.battle.timeline_mut().set_progress(5, READY_THRESHOLD - 1, 0, false);
+                commands.advance_to(turn as f32).unwrap();
+                let mut gates = idle_turns();
+                gates.actor_idle[5] = false;
+                assert!(commands.accept_turns(gates).unwrap().turns.is_empty());
+                let report = commands.accept_turns(idle_turns()).unwrap();
+                assert_eq!(report.turns[0].processed, turn);
+                assert!(commands.accept_turns(idle_turns()).unwrap().turns.is_empty());
+                let expected = match turn {
+                    _ if blocked => 230,
+                    1 | 2 => 172,
+                    3..=7 => 288,
+                    _ => 230,
+                };
+                assert_eq!(commands.battle().actor(5).unwrap().effective_attributes().attack, expected);
+            }
+            assert_eq!(commands.battle().rng().draws(), 0);
+        }
+    }
+
+    #[test]
+    fn lethal_poison_does_not_cancel_a_summon_before_normalization() {
+        let mut swamp = battle().actor(5).unwrap().clone();
+        swamp.role_id = Some(7378);
+        swamp.vitals.current.hp = 1;
+        let mut actors = std::array::from_fn(|_| None);
+        actors[5] = Some(swamp);
+        let mut commands = BattleCommands::new(BattleState::new(actors, Opening::PartyReady, 1, 0));
+        commands.set_running(true);
+        for turn in 1..=3 {
+            commands.battle.timeline_mut().set_progress(5, READY_THRESHOLD - 1, 0, false);
+            commands.advance_to(turn as f32).unwrap();
+            if turn == 3 {
+                assert!(commands.battle.set_poison(5, 3, true).unwrap());
+            }
+            let report = commands.accept_turns(idle_turns()).unwrap();
+            if turn == 3 {
+                assert_eq!(report.turns[0].poison[0].hp_change, -1);
+                assert_eq!(report.turns[0].summoned, Some(6));
+            }
+        }
+        assert!(commands.normalize_resources()[5]);
+        assert!(commands.battle().actor(6).unwrap().vitals.enabled);
+        assert!(!commands.enemies_disabled());
+    }
+
+    #[test]
+    fn swamp_replacement_discards_only_orders_from_the_dead_slot_and_resets_its_clock() {
+        let fixture = battle();
+        let mut actors = std::array::from_fn(|slot| fixture.actor(slot).cloned());
+        let mut swamp = fixture.actor(5).unwrap().clone();
+        swamp.role_id = Some(7378);
+        swamp.attributes.speed = 5;
+        actors[10] = Some(swamp);
+        let dead = actors[5].as_mut().unwrap();
+        dead.vitals.current.hp = 0;
+        dead.vitals.enabled = false;
+        let mut commands = BattleCommands::new(BattleState::new(actors, Opening::PartyReady, 1, 0));
+        commands.set_running(true);
+        for turn in 1..=3 {
+            commands.battle.timeline_mut().set_progress(10, READY_THRESHOLD - 1, 0, false);
+            commands.advance_to(turn as f32).unwrap();
+            if turn < 3 {
+                assert_eq!(commands.accept_turns(idle_turns()).unwrap().turns[0].summoned, None);
+            }
+        }
+        let old = commands.insert_command(5, 0, CommandKind::Attack).unwrap();
+        let incoming = commands.insert_command(0, 5, CommandKind::Attack).unwrap();
+        commands.processed_turns[5] = 6;
+        commands.battle.timeline_mut().set_progress(5, 0, 500, true);
+        commands.battle.timeline_mut().hold_actor(5, true);
+        let report = commands.accept_turns(idle_turns()).unwrap();
+        assert_eq!(report.turns[0].summoned, Some(5));
+        assert_eq!(commands.find(old), Err(CommandError::UnknownAction));
+        assert!(commands.find(incoming).is_ok());
+        assert_eq!((commands.processed_turns()[5], commands.rounds()), (0, 3));
+        let meter = commands.battle().timeline().meter(5).unwrap();
+        assert_eq!((meter.ready, meter.action, meter.ready_crossings), (0, 0, 0));
+        assert_eq!((meter.ready_rate, meter.action_rate), (45, 45));
+        assert!(!meter.held() && !meter.preparing);
+        assert!(commands.accept_turns(idle_turns()).unwrap().turns.is_empty());
+        assert_eq!(commands.battle().rng().draws(), 1);
     }
 
     #[test]
