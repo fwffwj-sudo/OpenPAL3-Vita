@@ -176,16 +176,17 @@ impl AssetManager {
     }
 
     pub fn combat_effect_catalog(&self) -> Rc<EffectCatalog> {
+        self.try_combat_effect_catalog().expect("Invalid PAL3 combat effect catalog")
+    }
+
+    pub(crate) fn try_combat_effect_catalog(&self) -> io::Result<Rc<EffectCatalog>> {
         assert!(self.game == GameType::PAL3);
-        self.combat_effect_catalog
-            .get_or_init(|| {
-                let bytes = self
-                    .vfs
-                    .read_to_end(self.basedata_path.join("cbdata/flexeff.data"))
-                    .expect("Cannot read PAL3 combat effect catalog");
-                Rc::new(EffectCatalog::read(&bytes).expect("Invalid PAL3 combat effect catalog"))
-            })
-            .clone()
+        if let Some(data) = self.combat_effect_catalog.get() {
+            return Ok(data.clone());
+        }
+        let bytes = self.vfs.read_to_end(self.basedata_path.join("cbdata/flexeff.data"))?;
+        let data = Rc::new(EffectCatalog::read(&bytes)?);
+        Ok(self.combat_effect_catalog.get_or_init(|| data).clone())
     }
 
     pub fn component_factory(&self) -> Rc<dyn ComponentFactory> {

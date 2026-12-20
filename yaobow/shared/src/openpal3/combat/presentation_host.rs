@@ -963,6 +963,8 @@ mod tests {
                         expected["now"].as_f64().unwrap() as f32,
                         [true; ACTOR_SLOTS],
                         &data,
+                        &mut host.pearl_effects,
+                        Some(&assets),
                     )
                     .unwrap();
                 effects += usize::from(
@@ -1261,6 +1263,7 @@ pub struct BattlePresentationHost {
     melees: [Option<MeleePresentation>; ACTOR_SLOTS],
     guards: [Option<GuardPresentation>; ACTOR_SLOTS],
     casts: [Option<CastingPresentation>; ACTOR_SLOTS],
+    pearl_effects: super::pearl_movie::PearlEffects,
     trial_casting: Option<(
         std::rc::Rc<crate::openpal3::loaders::stats::StatsData>,
         std::rc::Rc<fileformats::pal3::effect_link::EffectLinks>,
@@ -1321,6 +1324,7 @@ impl BattlePresentationHost {
             melees: std::array::from_fn(|_| None),
             guards: std::array::from_fn(|_| None),
             casts: std::array::from_fn(|_| None),
+            pearl_effects: super::pearl_movie::PearlEffects::default(),
             trial_casting: None,
             trial_enemy_profiles: [None; ACTOR_SLOTS],
             party_scan: PartyScan::Pending,
@@ -2104,6 +2108,13 @@ impl BattlePresentationHost {
         self.advance_with_terminal(delta_sec, input, manage_music, None)
     }
 
+    /// The native effect manager scans before the actor and command groups.
+    /// The owner holds this frame while any blocking movie callbacks run.
+    pub(super) fn prepare_pearl_movies(&mut self, delta: f32) -> Result<std::collections::VecDeque<u16>> {
+        let now = (f64::from(self.time) + f64::from(delta)) as f32;
+        self.pearl_effects.advance_to(now)
+    }
+
     pub(super) fn advance_trial(
         &mut self,
         delta_sec: f64,
@@ -2531,7 +2542,10 @@ impl BattlePresentationHost {
                     .trial_casting
                     .as_ref()
                     .context("Missing casting data")?;
-                let mut step = current.advance(&mut self.commands, self.time, at_rest, data)?;
+                let mut step = current.advance(
+                    &mut self.commands, self.time, at_rest, data,
+                    &mut self.pearl_effects, self.trial_assets.as_deref(),
+                )?;
                 if let Some(reaction) = step.reaction.take() {
                     report.reactions.push((slot, reaction));
                 }

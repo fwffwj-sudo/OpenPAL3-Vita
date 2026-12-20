@@ -52,6 +52,7 @@ pub(crate) struct StoryBattleTrial {
 struct ActiveTrial {
     id: BattleId,
     host: Box<BattlePresentationHost>,
+    pearl_movies: super::pearl_movie::PearlMovies,
     adventure: ComRc<IScene>,
     adventure_active: bool,
     terminal: BattleTerminal,
@@ -459,6 +460,7 @@ impl ActiveTrial {
         Ok(Self {
             id: request.id,
             host,
+            pearl_movies: Default::default(),
             adventure_active: adventure.is_active(),
             adventure,
             terminal: BattleTerminal::new(request.settings),
@@ -499,6 +501,15 @@ impl ActiveTrial {
         if !std::ptr::eq(&*scene, &*self.host.arena().scene) {
             bail!("Battle scene ownership changed");
         }
+        let Some(delta) = self.pearl_movies.frame_delta(
+            delta,
+            || self.host.prepare_pearl_movies(delta),
+            state,
+            ui,
+            confirm_pressed || ui.is_key_pressed_no_repeat(imgui::Key::Escape),
+        )? else {
+            return Ok(None);
+        };
         for time in &mut self.impacts {
             *time = (*time - delta).max(0.);
         }
@@ -1817,6 +1828,16 @@ mod tests {
             assert_eq!(bag.magic(), &magic);
             assert_eq!(b.actor(0).unwrap().vitals.current.hp, 10000);
             let hp = [0, 1, 10].map(|slot| b.actor(slot).unwrap().vitals.current.hp);
+            if item == 6121 {
+                // Count battle ticks only. Name and debit on tick 2, visual
+                // admission on 3 (strict zero delay), movies on 5, hits on 6.
+                let tick = ((b.timeline().time() - time) * 60.).round() as i32;
+                if tick < 6 {
+                    assert_eq!(hp, [10000; 3], "early hit at tick {tick}");
+                } else {
+                    assert_eq!(hp, final_hp, "missing hit at tick {tick}");
+                }
+            }
             for (slot, seen) in threw.iter_mut().enumerate() {
                 let role = RoleController::get_role_controller(host.arena().actor(slot).unwrap()).unwrap();
                 *seen |= role.inner::<RoleController>().active_animation_name() == "z12";

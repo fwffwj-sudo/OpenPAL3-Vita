@@ -110,6 +110,14 @@ pub(super) struct CallbackTrack {
     pub(super) track: EffectTrack,
 }
 
+impl CallbackTrack {
+    /// 0x4c2589 finishes the movie task directly. The manager observes
+    /// completion on its next positive clock step, just like other tracks.
+    pub(super) fn finish_movie(&mut self) {
+        self.phases[2] = Phase::Finished;
+    }
+}
+
 /// Native callback-object playback (0x4c2d00/0x4c29a0), not a visual renderer.
 /// Child requests retain their visual-effect group and authored position.
 /// That group is independent of the actor's central presentation group.

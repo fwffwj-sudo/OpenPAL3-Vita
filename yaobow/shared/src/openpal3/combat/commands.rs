@@ -1040,6 +1040,18 @@ impl BattleCommands {
         at_rest: [bool; ACTOR_SLOTS],
         data: &crate::openpal3::loaders::stats::StatsData,
     ) -> Result<CastingReport, CommandError> {
+        self.advance_cast_with_visual(id, elapsed, signals, at_rest, data, |_| false)
+    }
+
+    pub(super) fn advance_cast_with_visual(
+        &mut self,
+        id: ActionId,
+        elapsed: f32,
+        signals: SpellAnimationSignals,
+        at_rest: [bool; ACTOR_SLOTS],
+        data: &crate::openpal3::loaders::stats::StatsData,
+        wait_for_visual: impl FnOnce(bool) -> bool,
+    ) -> Result<CastingReport, CommandError> {
         let slot = self.find(id)?;
         let command = self.queue[slot].unwrap();
         let mut spell = command.spell.ok_or(CommandError::WrongCommand)?;
@@ -1054,7 +1066,7 @@ impl BattleCommands {
             Some(data.magic(spell.spell_id).ok_or(CommandError::Spell(SpellError::UnknownSpell))?)
         };
         let step = presentation
-            .advance(
+            .advance_with_visual(
                 elapsed,
                 SpellPresentationSignals {
                     group_valid: signals.group_valid,
@@ -1066,6 +1078,7 @@ impl BattleCommands {
                             && (spell.profile.is_some() || actor.vitals.current.qi >= definition.qi_cost)
                     }),
                 },
+                wait_for_visual,
             )
             .ok_or(CommandError::InvalidClock)?;
         let effect = if !step.apply_effect {

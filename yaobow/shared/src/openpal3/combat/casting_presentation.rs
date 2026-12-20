@@ -7,6 +7,7 @@ use radiance::{
 };
 
 use crate::openpal3::{
+    asset_manager::AssetManager,
     loaders::stats::StatsData,
     scene::{RoleAnimationRepeatMode, RoleController},
 };
@@ -19,6 +20,7 @@ use super::{
     ending_group::EndingGroup,
     melee_presentation::Phase,
     movement::apply_heading,
+    pearl_movie::PearlEffects,
     reaction_presentation::{HitReaction, ReactionStep, idle_clip},
     timeline::ACTOR_SLOTS,
 };
@@ -41,6 +43,7 @@ pub(super) struct CastingPresentation {
     source: usize,
     spell_id: u32,
     attack_item: bool,
+    pearl_group: Option<u32>,
     role_id: Option<u32>,
     entity: ComRc<IEntity>,
     playback: (u64, u64),
@@ -86,6 +89,7 @@ impl CastingPresentation {
             source,
             spell_id,
             attack_item,
+            pearl_group: None,
             role_id: commands.battle().actor(source).unwrap().role_id,
             entity,
             playback,
@@ -143,6 +147,8 @@ impl CastingPresentation {
         now: f32,
         at_rest: [bool; ACTOR_SLOTS],
         data: &StatsData,
+        effects: &mut PearlEffects,
+        assets: Option<&AssetManager>,
     ) -> Result<CastingStep> {
         self.validate(commands)?;
         let mut report = CastingStep {
@@ -153,9 +159,8 @@ impl CastingPresentation {
         let source = self.source;
         let id = self.id;
         let attack_item = self.attack_item;
-        // 0x500550 waits for a live pearl effect handle. This host creates
-        // no such handle, matching the original's no-effect case.
         let pearl = attack_item && (6119..=6125).contains(&self.spell_id);
+        let pearl_group = &mut self.pearl_group;
         let entity = &self.entity;
         let tasks = &mut self.tasks;
         let acquired = &mut self.acquired;
@@ -214,7 +219,7 @@ impl CastingPresentation {
                             return Ok(true);
                         }
                         let callback = commands
-                            .advance_spell_presentation(
+                            .advance_cast_with_visual(
                                 id,
                                 now - start,
                                 SpellAnimationSignals {
@@ -224,6 +229,17 @@ impl CastingPresentation {
                                 },
                                 at_rest,
                                 data,
+                                |start_visual| {
+                                    if !pearl || cancelled {
+                                        return false;
+                                    }
+                                    // 0x500550 stores the first handle even if creation
+                                    // failed (zero), then polls it before applying damage.
+                                    if start_visual {
+                                        *pearl_group = Some(effects.start(assets, plan.stages[0]));
+                                    }
+                                    pearl_group.is_none_or(|id| effects.active(id))
+                                },
                             )
                             .map_err(|error| {
                                 anyhow::anyhow!("Cannot advance casting callback: {error:?}")

@@ -2184,6 +2184,67 @@ mod tests {
     }
 
     #[test]
+    fn pending_pearl_hit_survives_attack_914_and_manual_medicine_in_either_order() {
+        use super::super::{
+            casting::{SpellAnimationSignals, SpellTiming},
+            commands::{BattleCommands, CommandEvent},
+        };
+        use crate::openpal3::{
+            loaders::stats::test_data_with_combat_items,
+            states::{magic::MagicState, persistent_state::PersistentState},
+        };
+        use fileformats::pal3::gdb::ItemDefinition;
+        let mut pearl = ItemDefinition { id: 6121, category: 2, use_scope: 4, ..Default::default() };
+        pearl.amounts[0] = -2000;
+        let mut herb = ItemDefinition { id: 6201, category: 1, ..Default::default() };
+        herb.amounts[0] = 100;
+        let data = test_data_with_combat_items(&[], &[], &[pearl, herb]);
+        for (use_before, use_after) in [(true, false), (false, true), (false, false)] {
+            let mut state = PersistentState::new("OpenPAL3".into());
+            assert!(state.add_item(6121, 1, &data));
+            assert!(state.add_item(6201, 1, &data));
+            assert!(state.spend_attack_item(6121) && state.spend_attack_item(6121));
+            let mut b = control_fixture(910, 788);
+            b.item_bag.load(state.inventory(), &data);
+            let mut commands = BattleCommands::new(b);
+            let id = commands.queue_automatic_party_order(
+                0, [true; 11], &MagicState::default(), &data, |_| true,
+            ).unwrap().unwrap();
+            let events = commands.advance_to(0.).unwrap();
+            assert!(events.contains(&CommandEvent::AttackItemSpent { source: 0, item_id: 6121 }));
+            assert!(state.spend_attack_item(6121));
+            commands.start_spell_presentation(id, SpellTiming {
+                first_visual: 0., second_visual: 0., effect: 0.,
+            }).unwrap();
+            let signals = SpellAnimationSignals { group_valid: true, actor_idle: true, aborted: false };
+            let step = commands.advance_cast_with_visual(id, 0., signals, [true; 11], &data, |start| start).unwrap();
+            assert!(step.effect.is_none());
+            if use_before {
+                commands.consume_recovery_stack(6201);
+                state.consume_battle_item(6201);
+            }
+            let b = commands.battle_mut_for_test();
+            let draws = b.rng.draws();
+            let loss = b.item_bag.take(&mut b.rng);
+            assert_eq!(b.rng.draws() - draws, u32::from(!use_before));
+            assert_eq!(loss, (!use_before).then_some(StackLoss { index: 0, id: 6121, count: 1 }));
+            if let Some(loss) = loss {
+                assert!(state.lose_battle_stack(loss));
+            }
+            if use_after {
+                commands.consume_recovery_stack(6201);
+                state.consume_battle_item(6201);
+            }
+            let hit = commands.advance_cast_with_visual(id, 0.1, signals, [true; 11], &data, |_| false).unwrap();
+            assert_eq!(hit.effect.unwrap().targets[0].hp_change, -2000);
+            assert_eq!(commands.battle().actor(10).unwrap().vitals.current.hp, 6000);
+            assert_eq!(state.inventory().pearl_uses.remaining(6121), Some(0));
+            assert_eq!(state.inventory().quantity(6121), i32::from(use_before));
+            assert_eq!(state.inventory().quantity(6201), i32::from(!use_before && !use_after));
+        }
+    }
+
+    #[test]
     fn confused_area_item_uses_mean_hp_but_keeps_disabled_slots_in_the_target_mask() {
         use super::super::automatic::Order;
         use crate::openpal3::{

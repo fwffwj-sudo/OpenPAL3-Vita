@@ -219,12 +219,22 @@ impl SpellPresentation {
         }
     }
 
-    /// Native 0x500220. Visuals run in fixed phase order, then the effect;
-    /// the callback ends only after the effect and idle, or invalidation/abort.
+    #[cfg(test)]
     pub fn advance(
         &mut self,
         elapsed: f32,
         signals: SpellPresentationSignals,
+    ) -> Option<SpellPresentationStep> {
+        self.advance_with_visual(elapsed, signals, |_| false)
+    }
+
+    /// 0x500220 / 0x500550. Admit visuals before the effect, including
+    /// when both timestamps are zero. Only a live first stage can delay a hit.
+    pub(super) fn advance_with_visual(
+        &mut self,
+        elapsed: f32,
+        signals: SpellPresentationSignals,
+        wait_for_visual: impl FnOnce(bool) -> bool,
     ) -> Option<SpellPresentationStep> {
         if !elapsed.is_finite() || elapsed < self.elapsed || self.ended {
             return None;
@@ -249,22 +259,18 @@ impl SpellPresentation {
                 self.started = true;
                 step.start_animation = true;
             }
-            for (index, time) in [
-                self.timing.first_visual,
-                self.timing.second_visual,
-                self.timing.effect,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                if !self.consumed[index] && elapsed >= time {
-                    self.consumed[index] = true;
-                    match index {
-                        0 => step.first_visual = true,
-                        1 => step.second_visual = true,
-                        _ => step.apply_effect = signals.actor_enabled,
-                    }
-                }
+            if !self.consumed[0] && elapsed >= self.timing.first_visual {
+                self.consumed[0] = true;
+                step.first_visual = true;
+            }
+            if !self.consumed[1] && elapsed >= self.timing.second_visual {
+                self.consumed[1] = true;
+                step.second_visual = true;
+            }
+            let waiting = !self.consumed[2] && wait_for_visual(step.first_visual);
+            if !waiting && !self.consumed[2] && elapsed >= self.timing.effect {
+                self.consumed[2] = true;
+                step.apply_effect = signals.actor_enabled;
             }
             self.ended = (signals.actor_idle && self.consumed[2]) || signals.aborted;
         }

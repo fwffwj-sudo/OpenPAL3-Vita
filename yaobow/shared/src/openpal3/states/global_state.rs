@@ -360,6 +360,18 @@ impl GlobalState {
         self.video_player.as_mut()
     }
 
+    /// Battle clips share the decoder and audio engine, but own their
+    /// stream and texture independently of the story player and gallery.
+    pub(crate) fn play_battle_movie(
+        &self,
+        reader: Box<dyn radiance::utils::SeekRead>,
+    ) -> Option<Box<VideoPlayer>> {
+        let factory = self.asset_mgr.component_factory();
+        let mut player = factory.create_video_player();
+        player.play(factory, self.audio_engine.clone(), reader, VideoCodec::Bik, false)?;
+        Some(player)
+    }
+
     pub fn play_movie(&mut self, name: &str) -> Option<(u32, u32)> {
         if self.asset_mgr.game() == crate::GameType::PAL3 {
             crate::openpal3::movie_gallery::record_movie(name);

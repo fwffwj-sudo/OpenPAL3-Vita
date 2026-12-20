@@ -33,6 +33,7 @@ pub mod particle_parameters;
 pub mod particle_runtime;
 pub mod particle_shapes;
 pub mod particle_simulation;
+mod pearl_movie;
 pub mod poison;
 pub mod presentation_host;
 pub mod quad_draw;
