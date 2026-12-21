@@ -136,6 +136,7 @@ pub struct AcceptedTurn {
     pub source: usize,
     pub processed: i32,
     pub poison: Vec<PoisonTick>,
+    pub fire_hide_expired: bool,
     pub escaped: bool,
     pub summoned: Option<usize>,
 }
@@ -969,11 +970,8 @@ impl BattleCommands {
             .is_some_and(|spell| spell.kind == CastKind::Item)
     }
 
-    pub(super) fn single_spell_target(&self, id: ActionId) -> Option<usize> {
-        match self.queue[self.find(id).ok()?]?.spell?.targets {
-            SpellTargets::Single(slot) => Some(slot),
-            SpellTargets::Group(_) => None,
-        }
+    pub(super) fn spell_targets(&self, id: ActionId) -> Option<SpellTargets> {
+        Some(self.queue[self.find(id).ok()?]?.spell?.targets)
     }
 
     /// Start the timed presentation after SpellReady. The host
@@ -1187,7 +1185,9 @@ impl BattleCommands {
                 if slot == 10 {
                     self.rounds = self.rounds.wrapping_add(1);
                 }
+                let hidden = self.battle.actor(slot).unwrap().fire_hidden();
                 let poison = self.battle.process_turn_effects(slot).unwrap();
+                let fire_hide_expired = hidden && !self.battle.actor(slot).unwrap().fire_hidden();
                 self.discard_replaced_actor_orders();
                 let escaped = self.battle.actor(slot).unwrap().turn_escape_chance > 0.
                     && poison.iter().all(|tick| tick.hp_change >= 0)
@@ -1205,6 +1205,7 @@ impl BattleCommands {
                     source: slot,
                     processed,
                     poison,
+                    fire_hide_expired,
                     escaped,
                     summoned,
                 });

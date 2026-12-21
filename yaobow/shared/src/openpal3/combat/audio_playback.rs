@@ -19,6 +19,11 @@ pub struct AudioCue {
 }
 
 impl AudioCue {
+    /// 0x4f3e20 clearing condition 23 with notification enabled.
+    pub(super) fn fire_hide_clear() -> Self {
+        Self { name: "wd020".into() }
+    }
+
     /// Native audio cues are non-positional, single plays. Their sources live
     /// in the world sound pool until completion, not until the effect track ends.
     pub fn play(&self, state: &mut GlobalState) -> io::Result<()> {
@@ -30,9 +35,7 @@ impl AudioCue {
 pub(super) fn victory_cleanup_cues(battle: &BattleState) -> Vec<AudioCue> {
     (0..5)
         .filter(|&slot| battle.actor(slot).is_some())
-        .map(|_| AudioCue {
-            name: "wd020".into(),
-        })
+        .map(|_| AudioCue::fire_hide_clear())
         .collect()
 }
 

@@ -28,7 +28,7 @@ use super::{
 #[derive(Default)]
 pub struct CastingStep {
     pub spell_id: u32,
-    pub status_target: Option<usize>,
+    pub status_targets: Option<super::magic::SpellTargets>,
     pub attack_item: bool,
     pub animation_started: bool,
     pub visuals: Vec<EffectStage>,
@@ -160,7 +160,7 @@ impl CastingPresentation {
         if !self.attack_item
             && data.magic(self.spell_id).and_then(super::magic::SpellStatus::from_magic).is_some()
         {
-            report.status_target = commands.single_spell_target(self.id);
+            report.status_targets = commands.spell_targets(self.id);
         }
         let source = self.source;
         let id = self.id;

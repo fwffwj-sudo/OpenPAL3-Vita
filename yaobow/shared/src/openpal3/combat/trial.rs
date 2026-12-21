@@ -181,6 +181,11 @@ impl DamageValue {
                 SpellStatus::SpeedDown => [0.42, 0.72, 1.],
                 SpellStatus::PhysicalBarrier => [0.97, 0.86, 0.59],
                 SpellStatus::MagicBarrier => [0.66, 0.76, 1.],
+                SpellStatus::Asleep => [0.66, 0.86, 1.],
+                SpellStatus::Confused => [0.95, 0.64, 1.],
+                SpellStatus::Berserk => [1., 0.46, 0.32],
+                SpellStatus::Hidden => [1., 0.75, 0.48],
+                SpellStatus::Cleanse => [0.62, 1., 0.83],
             }),
             Self::Evaded => ("闪避".into(), [0.78, 0.91, 1.]),
             Self::Missed => ("未命中".into(), [0.78, 0.91, 1.]),
@@ -638,7 +643,15 @@ impl ActiveTrial {
                     self.spell_flashes[*source] = 0.45;
                 }
                 if !cast.visuals.is_empty() {
-                    self.spell_flashes[cast.status_target.unwrap_or(*source)] = 0.45;
+                    match cast.status_targets {
+                        Some(SpellTargets::Single(slot)) => self.spell_flashes[slot] = 0.45,
+                        Some(SpellTargets::Group(mask)) => {
+                            for (flash, selected) in self.spell_flashes.iter_mut().zip(mask) {
+                                if selected { *flash = 0.45; }
+                            }
+                        }
+                        None => self.spell_flashes[*source] = 0.45,
+                    }
                 }
                 if let Some(effect) = cast.callback.as_ref().and_then(|step| step.effect.as_ref()) {
                     let changes_hp = cast.attack_item || state.asset_mgr().stats_data().magic(cast.spell_id)

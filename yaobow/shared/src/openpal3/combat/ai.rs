@@ -161,7 +161,7 @@ fn choose_action(
             return Err(AiError::InvalidVitals);
         }
         if actor.vitals.removed
-            || actor.vitals.invulnerable
+            || (actor.vitals.invulnerable && !actor.fire_hidden())
             || (slot < 5 && actor.has_physical_barrier())
             || actor.reflect
             || actor.cannot_evade
@@ -208,10 +208,15 @@ fn choose_action(
     let group_heal = actors[5..].iter().flatten()
         .filter(|unit| !unit.vitals.removed && needs_healing(unit))
         .count() >= 2;
+    let cleanse = profile.spells.iter().filter_map(|&id| data?.magic(id)).find(|spell| {
+        !silenced && spell.mp_cost <= mp && SpellStatus::from_magic(spell) == Some(SpellStatus::Cleanse)
+    }).map(|spell| spell.id);
     let recovery = |mode, missing: i32| {
         if silenced { return None }
         profile.spells.iter().filter_map(|&id| data?.magic(id))
-            .filter(|spell| spell.target_mode == mode && spell.mp_cost <= mp && enemy_hp_recovery(spell))
+            // 0x4f4da0 ranks kind 3 even when its base HP effect is zero.
+            .filter(|spell| spell.target_mode == mode && spell.mp_cost <= mp
+                && (enemy_hp_recovery(spell) || Some(spell.id) == cleanse))
             .min_by_key(|spell| (i32::from(spell.resource_amounts[0]) - missing).unsigned_abs())
             .map(|spell| spell.id)
     };
@@ -267,9 +272,17 @@ fn choose_action(
             return Ok(Some(EnemyAction::Spell { spell_id, target: None }));
         }
         if slot >= 5 && actor.has_negative_status() {
-            // 0x4d7486 attempts a cure before ordinary support. None of
-            // the currently admitted spells clears a harmful condition.
-            rng.next_u15();
+            // 0x4dadd0 asks for the first harmful flag. 0x4f3dc0 tests
+            // slot zero's enabled byte even when scanning an enemy ally.
+            if rng.next_u15() % 1024 < 512
+                && actors[0].as_ref().is_some_and(|a| a.vitals.enabled)
+                && actor.can_cleanse()
+                && !actor.poison.active.contains(&true)
+                && !actor.has_attribute_penalty()
+                && let Some(spell_id) = cleanse
+            {
+                return Ok(Some(EnemyAction::Spell { spell_id, target: Some(slot) }));
+            }
         }
         if party_needs_area_action {
             // The cached area attempt draws even if no eligible spell exists.

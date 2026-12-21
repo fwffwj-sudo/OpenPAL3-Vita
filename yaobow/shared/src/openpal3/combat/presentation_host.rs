@@ -1027,6 +1027,18 @@ mod tests {
         ]);
     }
 
+    #[test]
+    #[ignore = "requires PAL3_ASSET_PATH; retail actors and audio with controlled model opacity"]
+    fn shipped_control_spells_keep_their_mask_and_fire_hide_fades_both_ways() {
+        check_status_casts([7389, 7342, 7380, 7386], &[
+            StatusCast(7, 8, 213, -1, SpellStatus::Hidden, "x1", 0., &[]),
+            StatusCast(8, 0, 255, 312, SpellStatus::Asleep, "x1", 1.5, &["wd010"]),
+            StatusCast(10, 0, 256, 311, SpellStatus::Confused, "x1", 1.5, &["wd012"]),
+            StatusCast(9, 0, 260, 314, SpellStatus::Berserk, "x1", 2., &["wd139"]),
+            StatusCast(9, 9, 209, 352, SpellStatus::Cleanse, "x2", 1.8, &["wd157"]),
+        ]);
+    }
+
     struct StatusCast(usize, usize, u32, i32, SpellStatus, &'static str, f32, &'static [&'static str]);
 
     fn check_status_casts(roles: [u32; 4], cases: &[StatusCast]) {
@@ -1039,7 +1051,7 @@ mod tests {
             states::persistent_state::PersistentState,
         };
         let assets = Rc::new(AssetManager::new(
-            Rc::new(UnusedFactory),
+            crate::openpal3::scene::alpha_test_factory(),
             Rc::new(packfs::init_virtual_fs(std::env::var("PAL3_ASSET_PATH").unwrap(), None)),
         ));
         let data = assets.stats_data();
@@ -1082,22 +1094,33 @@ mod tests {
                 let actors = std::array::from_fn(|i| {
                     host.commands.battle().actor(i).cloned().map(|mut actor| {
                         actor.turn_effects = Default::default();
+                        actor.vitals.invulnerable = false;
+                        actor.vitals.current.hp = actor.vitals.maximum.hp;
+                        if id == 209 && i == source {
+                            actor.vitals.current.hp = actor.vitals.maximum.hp * 45 / 100;
+                        }
                         actor.vitals.current.mp = actor.vitals.maximum.mp;
                         actor
                     })
                 });
-                let mut battle = BattleState::new(actors, Opening::EnemiesReady, 1_401_181_143, 0);
+                let seed = match id { 255 => 774_553_834, 209 => 0, _ => 1_401_181_143 };
+                let mut battle = BattleState::new(actors, Opening::EnemiesReady, seed, 0);
                 battle.timeline_mut().set_progress(source, READY_THRESHOLD, 0, false);
                 host.commands = BattleCommands::new(battle);
                 host.commands.set_running(true);
                 let profile = host.trial_enemy_profiles[source].unwrap();
                 assert!(profile.spells.contains(&id));
                 assert_eq!(enemy_cast_animation(&data, profile.role_id, id), Ok(pose));
-                let action = if matches!(id, 205 | 214 | 222 | 238) {
-                    // Mode 3, kind 1 has a valid execution packet but no
+                let targets = if matches!(id, 256 | 260) {
+                    SpellTargets::Group(std::array::from_fn(|i| i == target))
+                } else {
+                    SpellTargets::Single(target)
+                };
+                let action = if matches!(id, 205 | 214 | 222 | 238 | 256 | 260) {
+                    // Opposing kind 1 has a valid execution packet but no
                     // ordinary AI proposal in 0x4f5070 or 0x4f5330.
                     host.commands.queue_enemy_spell(
-                        source, &profile, id, SpellTargets::Single(target), &data,
+                        source, &profile, id, targets, &data,
                     ).unwrap()
                 } else {
                     let rest = host.at_rest().unwrap();
@@ -1105,7 +1128,10 @@ mod tests {
                         source, &profile, rest, &data,
                     ).unwrap().unwrap();
                     let rng = host.commands.battle().rng();
-                    assert_eq!((rng.draws(), rng.state()), (12, 635840627));
+                    let expected = match id {
+                        255 => (2, 2086626996), 209 => (9, 2832368235), _ => (12, 635840627),
+                    };
+                    assert_eq!((rng.draws(), rng.state()), expected);
                     action
                 };
                 assert_eq!(host.commands.spell_action(action), Ok((source, id)));
@@ -1116,6 +1142,7 @@ mod tests {
                 let mut hits = 0;
                 let mut cues = Vec::new();
                 let mut cue_times = Vec::new();
+                let mut first_visual = None;
                 let mut poses = 0;
                 let mut visuals = Vec::new();
                 for _ in 0..1200 {
@@ -1127,8 +1154,9 @@ mod tests {
                         cue_times.push(host.time);
                     }
                     for (slot, cast) in step.casts {
-                        assert_eq!((slot, cast.status_target), (source, Some(target)));
+                        assert_eq!((slot, cast.status_targets), (source, Some(targets)));
                         poses += usize::from(cast.animation_started);
+                        if !cast.visuals.is_empty() { first_visual.get_or_insert(host.time); }
                         visuals.extend(cast.visuals.iter().map(|v| v.effect_id));
                         let Some(callback) = cast.callback else { continue };
                         let elapsed = host.time - *started.get_or_insert(host.time);
@@ -1137,7 +1165,9 @@ mod tests {
                             assert_eq!(effect.mp_change, -cost);
                             assert_eq!(effect.targets.len(), 1);
                             let hit = effect.targets[0];
-                            assert_eq!((hit.target, hit.status_applied, hit.hp_change), (target, Some(status), 0));
+                            // The wounded bird spends MP on 209 even with nothing to clear.
+                            assert_eq!((hit.target, hit.status_applied, hit.hp_change),
+                                (target, (id != 209).then_some(status), 0));
                             assert!(!hit.missed && !hit.charge_restarted);
                             hits += 1;
                         }
@@ -1152,9 +1182,47 @@ mod tests {
                 assert!(!host.has_pending_presentations());
                 assert!(host.spell_audio.is_empty());
                 assert_eq!(host.commands.spell_action(action), Err(CommandError::UnknownAction));
-                assert_eq!((hits, visuals), (1, vec![visual]));
+                let expected = if visual < 0 { vec![] } else { vec![visual] };
+                assert_eq!((hits, visuals), (1, expected));
                 assert_eq!(poses, 1, "role {} pose {pose}", profile.role_id);
                 assert_eq!(cues, sounds, "{id} at {hz} Hz");
+                if matches!(id, 209 | 255 | 256 | 260) {
+                    // Two strictly positive ticks arm the audio callback.
+                    // Its channel offset starts at activation (0x4c1b00).
+                    let delay = match id { 209 => 0f32, 256 => 1.2, _ => 0.5 };
+                    let tick = |t: f32| (f64::from(t) + 1. / hz) as f32;
+                    let active = tick(tick(first_visual.unwrap()));
+                    let mut due = active;
+                    while f64::from(due) - f64::from(active) < f64::from(delay) {
+                        due = tick(due);
+                    }
+                    assert_eq!(cue_times[0], due, "{id} at {hz} Hz");
+                }
+                if id == 213 {
+                    let controller = RoleController::get_role_controller(host.arena.actor(target).unwrap()).unwrap();
+                    let role = controller.inner::<RoleController>();
+                    for _ in 0..=hz as usize { host.advance(1. / hz).unwrap(); }
+                    assert_eq!(role.model_alpha(), Some(0.44));
+                    for turn in 1..=5 {
+                        host.commands.battle_mut_for_test().timeline_mut()
+                            .set_progress(target, READY_THRESHOLD - 1, 0, false);
+                        let step = host.advance(1. / hz).unwrap();
+                        let turns = step.turns.unwrap();
+                        let accepted = turns.turns.iter().find(|e| e.source == target).unwrap();
+                        assert_eq!(accepted.fire_hide_expired, turn == 5);
+                        if turn == 5 {
+                            assert_eq!(step.spell_audio, [AudioCue { name: "wd020".into() }]);
+                            assert!(assets.load_snd_data("wd020").unwrap().starts_with(b"RIFF"));
+                        } else {
+                            assert!(step.spell_audio.is_empty());
+                        }
+                    }
+                    assert!(host.advance(0.).unwrap().spell_audio.is_empty());
+                    host.advance(0.5).unwrap();
+                    assert!((role.model_alpha().unwrap() - 0.72).abs() < 0.001);
+                    host.advance(0.51).unwrap();
+                    assert_eq!(role.model_alpha(), None);
+                }
                 if id == 238 {
                     for (i, delay) in [(1, 2.), (2, 2.2)] {
                         let elapsed = cue_times[i] - cue_times[0];
@@ -1459,6 +1527,7 @@ pub struct BattlePresentationHost {
     turns_allowed: bool,
     round_limit_reached: bool,
     defeat_opacity_restored: bool,
+    status_opacity: [Option<ActorOpacityRestore>; ACTOR_SLOTS],
     victory_opacity: Option<[Option<ActorOpacityRestore>; 5]>,
     pending_cleanup_audio: Vec<AudioCue>,
 }
@@ -1518,6 +1587,7 @@ impl BattlePresentationHost {
             turns_allowed: true,
             round_limit_reached: false,
             defeat_opacity_restored: false,
+            status_opacity: std::array::from_fn(|_| None),
             victory_opacity: None,
             pending_cleanup_audio: Vec::new(),
         })
@@ -1857,7 +1927,12 @@ impl BattlePresentationHost {
                             && !actor.vitals.removed
                         {
                             for (status, turns) in actor.spell_statuses() {
-                                ui.text(format!("{name}  {}  {turns}", status.label()));
+                                use super::magic::SpellStatus;
+                                if matches!(status, SpellStatus::Confused | SpellStatus::Berserk) {
+                                    ui.text(format!("{name}  {}", status.label()));
+                                } else {
+                                    ui.text(format!("{name}  {}  {turns}", status.label()));
+                                }
                             }
                             for (index, poison) in ["风毒", "雷毒", "水毒", "火毒", "土毒"]
                                 .into_iter()
@@ -2601,8 +2676,34 @@ impl BattlePresentationHost {
             self.advance_presentations(delta_sec, &mut report)?;
             self.accept_rendered_turns(&mut report, None)?;
         }
+        self.update_status_opacity()?;
         report.entry_finished = true;
         Ok(report)
+    }
+
+    fn update_status_opacity(&mut self) -> Result<()> {
+        // Unowned tasks keep running after the caster releases its animation.
+        // Victory and defeat take over opacity on their own admission paths.
+        for (slot, task) in self.status_opacity.iter_mut().enumerate() {
+            let Some(actor) = self.commands.battle().actor(slot)
+                .filter(|a| a.vitals.enabled && !a.vitals.removed && a.vitals.current.hp > 0)
+            else {
+                *task = None;
+                continue;
+            };
+            let hidden = actor.fire_hidden();
+            if hidden != task.as_ref().is_some_and(ActorOpacityRestore::hidden) {
+                let entity = self.arena.actor(slot).context("Missing fire hide actor")?;
+                *task = Some(ActorOpacityRestore::transition(entity, self.time, hidden)?);
+            }
+            if let Some(fade) = task && fade.active() {
+                fade.advance_to(self.time, false)?;
+                if !fade.active() && !hidden {
+                    *task = None;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn prepare_victory_cleanup(&mut self) -> Result<()> {
@@ -2682,6 +2783,9 @@ impl BattlePresentationHost {
             }.map_err(|error| anyhow::anyhow!("Cannot accept rendered actor turn: {error:?}"))?;
             self.round_limit_reached |= turns.round_limit_reached;
             for turn in &turns.turns {
+                if turn.fire_hide_expired {
+                    report.spell_audio.push(AudioCue::fire_hide_clear());
+                }
                 if let Some(slot) = turn.summoned {
                     self.install_summon(turn.source, slot)?;
                     report.disabled[slot] = false;
@@ -2762,7 +2866,7 @@ impl BattlePresentationHost {
                     self.actor_tasks[slot] = current.take_tasks();
                     self.casts[slot] = None;
                 }
-                if step.status_target.is_some() {
+                if step.status_targets.is_some() {
                     for visual in &step.visuals {
                         self.start_spell_audio(visual.effect_id);
                     }

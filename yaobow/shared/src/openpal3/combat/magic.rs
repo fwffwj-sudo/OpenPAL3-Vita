@@ -36,7 +36,7 @@ pub struct SpellTargetReport {
     pub charge_restarted: bool,
 }
 
-/// Pure single-target status packets. Additional effects need separate support.
+/// Pure status packets. Mixed damage and conditions need separate support.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum SpellStatus {
@@ -50,9 +50,15 @@ pub enum SpellStatus {
     LuckDown = 11,
     SpeedUp = 12,
     SpeedDown = 13,
+    Asleep = 17,
+    Confused = 18,
+    Berserk = 19,
     Mirror = 20,
     PhysicalBarrier = 21,
     MagicBarrier = 22,
+    Hidden = 23,
+    // 209 clears 14..=16 and has no single condition number.
+    Cleanse = 255,
 }
 
 impl SpellStatus {
@@ -67,9 +73,14 @@ impl SpellStatus {
             Self::LuckDown => "运降",
             Self::SpeedUp => "速升",
             Self::SpeedDown => "速降",
+            Self::Asleep => "眠",
+            Self::Confused => "乱",
+            Self::Berserk => "狂",
             Self::Mirror => "水镜",
             Self::PhysicalBarrier => "雷壁",
             Self::MagicBarrier => "雷界",
+            Self::Hidden => "火隐",
+            Self::Cleanse => "解定封禁",
         }
     }
 
@@ -81,8 +92,15 @@ impl SpellStatus {
             (214, 1, 3) => Self::AttackDown,
             (222, 1, 3) => Self::SpeedDown,
             (238, 1, 3) => Self::DefenseDown,
+            // 255 is a zero-damage offensive candidate. 256/260 are
+            // explicit group orders outside the ordinary AI selectors.
+            (255, 2, 3) => Self::Asleep,
+            (256, 1, 4) => Self::Confused,
+            (260, 1, 4) => Self::Berserk,
             // 7355 and 7374 carry 222 but select 221 and 223 respectively.
             (206, 1, 1) => Self::SpeedUp,
+            (209, 3, 1) => Self::Cleanse,
+            (213, 1, 1) => Self::Hidden,
             (218, 1, 1) => Self::AttackUp,
             (221, 1, 1) => Self::MagicBarrier,
             (223, 1, 1) => Self::PhysicalBarrier,
@@ -92,7 +110,9 @@ impl SpellStatus {
             _ => return None,
         };
         let mut conditions = [0; 25];
-        if effect == Self::AllAttributesUp {
+        if effect == Self::Cleanse {
+            conditions[13..16].fill(2);
+        } else if effect == Self::AllAttributesUp {
             for attribute in [Self::AttackUp, Self::DefenseUp, Self::LuckUp, Self::SpeedUp] {
                 conditions[attribute as usize - 1] = 1;
             }
