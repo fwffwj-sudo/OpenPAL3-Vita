@@ -100,8 +100,10 @@ impl BattleSetup {
             });
             actor.role_id = Some(id);
             actor.qi_gain = definition.qi_gain;
-            actor.poison_immune =
-                definition.status_immune || definition.model.starts_with(['B', 'b']);
+            // 0x4ed494 tests RoleDefinition +0x206. Only this branch sets
+            // the flag consulted by 0x4ed060 after a failed area attempt.
+            actor.boss_model = definition.model.starts_with(['B', 'b']);
+            actor.poison_immune = definition.status_immune || actor.boss_model;
             actor.turn_escape_chance = definition.turn_escape_chance;
             actor.unsupported_turn_effects = !(0.0..=100.0).contains(&actor.turn_escape_chance);
             actor.steal_pool = StealPool {

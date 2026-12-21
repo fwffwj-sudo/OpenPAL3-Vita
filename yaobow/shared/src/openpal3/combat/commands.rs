@@ -128,7 +128,7 @@ pub struct TurnGates {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TurnError {
     UnsupportedActor(usize),
-    PartyOrder(CommandError),
+    Order { slot: usize, error: CommandError },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -302,7 +302,7 @@ impl BattleCommands {
         })
     }
 
-    fn is_ready(&self, source: usize) -> bool {
+    pub(super) fn is_ready(&self, source: usize) -> bool {
         self.active
             && self.battle.actor(source).is_some_and(|actor| {
                 actor.vitals.enabled && !actor.vitals.removed && actor.vitals.current.hp > 0
@@ -364,12 +364,6 @@ impl BattleCommands {
         })
     }
 
-    pub(super) fn has_automatic_party(&self) -> bool {
-        (0..5).any(|slot| self.battle.actor(slot).is_some_and(|a| {
-            a.vitals.enabled && !a.vitals.removed && a.automatic_control().is_some()
-        }))
-    }
-
     // 0x513b17 opens a manual prompt and returns from the entire slot loop.
     pub(super) fn stop_for_manual_prompt(&mut self, slot: usize) -> bool {
         if slot < 5 && self.battle.actor(slot).is_some_and(|a| a.automatic_control().is_none())
@@ -382,11 +376,7 @@ impl BattleCommands {
     }
 
     pub(super) fn first_manual(&self, idle: [bool; ACTOR_SLOTS]) -> Option<usize> {
-        if self.has_automatic_party() {
-            self.ready_actors().find(|&slot| slot < 5 && idle[slot])
-        } else {
-            self.first_ready(std::array::from_fn(|slot| slot < 5 && idle[slot]))
-        }
+        self.ready_actors().find(|&slot| slot < 5 && idle[slot])
     }
 
     pub(super) fn consume_recovery_stack(&mut self, id: u32) {
@@ -1162,12 +1152,12 @@ impl BattleCommands {
         self.accept_turns_in_order(gates, |_, _| Ok(true))
     }
 
-    // 0x5138a7 visits each slot once. A controlled party member selects
-    // before the next slot expires effects or consumes any random draws.
+    // 0x5138a7 visits each slot once. Select before the next actor's
+    // expiry, escape and summon checks can consume any random draws.
     pub(super) fn accept_turns_in_order(
         &mut self,
         gates: TurnGates,
-        mut dispatch_party: impl FnMut(&mut Self, usize) -> Result<bool, CommandError>,
+        mut dispatch: impl FnMut(&mut Self, usize) -> Result<bool, CommandError>,
     ) -> Result<TurnReport, TurnError> {
         let mut report = TurnReport {
             turns: vec![],
@@ -1248,7 +1238,7 @@ impl BattleCommands {
             {
                 self.battle.timeline_mut().reset_progress(slot);
             }
-            if slot < 5 && !dispatch_party(self, slot).map_err(TurnError::PartyOrder)? {
+            if !dispatch(self, slot).map_err(|error| TurnError::Order { slot, error })? {
                 break;
             }
         }
@@ -1658,6 +1648,29 @@ mod tests {
         timeline.set_progress(5, READY_THRESHOLD - 30, 0, false);
         timeline.advance_to(0.2, [true; ACTOR_SLOTS]);
         assert_eq!(commands.first_ready([true; ACTOR_SLOTS]), Some(0));
+    }
+
+    #[test]
+    fn manual_prompt_follows_slot_order_and_skips_busy_actors() {
+        let original = battle();
+        let actors = std::array::from_fn(|slot| match slot {
+            1 => original.actor(0).cloned(),
+            _ => original.actor(slot).cloned(),
+        });
+        let mut commands = BattleCommands::new(BattleState::new(actors, Opening::PartyReady, 1, 0));
+        commands.set_running(true);
+        let timeline = commands.battle.timeline_mut();
+        timeline.set_progress(1, READY_THRESHOLD, 0, false);
+        timeline.advance_to(0.1, [false; ACTOR_SLOTS]);
+        timeline.set_progress(0, READY_THRESHOLD, 0, false);
+        let mut idle = [true; ACTOR_SLOTS];
+        assert_eq!(commands.first_ready(idle), Some(1));
+        assert_eq!(commands.first_manual(idle), Some(0));
+        idle[0] = false;
+        assert_eq!(commands.first_manual(idle), Some(1));
+        idle[0] = true;
+        commands.queue_attack(0, 5).unwrap();
+        assert_eq!(commands.first_manual(idle), Some(1));
     }
 
     #[test]

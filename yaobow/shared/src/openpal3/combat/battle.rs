@@ -133,6 +133,8 @@ pub struct PhysicalActor {
     pub magic_sword_charge: Option<MagicSwordCharge>,
     pub poison: PoisonState,
     pub poison_immune: bool,
+    /// Native actor +0x244, set by the model name independently of immunity.
+    pub(super) boss_model: bool,
     pub(super) turn_escape_chance: f32,
     pub unsupported_turn_effects: bool,
     pub reduced_pattern: bool,
@@ -177,6 +179,7 @@ impl PhysicalActor {
             magic_sword_charge: None,
             poison: PoisonState::default(),
             poison_immune: false,
+            boss_model: false,
             turn_escape_chance: 0.,
             unsupported_turn_effects: false,
             reduced_pattern: false,
@@ -434,6 +437,7 @@ impl BattleState {
             summon.normal_attack = base.normal_attack;
             summon.normal_attack_poison = base.normal_attack_poison;
             summon.poison_immune = base.poison_immune;
+            summon.boss_model = base.boss_model;
             summon.turn_escape_chance = base.turn_escape_chance;
             summon.steal_pool = base.steal_pool;
             summon.element_table = base.element_table;
@@ -1891,6 +1895,52 @@ mod tests {
     fn status_battle() -> BattleState {
         let actors = std::array::from_fn(|slot| matches!(slot, 0 | 1 | 8 | 9).then(actor));
         BattleState::new(actors, Opening::EnemiesReady, 0, 0)
+    }
+
+    #[test]
+    fn failed_area_attempt_rolls_again_for_boss_models_only() {
+        let data = status_spells();
+        let profile = EnemyAiProfile { role_id: 707, spells: [258, 255, 0, 0], uses_items: false };
+        let pick = |boss_model| {
+            let mut battle = status_battle();
+            battle.actors[8] = None;
+            for (slot, hp) in [(0, 300), (1, 240)] {
+                let actor = battle.actors[slot].as_mut().unwrap();
+                actor.vitals.maximum.hp = hp;
+                actor.vitals.current.hp = 50;
+            }
+            let caster = battle.actors[9].as_mut().unwrap();
+            caster.boss_model = boss_model;
+            caster.poison_immune = true;
+            battle.rng = CombatRng::new(1_013_904_226);
+            let action = battle.choose_enemy_offensive_action(9, &profile, [true; ACTOR_SLOTS], &data).unwrap();
+            (action, battle.rng.draws(), battle.rng.state())
+        };
+        assert_eq!(pick(true), (Some(EnemyAction::Spell {
+            spell_id: 255, target: Some(1),
+        }), 5, 340_717_169));
+        assert_eq!(pick(false), (Some(EnemyAction::Physical { target: 1 }), 4, 3_712_795_334));
+    }
+
+    #[test]
+    fn idle_enemy_can_attack_away_from_home_but_target_must_be_at_rest() {
+        let data = status_spells();
+        let profile = EnemyAiProfile { role_id: 7346, spells: [258, 256, 0, 0], uses_items: false };
+        for (at_home, expected, draws, state) in [
+            (true, Some(EnemyAction::Physical { target: 0 }), 2, 2_086_626_996),
+            (false, None, 9, 1_334_469_357),
+        ] {
+            let mut battle = status_battle();
+            battle.actors[1] = None;
+            battle.actors[7] = Some(actor());
+            battle.actors[10] = Some(actor());
+            let mut rest = [true; ACTOR_SLOTS];
+            rest[9] = false;
+            rest[0] = at_home;
+            battle.rng = CombatRng::new(774_553_834);
+            assert_eq!(battle.choose_enemy_offensive_action(9, &profile, rest, &data), Ok(expected));
+            assert_eq!((battle.rng.draws(), battle.rng.state()), (draws, state));
+        }
     }
 
     #[test]

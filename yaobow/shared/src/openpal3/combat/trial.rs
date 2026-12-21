@@ -749,7 +749,7 @@ impl ActiveTrial {
                 return Ok(None);
             } else {
                 self.host
-                    .queue_ready_trial_orders(&state.asset_mgr().stats_data(), state.persistent_state().magic())?;
+                    .queue_ready_trial_orders(state.persistent_state().magic())?;
                 self.host
                     .draw_trial_ui(ui, &self.names, self.encounter_role.is_some());
                 self.draw_combat_feedback(ui);
@@ -1520,11 +1520,17 @@ mod tests {
     fn check_story_case(case: StoryCase) {
         let _ui = TRIAL_UI.lock().unwrap_or_else(|error| error.into_inner());
         for outcome in [BattleOutcome::Victory, BattleOutcome::Defeat] {
-            run_story_case(&case, outcome);
+            let trained = outcome == BattleOutcome::Victory || case.boss == 738;
+            run_story_case(&case, outcome, trained);
+        }
+        if case.boss == 732 {
+            // Keep the original level-99 attack-only run without weapons.
+            // Native prompt rolls change this deterministic route to a loss.
+            run_story_case(&case, BattleOutcome::Defeat, true);
         }
     }
 
-    fn run_story_case(case: &StoryCase, expected: BattleOutcome) {
+    fn run_story_case(case: &StoryCase, expected: BattleOutcome, trained: bool) {
         let victory = expected == BattleOutcome::Victory;
         let m25 = case.boss == 738;
         let assets = Rc::new(AssetManager::new(
@@ -1541,10 +1547,25 @@ mod tests {
         for slot in [0, 1, 4] {
             let mut save = persistent.borrow_mut();
             save.party_mut().set_in_team(slot, true);
-            if victory || m25 {
+            if trained {
                 let level = save.stats().character(slot).unwrap().level();
                 for _ in level..case.level {
                     assert!(save.advance_level(slot, &data));
+                }
+                // Equip through the regular inventory path. AddItem already
+                // equips Jing Tian's weapon.
+                if case.boss == 732 && victory {
+                    let weapon = match slot {
+                        0 => 6602,
+                        1 => 82220,
+                        4 => 82119,
+                        _ => unreachable!(),
+                    };
+                    assert!(save.add_item(weapon, 1, &data));
+                    if slot != 0 {
+                        assert!(save.equip_item(slot, 5, weapon, &data));
+                    }
+                    assert_eq!(save.stats().character(slot).unwrap().equipment()[5], Some(weapon as u32));
                 }
                 if m25 {
                     use crate::openpal3::states::stats::Attributes;
@@ -1981,7 +2002,7 @@ mod tests {
         let mut acted = [false; ACTOR_SLOTS];
         host.arena().scene.set_active(true);
         for _ in 0..600 {
-            host.queue_ready_trial_orders(&data, persistent.borrow().magic()).unwrap();
+            host.queue_ready_trial_orders(persistent.borrow().magic()).unwrap();
             let step = host.advance_trial(1. / 60., &mut active.terminal, persistent.borrow().magic()).unwrap();
             host.arena().scene.update(1. / 60.);
             for (slot, melee) in step.melees {
@@ -2054,7 +2075,7 @@ mod tests {
         let bag = std::mem::take(&mut b.item_bag);
         *b = BattleState::new(actors, Opening::EnemiesReady, 0, b.money());
         b.item_bag = bag;
-        host.queue_ready_trial_orders(&data, persistent.borrow().magic()).unwrap();
+        host.queue_ready_trial_orders(persistent.borrow().magic()).unwrap();
         let mut saw_loss = false;
         for _ in 0..3600 {
             let Some(active) = driver.active.as_mut() else { break };

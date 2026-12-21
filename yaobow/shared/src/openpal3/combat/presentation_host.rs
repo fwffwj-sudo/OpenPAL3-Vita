@@ -68,7 +68,6 @@ mod tests {
             Rc::new(UnusedFactory),
             Rc::new(packfs::init_virtual_fs(std::env::var("PAL3_ASSET_PATH").unwrap(), None)),
         ));
-        let data = assets.stats_data();
         for (attack, seed, target) in [(911, 3, 4), (910, 28, 4), (910, 9, 0)] {
             let mut host = casting_host(assets.clone(), 5);
             let mut actors = std::array::from_fn(|i| host.commands.battle().actor(i).cloned());
@@ -83,7 +82,7 @@ mod tests {
             host.commands = BattleCommands::new(battle);
             host.commands.set_running(true);
             assert!(!host.select_source(0));
-            host.queue_ready_trial_orders(&data, &MagicState::default()).unwrap();
+            host.queue_ready_trial_orders(&MagicState::default()).unwrap();
             assert!(host.queued[0].is_some());
             for _ in 0..1500 {
                 host.advance(1. / 60.).unwrap();
@@ -1072,12 +1071,9 @@ mod tests {
 
     struct StatusCast(usize, usize, u32, i32, Option<SpellStatus>, &'static str, f32, &'static [&'static str]);
 
-    fn check_status_casts(roles: [u32; 4], cases: &[StatusCast]) {
+    fn retail_casting_host(roles: [u32; 4]) -> (Rc<AssetManager>, Box<BattlePresentationHost>) {
         use crate::openpal3::{
-            combat::{
-                arena::ArenaConfig, setup::BattleSetup,
-                timeline::READY_THRESHOLD, CombatRng,
-            },
+            combat::{arena::ArenaConfig, setup::BattleSetup, CombatRng},
             scene::create_mv3_entity,
             states::persistent_state::PersistentState,
         };
@@ -1120,6 +1116,91 @@ mod tests {
             if host.entry_finished() { break }
         }
         assert!(host.entry_finished());
+        (assets, host)
+    }
+
+    #[test]
+    #[ignore = "requires PAL3_ASSET_PATH; retail formations and enemy profiles"]
+    fn shipped_enemy_scan_retries_in_slot_order_and_stops_for_manual_input() {
+        use crate::openpal3::combat::timeline::READY_THRESHOLD;
+        let (_assets, mut host) = retail_casting_host([7390, 7395, 7346, 7386]);
+        let magic = MagicState::default();
+        let reset = |host: &mut BattlePresentationHost, seed, later: Option<usize>| {
+            let actors = std::array::from_fn(|i| host.commands.battle().actor(i).cloned());
+            let mut battle = BattleState::new(actors, Opening::EnemiesReady, seed, 0);
+            let timeline = battle.timeline_mut();
+            for slot in 7..=10 {
+                timeline.reset_progress(slot);
+            }
+            timeline.set_progress(9, READY_THRESHOLD, 0, false);
+            if let Some(slot) = later {
+                timeline.advance_to(0.01, [false; ACTOR_SLOTS]);
+                timeline.set_progress(slot, READY_THRESHOLD, 0, false);
+            }
+            host.commands = BattleCommands::new(battle);
+            host.commands.set_running(true);
+            host.queued = [None; ACTOR_SLOTS];
+        };
+        for hz in [30., 60.] {
+            let scan = |host: &mut BattlePresentationHost, draws, state| {
+                let mut terminal = BattleTerminal::new(Default::default());
+                host.advance_trial(1. / hz, &mut terminal, &magic).unwrap();
+                for _ in 0..2 {
+                    host.queue_ready_trial_orders(&magic).unwrap();
+                    let rng = host.commands.battle().rng();
+                    assert_eq!((rng.draws(), rng.state()), (draws, state));
+                }
+            };
+            reset(&mut host, 0, None);
+            for (draws, state) in [
+                (12, 3_989_110_284), (27, 4_040_255_757),
+                (40, 2_204_347_368), (42, 2_598_295_970),
+            ] {
+                scan(&mut host, draws, state);
+                assert_eq!(host.queued[9].is_some(), draws == 42);
+            }
+            reset(&mut host, 1, Some(8));
+            assert_eq!(host.commands.first_ready(host.actor_idle()), Some(9));
+            scan(&mut host, 14, 3_250_303_071);
+            assert!(host.queued[8].is_none() && host.queued[9].is_some());
+
+            reset(&mut host, 0, Some(0));
+            scan(&mut host, 1, 2_531_011);
+            assert_eq!(host.commands.first_manual(host.actor_idle()), Some(0));
+            assert!(host.queued.iter().all(Option::is_none));
+        }
+
+        // 0x513840 calls 0x4d7120 for slot 7 before 0x4ecb20 for slot 8.
+        // Seed 1 would summon on the first draw, but not on draw 13.
+        for (seed, draws, state, summon) in [(1, 24, 10_044_473, None), (0, 28, 146_855_836, Some(7395))] {
+            reset(&mut host, seed, None);
+            let commands = &mut host.commands;
+            let timeline = commands.battle_mut_for_test().timeline_mut();
+            timeline.reset_progress(9);
+            timeline.set_progress(8, READY_THRESHOLD - 1, 0, false);
+            timeline.advance_to(0.01, [true; ACTOR_SLOTS]);
+            commands.accept_turns(TurnGates {
+                actor_idle: [true; ACTOR_SLOTS], ui_open: false, external_mode_allows_turns: true,
+            }).unwrap();
+            assert_eq!(commands.processed_turns()[8], 1);
+            let timeline = commands.battle_mut_for_test().timeline_mut();
+            timeline.set_progress(7, READY_THRESHOLD, 0, false);
+            timeline.set_progress(8, READY_THRESHOLD - 1, 0, false);
+            timeline.advance_to(0.02, [true; ACTOR_SLOTS]);
+            let mut terminal = BattleTerminal::new(Default::default());
+            host.advance_trial(1. / 60., &mut terminal, &magic).unwrap();
+            let battle = host.commands.battle();
+            assert_eq!(host.commands.processed_turns()[8], 2);
+            assert_eq!(battle.actor(5).and_then(|actor| actor.role_id), summon);
+            assert_eq!((battle.rng().draws(), battle.rng().state()), (draws, state));
+            assert!(host.queued.iter().all(Option::is_none));
+        }
+    }
+
+    fn check_status_casts(roles: [u32; 4], cases: &[StatusCast]) {
+        use crate::openpal3::combat::timeline::READY_THRESHOLD;
+        let (assets, mut host) = retail_casting_host(roles);
+        let data = assets.stats_data();
         for hz in [30., 60.] {
             for &StatusCast(source, target, id, visual, status, pose, due, sounds) in cases {
                 let poison = match id {
@@ -1580,11 +1661,47 @@ impl PresentationHostStep {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PartyScan {
-    Pending,
-    Complete,
-    Manual,
+struct TrialOrders<'a> {
+    queued: &'a mut [Option<ActionId>; ACTOR_SLOTS],
+    profiles: &'a [Option<EnemyAiProfile>; ACTOR_SLOTS],
+    rest: [bool; ACTOR_SLOTS],
+    magic: &'a MagicState,
+    data: &'a crate::openpal3::loaders::stats::StatsData,
+    links: &'a fileformats::pal3::effect_link::EffectLinks,
+}
+
+impl TrialOrders<'_> {
+    fn dispatch(&mut self, commands: &mut BattleCommands, slot: usize) -> Result<bool, CommandError> {
+        if self.queued[slot].is_some() || !commands.is_ready(slot) {
+            return Ok(true);
+        }
+        if commands.stop_for_manual_prompt(slot) {
+            return Ok(false);
+        }
+        if slot < 5 {
+            if self.rest[slot] {
+                self.queued[slot] = commands.queue_automatic_party_order(
+                    slot, self.rest, self.magic, self.data,
+                    |id| BattlePresentationHost::valid_spell_timing(self.links, id),
+                )?;
+            }
+        } else {
+            // Lethal poison leaves the actor enabled until normalization.
+            // Avoid making a proposal against a pending death or a wiped party.
+            let battle = commands.battle();
+            if (0..ACTOR_SLOTS).any(|i| battle.actor(i).is_some_and(|a| {
+                a.vitals.enabled && a.vitals.current.hp <= 0
+            })) || !(0..5).any(|i| battle.actor(i).is_some_and(|a| a.vitals.enabled && !a.vitals.removed)) {
+                return Ok(true);
+            }
+            let profile = self.profiles[slot].as_ref()
+                .ok_or(CommandError::Ai(super::ai::AiError::InvalidActor))?;
+            self.queued[slot] = commands.queue_enemy_offensive_with_markers(
+                slot, profile, self.rest, self.data, Some(AttackMarkers::NATIVE),
+            )?;
+        }
+        Ok(true)
+    }
 }
 
 /// Actual arena/animation driver for supported ordinary presentations.
@@ -1607,11 +1724,10 @@ pub struct BattlePresentationHost {
         std::rc::Rc<fileformats::pal3::effect_link::EffectLinks>,
     )>,
     trial_enemy_profiles: [Option<EnemyAiProfile>; ACTOR_SLOTS],
-    party_scan: PartyScan,
+    orders_scanned: bool,
     trial_assets: Option<std::rc::Rc<crate::openpal3::asset_manager::AssetManager>>,
     summon_serial: u32,
     zhonglou_model: Option<crosscom::ComRc<radiance::comdef::IEntity>>,
-    trial_enemy_retry_at: [f32; ACTOR_SLOTS],
     actor_tasks: [ActorTaskQueue<Phase>; ACTOR_SLOTS],
     reaction_playback: [Option<(u64, u64)>; ACTOR_SLOTS],
     idle_reactions: [Option<HitReaction>; ACTOR_SLOTS],
@@ -1667,11 +1783,10 @@ impl BattlePresentationHost {
             spell_audio: Vec::new(),
             trial_casting: None,
             trial_enemy_profiles: [None; ACTOR_SLOTS],
-            party_scan: PartyScan::Pending,
+            orders_scanned: false,
             trial_assets: None,
             summon_serial: 0,
             zhonglou_model: None,
-            trial_enemy_retry_at: [0.; ACTOR_SLOTS],
             actor_tasks: std::array::from_fn(|_| ActorTaskQueue::default()),
             reaction_playback: [None; ACTOR_SLOTS],
             idle_reactions: std::array::from_fn(|_| None),
@@ -2383,58 +2498,36 @@ impl BattlePresentationHost {
 
     pub(crate) fn queue_ready_trial_orders(
         &mut self,
-        data: &crate::openpal3::loaders::stats::StatsData,
-        magic: &crate::openpal3::states::magic::MagicState,
+        magic: &MagicState,
     ) -> Result<()> {
         if !self.entry_finished
+            || self.orders_scanned
             || !self.turns_allowed
             || self.round_limit_reached
             || self.ui.is_open()
         {
             return Ok(());
         }
-        let (_, links) = self.trial_casting.as_ref().context("Trial offensive AI has not been admitted")?;
-        let rest = self.at_rest()?;
-        let mut eligible = self.actor_idle();
-        if self.party_scan == PartyScan::Manual {
-            return Ok(());
-        }
-        if self.party_scan == PartyScan::Pending {
-            // Entry can finish with full opening meters before the first scan.
-            for source in 0..5 {
-                if eligible[source] && rest[source] && self.queued[source].is_none() {
-                    if self.commands.has_automatic_party() && self.commands.stop_for_manual_prompt(source) {
-                        self.party_scan = PartyScan::Manual;
-                        return Ok(());
-                    }
-                    self.queued[source] = self.commands.queue_automatic_party_order(
-                        source, rest, magic, data, |id| Self::valid_spell_timing(links, id),
-                    ).map_err(|error| anyhow::anyhow!("Cannot queue automatic party action: {error:?}"))?;
-                }
-            }
-        }
-        for slot in 5..ACTOR_SLOTS {
-            eligible[slot] &= rest[slot] && self.time >= self.trial_enemy_retry_at[slot];
-        }
-        let mut targets = rest;
-        for (slot, eligible) in targets.iter_mut().enumerate().take(5) {
-            // A moving attacker can be selected. The hit marker samples its
-            // position again, so two actors who leave formation can both evade.
-            *eligible |= self.melees[slot].is_some();
-        }
-        while let Some(source) = self.commands.first_ready(eligible).filter(|&slot| slot >= 5) {
-            eligible[source] = false;
-            let profile = self.trial_enemy_profiles[source].context("Missing trial enemy profile")?;
-            self.queued[source] = self.commands
-                .queue_enemy_offensive_with_markers(
-                    source, &profile, targets, data, Some(AttackMarkers::NATIVE),
-                )
-                .map_err(|error| anyhow::anyhow!("Cannot queue trial offensive AI: {error:?}"))?;
-            if self.queued[source].is_none() {
-                self.trial_enemy_retry_at[source] = self.time + 0.15;
+        // Entry can finish with full meters before the first turn update.
+        let idle = self.actor_idle();
+        let (commands, mut orders) = self.trial_orders(magic)?;
+        for (slot, idle) in idle.into_iter().enumerate() {
+            if idle && !orders.dispatch(commands, slot)
+                .map_err(|e| anyhow::anyhow!("Cannot queue opening action for slot {slot}: {e:?}"))?
+            {
+                break;
             }
         }
         Ok(())
+    }
+
+    fn trial_orders<'a>(&'a mut self, magic: &'a MagicState) -> Result<(&'a mut BattleCommands, TrialOrders<'a>)> {
+        let (data, links) = self.trial_casting.as_ref().context("Trial offensive AI has not been admitted")?;
+        let rest = self.at_rest()?;
+        self.orders_scanned = true;
+        Ok((&mut self.commands, TrialOrders {
+            queued: &mut self.queued, profiles: &self.trial_enemy_profiles, rest, magic, data, links,
+        }))
     }
 
     fn at_rest(&self) -> Result<[bool; ACTOR_SLOTS]> {
@@ -2557,7 +2650,7 @@ impl BattlePresentationHost {
             self.validate_guard_idle(slot)?;
         }
         self.time = now;
-        self.party_scan = PartyScan::Pending;
+        self.orders_scanned = false;
         let mut report = PresentationHostStep::default();
         self.spell_audio.retain_mut(|track| match track.advance_to(now) {
             Ok(cues) => {
@@ -2860,22 +2953,9 @@ impl BattlePresentationHost {
                 ui_open: self.ui.is_open(),
                 external_mode_allows_turns: self.turns_allowed,
             };
-            let turns = if let Some(magic) = magic.filter(|_| self.commands.has_automatic_party()) {
-                let rest = self.at_rest()?;
-                let (data, links) = self.trial_casting.as_ref().context("Missing automatic battle data")?;
-                self.party_scan = PartyScan::Complete;
-                self.commands.accept_turns_in_order(gates, |commands, slot| {
-                    if commands.stop_for_manual_prompt(slot) {
-                        self.party_scan = PartyScan::Manual;
-                        return Ok(false);
-                    }
-                    if rest[slot] && self.queued[slot].is_none() {
-                        self.queued[slot] = commands.queue_automatic_party_order(
-                            slot, rest, magic, data, |id| Self::valid_spell_timing(links, id),
-                        )?;
-                    }
-                    Ok(true)
-                })
+            let turns = if let Some(magic) = magic.filter(|_| self.trial_casting.is_some()) {
+                let (commands, mut orders) = self.trial_orders(magic)?;
+                commands.accept_turns_in_order(gates, |commands, slot| orders.dispatch(commands, slot))
             } else {
                 self.commands.accept_turns(gates)
             }.map_err(|error| anyhow::anyhow!("Cannot accept rendered actor turn: {error:?}"))?;
@@ -3129,7 +3209,6 @@ impl BattlePresentationHost {
         self.idle_reactions[slot] = None;
         self.reaction_playback[slot] = None;
         self.guard_idle_playback[slot] = None;
-        self.trial_enemy_retry_at[slot] = 0.;
     }
 
     fn install_summon(&mut self, source: usize, slot: usize) -> Result<()> {

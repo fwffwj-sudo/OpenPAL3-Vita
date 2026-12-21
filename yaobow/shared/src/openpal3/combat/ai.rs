@@ -91,7 +91,7 @@ pub fn choose_noncasting_physical(
 
 /// Uses the animation host's actual rest-position predicates (native 0x50a700).
 /// Moving candidates remain in sampling/caches but fail physical proposals.
-/// The source must be idle and at rest; other decision trees remain unsupported.
+/// The host checks source idleness separately (0x50a6f0).
 pub fn choose_noncasting_physical_with_rest(
     actors: &[Option<PhysicalActor>; ACTOR_SLOTS],
     source: usize,
@@ -133,9 +133,6 @@ fn choose_action(
         .ok_or(AiError::InvalidActor)?;
     if source < 5 || !actor.vitals.enabled || actor.vitals.removed || actor.vitals.current.hp <= 0 {
         return Err(AiError::InvalidActor);
-    }
-    if !at_rest[source] {
-        return Err(AiError::UnsupportedPresentation);
     }
     if profile.stale_form(actor) {
         return Err(AiError::UnsupportedBoss);
@@ -208,6 +205,7 @@ fn choose_action(
             / living_party.len() as i32
     };
     let mp = actor.vitals.current.mp;
+    let boss_model = actor.boss_model;
     let control = actor.automatic_control();
     let berserk = control == Some(Control::Berserk);
     let magic_blocked = actor.silenced() || berserk;
@@ -343,6 +341,12 @@ fn choose_action(
                         target: None,
                     }));
                 }
+            }
+            // 0x4d7513 / 0x4d7b53 / 0x4d81e9. A B-model caster rolls
+            // again even when the first roll skipped the area attempt.
+            // The optional 0x4014f0 callback always returns false.
+            if boss_model {
+                rng.next_u15();
             }
         }
         if slot < 5 {
