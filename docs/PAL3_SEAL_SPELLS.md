@@ -121,4 +121,4 @@ cargo test -p shared --lib -- native_support_rolls poison_selector controlled_en
 cargo test -p shared --lib -- shipped_seals_and_poison shipped_control_spells --ignored --test-threads=1
 ```
 
-**下一轮优先查 263 大挪移、258 鬼狱还神、242 灵血咒**，分别影响 30、25、22 条记录。其余为 259 夺魂 12 条、226 雨润 10 条、239 行运 8 条，记录有重叠。还需追查敌人自然施放 256、260 的条件，并在真机验证自然遇敌、音画和战后回图。
+**后续复测见[大挪移等六招及阵心保护](PAL3_TRANSFER_SPELLS.md)。** 263、258、242、259、226、239 已接入，上一轮仍缺招的 96 条记录均通过法术配置检查。还需追查敌人自然施放 256、258、259、260、263 的条件，并在真机验证自然遇敌、音画和战后回图。
