@@ -1,7 +1,9 @@
 use crate::openpal3::loaders::stats::StatsData;
 use fileformats::pal3::gdb::RoleDefinition;
 
-use super::{CombatRng, battle::PhysicalActor, magic::enemy_hp_recovery, timeline::ACTOR_SLOTS};
+use super::{
+    CombatRng, battle::PhysicalActor, magic::{SpellStatus, enemy_hp_recovery}, timeline::ACTOR_SLOTS,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub struct EnemyAiProfile {
@@ -28,7 +30,7 @@ impl EnemyAiProfile {
         for &id in self.spells.iter().filter(|&&id| id != 0) {
             let spell = data.magic(id).ok_or(AiError::UnknownSpell)?;
             let offensive = spell.kind == 2 && matches!(spell.target_mode, 3 | 4) && id != 7711;
-            if !offensive && !enemy_hp_recovery(spell) {
+            if !offensive && !enemy_hp_recovery(spell) && SpellStatus::from_magic(spell).is_none() {
                 return Err(AiError::UnsupportedSpellKind);
             }
             if spell.prerequisite != -1 {
@@ -60,7 +62,7 @@ pub enum EnemyAction {
     Physical {
         target: usize,
     },
-    /// None targets all opponents. Selection does not spend resources or cast.
+    /// None targets the whole side specified by the spell.
     Spell {
         spell_id: u32,
         target: Option<usize>,
@@ -199,6 +201,20 @@ fn choose_action(
             / living_party.len() as i32
     };
     let mp = actor.vitals.current.mp;
+    let silenced = actor.silenced();
+    let needs_healing = |unit: &PhysicalActor| {
+        unit.vitals.current.hp < unit.vitals.maximum.hp / 2
+    };
+    let group_heal = actors[5..].iter().flatten()
+        .filter(|unit| !unit.vitals.removed && needs_healing(unit))
+        .count() >= 2;
+    let recovery = |mode, missing: i32| {
+        if silenced { return None }
+        profile.spells.iter().filter_map(|&id| data?.magic(id))
+            .filter(|spell| spell.target_mode == mode && spell.mp_cost <= mp && enemy_hp_recovery(spell))
+            .min_by_key(|spell| (i32::from(spell.resource_amounts[0]) - missing).unsigned_abs())
+            .map(|spell| spell.id)
+    };
     // 0x4db160 precedes even the first ordinary random draw. Silence is
     // checked by the preparation task after this special order is queued.
     if profile.role_id == 739 && healthy && mp == actor.vitals.maximum.mp
@@ -233,6 +249,22 @@ fn choose_action(
         // The critical tree tries an ordinary hit before any spell attempt.
         if critical && slot < 5 && at_rest[slot] {
             return Ok(Some(EnemyAction::Physical { target: slot }));
+        }
+        // 0x4d94f0 / 0x4d9920. A successful recovery preempts the
+        // support rolls. Mild injuries stay in the same band as full HP.
+        let wounded = slot >= 5 && needs_healing(actor);
+        if group_heal && let Some(spell_id) = recovery(2, 0) {
+            return Ok(Some(EnemyAction::Spell { spell_id, target: None }));
+        }
+        if wounded && let Some(spell_id) =
+            recovery(1, actor.vitals.maximum.hp - actor.vitals.current.hp)
+        {
+            return Ok(Some(EnemyAction::Spell { spell_id, target: Some(slot) }));
+        }
+        if slot >= 5 && actor.has_negative_status() {
+            // 0x4d7486 attempts a cure before ordinary support. None of
+            // the currently admitted spells clears a harmful condition.
+            rng.next_u15();
         }
         if party_needs_area_action {
             // The cached area attempt draws even if no eligible spell exists.
@@ -270,27 +302,40 @@ fn choose_action(
                 return Ok(Some(EnemyAction::Physical { target: slot }));
             }
         }
-        // Only the healthy tree has these nested enemy-side 30% attempts.
+        // 0x4d7681 / 0x4d76f8. Only the healthy tree tries this branch.
+        // The scanned ally (including self) remains the target.
         if slot >= 5 && healthy && rng.next_u15() % 1024 < 307 {
-            rng.next_u15();
-            // Reuse the captured RNG path. The trial tries a known recovery
-            // spell on the wounded ally currently being sampled.
-            if actor.vitals.current.hp < actor.vitals.maximum.hp
+            if rng.next_u15() % 1024 < 307 && !silenced
                 && let Some(data) = data
-                && let Some(spell) = profile
-                    .spells
-                    .iter()
-                    .filter_map(|&id| data.magic(id))
-                    .find(|spell| spell.mp_cost <= mp && enemy_hp_recovery(spell))
+                && let Some(spell_id) = select_support_spell(profile, data, mp, rng)
             {
-                return Ok(Some(EnemyAction::Spell {
-                    spell_id: spell.id,
-                    target: (spell.target_mode == 1).then_some(slot),
-                }));
+                return Ok(Some(EnemyAction::Spell { spell_id, target: Some(slot) }));
             }
         }
     }
     Ok(None)
+}
+
+/// 0x4d9e20 calls 0x4f5330 with area=false. Retain authored order and
+/// duplicate slots. Even a single eligible spell consumes the selection roll.
+fn select_support_spell(
+    profile: &EnemyAiProfile,
+    data: &StatsData,
+    mp: i32,
+    rng: &mut CombatRng,
+) -> Option<u32> {
+    let mut candidates = [0; 4];
+    let mut count = 0;
+    for &id in &profile.spells {
+        if let Some(spell) = data.magic(id)
+            && spell.target_mode == 1 && spell.mp_cost <= mp
+            && SpellStatus::from_magic(spell).is_some()
+        {
+            candidates[count] = id;
+            count += 1;
+        }
+    }
+    (count > 0).then(|| candidates[rng.next_u15() as usize % count])
 }
 
 /// Native 0x4f5070: nearest signed base effect to requested HP, first tie wins.
@@ -306,7 +351,7 @@ fn select_offensive_spell(
     let mut distance = i32::MAX;
     for &id in profile.spells.iter().filter(|&&id| id != 0) {
         let spell = data.magic(id).unwrap();
-        if spell.target_mode != if area { 4 } else { 3 } || spell.mp_cost > mp {
+        if spell.kind != 2 || spell.target_mode != if area { 4 } else { 3 } || spell.mp_cost > mp {
             continue;
         }
         let delta = i32::from(spell.base_effect)
@@ -440,7 +485,7 @@ mod tests {
             actors[slot] = Some(actor());
         }
         actors[0].as_mut().unwrap().vitals.current.hp = 80;
-        actors[6].as_mut().unwrap().vitals.current.hp = 60;
+        actors[6].as_mut().unwrap().vitals.current.hp = 40;
         actors[5].as_mut().unwrap().vitals.current.mp = 6;
         let decide = |actors: &[Option<PhysicalActor>; ACTOR_SLOTS]| {
             choose_offensive_action(actors, 5, &profile, &mut CombatRng::new(0), [true; ACTOR_SLOTS], &data)
@@ -449,7 +494,7 @@ mod tests {
         actors[5].as_mut().unwrap().vitals.current.mp = 5;
         assert_eq!(decide(&actors), Ok(None));
         actors[5].as_mut().unwrap().vitals.current.mp = 6;
-        actors[6].as_mut().unwrap().vitals.current.hp = 100;
+        actors[6].as_mut().unwrap().vitals.current.hp = 60;
         assert_eq!(decide(&actors), Ok(None));
     }
 

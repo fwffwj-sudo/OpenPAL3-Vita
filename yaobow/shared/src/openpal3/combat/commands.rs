@@ -969,6 +969,13 @@ impl BattleCommands {
             .is_some_and(|spell| spell.kind == CastKind::Item)
     }
 
+    pub(super) fn single_spell_target(&self, id: ActionId) -> Option<usize> {
+        match self.queue[self.find(id).ok()?]?.spell?.targets {
+            SpellTargets::Single(slot) => Some(slot),
+            SpellTargets::Group(_) => None,
+        }
+    }
+
     /// Start the timed presentation after SpellReady. The host
     /// must provide actual effect-cache timing, not infer it from animation length.
     pub fn start_spell_presentation(

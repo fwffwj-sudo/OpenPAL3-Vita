@@ -306,7 +306,7 @@ impl MeleePresentation {
         if commands
             .battle()
             .actor(target)
-            .is_some_and(|actor| actor.reflect || actor.counter)
+            .is_some_and(|actor| actor.reflects_physical() || actor.counter)
         {
             HitReaction::preflight(commands.battle(), source, &entity)?;
         }

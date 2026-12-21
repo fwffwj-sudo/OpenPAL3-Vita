@@ -32,7 +32,48 @@ pub struct SpellTargetReport {
     pub hp_change: i32,
     pub hp_delta: i32,
     pub poison_changed: bool,
+    pub status_applied: Option<SpellStatus>,
     pub charge_restarted: bool,
+}
+
+/// Pure single-target status packets. Additional effects need separate support.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SpellStatus {
+    AttackDown = 7,
+    DefenseUp = 8,
+    SpeedUp = 12,
+    Mirror = 20,
+}
+
+impl SpellStatus {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::AttackDown => "武降",
+            Self::DefenseUp => "防升",
+            Self::SpeedUp => "速升",
+            Self::Mirror => "水镜",
+        }
+    }
+
+    pub(super) fn from_magic(spell: &MagicDefinition) -> Option<Self> {
+        let effect = match (spell.id, spell.kind, spell.target_mode) {
+            // 7398 chooses between 206 and 229 from the same list.
+            (206, 1, 1) => Self::SpeedUp,
+            (214, 1, 3) => Self::AttackDown,
+            (235, 1, 1) => Self::DefenseUp,
+            (229, 1, 1) => Self::Mirror,
+            _ => return None,
+        };
+        let mut conditions = [0; 25];
+        conditions[effect as usize - 1] = 1;
+        (spell.conditions == conditions
+            && spell.resource_amounts == [0; 12]
+            && spell.qi_cost == 0
+            && spell.mp_cost >= 0
+            && spell.prerequisite == -1)
+            .then_some(effect)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -10,7 +10,7 @@ use super::{
     actor_tasks::{ActorTaskCallback, ActorTaskMode, ActorTaskQueue},
     ai::EnemyAiProfile,
     arena::{BattleArena, rest_yaw},
-    audio_playback::{AudioCue, victory_cleanup_cues},
+    audio_playback::{AudioCue, AudioPlayback, victory_cleanup_cues},
     camera::EntryCamera,
     casting::{CastingAnimation, SpellTiming, enemy_cast_animation},
     casting_presentation::{CastingPresentation, CastingStep},
@@ -39,6 +39,7 @@ pub struct PresentationHostStep {
     pub entry_finished: bool,
     pub spent_items: Vec<u32>,
     pub cleanup_audio: Vec<AudioCue>,
+    pub spell_audio: Vec<AudioCue>,
     pub melees: Vec<(usize, MeleeStep)>,
     pub guards: Vec<(usize, GuardStep)>,
     pub casts: Vec<(usize, CastingStep)>,
@@ -999,6 +1000,141 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires PAL3_ASSET_PATH; retail actors and sound data, CPU scene"]
+    fn shipped_status_spells_bind_the_target_pay_once_and_retire_after_the_hit() {
+        use crate::openpal3::{
+            combat::{
+                arena::ArenaConfig, magic::SpellStatus, setup::BattleSetup,
+                timeline::READY_THRESHOLD, CombatRng,
+            },
+            scene::create_mv3_entity,
+            states::persistent_state::PersistentState,
+        };
+        let assets = Rc::new(AssetManager::new(
+            Rc::new(UnusedFactory),
+            Rc::new(packfs::init_virtual_fs(std::env::var("PAL3_ASSET_PATH").unwrap(), None)),
+        ));
+        let data = assets.stats_data();
+        let state = PersistentState::new("OpenPAL3".into());
+        let setup = BattleSetup::new(
+            state.party(), state.stats(), &data,
+            [None, None, Some(7398), Some(7306), Some(7317), Some(7364)],
+            Opening::EnemiesReady, CombatRng::new(1), 0,
+        ).unwrap();
+        let config = ArenaConfig::load(&assets).unwrap();
+        let (mut arena, entry) = BattleArena::load_ordinary_entry(
+            &assets, &config, config.select("q01", "x", 0).unwrap(),
+            &setup.formation_slots, 4. / 3.,
+        ).unwrap();
+        for slot in [0, 7, 8, 9, 10] {
+            let (model, idle) = if slot == 0 {
+                ("101", "z04")
+            } else {
+                let id = setup.battle.actor(slot).unwrap().role_id.unwrap();
+                (data.combat_role(id).unwrap().model.as_str(), "z1")
+            };
+            arena.add_actor(slot, create_mv3_entity(
+                assets.clone(), model, idle, format!("status-{slot}"), true,
+            ).unwrap()).unwrap();
+        }
+        let mut host = Box::new(BattlePresentationHost::new(
+            arena, BattleCommands::new(setup.battle), entry,
+        ).unwrap());
+        host.enable_trial_casting(&assets).unwrap();
+        host.arena.scene.set_active(true);
+        host.arena.scene.load();
+        for _ in 0..240 {
+            host.advance(1. / 60.).unwrap();
+            host.arena.scene.update(1. / 60.);
+            if host.entry_finished() { break }
+        }
+        assert!(host.entry_finished());
+        for hz in [30., 60.] {
+            for (source, target, id, visual, status, pose, sounds) in [
+                (7, 8, 206, 317, SpellStatus::SpeedUp, "x1", &["wd011"][..]),
+                (8, 8, 235, 319, SpellStatus::DefenseUp, "x1", &["wd011"][..]),
+                (9, 8, 229, 323, SpellStatus::Mirror, "x2", &["wd141"][..]),
+                (10, 0, 214, 361, SpellStatus::AttackDown, "x2", &["wd146", "wd168"][..]),
+            ] {
+                let actors = std::array::from_fn(|i| {
+                    host.commands.battle().actor(i).cloned().map(|mut actor| {
+                        actor.turn_effects = Default::default();
+                        actor.vitals.current.mp = actor.vitals.maximum.mp;
+                        actor
+                    })
+                });
+                let mut battle = BattleState::new(actors, Opening::EnemiesReady, 1_401_181_143, 0);
+                battle.timeline_mut().set_progress(source, READY_THRESHOLD, 0, false);
+                host.commands = BattleCommands::new(battle);
+                host.commands.set_running(true);
+                let profile = host.trial_enemy_profiles[source].unwrap();
+                assert!(profile.spells.contains(&id));
+                assert_eq!(enemy_cast_animation(&data, profile.role_id, id), Ok(pose));
+                let action = if id == 214 {
+                    // Mode 3, kind 1 has a valid execution packet but no
+                    // ordinary AI proposal in 0x4f5070 or 0x4f5330.
+                    host.commands.queue_enemy_spell(
+                        source, &profile, id, SpellTargets::Single(target), &data,
+                    ).unwrap()
+                } else {
+                    let rest = host.at_rest().unwrap();
+                    let action = host.commands.queue_enemy_offensive_with_rest(
+                        source, &profile, rest, &data,
+                    ).unwrap().unwrap();
+                    let rng = host.commands.battle().rng();
+                    assert_eq!((rng.draws(), rng.state()), (12, 635840627));
+                    action
+                };
+                assert_eq!(host.commands.spell_action(action), Ok((source, id)));
+                host.queued[source] = Some(action);
+                let before = host.commands.battle().actor(source).unwrap().vitals.current.mp;
+                let cost = data.magic(id).unwrap().mp_cost;
+                let mut started = None;
+                let mut hits = 0;
+                let mut cues = Vec::new();
+                let mut poses = 0;
+                let mut visuals = Vec::new();
+                for _ in 0..1200 {
+                    let step = host.advance(1. / hz).unwrap();
+                    assert!(step.reactions.is_empty());
+                    for cue in step.spell_audio {
+                        assert!(assets.load_snd_data(&cue.name).unwrap().starts_with(b"RIFF"));
+                        cues.push(cue.name);
+                    }
+                    for (slot, cast) in step.casts {
+                        assert_eq!((slot, cast.status_target), (source, Some(target)));
+                        poses += usize::from(cast.animation_started);
+                        visuals.extend(cast.visuals.iter().map(|v| v.effect_id));
+                        let Some(callback) = cast.callback else { continue };
+                        let elapsed = host.time - *started.get_or_insert(host.time);
+                        if let Some(effect) = callback.effect {
+                            let due = if id == 206 { 2. } else { 1.5 };
+                            assert!((due..due + 1.01 / hz as f32).contains(&elapsed), "{id} {elapsed}");
+                            assert_eq!(effect.mp_change, -cost);
+                            assert_eq!(effect.targets.len(), 1);
+                            let hit = effect.targets[0];
+                            assert_eq!((hit.target, hit.status_applied, hit.hp_change), (target, Some(status), 0));
+                            assert!(!hit.missed && !hit.charge_restarted);
+                            hits += 1;
+                        }
+                    }
+                    let paid = before - host.commands.battle().actor(source).unwrap().vitals.current.mp;
+                    assert_eq!(paid, hits * cost);
+                    host.arena.scene.update((1. / hz) as f32);
+                    if !host.has_pending_presentations() { break }
+                }
+                assert!(!host.has_pending_presentations());
+                assert_eq!(host.commands.spell_action(action), Err(CommandError::UnknownAction));
+                assert_eq!((hits, visuals), (1, vec![visual]));
+                assert_eq!(poses, 1, "role {} pose {pose}", profile.role_id);
+                assert_eq!(cues, sounds);
+                assert!(host.arena.actor_at_rest(source).unwrap());
+            }
+        }
+        host.arena.scene.unload();
+    }
+
+    #[test]
     #[ignore = "requires PAL3_ASSET_PATH; real actor playback and CPU scene, not GPU rendering"]
     fn shipped_casting_host_preserves_poison_costs_interruptions_and_death() {
         let assets = Rc::new(AssetManager::new(
@@ -1233,6 +1369,11 @@ impl PresentationHostStep {
         for cue in &self.cleanup_audio {
             cue.play(state)?;
         }
+        for cue in &self.spell_audio {
+            if let Err(error) = cue.play(state) {
+                log::warn!("PAL3 spell sound {} skipped: {error}", cue.name);
+            }
+        }
         for (_, melee) in &self.melees {
             melee.play_motion_audio(state)?;
         }
@@ -1264,6 +1405,7 @@ pub struct BattlePresentationHost {
     guards: [Option<GuardPresentation>; ACTOR_SLOTS],
     casts: [Option<CastingPresentation>; ACTOR_SLOTS],
     pearl_effects: super::pearl_movie::PearlEffects,
+    spell_audio: Vec<AudioPlayback>,
     trial_casting: Option<(
         std::rc::Rc<crate::openpal3::loaders::stats::StatsData>,
         std::rc::Rc<fileformats::pal3::effect_link::EffectLinks>,
@@ -1325,6 +1467,7 @@ impl BattlePresentationHost {
             guards: std::array::from_fn(|_| None),
             casts: std::array::from_fn(|_| None),
             pearl_effects: super::pearl_movie::PearlEffects::default(),
+            spell_audio: Vec::new(),
             trial_casting: None,
             trial_enemy_profiles: [None; ACTOR_SLOTS],
             party_scan: PartyScan::Pending,
@@ -1429,6 +1572,7 @@ impl BattlePresentationHost {
             for spell_id in profile.spells.into_iter().filter(|&id| id != 0) {
                 let spell = data.magic(spell_id).context("Unknown trial spell")?;
                 if matches!(spell.target_mode, 3 | 4)
+                    && super::magic::SpellStatus::from_magic(spell).is_none()
                     && actors[..5]
                         .iter()
                         .flatten()
@@ -1656,7 +1800,8 @@ impl BattlePresentationHost {
             && (self.casts.iter().any(Option::is_some)
                 || (0..ACTOR_SLOTS).any(|slot| {
                     self.commands.battle().actor(slot).is_some_and(|actor| {
-                        actor.vitals.enabled && actor.poison.active.contains(&true)
+                        actor.vitals.enabled && !actor.vitals.removed
+                            && (actor.poison.active.contains(&true) || actor.spell_statuses().next().is_some())
                     })
                 }))
         {
@@ -1678,6 +1823,9 @@ impl BattlePresentationHost {
                             && actor.vitals.enabled
                             && !actor.vitals.removed
                         {
+                            for (status, turns) in actor.spell_statuses() {
+                                ui.text(format!("{name}  {}  {turns}", status.label()));
+                            }
                             for (index, poison) in ["风毒", "雷毒", "水毒", "火毒", "土毒"]
                                 .into_iter()
                                 .enumerate()
@@ -2167,6 +2315,24 @@ impl BattlePresentationHost {
         result
     }
 
+    // The root audio object has its own clock. In particular 361 schedules
+    // two different sounds even when its particle child cannot be rendered.
+    fn start_spell_audio(&mut self, effect_id: i32) {
+        let Some(assets) = &self.trial_assets else { return };
+        let Ok(catalog) = assets.try_combat_effect_catalog() else { return };
+        let Some(effect) = catalog.effect(effect_id) else { return };
+        for object in &effect.objects {
+            if catalog.template(object.template_id)
+                .is_some_and(|t| t.kind == fileformats::pal3::effect::EffectKind::Audio)
+            {
+                match AudioPlayback::from_object(&catalog, object, self.time) {
+                    Ok(track) => self.spell_audio.push(track),
+                    Err(error) => log::warn!("PAL3 effect {effect_id} audio skipped: {error:?}"),
+                }
+            }
+        }
+    }
+
     fn advance_frame(
         &mut self,
         now: f32,
@@ -2187,6 +2353,16 @@ impl BattlePresentationHost {
         self.time = now;
         self.party_scan = PartyScan::Pending;
         let mut report = PresentationHostStep::default();
+        self.spell_audio.retain_mut(|track| match track.advance_to(now) {
+            Ok(cues) => {
+                report.spell_audio.extend(cues);
+                !track.finished()
+            }
+            Err(error) => {
+                log::warn!("PAL3 spell audio stopped: {error:?}");
+                false
+            }
+        });
         if self.ending.is_some() {
             let events = self.commands.advance_to(now).map_err(|error| {
                 anyhow::anyhow!("Cannot advance ending battle clock: {error:?}")
@@ -2552,6 +2728,11 @@ impl BattlePresentationHost {
                 if step.finished {
                     self.actor_tasks[slot] = current.take_tasks();
                     self.casts[slot] = None;
+                }
+                if step.status_target.is_some() {
+                    for visual in &step.visuals {
+                        self.start_spell_audio(visual.effect_id);
+                    }
                 }
                 self.apply_death_presentations()?;
                 let recipients: Vec<_> = step

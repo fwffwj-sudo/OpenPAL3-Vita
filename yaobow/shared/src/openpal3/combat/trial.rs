@@ -25,7 +25,7 @@ use super::{
     lifecycle::{
         BattleId, BattleOutcome, BattleReturn, BattleTerminal, StoryBattleRequest, TerminalPhase,
     },
-    magic::{SpellTargets, party_hp_effect},
+    magic::{SpellStatus, SpellTargets, party_hp_effect},
     presentation_host::BattlePresentationHost,
     settlement::BattleSettlement,
     setup::{BattleSetup, shuffle_enemy_slots},
@@ -142,6 +142,7 @@ impl ResultPanel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DamageValue {
     Hp(i32),
+    Status(SpellStatus),
     Evaded,
     Missed,
     Blocked,
@@ -167,6 +168,12 @@ impl DamageValue {
             Self::Hp(delta) if delta < 0 => (delta.unsigned_abs().to_string(), [1., 0.46, 0.34]),
             Self::Hp(delta) if delta > 0 => (format!("+{delta}"), [0.44, 1., 0.57]),
             Self::Hp(_) => ("0".into(), [0.94, 0.88, 0.65]),
+            Self::Status(status) => (status.label().into(), match status {
+                SpellStatus::DefenseUp => [1., 0.84, 0.42],
+                SpellStatus::SpeedUp => [0.44, 1., 0.57],
+                SpellStatus::Mirror => [0.44, 0.86, 1.],
+                SpellStatus::AttackDown => [1., 0.55, 0.32],
+            }),
             Self::Evaded => ("闪避".into(), [0.78, 0.91, 1.]),
             Self::Missed => ("未命中".into(), [0.78, 0.91, 1.]),
             Self::Blocked => ("无效".into(), [0.94, 0.88, 0.65]),
@@ -619,8 +626,11 @@ impl ActiveTrial {
                 }
             }
             for (source, cast) in &step.casts {
-                if cast.animation_started || !cast.visuals.is_empty() {
+                if cast.animation_started {
                     self.spell_flashes[*source] = 0.45;
+                }
+                if !cast.visuals.is_empty() {
+                    self.spell_flashes[cast.status_target.unwrap_or(*source)] = 0.45;
                 }
                 if let Some(effect) = cast.callback.as_ref().and_then(|step| step.effect.as_ref()) {
                     let changes_hp = cast.attack_item || state.asset_mgr().stats_data().magic(cast.spell_id)
@@ -636,7 +646,9 @@ impl ActiveTrial {
                             self.show_damage(packet.target, DamageValue::ChargeRestarted);
                             log::info!("PAL3 spell restarted preparation on slot {}", packet.target);
                         }
-                        if packet.missed || packet.hp_change != 0 || changes_hp {
+                        if let Some(status) = packet.status_applied {
+                            self.show_damage(packet.target, DamageValue::Status(status));
+                        } else if packet.missed || packet.hp_change != 0 || changes_hp {
                             let value = if packet.missed { DamageValue::Missed }
                                 else { DamageValue::Hp(if packet.hp_delta > 0 { packet.hp_change } else { packet.hp_delta }) };
                             self.show_damage(packet.target, value);
@@ -1245,7 +1257,9 @@ impl ActiveTrial {
                     let Some(progress) = persistent.magic().progress(source as i32, spell.id) else {
                         continue;
                     };
-                    if party_hp_effect(spell).is_none() || !self.host.has_party_spell_timing(spell.id) {
+                    if (party_hp_effect(spell).is_none() && SpellStatus::from_magic(spell).is_none())
+                        || !self.host.has_party_spell_timing(spell.id)
+                    {
                         continue;
                     }
                     if any {
