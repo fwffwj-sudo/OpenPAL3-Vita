@@ -185,7 +185,8 @@ impl DamageValue {
                 SpellStatus::Confused => [0.95, 0.64, 1.],
                 SpellStatus::Berserk => [1., 0.46, 0.32],
                 SpellStatus::Hidden => [1., 0.75, 0.48],
-                SpellStatus::Cleanse => [0.62, 1., 0.83],
+                SpellStatus::Cleanse | SpellStatus::ClearMind | SpellStatus::ClearControl => [0.62, 1., 0.83],
+                SpellStatus::InstantDeath => [0.91, 0.54, 1.],
                 SpellStatus::Silenced => [0.78, 0.65, 1.],
                 SpellStatus::ItemSealed => [1., 0.65, 0.36],
             }),
@@ -662,7 +663,7 @@ impl ActiveTrial {
                         if !packet.missed {
                             self.spell_flashes[packet.target] = 0.45;
                         }
-                        if packet.hp_change < 0 {
+                        if packet.triggers_impact() {
                             self.impacts[packet.target] = 0.26;
                         }
                         if packet.charge_restarted {
@@ -1280,8 +1281,7 @@ impl ActiveTrial {
                     let Some(progress) = persistent.magic().progress(source as i32, spell.id) else {
                         continue;
                     };
-                    if (party_hp_effect(spell).is_none() && SpellStatus::from_magic(spell).is_none()
-                        && !super::magic::poison_spell(spell))
+                    if (party_hp_effect(spell).is_none() && !super::magic::condition_packet(spell))
                         || !self.host.has_party_spell_timing(spell.id)
                     {
                         continue;

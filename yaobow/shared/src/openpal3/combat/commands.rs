@@ -225,6 +225,10 @@ impl BattleCommands {
         &self.battle
     }
 
+    pub(super) fn set_party_group_active(&mut self, active: bool) {
+        self.battle.party_group_active = active;
+    }
+
     pub(super) fn set_target_positions(&mut self, at_rest: [bool; ACTOR_SLOTS]) {
         self.target_at_rest = at_rest;
     }

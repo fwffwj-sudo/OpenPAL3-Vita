@@ -3,13 +3,13 @@ use crate::openpal3::states::stats::{Attributes, Resources};
 use super::{
     CombatRng,
     ai::{
-        AiError, EnemyAction, EnemyAiProfile, choose_noncasting_physical,
+        AiError, EnemyAction, EnemyAiProfile,
         choose_noncasting_physical_with_rest, choose_offensive_action,
     },
     loot::{BattleBag, StackLoss, StealPool, TheftReport, enemy_money_attempt},
     magic::{
         SpellError, SpellReport, SpellStatus, SpellTargetReport, SpellTargets,
-        enemy_hp_recovery, enemy_spell_delta, party_hp_effect, party_spell_delta, poison_spell,
+        condition_packet, enemy_hp_recovery, enemy_spell_delta, party_hp_effect, party_spell_delta,
     },
     modified_attribute, native_integer, physical_base_delta,
     poison::{PoisonState, PoisonTick},
@@ -237,8 +237,8 @@ impl PhysicalActor {
         self.turn_effects.attributes.iter().any(|&turns| turns < 0)
     }
 
-    pub(super) fn can_cleanse(&self) -> bool {
-        matches!(self.status(), Some(TimedStatus::Immobilized | TimedStatus::Silenced | TimedStatus::ItemSealed))
+    pub(super) fn can_cleanse(&self, spell: SpellStatus) -> bool {
+        self.status().is_some_and(|old| spell.clears().is_some_and(|range| range.contains(&(old as usize - 1))))
     }
 
     pub(super) fn has_physical_barrier(&self) -> bool {
@@ -394,6 +394,7 @@ pub struct BattleState {
     summon_templates: Vec<PhysicalActor>,
     actors: [Option<PhysicalActor>; ACTOR_SLOTS],
     formation_slots: [Option<u8>; ACTOR_SLOTS],
+    pub(super) party_group_active: bool,
     attack_patterns: [AttackPattern; ACTOR_SLOTS],
     arena_element: Option<usize>,
     timeline: InitiativeTimeline,
@@ -445,6 +446,7 @@ impl BattleState {
             summon_templates,
             actors,
             formation_slots: [None; ACTOR_SLOTS],
+            party_group_active: false,
             attack_patterns: [AttackPattern::Single; ACTOR_SLOTS],
             arena_element: None,
             timeline,
@@ -485,7 +487,9 @@ impl BattleState {
         let pattern = self.attack_patterns[source];
         let sector = |slot: usize| {
             let index = usize::from(self.formation_slots[slot]?.checked_sub(1)?);
-            let (row, column) = if slot < 5 {
+            let (row, column) = if slot < 5 && index == 5 {
+                (1, 1)
+            } else if slot < 5 {
                 // 0x4fa6a0 / 0x4fa760 rotate the ring [1, 2, 4, 3, 5].
                 let rank = *[0, 1, 3, 2, 4].get(index)?;
                 let start = [4, 0, 2, 1, 3][self.arena_element.unwrap_or(0)];
@@ -634,7 +638,25 @@ impl BattleState {
         source: usize,
         profile: &EnemyAiProfile,
     ) -> Result<Option<usize>, AiError> {
-        choose_noncasting_physical(&self.actors, source, profile, &mut self.rng)
+        self.choose_enemy_physical_with_rest(source, profile, [true; ACTOR_SLOTS])
+    }
+
+    // 0x4f0210 gates only the physical proposal. Leave the target in the
+    // sampling pool and keep the spell rolls for that slot.
+    fn physical_candidates(&self, source: usize, mut rest: [bool; ACTOR_SLOTS]) -> [bool; ACTOR_SLOTS] {
+        if let Some(element) = self.arena_element
+            && matches!(self.attack_patterns.get(source), Some(AttackPattern::Single | AttackPattern::Row))
+            // 0x4f0210 tests presence and HP, independently of the
+            // enabled byte that controls whether this actor can act.
+            && (0..5).any(|i| self.formation_slots[i] == Some(6)
+                && self.actor(i).is_some_and(|a| !a.vitals.removed && a.vitals.current.hp > 0))
+        {
+            let rear = [5, 1, 4, 2, 3][element];
+            for (i, eligible) in rest[..5].iter_mut().enumerate() {
+                *eligible &= self.formation_slots[i] != Some(rear);
+            }
+        }
+        rest
     }
 
     pub fn choose_enemy_physical_with_rest(
@@ -643,7 +665,8 @@ impl BattleState {
         profile: &EnemyAiProfile,
         at_rest: [bool; ACTOR_SLOTS],
     ) -> Result<Option<usize>, AiError> {
-        choose_noncasting_physical_with_rest(&self.actors, source, profile, &mut self.rng, at_rest)
+        let eligible = self.physical_candidates(source, at_rest);
+        choose_noncasting_physical_with_rest(&self.actors, source, profile, &mut self.rng, eligible)
     }
 
     // 0x4f7fc0 precedes both the manual prompt and each automatic retry.
@@ -673,7 +696,8 @@ impl BattleState {
         at_rest: [bool; ACTOR_SLOTS],
         data: &crate::openpal3::loaders::stats::StatsData,
     ) -> Result<Option<EnemyAction>, AiError> {
-        choose_offensive_action(&self.actors, source, profile, &mut self.rng, at_rest, data)
+        let eligible = self.physical_candidates(source, at_rest);
+        choose_offensive_action(&self.actors, source, profile, &mut self.rng, eligible, data)
     }
 
     /// Resolves effects after preparation, not player-command submission.
@@ -997,8 +1021,8 @@ impl BattleState {
         }
         let spell = data.magic(spell_id).ok_or(SpellError::UnknownSpell)?;
         let recovering = enemy_hp_recovery(spell);
-        let status = SpellStatus::from_magic(spell);
-        if !recovering && status.is_none() && !poison_spell(spell) {
+        let condition = condition_packet(spell);
+        if !recovering && !condition {
             if spell.kind != 2 || !matches!(spell.target_mode, 3 | 4) {
                 return Err(SpellError::UnsupportedKind);
             }
@@ -1039,7 +1063,7 @@ impl BattleState {
             let actor = self.actor(target).ok_or(SpellError::InvalidTarget)?;
             if (!random_target && matches!(spell.target_mode, 1 | 2) != (target >= 5))
                 || (recovering && admission && !random_target && !self.can_receive_enemy_healing(target))
-                || ((status.is_some() || poison_spell(spell) || random_target) && admission && (actor.vitals.removed
+                || ((condition || random_target) && admission && (actor.vitals.removed
                     || (matches!(targets, SpellTargets::Single(_)) && !actor.can_receive_status_order())))
             {
                 return Err(SpellError::InvalidTarget);
@@ -1077,17 +1101,12 @@ impl BattleState {
         let selected =
             self.validate_enemy_spell(source, profile, spell_id, targets, data, false, confused)?;
         let spell = data.magic(spell_id).unwrap();
-        let status = SpellStatus::from_magic(spell);
-        if status.is_some() || poison_spell(spell) {
-            return self.resolve_condition_spell(source, spell, status, targets, at_rest);
+        if condition_packet(spell) {
+            return self.resolve_condition_spell(source, spell, targets, at_rest);
         }
         let recovering = enemy_hp_recovery(spell);
         let level = self.actor(source).unwrap().level;
-        let mut report = SpellReport {
-            targets: vec![],
-            qi_change: 0,
-            mp_change: 0,
-        };
+        let mut report = SpellReport::default();
         for target in selected {
             // 0x4f11a2 skips this target before accuracy and effect rolls,
             // including allied healing. The caster still pays once below.
@@ -1195,7 +1214,7 @@ impl BattleState {
         &self,
         spell: &fileformats::pal3::gdb::MagicDefinition,
     ) -> [bool; ACTOR_SLOTS] {
-        if SpellStatus::from_magic(spell).is_some() || poison_spell(spell) {
+        if condition_packet(spell) {
             return std::array::from_fn(|slot| {
                 (slot < 5) == (spell.target_mode == 1)
                     && self.actor(slot).is_some_and(PhysicalActor::can_receive_status_order)
@@ -1229,7 +1248,7 @@ impl BattleState {
             SpellTargets::Single(slot) => std::array::from_fn(|i| i == slot),
             SpellTargets::Group(mask) => mask,
         };
-        let mut report = SpellReport { targets: Vec::new(), qi_change: 0, mp_change: 0 };
+        let mut report = SpellReport::default();
         for (target, selected) in mask.into_iter().enumerate() {
             if !selected {
                 continue;
@@ -1266,11 +1285,29 @@ impl BattleState {
 
     /// 0x4f1070 checks movement before the magic barrier. The later packet
     /// keeps its captured slot even if the target has since lost all HP.
+    fn shuffle_party(&mut self, at_rest: &[bool; ACTOR_SLOTS]) -> Option<[Option<u8>; 5]> {
+        // 0x4f2390 checks every present actor, including fallen actors and
+        // those outside the spell mask. A refusal consumes no random numbers.
+        if self.party_group_active || (0..5).any(|slot| self.actor(slot).is_some() && !at_rest[slot]) {
+            return None;
+        }
+        let mut positions = [1, 2, 3, 4, 5, 6];
+        for _ in 0..32 {
+            let a = self.rng.next_u15() as usize % 6;
+            let b = self.rng.next_u15() as usize % 6;
+            positions.swap(a, b);
+        }
+        Some(std::array::from_fn(|i| {
+            let position = self.actors[i].as_ref().map(|_| positions[i]);
+            self.formation_slots[i] = position;
+            position
+        }))
+    }
+
     fn resolve_condition_spell(
         &mut self,
         source: usize,
         spell: &fileformats::pal3::gdb::MagicDefinition,
-        status: Option<SpellStatus>,
         targets: SpellTargets,
         at_rest: [bool; ACTOR_SLOTS],
     ) -> Result<SpellReport, SpellError> {
@@ -1290,7 +1327,8 @@ impl BattleState {
         }) {
             return Err(SpellError::InvalidTarget);
         }
-        let mut report = SpellReport { targets: Vec::new(), qi_change: 0, mp_change: 0 };
+        let status = SpellStatus::from_magic(spell);
+        let mut report = SpellReport::default();
         for target in selected {
             let recipient = self.actors[target].as_mut().unwrap();
             let missed = !at_rest[target] && !spell.allow_moving_target;
@@ -1299,8 +1337,9 @@ impl BattleState {
             }
             let applied = status.filter(|&status| !missed
                 && (!recipient.vitals.invulnerable || status == SpellStatus::Hidden)
-                && (status != SpellStatus::Cleanse || recipient.can_cleanse()));
+                && (status.clears().is_none() || recipient.can_cleanse(status)));
             let mut poison_changed = false;
+            let mut hp_change = 0;
             if let Some(status) = applied {
                 // 0x4f3e20 refreshes the timer and overwrites the opposite.
                 let effects = &mut recipient.turn_effects;
@@ -1325,7 +1364,13 @@ impl BattleState {
                     }
                     SpellStatus::PhysicalBarrier => effects.status = Some((TimedStatus::PhysicalBarrier, 4)),
                     SpellStatus::MagicBarrier => effects.status = Some((TimedStatus::MagicBarrier, 4)),
-                    SpellStatus::Cleanse => effects.status = None,
+                    SpellStatus::Cleanse | SpellStatus::ClearMind | SpellStatus::ClearControl => effects.status = None,
+                    SpellStatus::InstantDeath => {
+                        // 0x4f3e20 writes HP directly. No damage, wake-up, kill
+                        // credit or death task. 0x4f7880 disables the actor later.
+                        hp_change = -recipient.vitals.current.hp;
+                        recipient.vitals.current.hp = 0;
+                    }
                     SpellStatus::Silenced => self.apply_control(target, TimedStatus::Silenced),
                     SpellStatus::ItemSealed => self.apply_control(target, TimedStatus::ItemSealed),
                     SpellStatus::Asleep => self.apply_control(target, TimedStatus::Asleep),
@@ -1339,14 +1384,16 @@ impl BattleState {
             } else if !missed && status.is_none() {
                 // 0x4f2660 handles 254 here. A rolled 7711 already carries a
                 // fixed condition, while an explicit raw 7711 has none.
-                if spell.special_effect == 1 {
+                if spell.id == 263 {
+                    report.party_formation = self.shuffle_party(&at_rest);
+                } else if spell.special_effect == 1 {
                     poison_changed = self.random_poison_on_hit(target);
                 } else if let Some(index) = spell.conditions[..5].iter().position(|&n| n == 1) {
                     poison_changed = self.set_poison(target, index, true)?;
                 }
             }
             report.targets.push(SpellTargetReport {
-                target, missed, hp_change: 0, hp_delta: 0, poison_changed,
+                target, missed, hp_change, hp_delta: 0, poison_changed,
                 status_applied: applied, charge_restarted: false,
             });
         }
@@ -1365,9 +1412,8 @@ impl BattleState {
         at_rest: [bool; ACTOR_SLOTS],
         automatic: bool,
     ) -> Result<SpellReport, SpellError> {
-        let status = SpellStatus::from_magic(spell);
-        if status.is_some() || poison_spell(spell) {
-            return self.resolve_condition_spell(source, spell, status, targets, at_rest);
+        if condition_packet(spell) {
+            return self.resolve_condition_spell(source, spell, targets, at_rest);
         }
         let hp = party_hp_effect(spell).ok_or(SpellError::UnsupportedKind)?;
         let level = self.actor(source).ok_or(SpellError::InvalidActor)?.level;
@@ -1377,7 +1423,7 @@ impl BattleState {
             SpellTargets::Single(slot) => std::array::from_fn(|i| i == slot),
             SpellTargets::Group(mask) => mask,
         };
-        let mut report = SpellReport { targets: Vec::new(), qi_change: 0, mp_change: 0 };
+        let mut report = SpellReport::default();
         for (target, chosen) in selected.into_iter().enumerate() {
             if !chosen {
                 continue;
@@ -1814,17 +1860,23 @@ mod tests {
             (213, 1, 1, 3, 23, 0), (255, 2, 3, 15, 17, 0),
             (256, 1, 4, 20, 18, 0), (260, 1, 4, 20, 19, 0), (209, 3, 1, 10, 0, 0),
             (250, 1, 3, 10, 15, 0), (257, 1, 4, 20, 16, 0),
+            (226, 3, 1, 8, 0, 0), (239, 1, 1, 4, 10, 0), (242, 3, 1, 16, 0, 0),
+            (258, 1, 3, 20, 0, 0), (259, 1, 3, 20, 25, 0), (263, 1, 4, 20, 0, 0),
             (254, 2, 3, 15, 0, 0), (7711, 2, 3, 20, 0, 0),
             (207, 2, 3, 20, 1, 0), (224, 2, 3, 20, 2, 0), (232, 2, 3, 20, 3, 0),
             (215, 2, 3, 20, 4, 0), (240, 2, 3, 20, 5, 0),
         ].map(|(id, kind, target_mode, mp_cost, condition, base_effect)| {
             let mut spell = MagicDefinition {
-                special_effect: match id { 254 => 1, 7711 => 31, _ => 0 },
+                special_effect: match id { 254 => 1, 258 => 18, 263 => 25, 7711 => 31, _ => 0 },
                 id, kind, target_mode, mp_cost, base_effect, prerequisite: -1, ..Default::default()
             };
             spell.resource_amounts[0] = base_effect;
             if id == 209 {
                 spell.conditions[13..16].fill(2);
+            } else if id == 226 {
+                spell.conditions[16..19].fill(2);
+            } else if id == 242 {
+                spell.conditions[13..19].fill(2);
             } else if id == 244 {
                 for index in [5, 7, 9, 11] {
                     spell.conditions[index] = 1;
@@ -2035,7 +2087,7 @@ mod tests {
             assert_eq!(b.rng, rng);
             let mut mixed = spell.clone();
             mixed.special_effect = 1;
-            assert!(!poison_spell(&mixed));
+            assert!(!super::super::magic::poison_spell(&mixed));
         }
     }
 
@@ -2190,6 +2242,164 @@ mod tests {
         assert_eq!(b.rng, rng);
         assert_eq!(b.actor(8).unwrap().vitals.current.hp, 5000);
         assert_eq!(b.actor(8).unwrap().turn_effects.status, Some((TimedStatus::Hidden, 5)));
+    }
+
+    #[test]
+    fn shift_restarts_the_six_position_shuffle_for_each_hit_and_pays_once() {
+        let data = status_spells();
+        let profile = EnemyAiProfile { role_id: 7395, spells: [260, 263, 0, 0], uses_items: false };
+        for (count, positions, state) in [
+            (1, [2, 1, 6], 120733505), (2, [3, 2, 6], 3168190081), (3, [3, 1, 4], 976059841),
+        ] {
+            let mut b = status_battle();
+            b.actors[4] = Some(actor());
+            b.rng = CombatRng::new(1);
+            for slot in 0..(3 - count) {
+                b.actors[slot].as_mut().unwrap().turn_effects.status = Some((TimedStatus::MagicBarrier, 4));
+            }
+            let last = b.actors[4].as_mut().unwrap();
+            last.vitals.invulnerable = true;
+            last.turn_effects.status = Some((TimedStatus::Hidden, 5));
+            let group = SpellTargets::Group(std::array::from_fn(|i| matches!(i, 0 | 1 | 4)));
+            let result = b.resolve_enemy_spell(9, &profile, 263, group, [true; 11], &data).unwrap();
+            let [first, second, fifth] = positions.map(Some);
+            assert_eq!(result.party_formation, Some([first, second, None, None, fifth]));
+            assert_eq!(&b.formation_slots[..5], &result.party_formation.unwrap());
+            assert_eq!((result.targets.len(), result.mp_change), (count, -20));
+            assert_eq!((b.rng.draws(), b.rng.state()), (64 * count as u32, state));
+        }
+        let mut b = status_battle();
+        b.actors[2..5].fill(Some(actor()));
+        b.rng = CombatRng::new(1);
+        let all = SpellTargets::Group(std::array::from_fn(|i| i < 5));
+        let result = b.resolve_enemy_spell(9, &profile, 263, all, [true; 11], &data).unwrap();
+        assert_eq!(result.party_formation, Some([4, 2, 5, 3, 6].map(Some)));
+        assert_eq!((b.rng.draws(), b.rng.state()), (320, 821148737));
+        for (moving, busy) in [(true, false), (false, true), (false, false)] {
+            let mut b = status_battle();
+            b.actors[1].as_mut().unwrap().vitals.current.hp = 0;
+            b.normalize_resources();
+            b.party_group_active = busy;
+            b.rng = CombatRng::new(1);
+            let mut rest = [true; 11];
+            rest[1] = !moving;
+            let group = SpellTargets::Group(std::array::from_fn(|i| i == 0));
+            let result = b.resolve_enemy_spell(9, &profile, 263, group, rest, &data).unwrap();
+            assert_eq!(result.mp_change, -20);
+            assert_eq!(b.rng.draws(), if busy || moving { 0 } else { 64 });
+            assert_eq!(result.party_formation, (!busy && !moving).then_some([Some(2), Some(1), None, None, None]));
+        }
+    }
+
+    #[test]
+    fn center_has_no_element_and_protects_the_rear_only_from_direct_physical_selection() {
+        let mut b = status_battle();
+        b.actors[8] = None;
+        let profile = EnemyAiProfile { role_id: 701, spells: [0; 4], uses_items: false };
+        for (element, (rear, flank)) in [(5, 1), (1, 2), (4, 2), (2, 1), (3, 4)].into_iter().enumerate() {
+            b.set_arena_element(element);
+            b.formation_slots[0] = Some(rear);
+            for (pos, pattern, expected) in [
+                (flank, AttackPattern::Single, 0), (6, AttackPattern::Single, 1),
+                (6, AttackPattern::Row, 1), (6, AttackPattern::Column, 0),
+            ] {
+                b.formation_slots[1] = Some(pos);
+                b.attack_patterns[9] = pattern;
+                b.rng = CombatRng::new(3428989595);
+                assert_eq!(b.choose_enemy_physical(9, &profile), Ok(Some(expected)));
+                assert_eq!((b.rng.draws(), b.rng.state()), if expected == 0 { (2, 956208621) } else { (3, 3066351868) });
+            }
+            assert_eq!(b.position_element(1), None);
+            assert_eq!(b.attack_targets(9, 1), [0, 1]);
+            b.attack_patterns[9] = AttackPattern::Row;
+            b.formation_slots[0] = Some(flank);
+            assert_eq!(b.attack_targets(9, 1), [0, 1]);
+        }
+        b.formation_slots[0] = Some(3);
+        b.actors[1].as_mut().unwrap().vitals.enabled = false;
+        assert!(!b.physical_candidates(9, [true; 11])[0]);
+        b.actors[1].as_mut().unwrap().vitals.current.hp = 0;
+        assert!(b.physical_candidates(9, [true; 11])[0]);
+    }
+
+    #[test]
+    fn special_18_is_inert_and_condition_25_bypasses_the_damage_path() {
+        let data = status_spells();
+        let profile = EnemyAiProfile { role_id: 7390, spells: [258, 259, 0, 0], uses_items: false };
+        for spell in [258, 259] {
+            for old in [TimedStatus::Asleep, TimedStatus::MagicBarrier, TimedStatus::Hidden] {
+                let mut b = status_battle();
+                let target = b.actors[0].as_mut().unwrap();
+                target.vitals.current.qi = 41;
+                target.vitals.invulnerable = old == TimedStatus::Hidden;
+                target.vitals.defending = true;
+                target.poison.active[0] = true;
+                target.turn_effects.status = Some((old, 3));
+                let rng = b.rng;
+                let hit = b.resolve_enemy_spell(9, &profile, spell, SpellTargets::Single(0), [true; 11], &data).unwrap();
+                let killed = spell == 259 && old == TimedStatus::Asleep;
+                assert_eq!(hit.mp_change, -20);
+                assert_eq!(hit.targets.is_empty(), old == TimedStatus::MagicBarrier);
+                for packet in hit.targets {
+                    assert_eq!(packet.status_applied, killed.then_some(SpellStatus::InstantDeath));
+                    assert_eq!((packet.hp_change, packet.hp_delta), (if killed { -10000 } else { 0 }, 0));
+                    assert!(!packet.triggers_impact());
+                }
+                assert_eq!(b.rng, rng);
+                assert_eq!(b.take_deaths(), [false; 11]);
+                let recipient = b.actor(0).unwrap();
+                assert!(recipient.vitals.enabled && recipient.vitals.defending && recipient.poison.active[0]);
+                assert_eq!(recipient.turn_effects.status, Some((old, 3)));
+                assert_eq!(recipient.death_credit, None);
+                assert_eq!((recipient.vitals.current.qi, recipient.vitals.current.mp), (41, 100));
+                assert_eq!(b.normalize_resources()[0], killed);
+                assert!(!b.normalize_resources()[0]);
+            }
+            let mut b = status_battle();
+            b.actors[9].as_mut().unwrap().vitals.current.mp = 19;
+            let target = SpellTargets::Single(0);
+            assert_eq!(b.resolve_enemy_spell(9, &profile, spell, target, [true; 11], &data), Err(SpellError::InsufficientMp));
+            let report = b.resolve_enemy_spell_packet(9, &profile, spell, target, [false; 11], &data, false).unwrap();
+            assert!(report.targets[0].missed);
+            assert_eq!(report.mp_change, -19);
+        }
+        let mut b = status_battle();
+        b.actors[9].as_mut().unwrap().vitals.mp_discount_percent = 50.0;
+        let report = b.resolve_enemy_spell(9, &profile, 258, SpellTargets::Single(0), [true; 11], &data).unwrap();
+        assert_eq!(report.mp_change, -10);
+    }
+
+    #[test]
+    fn cures_share_the_first_negative_flag_check_but_clear_different_ranges() {
+        let data = status_spells();
+        for (id, role_id, cost, effect) in [(226, 7349, 8, SpellStatus::ClearMind), (242, 7325, 16, SpellStatus::ClearControl)] {
+            let profile = EnemyAiProfile { role_id, spells: [id, 0, 0, 0], uses_items: false };
+            for old in [TimedStatus::Immobilized, TimedStatus::Silenced, TimedStatus::ItemSealed,
+                TimedStatus::Asleep, TimedStatus::Confused, TimedStatus::Berserk]
+            {
+                for poison in [false, true] {
+                    let mut b = status_battle();
+                    b.apply_control(8, old);
+                    b.actors[8].as_mut().unwrap().poison.active[0] = poison;
+                    b.rng = CombatRng::new(3337565728);
+                    let clears = id == 242 || (old as u8) >= 17;
+                    let action = b.choose_enemy_offensive_action(9, &profile, [true; 11], &data).unwrap();
+                    assert_eq!(action, (clears && !poison).then_some(EnemyAction::Spell { spell_id: id, target: Some(8) }));
+                    let rng = b.rng;
+                    let report = b.resolve_enemy_spell(9, &profile, id, SpellTargets::Single(8), [true; 11], &data).unwrap();
+                    assert_eq!(report.targets[0].status_applied, clears.then_some(effect));
+                    assert_eq!((report.mp_change, report.targets[0].hp_change), (-cost, 0));
+                    assert_eq!(b.actor(8).unwrap().status(), (!clears).then_some(old));
+                    assert_eq!(b.actor(8).unwrap().poison.active[0], poison);
+                    assert_eq!(b.rng, rng);
+                }
+            }
+        }
+        let mut b = status_battle();
+        b.actors[8].as_mut().unwrap().turn_effects.attributes[2] = -4;
+        let profile = EnemyAiProfile { role_id: 7313, spells: [206, 239, 0, 0], uses_items: false };
+        let result = b.resolve_enemy_spell(9, &profile, 239, SpellTargets::Single(8), [true; 11], &data).unwrap();
+        assert_eq!((result.mp_change, b.actor(8).unwrap().turn_effects.attributes[2]), (-4, 5));
     }
 
     #[test]

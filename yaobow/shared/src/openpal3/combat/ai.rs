@@ -3,7 +3,7 @@ use fileformats::pal3::gdb::RoleDefinition;
 
 use super::{
     CombatRng, automatic::Control, battle::PhysicalActor,
-    magic::{POISON_CHOICES, POISON_SELECTOR, SpellStatus, enemy_hp_recovery, poison_spell},
+    magic::{POISON_CHOICES, POISON_SELECTOR, SpellStatus, condition_packet, enemy_hp_recovery, poison_spell},
     timeline::ACTOR_SLOTS,
 };
 
@@ -37,7 +37,7 @@ impl EnemyAiProfile {
                 return Err(AiError::UnsupportedSpellKind);
             }
             let offensive = spell.kind == 2 && matches!(spell.target_mode, 3 | 4);
-            if !offensive && !enemy_hp_recovery(spell) && SpellStatus::from_magic(spell).is_none() {
+            if !offensive && !enemy_hp_recovery(spell) && !condition_packet(spell) {
                 return Err(AiError::UnsupportedSpellKind);
             }
             if spell.prerequisite != -1 {
@@ -217,15 +217,17 @@ fn choose_action(
     let group_heal = actors[5..].iter().flatten()
         .filter(|unit| !unit.vitals.removed && needs_healing(unit))
         .count() >= 2;
-    let cleanse = profile.spells.iter().filter_map(|&id| data?.magic(id)).find(|spell| {
-        !magic_blocked && spell.mp_cost <= mp && SpellStatus::from_magic(spell) == Some(SpellStatus::Cleanse)
-    }).map(|spell| spell.id);
+    let cleanse = profile.spells.iter().filter_map(|&id| data?.magic(id)).find_map(|spell| {
+        let status = SpellStatus::from_magic(spell)?;
+        (!magic_blocked && spell.mp_cost <= mp && status.clears().is_some())
+            .then_some((spell.id, status))
+    });
     let recovery = |mode, missing: i32| {
         if magic_blocked { return None }
         profile.spells.iter().filter_map(|&id| data?.magic(id))
             // 0x4f4da0 ranks kind 3 even when its base HP effect is zero.
             .filter(|spell| spell.target_mode == mode && spell.mp_cost <= mp
-                && (enemy_hp_recovery(spell) || Some(spell.id) == cleanse))
+                && (enemy_hp_recovery(spell) || Some(spell.id) == cleanse.map(|(id, _)| id)))
             .min_by_key(|spell| (i32::from(spell.resource_amounts[0]) - missing).unsigned_abs())
             .map(|spell| spell.id)
     };
@@ -323,10 +325,10 @@ fn choose_action(
             // slot zero's enabled byte even when scanning an enemy ally.
             if rng.next_u15() % 1024 < 512
                 && actors[0].as_ref().is_some_and(|a| a.vitals.enabled)
-                && actor.can_cleanse()
                 && !actor.poison.active.contains(&true)
                 && !actor.has_attribute_penalty()
-                && let Some(spell_id) = cleanse
+                && let Some((spell_id, status)) = cleanse
+                && actor.can_cleanse(status)
             {
                 return Ok(Some(EnemyAction::Spell { spell_id, target: Some(slot) }));
             }

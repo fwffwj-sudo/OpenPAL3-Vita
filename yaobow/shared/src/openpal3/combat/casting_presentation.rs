@@ -158,9 +158,7 @@ impl CastingPresentation {
             ..Default::default()
         };
         if !self.attack_item
-            && data.magic(self.spell_id).is_some_and(|spell| {
-                super::magic::SpellStatus::from_magic(spell).is_some() || super::magic::poison_spell(spell)
-            })
+            && data.magic(self.spell_id).is_some_and(super::magic::condition_packet)
         {
             report.status_targets = commands.spell_targets(self.id);
         }

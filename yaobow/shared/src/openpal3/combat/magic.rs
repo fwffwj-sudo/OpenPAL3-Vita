@@ -36,6 +36,12 @@ pub struct SpellTargetReport {
     pub charge_restarted: bool,
 }
 
+impl SpellTargetReport {
+    pub(super) fn triggers_impact(&self) -> bool {
+        !self.missed && self.hp_change < 0 && self.status_applied != Some(SpellStatus::InstantDeath)
+    }
+}
+
 /// Pure status packets. Mixed damage and conditions need separate support.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -59,7 +65,10 @@ pub enum SpellStatus {
     PhysicalBarrier = 21,
     MagicBarrier = 22,
     Hidden = 23,
-    // 209 clears 14..=16 and has no single condition number.
+    InstantDeath = 25,
+    // Multi-condition cures have no single native condition number.
+    ClearControl = 253,
+    ClearMind = 254,
     Cleanse = 255,
 }
 
@@ -84,6 +93,9 @@ impl SpellStatus {
             Self::PhysicalBarrier => "雷壁",
             Self::MagicBarrier => "雷界",
             Self::Hidden => "火隐",
+            Self::InstantDeath => "夺魂",
+            Self::ClearControl => "解定封禁眠乱狂",
+            Self::ClearMind => "解眠乱狂",
             Self::Cleanse => "解定封禁",
         }
     }
@@ -98,6 +110,7 @@ impl SpellStatus {
             (238, 1, 3) => Self::DefenseDown,
             (250, 1, 3) => Self::Silenced,
             (257, 1, 4) => Self::ItemSealed,
+            (259, 1, 3) if spell.mp_cost == 20 => Self::InstantDeath,
             // 255 is a zero-damage offensive candidate. 256/260 are
             // explicit group orders outside the ordinary AI selectors.
             (255, 2, 3) => Self::Asleep,
@@ -110,14 +123,17 @@ impl SpellStatus {
             (218, 1, 1) => Self::AttackUp,
             (221, 1, 1) => Self::MagicBarrier,
             (223, 1, 1) => Self::PhysicalBarrier,
+            (226, 3, 1) if spell.mp_cost == 8 => Self::ClearMind,
             (229, 1, 1) => Self::Mirror,
             (235, 1, 1) => Self::DefenseUp,
+            (239, 1, 1) if spell.mp_cost == 4 => Self::LuckUp,
+            (242, 3, 1) if spell.mp_cost == 16 => Self::ClearControl,
             (244, 1, 1) => Self::AllAttributesUp,
             _ => return None,
         };
         let mut conditions = [0; 25];
-        if effect == Self::Cleanse {
-            conditions[13..16].fill(2);
+        if let Some(range) = effect.clears() {
+            conditions[range].fill(2);
         } else if effect == Self::AllAttributesUp {
             for attribute in [Self::AttackUp, Self::DefenseUp, Self::LuckUp, Self::SpeedUp] {
                 conditions[attribute as usize - 1] = 1;
@@ -132,6 +148,29 @@ impl SpellStatus {
             && spell.prerequisite == -1)
             .then_some(effect)
     }
+
+    // Zero-based offsets in the 25 condition requests.
+    pub(super) fn clears(self) -> Option<std::ops::Range<usize>> {
+        match self {
+            Self::Cleanse => Some(13..16),
+            Self::ClearMind => Some(16..19),
+            Self::ClearControl => Some(13..19),
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn special_packet(spell: &MagicDefinition) -> bool {
+    // 0x4f1fa0 ignores special byte 18. It must not enter the
+    // resource drain path used by attack 912.
+    matches!((spell.id, spell.kind, spell.target_mode, spell.special_effect),
+        (258, 1, 3, 18) | (263, 1, 4, 25))
+        && spell.mp_cost == 20 && spell.qi_cost == 0 && spell.prerequisite == -1
+        && spell.conditions == [0; 25] && spell.resource_amounts == [0; 12]
+}
+
+pub(super) fn condition_packet(spell: &MagicDefinition) -> bool {
+    SpellStatus::from_magic(spell).is_some() || poison_spell(spell) || special_packet(spell)
 }
 
 // 0x4fb6b0 uses wind, fire, water, thunder, earth. This order differs
@@ -160,11 +199,13 @@ pub(super) fn poison_spell(spell: &MagicDefinition) -> bool {
     spell.special_effect == special && spell.mp_cost == cost && spell.conditions == conditions
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SpellReport {
     pub targets: Vec<SpellTargetReport>,
     pub qi_change: i32,
     pub mp_change: i32,
+    /// Final positions after all per-target invocations of 0x4f2390.
+    pub party_formation: Option<[Option<u8>; 5]>,
 }
 
 pub(super) fn enemy_hp_recovery(spell: &MagicDefinition) -> bool {

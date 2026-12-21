@@ -1054,6 +1054,22 @@ mod tests {
         ]);
     }
 
+    #[test]
+    #[ignore = "requires PAL3_ASSET_PATH; retail actors, spell effects and audio"]
+    fn shipped_transfer_and_cure_spells_match_the_hit_clock_and_formation() {
+        check_status_casts([7395, 7346, 7349, 7313], &[
+            StatusCast(7, 0, 263, 360, None, "x2", 2., &["wd165"]),
+            StatusCast(8, 0, 258, 342, None, "x1", 2., &["wd150"]),
+            StatusCast(9, 9, 226, 353, None, "x1", 1.8, &["wd157"]),
+        ]);
+        check_status_casts([7401, 7390, 7313, 7414], &[
+            StatusCast(7, 7, 242, 295, None, "x2", 1.5, &["wd141"]),
+            StatusCast(9, 9, 239, 320, Some(SpellStatus::LuckUp), "x2", 1.5, &["wd011"]),
+            StatusCast(10, 0, 263, 360, None, "x1", 2., &["wd165"]),
+            StatusCast(8, 0, 259, 348, Some(SpellStatus::InstantDeath), "x2", 1.5, &["wd152"]),
+        ]);
+    }
+
     struct StatusCast(usize, usize, u32, i32, Option<SpellStatus>, &'static str, f32, &'static [&'static str]);
 
     fn check_status_casts(roles: [u32; 4], cases: &[StatusCast]) {
@@ -1115,8 +1131,9 @@ mod tests {
                         actor.turn_effects = Default::default();
                         actor.poison = Default::default();
                         actor.vitals.invulnerable = false;
+                        actor.vitals.enabled = true;
                         actor.vitals.current.hp = actor.vitals.maximum.hp;
-                        if id == 209 && i == source {
+                        if matches!(id, 209 | 226 | 242) && i == source {
                             actor.vitals.current.hp = actor.vitals.maximum.hp * 45 / 100;
                         }
                         actor.vitals.current.mp = actor.vitals.maximum.mp;
@@ -1126,7 +1143,7 @@ mod tests {
                 let seed = match id {
                     207 | 254 | 255 => 774_553_834, 215 => 2_789_022_526,
                     224 => 922_480_359, 232 => 3_450_571_044, 240 => 3_964_193_037,
-                    209 => 0, _ => 1_401_181_143,
+                    209 | 226 => 0, 239 => 3_275_964_999, 263 => 5, _ => 1_401_181_143,
                 };
                 let mut battle = BattleState::new(actors, Opening::EnemiesReady, seed, 0);
                 battle.timeline_mut().set_progress(source, READY_THRESHOLD, 0, false);
@@ -1139,12 +1156,12 @@ mod tests {
                     assert!(profile.spells.contains(&id));
                 }
                 assert_eq!(enemy_cast_animation(&data, profile.role_id, id), Ok(pose));
-                let targets = if matches!(id, 256 | 257 | 260) {
+                let targets = if matches!(id, 256 | 257 | 260 | 263) {
                     SpellTargets::Group(std::array::from_fn(|i| i == target))
                 } else {
                     SpellTargets::Single(target)
                 };
-                let action = if matches!(id, 205 | 214 | 222 | 238 | 250 | 256 | 257 | 260) {
+                let action = if matches!(id, 205 | 214 | 222 | 238 | 250 | 256 | 257 | 258 | 259 | 260 | 263) {
                     // Opposing kind 1 has a valid execution packet but no
                     // ordinary AI proposal in 0x4f5070 or 0x4f5330.
                     host.commands.queue_enemy_spell(
@@ -1157,7 +1174,8 @@ mod tests {
                     ).unwrap().unwrap();
                     let rng = host.commands.battle().rng();
                     let expected = match id {
-                        254 | 255 => (2, 2086626996), 209 => (9, 2832368235),
+                        254 | 255 => (2, 2086626996), 209 | 226 => (9, 2832368235),
+                        242 => (8, 3118258175), 239 => (13, 555588378),
                         207 => (3, 376191655), 215 => (3, 3382911947), 224 => (3, 988536056),
                         232 => (3, 1972442249), 240 => (3, 4244595446), _ => (12, 635840627),
                     };
@@ -1166,6 +1184,7 @@ mod tests {
                 };
                 assert_eq!(host.commands.spell_action(action), Ok((source, id)));
                 let queued_rng = *host.commands.battle().rng();
+                let initial_hp = host.commands.battle().actor(target).unwrap().vitals.current.hp;
                 host.queued[source] = Some(action);
                 let before = host.commands.battle().actor(source).unwrap().vitals.current.mp;
                 let cost = data.magic(id).unwrap().mp_cost;
@@ -1191,13 +1210,31 @@ mod tests {
                         visuals.extend(cast.visuals.iter().map(|v| v.effect_id));
                         let Some(callback) = cast.callback else { continue };
                         let elapsed = host.time - *started.get_or_insert(host.time);
+                        if id == 263 && elapsed == 0. {
+                            host.commands.battle_mut_for_test().timeline_mut()
+                                .set_progress(0, READY_THRESHOLD, 0, false);
+                            assert!(host.ui.select_source(&host.commands, 0));
+                        }
                         if let Some(effect) = callback.effect {
                             assert!((due..due + 1.01 / hz as f32).contains(&elapsed), "{id} {elapsed}");
                             assert_eq!(effect.mp_change, -cost);
                             assert_eq!(effect.targets.len(), 1);
                             let hit = effect.targets[0];
-                            // The wounded bird spends MP on 209 even with nothing to clear.
-                            assert_eq!((hit.target, hit.status_applied, hit.hp_change), (target, status, 0));
+                            let hp = if id == 259 { -initial_hp } else { 0 };
+                            assert_eq!((hit.target, hit.status_applied, hit.hp_change), (target, status, hp));
+                            if id == 263 {
+                                assert!(!host.ui.is_open());
+                                assert!(host.commands.ready_actors().any(|i| i == 0));
+                                assert_eq!(effect.party_formation, Some([Some(6), None, None, None, None]));
+                                let pos = host.arena.rest_positions[0].unwrap();
+                                assert_eq!((pos.x, pos.z), (162.497406, 130.144135));
+                                assert!(host.arena.actor_at_rest(0).unwrap());
+                                assert_eq!(host.commands.battle().rng().draws(), queued_rng.draws() + 64);
+                            }
+                            if id == 259 {
+                                assert!(!host.commands.battle().actor(target).unwrap().vitals.enabled);
+                                assert_eq!(hit.hp_delta, 0);
+                            }
                             assert_eq!(hit.poison_changed, poison.is_some());
                             if let Some(index) = poison {
                                 let battle = host.commands.battle();
@@ -1225,11 +1262,19 @@ mod tests {
                 assert_eq!(host.commands.spell_action(action), Err(CommandError::UnknownAction));
                 let expected = if visual < 0 { vec![] } else { vec![visual] };
                 assert_eq!((hits, visuals), (1, expected));
-                assert_eq!(poses, 1, "role {} pose {pose}", profile.role_id);
+                // Both roles request x2 but ship without that clip. Hold
+                // the current pose and keep the independent effect clock.
+                let missing = matches!((profile.role_id, id), (7395, 263) | (7401, 242));
+                if missing {
+                    let controller = RoleController::get_role_controller(host.arena.actor(source).unwrap()).unwrap();
+                    assert!(!controller.inner::<RoleController>().prepare_anim(pose));
+                }
+                assert_eq!(poses, usize::from(!missing), "role {} pose {pose}", profile.role_id);
                 assert_eq!(cues, sounds, "{id} at {hz} Hz");
                 let offsets: &[f32] = match id {
-                    209 | 207 | 232 | 240 => &[0.],
-                    255 | 257 | 260 => &[0.5],
+                    209 | 207 | 226 | 232 | 239 | 240 | 263 => &[0.],
+                    242 | 255 | 257 | 259 | 260 => &[0.5],
+                    258 => &[0.3],
                     256 => &[1.2],
                     250 => &[0., 1.],
                     254 => &[0., 0.2, 0.3, 0.4],
@@ -1727,8 +1772,7 @@ impl BattlePresentationHost {
             for spell_id in profile.spells.into_iter().filter(|&id| id != 0) {
                 let spell = data.magic(spell_id).context("Unknown trial spell")?;
                 if matches!(spell.target_mode, 3 | 4)
-                    && super::magic::SpellStatus::from_magic(spell).is_none()
-                    && !super::magic::poison_spell(spell)
+                    && !super::magic::condition_packet(spell)
                     && actors[..5]
                         .iter()
                         .flatten()
@@ -2904,6 +2948,11 @@ impl BattlePresentationHost {
                     report.disabled[slot] |= disabled;
                 }
                 let at_rest = self.at_rest()?;
+                // 0x4fcda0 checks active actor groups, not the ready queue.
+                self.commands.set_party_group_active((0..5).any(|i| {
+                    self.melees[i].is_some() || self.casts[i].is_some() || self.guards[i].is_some()
+                        || !self.actor_tasks[i].is_idle() || self.idle_reactions[i].is_some()
+                }));
                 let current = self.casts[slot].as_mut().unwrap();
                 let (data, _) = self
                     .trial_casting
@@ -2919,6 +2968,15 @@ impl BattlePresentationHost {
                 if step.finished {
                     self.actor_tasks[slot] = current.take_tasks();
                     self.casts[slot] = None;
+                }
+                if let Some(formation) = step.callback.as_ref()
+                    .and_then(|callback| callback.effect.as_ref())
+                    .and_then(|effect| effect.party_formation)
+                {
+                    // 0x4dc560 schedules closing a stale targeting menu
+                    // without consuming a ready actor's turn.
+                    self.ui.cancel();
+                    self.arena.sync_party_formation(formation);
                 }
                 if step.status_targets.is_some() {
                     for visual in &step.visuals {
@@ -2939,7 +2997,7 @@ impl BattlePresentationHost {
                                 );
                             }
                             // 0x4f2eef adds the actor callback only for negative damage.
-                            (!target.missed && target.hp_change < 0).then_some(target.target)
+                            target.triggers_impact().then_some(target.target)
                         }).collect()
                     })
                     .unwrap_or_default();

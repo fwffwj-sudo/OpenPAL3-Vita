@@ -56,6 +56,7 @@ pub(super) fn party_battle_model(slot: usize) -> Option<&'static str> {
 pub struct ArenaConfig {
     mappings: SceneNames,
     positions: [Vec3; ACTOR_SLOTS],
+    party_center: Vec3,
 }
 
 pub struct ArenaSelection {
@@ -83,11 +84,10 @@ impl ArenaConfig {
 
     pub fn parse(mapping: &str, combat: &str) -> Result<Self> {
         let ini = Ini::load_from_str(combat)?;
-        let section = ini.section(Some("RolePos")).context("Missing [RolePos]")?;
-        let mut positions = [Vec3::new(0., 0., 0.); ACTOR_SLOTS];
-        for (index, position) in positions.iter_mut().enumerate() {
+        let point = |name: &str, prefix: &str| -> Result<Vec3> {
+            let section = ini.section(Some(name)).with_context(|| format!("Missing [{name}]"))?;
             let coordinate = |axis| -> Result<f32> {
-                let key = format!("Role{index}-{axis}");
+                let key = format!("{prefix}{axis}");
                 let value: f32 = section
                     .get(&key)
                     .with_context(|| format!("Missing {key}"))?
@@ -103,13 +103,18 @@ impl ArenaConfig {
                 Ok(value)
             };
             // Native 0x511835 initializes Y=0; POL/MV3 coordinates reflect X/Z.
-            *position = Vec3::new(-coordinate("x")?, 0., -coordinate("z")?);
+            Ok(Vec3::new(-coordinate("x")?, 0., -coordinate("z")?))
+        };
+        let mut positions = [Vec3::new(0., 0., 0.); ACTOR_SLOTS];
+        for (index, position) in positions.iter_mut().enumerate() {
+            *position = point("RolePos", &format!("Role{index}-"))?;
         }
         // Native 0x5118e8 swaps formation entries 3 and 4, not actor identities.
         positions.swap(2, 3);
         Ok(Self {
             mappings: SceneNames::parse(mapping),
             positions,
+            party_center: point("FiveLineup", "")?,
         })
     }
 
@@ -139,18 +144,36 @@ impl ArenaConfig {
         })
     }
 
+    // 0x510197 rotates the party ring after the Role2/Role3 exchange.
+    // The sixth party coordinate is independent of the six enemy positions.
+    fn party_positions(&self, element: usize) -> [Vec3; 6] {
+        let order = [
+            [0, 1, 2, 3, 4], [4, 0, 3, 1, 2], [3, 2, 0, 4, 1],
+            [2, 4, 1, 0, 3], [1, 3, 4, 2, 0],
+        ][element];
+        std::array::from_fn(|i| if i == 5 { self.party_center } else { self.positions[order[i]] })
+    }
+
     pub fn rest_positions(
         &self,
         formation: &[Option<u8>; ACTOR_SLOTS],
     ) -> Result<[Option<Vec3>; ACTOR_SLOTS]> {
+        self.placed_positions(formation, &self.party_positions(0))
+    }
+
+    fn placed_positions(
+        &self,
+        formation: &[Option<u8>; ACTOR_SLOTS],
+        party: &[Vec3; 6],
+    ) -> Result<[Option<Vec3>; ACTOR_SLOTS]> {
         let mut positions = [None; ACTOR_SLOTS];
         for (slot, entry) in formation.iter().enumerate() {
             let Some(entry) = entry else { continue };
-            let (offset, limit) = if slot < 5 { (0, 5) } else { (5, 6) };
-            if !(1..=limit).contains(entry) {
+            if !(1..=6).contains(entry) {
                 bail!("Unsupported formation position {entry} for actor {slot}");
             }
-            positions[slot] = Some(self.positions[offset + usize::from(*entry) - 1]);
+            let index = usize::from(*entry) - 1;
+            positions[slot] = Some(if slot < 5 { party[index] } else { self.positions[5 + index] });
         }
         Ok(positions)
     }
@@ -160,6 +183,7 @@ pub struct BattleArena {
     pub scene: ComRc<IScene>,
     pub selection: ArenaSelection,
     pub rest_positions: [Option<Vec3>; ACTOR_SLOTS],
+    party_positions: [Vec3; 6],
     enemy_positions: [Vec3; ACTOR_SLOTS - 5],
     actors: [Option<ComRc<IEntity>>; ACTOR_SLOTS],
 }
@@ -223,7 +247,8 @@ impl BattleArena {
         {
             bail!("Invalid battle arena selection");
         }
-        let rest_positions = config.rest_positions(formation)?;
+        let party_positions = config.party_positions(selection.element);
+        let rest_positions = config.placed_positions(formation, &party_positions)?;
         let path = format!("/basedata/basedata/cbScene/{0}/{0}.pol", selection.name,);
         let ground = try_create_entity_from_pol_model(
             &assets.component_factory(),
@@ -241,9 +266,21 @@ impl BattleArena {
             scene,
             selection,
             rest_positions,
+            party_positions,
             enemy_positions: std::array::from_fn(|i| config.positions[5 + i]),
             actors: std::array::from_fn(|_| None),
         })
+    }
+
+    pub(super) fn sync_party_formation(&mut self, formation: [Option<u8>; 5]) {
+        for (slot, entry) in formation.into_iter().enumerate() {
+            let Some(entry) = entry else { continue };
+            let position = self.party_positions[usize::from(entry) - 1];
+            self.rest_positions[slot] = Some(position);
+            if let Some(entity) = &self.actors[slot] {
+                entity.transform().borrow_mut().set_position(&position);
+            }
+        }
     }
 
     /// Install an ordinary-entry role in its real resting loop and native pose.
@@ -426,7 +463,7 @@ mod tests {
     }
 
     fn combat() -> String {
-        let mut text = "[RolePos]\n".to_owned();
+        let mut text = "[FiveLineup]\nx=77\nz=-82\n[RolePos]\n".to_owned();
         for index in 0..ACTOR_SLOTS {
             text += &format!(
                 "Role{index}-x={}\nRole{index}-z=-{} ; ignored\n",
@@ -472,7 +509,16 @@ mod tests {
             assert_eq!((position.x, position.y, position.z), (-value, 0., value));
         }
         assert!(positions[1].is_none());
-        for invalid in [0, 6, 255] {
+        formation[0] = Some(6);
+        let center = config.rest_positions(&formation).unwrap()[0].unwrap();
+        assert_eq!((center.x, center.z), (-77., 82.));
+        for (element, expected) in [
+            [1, 2, 4, 3, 5, 77], [5, 1, 3, 2, 4, 77], [3, 4, 1, 5, 2, 77],
+            [4, 5, 2, 1, 3, 77], [2, 3, 5, 4, 1, 77],
+        ].into_iter().enumerate() {
+            assert_eq!(config.party_positions(element).map(|p| -p.x as i32), expected);
+        }
+        for invalid in [0, 7, 255] {
             formation[0] = Some(invalid);
             assert!(config.rest_positions(&formation).is_err());
         }
