@@ -55,7 +55,7 @@ mod tests {
     use super::*;
     use crate::openpal3::{
         asset_manager::AssetManager,
-        combat::{battle::BattleState, magic::SpellTargets, timeline::Opening},
+        combat::{battle::BattleState, magic::{SpellStatus, SpellTargets}, timeline::Opening},
         scene::mechanism_tests::{UnusedFactory, live_admission_host, live_admission_host_with_hp},
     };
     use std::rc::Rc;
@@ -1002,9 +1002,37 @@ mod tests {
     #[test]
     #[ignore = "requires PAL3_ASSET_PATH; retail actors and sound data, CPU scene"]
     fn shipped_status_spells_bind_the_target_pay_once_and_retire_after_the_hit() {
+        check_status_casts([7398, 7306, 7317, 7364], &[
+            StatusCast(7, 8, 206, 317, SpellStatus::SpeedUp, "x1", 2., &["wd011"]),
+            StatusCast(8, 8, 235, 319, SpellStatus::DefenseUp, "x1", 1.5, &["wd011"]),
+            StatusCast(9, 8, 229, 323, SpellStatus::Mirror, "x2", 1.5, &["wd141"]),
+            StatusCast(10, 0, 214, 361, SpellStatus::AttackDown, "x2", 1.5, &["wd146", "wd168"]),
+        ]);
+    }
+
+    #[test]
+    #[ignore = "requires PAL3_ASSET_PATH; retail actors and sound data, CPU scene"]
+    fn shipped_debuffs_and_competing_support_spells_keep_their_own_hit_and_audio_clocks() {
+        check_status_casts([7357, 7306, 7355, 7374], &[
+            StatusCast(7, 0, 205, 363, SpellStatus::LuckDown, "x1", 2., &["wd146"]),
+            StatusCast(8, 0, 238, 364, SpellStatus::DefenseDown, "x2", 2., &["wd170", "wd169", "wd169"]),
+            StatusCast(9, 0, 222, 362, SpellStatus::SpeedDown, "x2", 1.5, &["wd146", "wd166"]),
+            StatusCast(9, 8, 221, 358, SpellStatus::MagicBarrier, "x1", 1.5, &["wd163", "wd164"]),
+            StatusCast(10, 8, 223, 359, SpellStatus::PhysicalBarrier, "x1", 1.5,
+                &["wd167", "wd167", "wd166", "wd167", "wd167"]),
+        ]);
+        check_status_casts([7408, 7306, 730, 7389], &[
+            StatusCast(7, 8, 218, 318, SpellStatus::AttackUp, "x2", 1.5, &["wd011"]),
+            StatusCast(9, 8, 244, 357, SpellStatus::AllAttributesUp, "x1", 2., &["wd161", "wd162"]),
+        ]);
+    }
+
+    struct StatusCast(usize, usize, u32, i32, SpellStatus, &'static str, f32, &'static [&'static str]);
+
+    fn check_status_casts(roles: [u32; 4], cases: &[StatusCast]) {
         use crate::openpal3::{
             combat::{
-                arena::ArenaConfig, magic::SpellStatus, setup::BattleSetup,
+                arena::ArenaConfig, setup::BattleSetup,
                 timeline::READY_THRESHOLD, CombatRng,
             },
             scene::create_mv3_entity,
@@ -1018,7 +1046,7 @@ mod tests {
         let state = PersistentState::new("OpenPAL3".into());
         let setup = BattleSetup::new(
             state.party(), state.stats(), &data,
-            [None, None, Some(7398), Some(7306), Some(7317), Some(7364)],
+            std::array::from_fn(|slot| slot.checked_sub(2).map(|index| roles[index])),
             Opening::EnemiesReady, CombatRng::new(1), 0,
         ).unwrap();
         let config = ArenaConfig::load(&assets).unwrap();
@@ -1050,12 +1078,7 @@ mod tests {
         }
         assert!(host.entry_finished());
         for hz in [30., 60.] {
-            for (source, target, id, visual, status, pose, sounds) in [
-                (7, 8, 206, 317, SpellStatus::SpeedUp, "x1", &["wd011"][..]),
-                (8, 8, 235, 319, SpellStatus::DefenseUp, "x1", &["wd011"][..]),
-                (9, 8, 229, 323, SpellStatus::Mirror, "x2", &["wd141"][..]),
-                (10, 0, 214, 361, SpellStatus::AttackDown, "x2", &["wd146", "wd168"][..]),
-            ] {
+            for &StatusCast(source, target, id, visual, status, pose, due, sounds) in cases {
                 let actors = std::array::from_fn(|i| {
                     host.commands.battle().actor(i).cloned().map(|mut actor| {
                         actor.turn_effects = Default::default();
@@ -1070,7 +1093,7 @@ mod tests {
                 let profile = host.trial_enemy_profiles[source].unwrap();
                 assert!(profile.spells.contains(&id));
                 assert_eq!(enemy_cast_animation(&data, profile.role_id, id), Ok(pose));
-                let action = if id == 214 {
+                let action = if matches!(id, 205 | 214 | 222 | 238) {
                     // Mode 3, kind 1 has a valid execution packet but no
                     // ordinary AI proposal in 0x4f5070 or 0x4f5330.
                     host.commands.queue_enemy_spell(
@@ -1092,6 +1115,7 @@ mod tests {
                 let mut started = None;
                 let mut hits = 0;
                 let mut cues = Vec::new();
+                let mut cue_times = Vec::new();
                 let mut poses = 0;
                 let mut visuals = Vec::new();
                 for _ in 0..1200 {
@@ -1100,6 +1124,7 @@ mod tests {
                     for cue in step.spell_audio {
                         assert!(assets.load_snd_data(&cue.name).unwrap().starts_with(b"RIFF"));
                         cues.push(cue.name);
+                        cue_times.push(host.time);
                     }
                     for (slot, cast) in step.casts {
                         assert_eq!((slot, cast.status_target), (source, Some(target)));
@@ -1108,7 +1133,6 @@ mod tests {
                         let Some(callback) = cast.callback else { continue };
                         let elapsed = host.time - *started.get_or_insert(host.time);
                         if let Some(effect) = callback.effect {
-                            let due = if id == 206 { 2. } else { 1.5 };
                             assert!((due..due + 1.01 / hz as f32).contains(&elapsed), "{id} {elapsed}");
                             assert_eq!(effect.mp_change, -cost);
                             assert_eq!(effect.targets.len(), 1);
@@ -1121,13 +1145,22 @@ mod tests {
                     let paid = before - host.commands.battle().actor(source).unwrap().vitals.current.mp;
                     assert_eq!(paid, hits * cost);
                     host.arena.scene.update((1. / hz) as f32);
-                    if !host.has_pending_presentations() { break }
+                    // Late audio is independent of command release. Do not
+                    // end the test while 364 is waiting for its last wd169.
+                    if !host.has_pending_presentations() && host.spell_audio.is_empty() { break }
                 }
                 assert!(!host.has_pending_presentations());
+                assert!(host.spell_audio.is_empty());
                 assert_eq!(host.commands.spell_action(action), Err(CommandError::UnknownAction));
                 assert_eq!((hits, visuals), (1, vec![visual]));
                 assert_eq!(poses, 1, "role {} pose {pose}", profile.role_id);
-                assert_eq!(cues, sounds);
+                assert_eq!(cues, sounds, "{id} at {hz} Hz");
+                if id == 238 {
+                    for (i, delay) in [(1, 2.), (2, 2.2)] {
+                        let elapsed = cue_times[i] - cue_times[0];
+                        assert!((elapsed - delay).abs() <= 1.01 / hz as f32);
+                    }
+                }
                 assert!(host.arena.actor_at_rest(source).unwrap());
             }
         }

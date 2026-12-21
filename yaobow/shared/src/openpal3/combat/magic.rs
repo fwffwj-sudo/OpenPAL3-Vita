@@ -40,33 +40,65 @@ pub struct SpellTargetReport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum SpellStatus {
+    // 244 writes four conditions and has no single native condition number.
+    AllAttributesUp = 0,
+    AttackUp = 6,
     AttackDown = 7,
     DefenseUp = 8,
+    DefenseDown = 9,
+    LuckUp = 10,
+    LuckDown = 11,
     SpeedUp = 12,
+    SpeedDown = 13,
     Mirror = 20,
+    PhysicalBarrier = 21,
+    MagicBarrier = 22,
 }
 
 impl SpellStatus {
     pub(super) fn label(self) -> &'static str {
         match self {
+            Self::AllAttributesUp => "武防运速升",
+            Self::AttackUp => "武升",
             Self::AttackDown => "武降",
             Self::DefenseUp => "防升",
+            Self::DefenseDown => "防降",
+            Self::LuckUp => "运升",
+            Self::LuckDown => "运降",
             Self::SpeedUp => "速升",
+            Self::SpeedDown => "速降",
             Self::Mirror => "水镜",
+            Self::PhysicalBarrier => "雷壁",
+            Self::MagicBarrier => "雷界",
         }
     }
 
     pub(super) fn from_magic(spell: &MagicDefinition) -> Option<Self> {
         let effect = match (spell.id, spell.kind, spell.target_mode) {
-            // 7398 chooses between 206 and 229 from the same list.
-            (206, 1, 1) => Self::SpeedUp,
+            // Mode 3 packets are executable, but neither 0x4f5070 (kind 2)
+            // nor 0x4f5330 (friendly targets) proposes them.
+            (205, 1, 3) => Self::LuckDown,
             (214, 1, 3) => Self::AttackDown,
-            (235, 1, 1) => Self::DefenseUp,
+            (222, 1, 3) => Self::SpeedDown,
+            (238, 1, 3) => Self::DefenseDown,
+            // 7355 and 7374 carry 222 but select 221 and 223 respectively.
+            (206, 1, 1) => Self::SpeedUp,
+            (218, 1, 1) => Self::AttackUp,
+            (221, 1, 1) => Self::MagicBarrier,
+            (223, 1, 1) => Self::PhysicalBarrier,
             (229, 1, 1) => Self::Mirror,
+            (235, 1, 1) => Self::DefenseUp,
+            (244, 1, 1) => Self::AllAttributesUp,
             _ => return None,
         };
         let mut conditions = [0; 25];
-        conditions[effect as usize - 1] = 1;
+        if effect == Self::AllAttributesUp {
+            for attribute in [Self::AttackUp, Self::DefenseUp, Self::LuckUp, Self::SpeedUp] {
+                conditions[attribute as usize - 1] = 1;
+            }
+        } else {
+            conditions[effect as usize - 1] = 1;
+        }
         (spell.conditions == conditions
             && spell.resource_amounts == [0; 12]
             && spell.qi_cost == 0

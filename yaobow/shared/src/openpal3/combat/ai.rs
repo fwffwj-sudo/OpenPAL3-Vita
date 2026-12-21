@@ -261,6 +261,11 @@ fn choose_action(
         {
             return Ok(Some(EnemyAction::Spell { spell_id, target: Some(slot) }));
         }
+        // 0x4d8090 -> 0x4d80a4. On reaching its own slot the critical
+        // caster can use group healing even if it is the only injured unit.
+        if critical && slot == source && let Some(spell_id) = recovery(2, 0) {
+            return Ok(Some(EnemyAction::Spell { spell_id, target: None }));
+        }
         if slot >= 5 && actor.has_negative_status() {
             // 0x4d7486 attempts a cure before ordinary support. None of
             // the currently admitted spells clears a harmful condition.
@@ -307,9 +312,14 @@ fn choose_action(
         if slot >= 5 && healthy && rng.next_u15() % 1024 < 307 {
             if rng.next_u15() % 1024 < 307 && !silenced
                 && let Some(data) = data
-                && let Some(spell_id) = select_support_spell(profile, data, mp, rng)
+                && let Some(index) = select_support_slot(profile, data, mp, rng)
             {
-                return Ok(Some(EnemyAction::Spell { spell_id, target: Some(slot) }));
+                // A filtered spell must not donate its chance to a different
+                // spell. In particular 7389 has both 213 and 244.
+                let spell_id = profile.spells[index];
+                return Ok((spell_id != 0).then_some(EnemyAction::Spell {
+                    spell_id, target: Some(slot),
+                }));
             }
         }
     }
@@ -318,20 +328,26 @@ fn choose_action(
 
 /// 0x4d9e20 calls 0x4f5330 with area=false. Retain authored order and
 /// duplicate slots. Even a single eligible spell consumes the selection roll.
-fn select_support_spell(
+fn select_support_slot(
     profile: &EnemyAiProfile,
     data: &StatsData,
     mp: i32,
     rng: &mut CombatRng,
-) -> Option<u32> {
+) -> Option<usize> {
     let mut candidates = [0; 4];
     let mut count = 0;
-    for &id in &profile.spells {
+    let authored = data.combat_role(profile.role_id);
+    for (index, &available) in profile.spells.iter().enumerate() {
+        let id = if available == 0 {
+            authored.map_or(0, |role| role.spells[index])
+        } else {
+            available
+        };
         if let Some(spell) = data.magic(id)
-            && spell.target_mode == 1 && spell.mp_cost <= mp
-            && SpellStatus::from_magic(spell).is_some()
+            && spell.kind == 1 && spell.target_mode == 1 && spell.mp_cost <= mp
+            && spell.prerequisite == -1 && spell.qi_cost == 0
         {
-            candidates[count] = id;
+            candidates[count] = index;
             count += 1;
         }
     }
