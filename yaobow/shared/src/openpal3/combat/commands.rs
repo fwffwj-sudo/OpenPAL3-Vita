@@ -326,14 +326,9 @@ impl BattleCommands {
             return Ok(None);
         };
         let id = match order {
-            Order::Attack(target) => {
-                let markers = Some(AttackMarkers::NATIVE);
-                self.check_attack(source, target, markers, true)?;
-                let id = self.insert_command(source, target, CommandKind::Attack)?;
-                let slot = self.find(id)?;
-                self.queue[slot].as_mut().unwrap().markers = markers;
-                id
-            }
+            Order::Attack(target) => self.queue_attack_internal(
+                source, target, Some(AttackMarkers::NATIVE), true,
+            )?,
             Order::Cast { id, rank, targets } => {
                 let spell = data.magic(id).ok_or(CommandError::UnknownEffectLink)?;
                 self.insert_party_spell(source, spell, rank, targets, true)?
@@ -419,7 +414,7 @@ impl BattleCommands {
     }
 
     pub fn queue_attack(&mut self, source: usize, target: usize) -> Result<ActionId, CommandError> {
-        self.queue_attack_internal(source, target, None)
+        self.queue_attack_internal(source, target, None, false)
     }
 
     /// Markers are native actor+0x19f8/0x19fc action-event IDs, not frame
@@ -430,7 +425,7 @@ impl BattleCommands {
         target: usize,
         markers: AttackMarkers,
     ) -> Result<ActionId, CommandError> {
-        self.queue_attack_internal(source, target, Some(markers))
+        self.queue_attack_internal(source, target, Some(markers), false)
     }
 
     fn queue_attack_internal(
@@ -438,11 +433,14 @@ impl BattleCommands {
         source: usize,
         target: usize,
         markers: Option<AttackMarkers>,
+        automatic: bool,
     ) -> Result<ActionId, CommandError> {
-        self.validate_attack_command(source, target, markers)?;
+        self.check_attack(source, target, markers, automatic)?;
         let id = self.insert_command(source, target, CommandKind::Attack)?;
         let slot = self.find(id)?;
-        self.queue[slot].as_mut().unwrap().markers = markers;
+        let command = self.queue[slot].as_mut().unwrap();
+        command.markers = markers;
+        command.automatic = automatic;
         Ok(id)
     }
 
@@ -519,11 +517,23 @@ impl BattleCommands {
         targets: SpellTargets,
         data: &crate::openpal3::loaders::stats::StatsData,
     ) -> Result<ActionId, CommandError> {
+        self.insert_enemy_spell(source, profile, spell_id, targets, data, false)
+    }
+
+    fn insert_enemy_spell(
+        &mut self,
+        source: usize,
+        profile: &EnemyAiProfile,
+        spell_id: u32,
+        targets: SpellTargets,
+        data: &crate::openpal3::loaders::stats::StatsData,
+        confused: bool,
+    ) -> Result<ActionId, CommandError> {
         if !self.active {
             return Err(CommandError::NotActive);
         }
         self.battle
-            .validate_enemy_spell(source, profile, spell_id, targets, data, true)
+            .validate_enemy_spell(source, profile, spell_id, targets, data, true, confused)
             .map_err(CommandError::Spell)?;
         let rank =
             enemy_spell_rank(data, profile.role_id, spell_id).map_err(CommandError::Spell)?;
@@ -535,7 +545,9 @@ impl BattleCommands {
         }
         let id = self.insert_command(source, source, CommandKind::Spell)?;
         let slot = self.find(id)?;
-        self.queue[slot].as_mut().unwrap().spell = Some(PendingSpell {
+        let command = self.queue[slot].as_mut().unwrap();
+        command.automatic = confused;
+        command.spell = Some(PendingSpell {
             profile: Some(*profile),
             kind: CastKind::Magic,
             spell_id,
@@ -578,9 +590,10 @@ impl BattleCommands {
             .battle
             .choose_enemy_offensive_action(source, profile, at_rest, data)
             .map_err(CommandError::Ai)?;
+        let control = self.battle.actor(source).unwrap().automatic_control();
         match choice {
             Some(EnemyAction::Physical { target }) => self
-                .queue_attack_internal(source, target, markers)
+                .queue_attack_internal(source, target, markers, control.is_some())
                 .map(Some),
             Some(EnemyAction::Spell { spell_id, target }) => {
                 let recovering = data.magic(spell_id).is_some_and(super::magic::enemy_hp_recovery);
@@ -598,7 +611,17 @@ impl BattleCommands {
                     },
                     SpellTargets::Single,
                 );
-                self.queue_enemy_spell(source, profile, spell_id, targets, data)
+                // The original roster owns 7711, not its five outcomes.
+                // Authorize the rolled spell on this pending order only.
+                let mut order = *profile;
+                if super::magic::POISON_CHOICES.contains(&spell_id)
+                    && !order.spells.contains(&spell_id)
+                    && let Some(slot) = order.spells.iter_mut().find(|id| **id == super::magic::POISON_SELECTOR)
+                {
+                    *slot = spell_id;
+                }
+                let confused = control == Some(super::automatic::Control::Confused);
+                self.insert_enemy_spell(source, &order, spell_id, targets, data, confused)
                     .map(Some)
             }
             None => Ok(None),
@@ -660,8 +683,9 @@ impl BattleCommands {
             .battle
             .choose_enemy_physical_with_rest(source, profile, at_rest)
             .map_err(CommandError::Ai)?;
+        let automatic = self.battle.actor(source).unwrap().automatic_control().is_some();
         choice
-            .map(|target| self.queue_attack_internal(source, target, markers))
+            .map(|target| self.queue_attack_internal(source, target, markers, automatic))
             .transpose()
     }
 
@@ -1097,6 +1121,7 @@ impl BattleCommands {
                         spell.targets,
                         at_rest,
                         data,
+                        command.automatic,
                     ),
                 None => self.battle.resolve_party_spell_packet(
                     command.source, definition, spell.targets, at_rest, command.automatic,
@@ -1260,7 +1285,7 @@ impl BattleCommands {
         command.hit_consumed = true;
         self.queue[slot] = Some(command);
         let result = self.battle
-            .resolve_physical_with_theft_notice(command.source, command.target, allocate_notice)
+            .resolve_command_hit(command.source, command.target, command.automatic, allocate_notice)
             .map_err(CommandError::Attack);
         self.discard_replaced_actor_orders();
         result

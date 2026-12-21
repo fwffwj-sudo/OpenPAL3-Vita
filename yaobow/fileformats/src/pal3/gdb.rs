@@ -98,6 +98,8 @@ pub struct MagicDefinition {
     pub kind: u8,
     /// 1/2: single/all allies; 3/4: single/all opponents.
     pub target_mode: u8,
+    /// Dispatched by 0x4f2350 before condition and resource requests.
+    pub special_effect: u8,
     pub base_effect: i16,
     pub qi_cost: i32,
     pub mp_cost: i32,
@@ -161,6 +163,7 @@ pub fn read_magic(bytes: &[u8]) -> io::Result<Vec<MagicDefinition>> {
                 id: u32::from_le_bytes(record[..4].try_into().unwrap()),
                 kind: record[4],
                 target_mode: record[0x241],
+                special_effect: record[0x242],
                 base_effect: i16::from_le_bytes(record[0x250..0x252].try_into().unwrap()),
                 qi_cost: i32::from_le_bytes(record[0x2b0..0x2b4].try_into().unwrap()),
                 mp_cost: i32::from_le_bytes(record[0x2b4..0x2b8].try_into().unwrap()),
@@ -391,6 +394,7 @@ mod tests {
         record[0x3c..0x41].copy_from_slice(b"$desc");
         record[0x23c..0x241].copy_from_slice(&[1, 0, 1, 0, 0]);
         record[0x241] = 3;
+        record[0x242] = 31;
         record[0x250..0x252].copy_from_slice(&(-40i16).to_le_bytes());
         record[0x2b0..0x2b4].copy_from_slice(&0i32.to_le_bytes());
         record[0x2b4..0x2b8].copy_from_slice(&20i32.to_le_bytes());
@@ -410,6 +414,7 @@ mod tests {
         assert_eq!(spells.len(), 2);
         assert_eq!(spells[0].id, 301);
         assert_eq!(spells[0].kind, 2);
+        assert_eq!(spells[0].special_effect, 31);
         assert_eq!(
             (
                 spells[0].target_mode,

@@ -1003,10 +1003,10 @@ mod tests {
     #[ignore = "requires PAL3_ASSET_PATH; retail actors and sound data, CPU scene"]
     fn shipped_status_spells_bind_the_target_pay_once_and_retire_after_the_hit() {
         check_status_casts([7398, 7306, 7317, 7364], &[
-            StatusCast(7, 8, 206, 317, SpellStatus::SpeedUp, "x1", 2., &["wd011"]),
-            StatusCast(8, 8, 235, 319, SpellStatus::DefenseUp, "x1", 1.5, &["wd011"]),
-            StatusCast(9, 8, 229, 323, SpellStatus::Mirror, "x2", 1.5, &["wd141"]),
-            StatusCast(10, 0, 214, 361, SpellStatus::AttackDown, "x2", 1.5, &["wd146", "wd168"]),
+            StatusCast(7, 8, 206, 317, Some(SpellStatus::SpeedUp), "x1", 2., &["wd011"]),
+            StatusCast(8, 8, 235, 319, Some(SpellStatus::DefenseUp), "x1", 1.5, &["wd011"]),
+            StatusCast(9, 8, 229, 323, Some(SpellStatus::Mirror), "x2", 1.5, &["wd141"]),
+            StatusCast(10, 0, 214, 361, Some(SpellStatus::AttackDown), "x2", 1.5, &["wd146", "wd168"]),
         ]);
     }
 
@@ -1014,16 +1014,16 @@ mod tests {
     #[ignore = "requires PAL3_ASSET_PATH; retail actors and sound data, CPU scene"]
     fn shipped_debuffs_and_competing_support_spells_keep_their_own_hit_and_audio_clocks() {
         check_status_casts([7357, 7306, 7355, 7374], &[
-            StatusCast(7, 0, 205, 363, SpellStatus::LuckDown, "x1", 2., &["wd146"]),
-            StatusCast(8, 0, 238, 364, SpellStatus::DefenseDown, "x2", 2., &["wd170", "wd169", "wd169"]),
-            StatusCast(9, 0, 222, 362, SpellStatus::SpeedDown, "x2", 1.5, &["wd146", "wd166"]),
-            StatusCast(9, 8, 221, 358, SpellStatus::MagicBarrier, "x1", 1.5, &["wd163", "wd164"]),
-            StatusCast(10, 8, 223, 359, SpellStatus::PhysicalBarrier, "x1", 1.5,
+            StatusCast(7, 0, 205, 363, Some(SpellStatus::LuckDown), "x1", 2., &["wd146"]),
+            StatusCast(8, 0, 238, 364, Some(SpellStatus::DefenseDown), "x2", 2., &["wd170", "wd169", "wd169"]),
+            StatusCast(9, 0, 222, 362, Some(SpellStatus::SpeedDown), "x2", 1.5, &["wd146", "wd166"]),
+            StatusCast(9, 8, 221, 358, Some(SpellStatus::MagicBarrier), "x1", 1.5, &["wd163", "wd164"]),
+            StatusCast(10, 8, 223, 359, Some(SpellStatus::PhysicalBarrier), "x1", 1.5,
                 &["wd167", "wd167", "wd166", "wd167", "wd167"]),
         ]);
         check_status_casts([7408, 7306, 730, 7389], &[
-            StatusCast(7, 8, 218, 318, SpellStatus::AttackUp, "x2", 1.5, &["wd011"]),
-            StatusCast(9, 8, 244, 357, SpellStatus::AllAttributesUp, "x1", 2., &["wd161", "wd162"]),
+            StatusCast(7, 8, 218, 318, Some(SpellStatus::AttackUp), "x2", 1.5, &["wd011"]),
+            StatusCast(9, 8, 244, 357, Some(SpellStatus::AllAttributesUp), "x1", 2., &["wd161", "wd162"]),
         ]);
     }
 
@@ -1031,15 +1031,30 @@ mod tests {
     #[ignore = "requires PAL3_ASSET_PATH; retail actors and audio with controlled model opacity"]
     fn shipped_control_spells_keep_their_mask_and_fire_hide_fades_both_ways() {
         check_status_casts([7389, 7342, 7380, 7386], &[
-            StatusCast(7, 8, 213, -1, SpellStatus::Hidden, "x1", 0., &[]),
-            StatusCast(8, 0, 255, 312, SpellStatus::Asleep, "x1", 1.5, &["wd010"]),
-            StatusCast(10, 0, 256, 311, SpellStatus::Confused, "x1", 1.5, &["wd012"]),
-            StatusCast(9, 0, 260, 314, SpellStatus::Berserk, "x1", 2., &["wd139"]),
-            StatusCast(9, 9, 209, 352, SpellStatus::Cleanse, "x2", 1.8, &["wd157"]),
+            StatusCast(7, 8, 213, -1, Some(SpellStatus::Hidden), "x1", 0., &[]),
+            StatusCast(8, 0, 255, 312, Some(SpellStatus::Asleep), "x1", 1.5, &["wd010"]),
+            StatusCast(10, 0, 256, 311, Some(SpellStatus::Confused), "x1", 1.5, &["wd012"]),
+            StatusCast(9, 0, 260, 314, Some(SpellStatus::Berserk), "x1", 2., &["wd139"]),
+            StatusCast(9, 9, 209, 352, None, "x2", 1.8, &["wd157"]),
         ]);
     }
 
-    struct StatusCast(usize, usize, u32, i32, SpellStatus, &'static str, f32, &'static [&'static str]);
+    #[test]
+    #[ignore = "requires PAL3_ASSET_PATH; retail spell poses, effects and audio"]
+    fn shipped_seals_and_poison_use_the_queued_spell_and_only_pay_at_contact() {
+        check_status_casts([7379, 7333, 7360, 7369], &[
+            StatusCast(7, 0, 257, 313, Some(SpellStatus::ItemSealed), "x2", 1.5, &["wd138"]),
+            StatusCast(8, 0, 250, 308, Some(SpellStatus::Silenced), "x1", 1.8, &["wd008", "wd140"]),
+            StatusCast(9, 0, 254, 386, None, "x1", 2., &["wd169"; 4]),
+            StatusCast(10, 0, 207, 338, None, "x1", 2., &["wd146"]),
+            StatusCast(10, 0, 215, 379, None, "x1", 2., &["wd168", "wd177", "wd168"]),
+            StatusCast(10, 0, 232, 380, None, "x1", 2., &["wd178"]),
+            StatusCast(10, 0, 224, 378, None, "x1", 1.5, &["wd167", "wd176"]),
+            StatusCast(10, 0, 240, 339, None, "x1", 1.5, &["wd005"]),
+        ]);
+    }
+
+    struct StatusCast(usize, usize, u32, i32, Option<SpellStatus>, &'static str, f32, &'static [&'static str]);
 
     fn check_status_casts(roles: [u32; 4], cases: &[StatusCast]) {
         use crate::openpal3::{
@@ -1091,9 +1106,14 @@ mod tests {
         assert!(host.entry_finished());
         for hz in [30., 60.] {
             for &StatusCast(source, target, id, visual, status, pose, due, sounds) in cases {
+                let poison = match id {
+                    207 | 254 => Some(0), 224 => Some(1), 232 => Some(2),
+                    215 => Some(3), 240 => Some(4), _ => None,
+                };
                 let actors = std::array::from_fn(|i| {
                     host.commands.battle().actor(i).cloned().map(|mut actor| {
                         actor.turn_effects = Default::default();
+                        actor.poison = Default::default();
                         actor.vitals.invulnerable = false;
                         actor.vitals.current.hp = actor.vitals.maximum.hp;
                         if id == 209 && i == source {
@@ -1103,20 +1123,28 @@ mod tests {
                         actor
                     })
                 });
-                let seed = match id { 255 => 774_553_834, 209 => 0, _ => 1_401_181_143 };
+                let seed = match id {
+                    207 | 254 | 255 => 774_553_834, 215 => 2_789_022_526,
+                    224 => 922_480_359, 232 => 3_450_571_044, 240 => 3_964_193_037,
+                    209 => 0, _ => 1_401_181_143,
+                };
                 let mut battle = BattleState::new(actors, Opening::EnemiesReady, seed, 0);
                 battle.timeline_mut().set_progress(source, READY_THRESHOLD, 0, false);
                 host.commands = BattleCommands::new(battle);
                 host.commands.set_running(true);
                 let profile = host.trial_enemy_profiles[source].unwrap();
-                assert!(profile.spells.contains(&id));
+                if poison.is_some() && id != 254 {
+                    assert!(profile.spells.contains(&7711) && !profile.spells.contains(&id));
+                } else {
+                    assert!(profile.spells.contains(&id));
+                }
                 assert_eq!(enemy_cast_animation(&data, profile.role_id, id), Ok(pose));
-                let targets = if matches!(id, 256 | 260) {
+                let targets = if matches!(id, 256 | 257 | 260) {
                     SpellTargets::Group(std::array::from_fn(|i| i == target))
                 } else {
                     SpellTargets::Single(target)
                 };
-                let action = if matches!(id, 205 | 214 | 222 | 238 | 256 | 260) {
+                let action = if matches!(id, 205 | 214 | 222 | 238 | 250 | 256 | 257 | 260) {
                     // Opposing kind 1 has a valid execution packet but no
                     // ordinary AI proposal in 0x4f5070 or 0x4f5330.
                     host.commands.queue_enemy_spell(
@@ -1129,12 +1157,15 @@ mod tests {
                     ).unwrap().unwrap();
                     let rng = host.commands.battle().rng();
                     let expected = match id {
-                        255 => (2, 2086626996), 209 => (9, 2832368235), _ => (12, 635840627),
+                        254 | 255 => (2, 2086626996), 209 => (9, 2832368235),
+                        207 => (3, 376191655), 215 => (3, 3382911947), 224 => (3, 988536056),
+                        232 => (3, 1972442249), 240 => (3, 4244595446), _ => (12, 635840627),
                     };
                     assert_eq!((rng.draws(), rng.state()), expected);
                     action
                 };
                 assert_eq!(host.commands.spell_action(action), Ok((source, id)));
+                let queued_rng = *host.commands.battle().rng();
                 host.queued[source] = Some(action);
                 let before = host.commands.battle().actor(source).unwrap().vitals.current.mp;
                 let cost = data.magic(id).unwrap().mp_cost;
@@ -1166,8 +1197,18 @@ mod tests {
                             assert_eq!(effect.targets.len(), 1);
                             let hit = effect.targets[0];
                             // The wounded bird spends MP on 209 even with nothing to clear.
-                            assert_eq!((hit.target, hit.status_applied, hit.hp_change),
-                                (target, (id != 209).then_some(status), 0));
+                            assert_eq!((hit.target, hit.status_applied, hit.hp_change), (target, status, 0));
+                            assert_eq!(hit.poison_changed, poison.is_some());
+                            if let Some(index) = poison {
+                                let battle = host.commands.battle();
+                                assert_eq!(battle.actor(target).unwrap().poison.active,
+                                    std::array::from_fn(|i| i == index));
+                                if id == 254 {
+                                    assert_eq!((battle.rng().draws(), battle.rng().state()), (3, 376191655));
+                                } else {
+                                    assert_eq!(*battle.rng(), queued_rng);
+                                }
+                            }
                             assert!(!hit.missed && !hit.charge_restarted);
                             hits += 1;
                         }
@@ -1186,17 +1227,26 @@ mod tests {
                 assert_eq!((hits, visuals), (1, expected));
                 assert_eq!(poses, 1, "role {} pose {pose}", profile.role_id);
                 assert_eq!(cues, sounds, "{id} at {hz} Hz");
-                if matches!(id, 209 | 255 | 256 | 260) {
+                let offsets: &[f32] = match id {
+                    209 | 207 | 232 | 240 => &[0.],
+                    255 | 257 | 260 => &[0.5],
+                    256 => &[1.2],
+                    250 => &[0., 1.],
+                    254 => &[0., 0.2, 0.3, 0.4],
+                    215 => &[0., 0., 1.2],
+                    224 => &[0., 0.3],
+                    _ => &[],
+                };
+                for (index, &delay) in offsets.iter().enumerate() {
                     // Two strictly positive ticks arm the audio callback.
                     // Its channel offset starts at activation (0x4c1b00).
-                    let delay = match id { 209 => 0f32, 256 => 1.2, _ => 0.5 };
                     let tick = |t: f32| (f64::from(t) + 1. / hz) as f32;
                     let active = tick(tick(first_visual.unwrap()));
                     let mut due = active;
                     while f64::from(due) - f64::from(active) < f64::from(delay) {
                         due = tick(due);
                     }
-                    assert_eq!(cue_times[0], due, "{id} at {hz} Hz");
+                    assert_eq!(cue_times[index], due, "{id} cue {index} at {hz} Hz");
                 }
                 if id == 213 {
                     let controller = RoleController::get_role_controller(host.arena.actor(target).unwrap()).unwrap();
@@ -1651,9 +1701,11 @@ impl BattlePresentationHost {
                 };
                 let supported = candidate.validate_trial_spells(&data).is_ok()
                     && self.commands.battle()
-                        .validate_enemy_spell(source, &candidate, spell_id, targets, &data, false)
+                        .validate_enemy_spell(source, &candidate, spell_id, targets, &data, false, false)
                         .is_ok()
-                    && links.get(spell_id).is_some();
+                    && links.get(spell_id).is_some()
+                    && (spell_id != super::magic::POISON_SELECTOR
+                        || super::magic::POISON_CHOICES.iter().all(|&id| links.get(id).is_some()));
                 if !supported {
                     profile.spells[i] = 0;
                     log::warn!("PAL3 enemy {} carries an unsupported spell {spell_id}", role.id);
@@ -1676,6 +1728,7 @@ impl BattlePresentationHost {
                 let spell = data.magic(spell_id).context("Unknown trial spell")?;
                 if matches!(spell.target_mode, 3 | 4)
                     && super::magic::SpellStatus::from_magic(spell).is_none()
+                    && !super::magic::poison_spell(spell)
                     && actors[..5]
                         .iter()
                         .flatten()
@@ -1700,7 +1753,7 @@ impl BattlePresentationHost {
                 };
                 self.commands
                     .battle()
-                    .validate_enemy_spell(source, &profile, spell_id, targets, &data, false)
+                    .validate_enemy_spell(source, &profile, spell_id, targets, &data, false, false)
                     .map_err(|error| {
                         anyhow::anyhow!("Unsupported trial spell {spell_id}: {error:?}")
                     })?;
@@ -1928,7 +1981,8 @@ impl BattlePresentationHost {
                         {
                             for (status, turns) in actor.spell_statuses() {
                                 use super::magic::SpellStatus;
-                                if matches!(status, SpellStatus::Confused | SpellStatus::Berserk) {
+                                if matches!(status, SpellStatus::Silenced | SpellStatus::ItemSealed
+                                    | SpellStatus::Confused | SpellStatus::Berserk) {
                                     ui.text(format!("{name}  {}", status.label()));
                                 } else {
                                     ui.text(format!("{name}  {}  {turns}", status.label()));

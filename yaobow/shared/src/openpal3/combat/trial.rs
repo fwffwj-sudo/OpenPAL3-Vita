@@ -186,6 +186,8 @@ impl DamageValue {
                 SpellStatus::Berserk => [1., 0.46, 0.32],
                 SpellStatus::Hidden => [1., 0.75, 0.48],
                 SpellStatus::Cleanse => [0.62, 1., 0.83],
+                SpellStatus::Silenced => [0.78, 0.65, 1.],
+                SpellStatus::ItemSealed => [1., 0.65, 0.36],
             }),
             Self::Evaded => ("闪避".into(), [0.78, 0.91, 1.]),
             Self::Missed => ("未命中".into(), [0.78, 0.91, 1.]),
@@ -1278,7 +1280,8 @@ impl ActiveTrial {
                     let Some(progress) = persistent.magic().progress(source as i32, spell.id) else {
                         continue;
                     };
-                    if (party_hp_effect(spell).is_none() && SpellStatus::from_magic(spell).is_none())
+                    if (party_hp_effect(spell).is_none() && SpellStatus::from_magic(spell).is_none()
+                        && !super::magic::poison_spell(spell))
                         || !self.host.has_party_spell_timing(spell.id)
                     {
                         continue;

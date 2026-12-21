@@ -50,6 +50,8 @@ pub enum SpellStatus {
     LuckDown = 11,
     SpeedUp = 12,
     SpeedDown = 13,
+    Silenced = 15,
+    ItemSealed = 16,
     Asleep = 17,
     Confused = 18,
     Berserk = 19,
@@ -73,6 +75,8 @@ impl SpellStatus {
             Self::LuckDown => "运降",
             Self::SpeedUp => "速升",
             Self::SpeedDown => "速降",
+            Self::Silenced => "封",
+            Self::ItemSealed => "禁",
             Self::Asleep => "眠",
             Self::Confused => "乱",
             Self::Berserk => "狂",
@@ -92,6 +96,8 @@ impl SpellStatus {
             (214, 1, 3) => Self::AttackDown,
             (222, 1, 3) => Self::SpeedDown,
             (238, 1, 3) => Self::DefenseDown,
+            (250, 1, 3) => Self::Silenced,
+            (257, 1, 4) => Self::ItemSealed,
             // 255 is a zero-damage offensive candidate. 256/260 are
             // explicit group orders outside the ordinary AI selectors.
             (255, 2, 3) => Self::Asleep,
@@ -119,13 +125,39 @@ impl SpellStatus {
         } else {
             conditions[effect as usize - 1] = 1;
         }
-        (spell.conditions == conditions
+        (spell.special_effect == 0 && spell.conditions == conditions
             && spell.resource_amounts == [0; 12]
             && spell.qi_cost == 0
             && spell.mp_cost >= 0
             && spell.prerequisite == -1)
             .then_some(effect)
     }
+}
+
+// 0x4fb6b0 uses wind, fire, water, thunder, earth. This order differs
+// from 0x4f3d10, which draws the native poison index directly on contact.
+pub(super) const POISON_SELECTOR: u32 = 7711;
+pub(super) const POISON_CHOICES: [u32; 5] = [207, 215, 232, 224, 240];
+
+pub(super) fn poison_spell(spell: &MagicDefinition) -> bool {
+    if spell.kind != 2 || spell.target_mode != 3 || spell.qi_cost != 0
+        || spell.prerequisite != -1 || spell.resource_amounts != [0; 12]
+    {
+        return false;
+    }
+    let mut conditions = [0; 25];
+    let (special, cost) = match spell.id {
+        254 => (1, 15),
+        POISON_SELECTOR => (31, 20),
+        id => {
+            let Some(index) = [207, 224, 232, 215, 240].iter().position(|&v| v == id) else {
+                return false;
+            };
+            conditions[index] = 1;
+            (0, 20)
+        }
+    };
+    spell.special_effect == special && spell.mp_cost == cost && spell.conditions == conditions
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -344,7 +376,7 @@ mod tests {
         actors[6] = Some(fallen);
         let mut battle = BattleState::new(actors, Opening::Normal, 1, 0);
         let report = battle.resolve_enemy_spell_packet(
-            5, &profile, 202, SpellTargets::Single(6), [true; ACTOR_SLOTS], &data,
+            5, &profile, 202, SpellTargets::Single(6), [true; ACTOR_SLOTS], &data, false,
         ).unwrap();
         assert!(report.targets[0].missed);
         assert_eq!(battle.actor(6).unwrap().vitals.current.hp, 0);
