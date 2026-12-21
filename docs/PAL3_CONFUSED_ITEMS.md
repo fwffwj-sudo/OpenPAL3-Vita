@@ -144,4 +144,4 @@ cargo test -p shared --lib -- pearl_movie pending_pearl_hit --test-threads=1
 cargo test -p shared --lib -- shipped_pearl_clips shipped_confused --ignored --test-threads=1
 ```
 
-下一步按[遇敌统计](PAL3_SPECIAL_TURNS.md)优先查 235，再查 229、214。自然遭遇仍需验证失控、用药、饿鬼命中、战斗结束和回图。真机需复查连续播放时的音画、跳过单段、恢复战斗和重复播放时的内存占用。
+已按[遇敌统计](PAL3_SPECIAL_TURNS.md)核对 [235、229、214 与 206 的选招及演出](PAL3_STATUS_SPELLS.md)。自然遭遇仍需验证失控、用药、饿鬼命中、战斗结束和回图。真机需复查连续播放时的音画、跳过单段、恢复战斗和重复播放时的内存占用。

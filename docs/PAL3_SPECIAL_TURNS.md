@@ -82,4 +82,4 @@ cargo test -p shared --lib -- special_turn sword_boost swamp_replacement blood_c
 cargo test -p shared --lib -- shipped_special_turns --ignored --test-threads=1
 ```
 
-[状态 18 乱的攻击道具选择、扣减和多人就绪](PAL3_CONFUSED_ITEMS.md)已完成受控对照。随后按法术覆盖范围核对 235、229、214，并补测本轮增援在自然战斗下的演出、掉落和回图。
+[状态 18 乱的攻击道具选择、扣减和多人就绪](PAL3_CONFUSED_ITEMS.md)已完成受控对照。[235、229、214 与 206](PAL3_STATUS_SPELLS.md)已接入，仍缺招的遇敌记录降至 499 条。本轮增援在自然战斗下的演出、掉落和回图仍需补测。
