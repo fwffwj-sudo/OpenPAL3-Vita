@@ -13,7 +13,7 @@
 
 ## PlayStation Vita 私有 Beta
 
-[当前进度与下轮验收](docs/PROGRESS.md) · [Git 与文档规范](AGENTS.md) · [历次实机回归](docs/VITA_BETA_B0.md)
+[当前进度与下轮验收](docs/PROGRESS.md) · [逆向进度与 Vita 接入清单](docs/PAL3_REVERSE_ROADMAP.md) · [Git 与文档规范](AGENTS.md) · [历次实机回归](docs/VITA_BETA_B0.md)
 
 这个分支基于 [OpenPAL3](https://github.com/dontpanic92/OpenPAL3) 开发 Vita 实机移植，保留上游项目和许可证。VPK 安装方式、开发进度和实测范围见 [Vita 测试说明](docs/VITA_ALPHA.md)。
 
