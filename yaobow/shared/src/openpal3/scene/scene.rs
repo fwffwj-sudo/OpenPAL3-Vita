@@ -1397,12 +1397,14 @@ impl ScnScene {
     }
 
     fn finish_pickup_approach(&self, mechanism: &mut Mechanism, duration: f32) {
-        if mechanism.kind == 41 && duration > 0. {
-            mechanism.state.animation_time = Some(0.);
+        if mechanism.kind == 41 {
             self.mechanism_sounds.borrow_mut().push(mechanism.action_sound(false).into());
-        } else {
-            self.claim_pickup(mechanism);
+            if duration > 0. {
+                mechanism.state.animation_time = Some(0.);
+                return;
+            }
         }
+        self.claim_pickup(mechanism);
     }
 
     fn claim_pickup(&self, mechanism: &mut Mechanism) {

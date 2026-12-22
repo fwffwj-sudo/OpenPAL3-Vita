@@ -7167,14 +7167,33 @@ fn shipped_pickup_container_animates_before_reward_and_restores_without_replayin
     let entity = scene.get_root_object(83).unwrap();
     let duration = super::cvd_entity::animation_duration(&entity);
     assert!(duration > 0.5, "mesh frames outlast the transform tracks");
-    let position = entity.transform().borrow().position();
+    // The mesh origin is on a blocked NAV cell. Start on the path next
+    // to it and let the approach and pickup pose complete before timing CVD.
+    let mut position = entity.transform().borrow().position();
+    position.z -= 40.;
+    position.y = scene.get_height(0, scene.scene_coord_to_nav_coord(0, &position));
     cache_player(scene, position);
     assert_eq!(scene.interact_mechanism(0, &position), Some(None));
-    scene.update_mechanisms(0.);
+    let player = scene.get_role_entity(0).unwrap();
+    let controller = super::RoleController::get_role_controller(player).unwrap();
+    let role = controller.inner::<super::RoleController>();
+    role.set_active(true);
+    let mut sounds = Vec::new();
+    for _ in 0..120 {
+        scene.update_mechanisms(1. / 30.);
+        assert!(scene.take_pickup_rewards().is_empty());
+        sounds = scene.take_mechanism_sounds();
+        if !sounds.is_empty() {
+            break;
+        }
+        let mesh = role.active_animation();
+        mesh.query_interface::<IComponent>().unwrap().on_updating(1. / 30.);
+        controller.query_interface::<IComponent>().unwrap().on_updating(1. / 30.);
+    }
     assert!(scene.mechanism_input_locked());
     assert!(entity.visible());
     assert!(scene.take_pickup_rewards().is_empty());
-    assert_eq!(scene.take_mechanism_sounds(), vec!["wg011"]);
+    assert_eq!(sounds, vec!["wg011"]);
     scene.update_mechanisms(duration * 0.25);
     assert!(scene.take_pickup_rewards().is_empty());
 
@@ -7295,6 +7314,10 @@ fn pickup_container_starts_its_script_without_waiting_for_it_to_finish() {
     assert_eq!(scene.take_mechanism_sounds(), vec!["wg011"]);
     assert_eq!(scene.take_pickup_rewards(), vec![(6201, 0)]);
     assert!(!scene.mechanism_input_locked());
+    scene.set_mechanism_script_running(false);
+    scene.update_mechanisms(1.);
+    assert!(scene.take_mechanism_sounds().is_empty());
+    assert!(scene.take_pickup_rewards().is_empty());
 }
 
 #[test]
