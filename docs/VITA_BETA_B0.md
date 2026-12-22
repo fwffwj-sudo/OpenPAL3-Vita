@@ -166,3 +166,35 @@ VPK 位于 `target/vita-beta-50/`，版本为 `00.50`，标题 ID 为 `PAL3V0002
 2026-12-14 盘点时，52 至 57 均有本机构建目录。52 至 56 的逐版实机结论尚未补录。57 另有同号实验目录，本次只核验 `target/vita-beta-57/`。
 
 该目录的 VPK 为 15,152,786 字节，SHA-256 为 `2df6b80067b81d7551fd8a1669b45e59ce7348a9c04cb38b3c7ee4347bd825d2`。包内 `eboot.bin` 和 `sce_sys/param.sfo` 与旁边的构建文件一致。主机端 30 项测试的原始报告在 `target/beta-57-check/results.log`。实机过溪、读档与战斗回图待测。
+
+## Beta 58 至 60 战斗逆向成果与两处剧情回归
+
+2026-12-22 · PAL-01、02、03、06、08、09 · **建议安装 Beta 60**。三个包使用同一标题 ID `PAL3V0002`。切换构建前把日志按版本另存，先备份 `ux0:/data/yaobow-beta/OpenPAL3/Save/`。不必逐包安装。安装步骤和游戏数据位置见[安装与存档](#安装与存档)。
+
+| 构建 | 源码 | 相对前一包的改动 | VPK SHA-256 |
+| --- | --- | --- | --- |
+| 58 · 00.58 | `875a1fe7` | 汇入上一轮敌人选招、逐槽发令、毒伤、状态与法术、增援、重楼换形、七珠等待、结算与回图逻辑 | `a822ebd591ee60925a80885b133b9c09a9c23fcb1fc48ab180440c352ec6dcf4` |
+| 59 · 00.59 | `64c81fdd` | [普通撤退](PAL3_BATTLE_FLOW.md)和[新安当](PAL3_Q01_TRACE.md)初始查询，经营入口提示后返回 | `7866325d31dc19ca1b608deccf864dfe09ab194a8a8bceb3b14c18f4260d83ef` |
+| 60 · 00.60 | `e07452d9` | [Q12 悯农](PAL3_Q12_TRACE.md)的两段资源变化与提示，保留前两包的修改 | `4829d312ff8047dee548ce16efed5d219435a391f87a2114d40d9cb58df3f075` |
+
+### 实机建议顺序
+
+1. 从 `target/vita-beta-60/OpenPAL3-Vita-beta-60.vpk` 安装，启动后核对 `ux0:/data/pal3-vita-beta.log` 首行含 `OpenPAL3 Vita beta build 60`。旧档用副本，新档用空槽。
+2. 璧山过溪并返回，记录起跳点与落点。接触多敌队列，等候选招时观察行动条，测试施法打断。胜利各试一次提前确认、等动画结束再确认。核对金钱、经验、背包只结算一次，回图能走。
+3. 另开普通遭遇，先击杀一名敌人再撤退。成功核对基础奖励和地图上的敌人，失败核对行动条重置。搜索 `PAL3 player escape roll`，保留同场的 `PAL3 player escaped` 或 `PAL3 player escape failed`。
+4. 新档或读档后在系统页点开“剧情战斗测试”，确认显示“开”，首次开启日志含 `PAL3 story combat trial enabled=true`。普通触敌无需此开关。若持有对应准备档，核对 Q01 过程 1005 偏移 4620 的双 706 战，胜后经 1012 前往 `m08/1a`。关掉开关对照时另用副本，避免把跳过战斗的进度写回原档。
+5. 另槽存档，重开游戏，对照位置、钱、队员和背包。选测新安当对白与经营提示、悯农第五次和第六次触发。悯农触发后景天精、神各为 1，气回满。退出后先复制日志再启动下一轮，若闪退同时保留转储和出错前的存档副本。
+
+### 已核验范围
+
+- 三份包均在 Windows 独立检出、锁定四个子模块后，使用项目缓存、Rust `nightly-2026-12-02`、VitaSDK 和 `-Offline` 构建。清单的 `radiance/protosept` 修改已逐文件与 `ffcf3c57` 加 `tools/vita-protosept.patch` 比较，未见其他变化。主检出子模块保持原样。
+- 每份清单的源码、四份补丁、锁文件、VPK、调试 ELF 均已核对。ZIP 成员只含 `eboot.bin` 和 `sce_sys/param.sfo`，CRC、逐字节比对、标题 ID 和版本均通过。调试用每包同目录的 `yaobow.elf`。保留 FFmpeg 枚举宽度链接警告，真机音视频未测。
+- Beta 60 的 Windows 隔离副本通过 288 项常规战斗、48 项状态、9 项 SCE（包含两项原版脚本）、30 项战斗资源、1 项场地测试。常规战斗、状态默认忽略 115、2 项，选跑资源测试另计。桌面停用 FFmpeg 依赖和视频注册，Vita 仍编入播放器。首轮场地测试缺少 `PAL3_ARENA_ORACLE`，指定 `transfer/shift/arena.json` 后复测通过。
+- 15 项本机临时用例覆盖 12 组共 354,696 次敌方决策、956 条普通遇敌配置、43 处剧情建战和 8,315 行撤退样本，全部通过。Vita 目标共享库测试代码通过编译检查。桌面受控场景无法验收自然流程、掌机音画、按键、内存或帧率。
+- 本机记录在 `target/beta-58-check/`，包括 `package-*.log`、`p7-*.log`、`b60-*.log`、`vita-60-tests.log` 和 `coverage60.log`。REA CLI 识别三份 VPK 为 ZIP，依次对应 `rea-58.json`、`rea-59.json`、`rea-60.json`，证据编号如下。SFO、哈希和数值对照由本地脚本独立完成。
+
+```text
+58 ev_926d69c22fcff225aedc5113097b663f2d1164068fc2e563a3ee40cbff695761
+59 ev_a60690064fd67ba6a74e462aa1722a0ab2e4087a918b6e27c2ebdac5bcd9793f
+60 ev_e98367e63d02b6b05cc94af9bec8e7ffd6add671608d8eadf861b06abab6e1dd
+```
