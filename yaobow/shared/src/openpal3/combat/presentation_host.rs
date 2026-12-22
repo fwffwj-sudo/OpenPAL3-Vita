@@ -1197,6 +1197,45 @@ mod tests {
         }
     }
 
+    #[test]
+    #[ignore = "requires PAL3_ASSET_PATH; retail poison, death and enemy spell orders"]
+    fn shipped_lethal_poison_scans_the_next_slot_before_death_presentation() {
+        use crate::openpal3::combat::timeline::READY_THRESHOLD;
+        let magic = MagicState::default();
+        for (role, spell) in [(7325, Some(202)), (7401, Some(242)), (7390, None)] {
+            let (_assets, mut host) = retail_casting_host([7390, 7346, role, 7386]);
+            let mut actors = std::array::from_fn(|i| host.commands.battle().actor(i).cloned());
+            actors[8].as_mut().unwrap().vitals.current.hp = 1;
+            let mut battle = BattleState::new(actors, Opening::EnemiesReady, 0, 0);
+            for slot in 7..=10 {
+                battle.timeline_mut().reset_progress(slot);
+            }
+            assert_eq!(battle.set_poison(8, 3, true), Ok(true));
+            host.commands = BattleCommands::new(battle);
+            host.commands.set_running(true);
+            let mut terminal = BattleTerminal::new(Default::default());
+            // Prime the priority cache without triggering either actor.
+            host.advance_trial(0., &mut terminal, &magic).unwrap();
+            let timeline = host.commands.battle_mut_for_test().timeline_mut();
+            timeline.set_progress(8, READY_THRESHOLD - 1, 0, false);
+            timeline.set_progress(9, READY_THRESHOLD, 0, false);
+            let step = host.advance_trial(1. / 60., &mut terminal, &magic).unwrap();
+            assert!(step.disabled[8]);
+            assert!(!host.commands.battle().actor(8).unwrap().vitals.enabled);
+            assert!(host.queued[8].is_none());
+            let rng = host.commands.battle().rng();
+            if let Some(spell) = spell {
+                let id = host.queued[9].unwrap();
+                assert_eq!(host.commands.spell_action(id), Ok((9, spell)));
+                assert_eq!(host.commands.spell_targets(id), Some(SpellTargets::Single(8)));
+                assert_eq!((rng.draws(), rng.state()), (9, 2_832_368_235));
+            } else {
+                assert!(host.queued[9].is_none());
+                assert_eq!((rng.draws(), rng.state()), (14, 2_165_923_046));
+            }
+        }
+    }
+
     fn check_status_casts(roles: [u32; 4], cases: &[StatusCast]) {
         use crate::openpal3::combat::timeline::READY_THRESHOLD;
         let (assets, mut host) = retail_casting_host(roles);
@@ -1686,12 +1725,9 @@ impl TrialOrders<'_> {
                 )?;
             }
         } else {
-            // Lethal poison leaves the actor enabled until normalization.
-            // Avoid making a proposal against a pending death or a wiped party.
+            // 0x513840 continues past lethal poison while enabled is set.
             let battle = commands.battle();
-            if (0..ACTOR_SLOTS).any(|i| battle.actor(i).is_some_and(|a| {
-                a.vitals.enabled && a.vitals.current.hp <= 0
-            })) || !(0..5).any(|i| battle.actor(i).is_some_and(|a| a.vitals.enabled && !a.vitals.removed)) {
+            if !(0..5).any(|i| battle.actor(i).is_some_and(|a| a.vitals.enabled && !a.vitals.removed)) {
                 return Ok(true);
             }
             let profile = self.profiles[slot].as_ref()
@@ -2971,6 +3007,11 @@ impl BattlePresentationHost {
             }
             self.apply_death_presentations()?;
             let disabled = self.commands.normalize_resources();
+            // 0x5130ba -> 0x5130c2 -> 0x5130ca: normalize, cache next
+            // scan's priorities, then run the timed presentation groups.
+            if magic.is_some() {
+                self.commands.refresh_enemy_priorities();
+            }
             for (slot, disabled) in disabled.into_iter().enumerate() {
                 report.disabled[slot] |= disabled;
             }

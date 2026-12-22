@@ -183,6 +183,7 @@ struct PendingSpell {
 struct PendingCommand {
     id: ActionId,
     automatic: bool,
+    target_was_dying: bool,
     source: usize,
     target: usize,
     started: bool,
@@ -240,6 +241,10 @@ impl BattleCommands {
 
     pub(super) fn normalize_resources(&mut self) -> [bool; ACTOR_SLOTS] {
         self.battle.normalize_resources()
+    }
+
+    pub(super) fn refresh_enemy_priorities(&mut self) {
+        self.battle.refresh_enemy_priorities();
     }
 
     // A replacement keeps the battle clock and global round count. Pending
@@ -429,12 +434,13 @@ impl BattleCommands {
         markers: Option<AttackMarkers>,
         automatic: bool,
     ) -> Result<ActionId, CommandError> {
-        self.check_attack(source, target, markers, automatic)?;
+        let target_was_dying = self.check_attack(source, target, markers, automatic)?;
         let id = self.insert_command(source, target, CommandKind::Attack)?;
         let slot = self.find(id)?;
         let command = self.queue[slot].as_mut().unwrap();
         command.markers = markers;
         command.automatic = automatic;
+        command.target_was_dying = target_was_dying;
         Ok(id)
     }
 
@@ -444,7 +450,7 @@ impl BattleCommands {
         target: usize,
         markers: Option<AttackMarkers>,
     ) -> Result<(), CommandError> {
-        self.check_attack(source, target, markers, false)
+        self.check_attack(source, target, markers, false).map(|_| ())
     }
 
     fn check_attack(
@@ -453,12 +459,17 @@ impl BattleCommands {
         target: usize,
         markers: Option<AttackMarkers>,
         automatic: bool,
-    ) -> Result<(), CommandError> {
+    ) -> Result<bool, CommandError> {
         if !self.active {
             return Err(CommandError::NotActive);
         }
+        // 0x513fd0 can launch group 11 during the same native queue pass,
+        // before HP normalization. Preserve only this already accepted target
+        // across the host's deferred start. Hit markers still check enabled.
+        let target_was_dying = source >= 5 && markers == Some(AttackMarkers::NATIVE)
+            && self.battle.pending_death(target);
         self.battle
-            .validate_physical(source, target, automatic)
+            .validate_physical(source, target, automatic, target_was_dying)
             .map_err(CommandError::Attack)?;
         if !self.battle.actor(target).unwrap().vitals.enabled {
             return Err(CommandError::Attack(AttackError::InvalidTarget));
@@ -486,7 +497,7 @@ impl BattleCommands {
         if meter.ready < READY_THRESHOLD || meter.preparing || meter.held() {
             return Err(CommandError::NotReady);
         }
-        Ok(())
+        Ok(target_was_dying)
     }
 
     pub fn queue_defend(&mut self, source: usize) -> Result<ActionId, CommandError> {
@@ -753,7 +764,7 @@ impl BattleCommands {
             let validation = match command.kind {
                 CommandKind::Attack => self
                     .battle
-                    .validate_physical(command.source, command.target, command.automatic),
+                    .validate_physical(command.source, command.target, command.automatic, command.target_was_dying),
                 CommandKind::Defend => self.validate_defend(command.source),
                 CommandKind::Spell => unreachable!(),
             };
@@ -1539,6 +1550,7 @@ impl BattleCommands {
         self.queue[slot] = Some(PendingCommand {
             id,
             automatic: false,
+            target_was_dying: false,
             source,
             target,
             kind,
@@ -3615,6 +3627,7 @@ mod tests {
         commands.queue.fill(Some(PendingCommand {
             id: ActionId(42),
             automatic: false,
+            target_was_dying: false,
             source: 4,
             target: 5,
             kind: CommandKind::Attack,
@@ -3866,6 +3879,7 @@ mod tests {
             commands.queue[0] = Some(PendingCommand {
                 id,
                 automatic: false,
+                target_was_dying: false,
                 source,
                 target,
                 started: false,

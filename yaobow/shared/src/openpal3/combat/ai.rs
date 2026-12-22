@@ -99,7 +99,7 @@ pub fn choose_noncasting_physical_with_rest(
     rng: &mut CombatRng,
     at_rest: [bool; ACTOR_SLOTS],
 ) -> Result<Option<usize>, AiError> {
-    choose_action(actors, source, profile, rng, at_rest, None).map(|choice| {
+    choose_action(actors, source, profile, rng, at_rest, None, None).map(|choice| {
         choice.map(|action| match action {
             EnemyAction::Physical { target } => target,
             EnemyAction::Spell { .. } => unreachable!("non-casting profile"),
@@ -116,16 +116,39 @@ pub fn choose_offensive_action(
     at_rest: [bool; ACTOR_SLOTS],
     data: &StatsData,
 ) -> Result<Option<EnemyAction>, AiError> {
-    choose_action(actors, source, profile, rng, at_rest, Some(data))
+    choose_action(actors, source, profile, rng, at_rest, Some(data), None)
 }
 
-fn choose_action(
+// 0x4d94f0 stores priorities before the next slot scan. A lethal tick
+// clears poison immediately but cannot remove the cached support roll.
+pub(super) struct EnemyPriorities {
+    wounded: [bool; ACTOR_SLOTS],
+    harmful: [bool; ACTOR_SLOTS],
+    control: [Option<usize>; ACTOR_SLOTS],
+}
+
+impl EnemyPriorities {
+    pub(super) fn capture(actors: &[Option<PhysicalActor>; ACTOR_SLOTS]) -> Self {
+        let slot_zero_enabled = actors[0].as_ref().is_some_and(|a| a.vitals.enabled);
+        Self {
+            wounded: actors.each_ref().map(|unit| unit.as_ref().is_some_and(|a| {
+                !a.vitals.removed && a.vitals.current.hp < a.vitals.maximum.hp / 2
+            })),
+            harmful: actors.each_ref().map(|unit| unit.as_ref().is_some_and(PhysicalActor::has_negative_status)),
+            control: actors.each_ref().map(|unit| unit.as_ref().filter(|_| slot_zero_enabled)
+                .and_then(PhysicalActor::first_harmful_control)),
+        }
+    }
+}
+
+pub(super) fn choose_action(
     actors: &[Option<PhysicalActor>; ACTOR_SLOTS],
     source: usize,
     profile: &EnemyAiProfile,
     rng: &mut CombatRng,
     at_rest: [bool; ACTOR_SLOTS],
     data: Option<&StatsData>,
+    priorities: Option<&EnemyPriorities>,
 ) -> Result<Option<EnemyAction>, AiError> {
     let actor = actors
         .get(source)
@@ -159,7 +182,8 @@ fn choose_action(
         }
         if actor.vitals.maximum.hp <= 0
             || actor.vitals.current.hp < 0
-            || (actor.vitals.current.hp == 0 && actor.vitals.enabled)
+            // 0x4f2c70 records a death before 0x4f7880 clears enabled.
+            || (actor.vitals.current.hp == 0 && actor.vitals.enabled && actor.death_credit.is_none())
             || actor.vitals.current.hp > actor.vitals.maximum.hp
         {
             return Err(AiError::InvalidVitals);
@@ -185,12 +209,15 @@ fn choose_action(
     let critical = !healthy && source_hp < source_max / 4;
     // Cache 0x4d94f0 counts present party members in bands 3..5, including
     // disabled dead actors. Two or more enable an area-action attempt.
-    let party_needs_area_action = actors[..5]
-        .iter()
-        .flatten()
-        .filter(|actor| actor.vitals.current.hp < actor.vitals.maximum.hp / 2)
-        .count()
-        >= 2;
+    let current;
+    let priorities = match priorities {
+        Some(cache) => cache,
+        None => {
+            current = EnemyPriorities::capture(actors);
+            &current
+        }
+    };
+    let party_needs_area_action = priorities.wounded[..5].iter().filter(|&&low| low).count() >= 2;
     let living_party: Vec<_> = actors[..5]
         .iter()
         .flatten()
@@ -209,12 +236,7 @@ fn choose_action(
     let control = actor.automatic_control();
     let berserk = control == Some(Control::Berserk);
     let magic_blocked = actor.silenced() || berserk;
-    let needs_healing = |unit: &PhysicalActor| {
-        unit.vitals.current.hp < unit.vitals.maximum.hp / 2
-    };
-    let group_heal = actors[5..].iter().flatten()
-        .filter(|unit| !unit.vitals.removed && needs_healing(unit))
-        .count() >= 2;
+    let group_heal = priorities.wounded[5..].iter().filter(|&&low| low).count() >= 2;
     let cleanse = profile.spells.iter().filter_map(|&id| data?.magic(id)).find_map(|spell| {
         let status = SpellStatus::from_magic(spell)?;
         (!magic_blocked && spell.mp_cost <= mp && status.clears().is_some())
@@ -244,6 +266,10 @@ fn choose_action(
         data.and_then(|data| select_offensive_spell(profile, data, mp, area, hp))
     };
     let single = |slot, hp, rng: &mut CombatRng| {
+        // 0x4d9ba0 checks current HP before the single-target selector.
+        if hp <= 0 {
+            return None;
+        }
         let chosen = select(false, hp)?;
         // Only 0x4d9ba0 translates the winning single-target ID. The
         // replacement is already fixed when the order starts preparing.
@@ -304,7 +330,7 @@ fn choose_action(
         }
         // 0x4d94f0 / 0x4d9920. A successful recovery preempts the
         // support rolls. Mild injuries stay in the same band as full HP.
-        let wounded = slot >= 5 && needs_healing(actor);
+        let wounded = slot >= 5 && priorities.wounded[slot];
         if group_heal && let Some(spell_id) = recovery(2, 0) {
             return Ok(Some(EnemyAction::Spell { spell_id, target: None }));
         }
@@ -318,15 +344,13 @@ fn choose_action(
         if critical && slot == source && let Some(spell_id) = recovery(2, 0) {
             return Ok(Some(EnemyAction::Spell { spell_id, target: None }));
         }
-        if slot >= 5 && actor.has_negative_status() {
+        if slot >= 5 && priorities.harmful[slot] {
             // 0x4dadd0 asks for the first harmful flag. 0x4f3dc0 tests
             // slot zero's enabled byte even when scanning an enemy ally.
             if rng.next_u15() % 1024 < 512
-                && actors[0].as_ref().is_some_and(|a| a.vitals.enabled)
-                && !actor.poison.active.contains(&true)
-                && !actor.has_attribute_penalty()
+                && let Some(control) = priorities.control[slot]
                 && let Some((spell_id, status)) = cleanse
-                && actor.can_cleanse(status)
+                && status.clears().is_some_and(|range| range.contains(&control))
             {
                 return Ok(Some(EnemyAction::Spell { spell_id, target: Some(slot) }));
             }
@@ -370,7 +394,8 @@ fn choose_action(
         // 0x4d7681 / 0x4d76f8. Only the healthy tree tries this branch.
         // The scanned ally (including self) remains the target.
         if slot >= 5 && healthy && rng.next_u15() % 1024 < 307 {
-            if rng.next_u15() % 1024 < 307 && !magic_blocked
+            // 0x4d9e20 checks HP after both chance rolls, before 0x4f5330.
+            if rng.next_u15() % 1024 < 307 && !magic_blocked && actor.vitals.current.hp > 0
                 && let Some(data) = data
                 && let Some(index) = select_support_slot(profile, data, mp, rng)
             {
