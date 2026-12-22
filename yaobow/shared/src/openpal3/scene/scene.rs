@@ -51,6 +51,8 @@ pub struct ScnScene {
     item_triggers: RefCell<Vec<SceItemTrigger>>,
     ladder_triggers: RefCell<Vec<LadderTrigger>>,
     mechanisms: RefCell<Vec<Mechanism>>,
+    pressure_plates: OnceCell<Vec<(u16, MechanismFloor)>>,
+    last_pressure_plate: Cell<Option<u16>>,
     mechanism_procs: RefCell<Vec<u32>>,
     pickup_rewards: RefCell<Vec<(i32, i32)>>,
     chest_rewards: RefCell<Vec<ChestReward>>,
@@ -143,6 +145,8 @@ impl ScnScene {
             item_triggers: RefCell::new(vec![]),
             ladder_triggers: RefCell::new(vec![]),
             mechanisms: RefCell::new(mechanisms),
+            pressure_plates: OnceCell::new(),
+            last_pressure_plate: Cell::new(None),
             mechanism_procs: RefCell::new(vec![]),
             pickup_rewards: RefCell::new(vec![]),
             chest_rewards: RefCell::new(vec![]),
@@ -308,6 +312,7 @@ impl ScnScene {
     }
 
     pub fn restore_mechanisms(&self, state: &PersistentState) {
+        self.last_pressure_plate.set(None);
         self.mechanism_procs.borrow_mut().clear();
         self.pickup_rewards.borrow_mut().clear();
         self.chest_rewards.borrow_mut().clear();
@@ -370,7 +375,12 @@ impl ScnScene {
             self.nav.enabled_groups.borrow_mut().insert(2);
         }
         if let Some(entity) = self.get_root_object(mechanism.id as i32) {
-            if matches!(mechanism.kind, 24 | 41) {
+            if mechanism.kind == 33 {
+                let mut position = mechanism.position;
+                position.y = mechanism.state.height;
+                entity.transform().borrow_mut().set_position(&position);
+                entity.set_visible(mechanism.active);
+            } else if matches!(mechanism.kind, 24 | 41) {
                 entity.set_visible(mechanism.active && !mechanism.pickup_claimed());
                 if mechanism.kind == 41 {
                     cvd_entity::set_animation_time(
@@ -2271,6 +2281,73 @@ impl ScnScene {
         last
     }
 
+    // PAL3 builds a separate trigger grid. Its spacing is fixed at 12
+    // (0x423670, 0x41f6c0), independent of the interpolated ground heights.
+    pub(super) fn pressure_plate_at(&self, layer: usize, coord: &Vec3) -> Option<u16> {
+        const STEP: f32 = 12.;
+        let map = self.nav.nav_file.maps.get(layer)?;
+        let x = ((coord.x - map.min_coord.x) / STEP) as i32;
+        let z = ((coord.z - map.min_coord.z) / STEP) as i32;
+        if x < 0 || z < 0 || x >= map.width as i32 || z >= map.height as i32 {
+            return None;
+        }
+        let plates = self.pressure_plates.get_or_init(|| {
+            self.scn_file.nodes.iter().filter_map(|node| {
+                if node.node_type != 33 || node.sce_proc_id == 0 {
+                    return None;
+                }
+                let entity = self.get_root_object(node.index as i32)?;
+                let (min, max) = Self::mechanism_bounds(&entity)?;
+                // 0x42a0bf subtracts 1.5 cells from both full dimensions.
+                let inset = Vec3::new(STEP * 0.75, 0., STEP * 0.75);
+                Some((
+                    node.index,
+                    MechanismFloor {
+                        kind: node.node_type,
+                        layer: node.nav_layer as usize,
+                        position: node.position,
+                        rotation: node.rotation.to_radians(),
+                        min: Vec3::add(&min, &inset),
+                        max: Vec3::sub(&max, &inset),
+                        enabled: false, // Only reuse the rasterizer, never change the floor.
+                    },
+                ))
+            }).collect()
+        });
+        plates.iter().rev().find_map(|(id, plate)| {
+            (plate.layer == layer && plate.contains_cell(x, z, &map.min_coord, (STEP, STEP)))
+                .then_some(*id)
+        })
+    }
+
+    pub(crate) fn enter_pressure_plate(&self, layer: usize, coord: &Vec3) -> Option<u32> {
+        if self.asset_mgr.game() != crate::GameType::PAL3 {
+            return None;
+        }
+        let current = self.pressure_plate_at(layer, coord);
+        if self.last_pressure_plate.replace(current) == current {
+            return None;
+        }
+        let id = current?;
+        if self.mechanism_script_running.get() || self.mechanism_input_locked() {
+            return None;
+        }
+        let mut mechanisms = self.mechanisms.borrow_mut();
+        let plate = mechanisms.iter_mut().find(|m| m.id == id && m.kind == 33)?;
+        if !plate.active || plate.state.remaining == 0 || !self.get_root_object(id as i32)?.visible() {
+            return None;
+        }
+        let proc_id = plate.activation_proc()?;
+        if plate.state.remaining != u8::MAX {
+            plate.state.remaining -= 1;
+            // Keep the final pose of one-shot plates. The native approach
+            // and lowering jobs are not yet animated on this path.
+            plate.state.height = plate.position.y - 5.;
+            self.apply_mechanism_pose(plate, true);
+        }
+        Some(proc_id)
+    }
+
     pub fn test_nav_trigger(&self, layer: usize, coord: &Vec3) -> Option<u32> {
         let nav_coord = self.scene_coord_to_nav_coord(layer, coord);
         let nav_coord = (nav_coord.0.floor() as i32, nav_coord.1.floor() as i32);
@@ -2957,6 +3034,7 @@ impl ScnScene {
                     sce_proc_id: obj.sce_proc_id,
                 })
             }
+            ScnNodeTypes::ITEM_TRIGGER3 if self.asset_mgr.game() == crate::GameType::PAL3 => {}
             ScnNodeTypes::ITEM_TRIGGER
             | ScnNodeTypes::ITEM_TRIGGER2
             | ScnNodeTypes::ITEM_TRIGGER3 => {

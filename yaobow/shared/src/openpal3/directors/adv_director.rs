@@ -856,6 +856,10 @@ impl AdventureDirectorProps {
         if !self.sce_vm.is_busy() {
             let scene = scene_rc.inner::<crate::openpal3::scene::ScnScene>();
             let heading = if moving_direction.norm() > 0.5 { moving_direction } else { player_forward };
+            if let Some(proc_id) = scene.enter_pressure_plate(nav_layer, &position) {
+                self.sce_vm.call_proc(proc_id);
+                return None;
+            }
             if self.offer_field_jump(scene, nav_layer, position, heading) {
                 return None;
             }

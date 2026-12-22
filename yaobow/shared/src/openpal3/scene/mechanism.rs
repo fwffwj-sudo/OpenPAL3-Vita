@@ -272,9 +272,12 @@ pub enum Activation {
 
 impl Mechanism {
     pub fn from_node(node: &ScnNode) -> Option<Self> {
+        if node.node_type == 33 && node.sce_proc_id == 0 {
+            return None;
+        }
         if !matches!(
             node.node_type,
-            5 | 7 | 8 | 19 | 22 | 23 | 24 | 26 | 28 | 29 | 31 | 34 | 41
+            5 | 7 | 8 | 19 | 22 | 23 | 24 | 26 | 28 | 29 | 31 | 33 | 34 | 41
         ) {
             return None;
         }
@@ -502,7 +505,7 @@ impl Mechanism {
         if self.state.remaining == 0 || (!scripted && !self.active) {
             return Activation::Ignored;
         }
-        if matches!(self.kind, 5 | 24 | 26 | 41) {
+        if matches!(self.kind, 5 | 24 | 26 | 33 | 41) {
             return Activation::Ignored;
         }
         if self.kind == 28 {
@@ -806,7 +809,7 @@ impl Mechanism {
     }
 
     pub fn activation_proc(&self) -> Option<u32> {
-        (matches!(self.kind, 24 | 29 | 31 | 41) && self.proc_id != 0).then_some(self.proc_id)
+        (matches!(self.kind, 24 | 29 | 31 | 33 | 41) && self.proc_id != 0).then_some(self.proc_id)
     }
 
     pub(super) fn can_interact_with_gate(&self) -> bool {

@@ -7148,6 +7148,86 @@ fn cache_player(scene: &ScnScene, position: Vec3) {
 }
 
 #[test]
+#[ignore = "requires PAL3_ASSET_PATH; native type 33 footprints and trigger counts"]
+fn shipped_pressure_plates_trigger_only_on_entry_and_preserve_their_counts() {
+    use crate::openpal3::comdef::IScnSceneComponent;
+    let path = std::env::var("PAL3_ASSET_PATH").unwrap();
+    let assets = Rc::new(AssetManager::new(
+        Rc::new(UnusedFactory),
+        Rc::new(packfs::init_virtual_fs(path, None)),
+    ));
+    // Native 0x421d10 spans with the shipped model bounds. One interior
+    // sample and the number of covered cells for each scripted plate.
+    let cases: &[(&str, &str, &[(u16, usize, i32, i32, usize, u32)])] = &[
+        ("M23", "3", &[
+            (1, 0, 336, 222, 64, 500), (2, 0, 336, 24, 64, 500),
+            (3, 0, 19, 226, 64, 500), (4, 0, 19, 19, 64, 500),
+            (5, 0, 177, 122, 72, 105),
+        ]),
+        ("m11", "1", &[
+            (3, 0, 39, 386, 15, 501), (9, 1, 267, 572, 19, 502),
+            (15, 1, 535, 526, 18, 503), (21, 0, 515, 220, 18, 504),
+            (27, 1, 447, 33, 16, 505), (33, 0, 172, 33, 18, 506),
+            (39, 1, 34, 186, 15, 507),
+        ]),
+        ("M15", "2", &[(4, 1, 222, 162, 52, 103)]),
+        ("M15", "3", &[(2, 0, 6, 162, 65, 104)]),
+    ];
+    for &(map, sub, plates) in cases {
+        let root = assets.load_scn(map, sub);
+        let component = root.get_component(IScnSceneComponent::uuid()).unwrap();
+        component.on_loading();
+        let component = component.query_interface::<IScnSceneComponent>().unwrap();
+        let scene = component.inner::<ScnScene>();
+        let mut saved = PersistentState::new("OpenPAL3".into());
+        for &(id, layer, x, z, count, proc_id) in plates {
+            let origin = scene.nav_min_coord(layer);
+            let cell = |x: i32, z: i32| Vec3::new(
+                origin.x + (x as f32 + 0.5) * 12., 0.,
+                origin.z + (z as f32 + 0.5) * 12.,
+            );
+            let pos = cell(x, z);
+            let outside = cell(x - 12, z);
+            let mut covered = 0;
+            for i in x - 12..=x + 12 {
+                for j in z - 12..=z + 12 {
+                    if scene.pressure_plate_at(layer, &cell(i, j)) == Some(id) {
+                        covered += 1;
+                    }
+                }
+            }
+            assert_eq!(covered, count, "{map}/{sub} #{id}");
+            let plate = scene.get_root_object(id as i32).unwrap();
+            let start = plate.transform().borrow().position();
+            assert_ne!(scene.test_item_trigger(&start), Some(proc_id));
+            assert_eq!(scene.enter_pressure_plate(layer, &outside), None);
+            if map == "M23" && id == 5 {
+                assert_eq!(scene.enter_pressure_plate(layer, &pos), None);
+                scene.set_mechanism_active(5, true);
+                assert_eq!(scene.enter_pressure_plate(layer, &outside), None);
+            }
+            scene.set_mechanism_script_running(true);
+            assert_eq!(scene.enter_pressure_plate(layer, &pos), None);
+            scene.set_mechanism_script_running(false);
+            assert_eq!(scene.enter_pressure_plate(layer, &outside), None);
+            assert_eq!(scene.enter_pressure_plate(layer, &pos), Some(proc_id), "{map}/{sub} #{id}");
+            assert_eq!(scene.enter_pressure_plate(layer, &pos), None);
+            assert_eq!(scene.enter_pressure_plate(layer, &outside), None);
+            let repeat = map == "M15" || (map == "M23" && id == 5);
+            assert_eq!(scene.enter_pressure_plate(layer, &pos), repeat.then_some(proc_id));
+            scene.snapshot_mechanisms(&mut saved);
+            let left = saved.mechanism_states(map, sub).unwrap()[&id].remaining;
+            assert_eq!(left, if repeat { 255 } else { 0 });
+            let restored = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+            scene.restore_mechanisms(&restored);
+            assert_eq!(plate.transform().borrow().position().y, start.y - if repeat { 0. } else { 5. });
+            assert_eq!(scene.enter_pressure_plate(layer, &outside), None);
+            assert_eq!(scene.enter_pressure_plate(layer, &pos), repeat.then_some(proc_id));
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires original game assets via PAL3_ASSET_PATH"]
 fn shipped_pickup_container_animates_before_reward_and_restores_without_replaying_sound() {
     use crate::openpal3::comdef::IScnSceneComponent;
