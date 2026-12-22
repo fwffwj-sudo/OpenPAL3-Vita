@@ -429,6 +429,14 @@ impl SceProcContext {
                 // Let
                 command!(self, SceCommandLet, var: i16, value: i32)
             }
+            14 => {
+                let rhs = match access_local_var {
+                    1 => SceAddOperand::Immediate(data_read::i32(self)),
+                    3 => SceAddOperand::Variable(data_read::i16(self)),
+                    mask => panic!("Unsupported SCE Add mask {mask}"),
+                };
+                Some(Box::new(SceCommandAdd(data_read::i16(self), rhs)))
+            }
             16 => {
                 //Call
                 command!(self, SceCommandCall, proc_id: u32)
@@ -583,10 +591,8 @@ impl SceProcContext {
                 // AddSkill
                 command!(self, SceCommandAddSkill, role_id: i32, skill_id: i32)
             }
-            52 => {
-                // GetFavorite
-                nop_command!(self, GetFavorite, i16)
-            }
+            52 => command!(self, SceCommandFavorRank::Highest(var: i16)),
+            53 => command!(self, SceCommandFavorRank::Lowest(var: i16)),
             54 => {
                 // FullRoleAtt
                 command!(self, SceCommandFullRoleAtt, role_id: i32, attribute: i32)
@@ -1046,6 +1052,32 @@ mod data_read {
 mod gameplay_tests {
     use super::*;
     use crate::openpal3::loaders::sce_loader::{SceProc, SceProcHeader};
+
+    #[test]
+    #[ignore = "requires PAL3_ASSET_PATH; counters and favor branches"]
+    fn shipped_counters_and_favor_queries_read_their_destinations_and_next_pc() {
+        let root = std::env::var("PAL3_ASSET_PATH").unwrap();
+        let vfs = packfs::init_virtual_fs(root, None);
+        for (archive, file, id, at, next, expected) in [
+            ("M11", "m11", 500, 26, 36, "SceCommandAdd(-32722, Immediate(1))"),
+            ("M16", "m11", 500, 26, 36, "SceCommandAdd(-32722, Immediate(1))"),
+            ("M23", "m11", 500, 26, 36, "SceCommandAdd(-32722, Immediate(1))"),
+            ("M23", "m23", 500, 26, 36, "SceCommandAdd(-32720, Immediate(1))"),
+            ("Q01", "Q01", 1808, 1666, 1672, "Highest(0)"),
+            ("Q08", "Q08", 1026, 0, 6, "Highest(0)"),
+            ("Q08", "Q08", 1028, 16, 22, "Highest(0)"),
+            ("Q16", "Q16", 1303, 964, 970, "Highest(0)"),
+            ("Q16", "Q16", 124, 352, 358, "Lowest(0)"),
+        ] {
+            let path = format!("/scene/{archive}/{file}.sce");
+            let sce = crate::openpal3::loaders::sce_loader::sce_load_from_file(&vfs, &path);
+            let mut ctx = SceProcContext::new_from_id(Rc::new(sce), id);
+            ctx.jump_to(at);
+            assert_eq!(ctx.get_next_cmd().unwrap().debug(), expected, "{path} {id}");
+            assert_eq!(ctx.program_counter, next);
+            assert!(ctx.get_next_cmd().is_some());
+        }
+    }
 
     #[test]
     #[ignore = "requires PAL3_ASSET_PATH; Q01 pawnshop dialogue and management entry"]

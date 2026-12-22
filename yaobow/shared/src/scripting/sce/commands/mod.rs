@@ -87,6 +87,7 @@ pub use fade_out::SceCommandFadeOut;
 pub use fade_out_white::SceCommandFadeOutWhite;
 pub use fop::SceCommandFop;
 pub use gameplay::{
+    SceAddOperand, SceCommandAdd, SceCommandFavorRank,
     SceCommandAddItem, SceCommandAddMoney, SceCommandAddSkill, SceCommandAverageLv,
     SceCommandFavorAdd, SceCommandFullRoleAtt, SceCommandFullTeamAtt, SceCommandGetFavor,
     SceCommandOpenPawnshop, SceCommandPawnshopQuery, SceCommandInTeam, SceCommandLocationNote,

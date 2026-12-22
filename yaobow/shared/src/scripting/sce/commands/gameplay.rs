@@ -50,6 +50,46 @@ fn write_script_var(state: &mut SceState, var: i16, value: i32) {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum SceAddOperand {
+    Immediate(i32),
+    Variable(i16),
+}
+
+#[derive(Clone, Debug)]
+pub struct SceCommandAdd(pub i16, pub SceAddOperand);
+
+impl SceCommandAdd {
+    fn sum(&self, mut read: impl FnMut(i16) -> i32) -> i32 {
+        let lhs = read(self.0);
+        let rhs = match self.1 {
+            SceAddOperand::Immediate(value) => value,
+            SceAddOperand::Variable(var) => read(var),
+        };
+        lhs.wrapping_add(rhs)
+    }
+}
+
+impl SceCommand for SceCommandAdd {
+    fn update(&mut self, _: ComRc<ISceneManager>, _: &Ui, state: &mut SceState, _: f32) -> bool {
+        if state.asset_mgr().game() == GameType::PAL3 {
+            let sum = self.sum(|var| read_script_var(state, var));
+            write_script_var(state, self.0, sum);
+        }
+        true
+    }
+}
+
+#[test]
+fn add_reads_both_operands_before_the_wrapping_write() {
+    use SceAddOperand::*;
+    let increment = SceCommandAdd(-32722, Immediate(1));
+    assert_eq!(increment.sum(|_| i32::MAX), i32::MIN);
+    let mixed = SceCommandAdd(1, Variable(-32720));
+    assert_eq!(mixed.sum(|var| if var == 1 { 2 } else { 5 }), 7);
+    assert_eq!(SceCommandAdd(0, Variable(0)).sum(|_| i32::MIN), 0);
+}
+
 #[derive(Clone, Debug)]
 pub struct SceCommandDist(i16, i16);
 
@@ -86,6 +126,60 @@ impl SceCommand for SceCommandGetFavor {
             write_script_var(state, self.0, favor);
         }
         true
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum SceCommandFavorRank {
+    Highest(i16),
+    Lowest(i16),
+}
+
+impl SceCommandFavorRank {
+    fn result(self, favor: impl Fn(i32) -> i32) -> (i16, i32) {
+        // 0x4376a0 / 0x4376f0 use signed comparisons and keep the first tie.
+        // The initial role also survives when nobody beats the sentinel.
+        let (var, mut role, mut best) = match self {
+            Self::Highest(var) => (var, 1, -10000),
+            Self::Lowest(var) => (var, 0, 10000),
+        };
+        for candidate in [1, 2, 3, 5] {
+            let value = favor(candidate);
+            if match self {
+                Self::Highest(_) => value > best,
+                Self::Lowest(_) => value < best,
+            } {
+                role = candidate;
+                best = value;
+            }
+        }
+        (var, role)
+    }
+}
+
+impl SceCommand for SceCommandFavorRank {
+    fn update(&mut self, _: ComRc<ISceneManager>, _: &Ui, state: &mut SceState, _: f32) -> bool {
+        if state.asset_mgr().game() == GameType::PAL3 {
+            let (var, role) = self.result(|id| state.global_state().persistent_state().favor(id));
+            write_script_var(state, var, role);
+        }
+        true
+    }
+}
+
+#[test]
+fn favor_rank_skips_roles_zero_and_four_and_preserves_native_ties_and_limits() {
+    use SceCommandFavorRank::*;
+    for (values, high, low) in [
+        ([0; 6], 1, 1),
+        ([i32::MIN, 0, -4, 8, i32::MAX, -4], 3, 2),
+        ([0, -2, 5, 5, -9, -3], 2, 5),
+        ([0, 1, 2, 3, 10, 4], 5, 1),
+        ([0, -10001, -10000, -10000, 0, i32::MIN], 1, 5),
+        ([10000; 6], 1, 0),
+    ] {
+        assert_eq!(Highest(0).result(|id| values[id as usize]), (0, high));
+        assert_eq!(Lowest(-5).result(|id| values[id as usize]), (-5, low));
     }
 }
 

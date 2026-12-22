@@ -69,15 +69,39 @@ pub mod SceCommandNeq {
     }
 }
 
-#[allow(non_snake_case)]
-pub mod SceCommandLs {
-    use super::SceCommandCmp;
+#[derive(Clone, Debug)]
+pub struct SceCommandLs(i16, i32);
 
-    pub fn new(
-        var: i16,
-        value: i32,
-    ) -> SceCommandCmp<impl Clone + for<'a, 'b> Fn(&'a i32, &'b i32) -> bool> {
-        SceCommandCmp::new(var, value, i32::lt)
+impl SceCommandLs {
+    pub fn new(var: i16, value: i32) -> Self {
+        Self(var, value)
+    }
+
+    fn compare(&self, lhs: i32, pal3: bool) -> bool {
+        if pal3 {
+            // PAL3 0x4367cb uses the carry from CMP (SBB, NEG).
+            (lhs as u32) < self.1 as u32
+        } else {
+            lhs < self.1
+        }
+    }
+}
+
+impl SceCommand for SceCommandLs {
+    fn update(&mut self, _: ComRc<ISceneManager>, _: &Ui, state: &mut SceState, _: f32) -> bool {
+        let lhs = read_script_var(state, self.0);
+        let result = self.compare(lhs, state.asset_mgr().game() == crate::GameType::PAL3);
+        state.global_state_mut().fop_state_mut().push_value(result);
+        true
+    }
+}
+
+#[test]
+fn pal3_counter_takes_the_increment_path_only_for_zero_through_two() {
+    let ls = SceCommandLs::new(-32720, 3);
+    for lhs in [i32::MIN, -1, 0, 1, 2, 3, 4, i32::MAX] {
+        assert_eq!(ls.compare(lhs, true), (0..3).contains(&lhs));
+        assert_eq!(ls.compare(lhs, false), lhs < 3);
     }
 }
 
