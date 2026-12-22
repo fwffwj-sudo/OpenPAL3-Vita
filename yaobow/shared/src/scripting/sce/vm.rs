@@ -717,6 +717,7 @@ impl SceProcContext {
                 // APPR Entry
                 Some(Box::new(SceCommandAppraisal::default()))
             }
+            105 => Some(Box::new(SceCommandUnavailableActivity::Flies)),
             106 => {
                 // ENCAMP_Entry
                 nop_command!(self, ENCAMP_Entry, i32)
@@ -735,6 +736,7 @@ impl SceProcContext {
                 // Specify_Compos
                 nop_command!(self, Specify_Compos, i32)
             }
+            112 => Some(Box::new(SceCommandUnavailableActivity::Cave)),
             113 => {
                 // Start_HideFight
                 command!(self, SceCommandStartHideFight)
@@ -845,6 +847,7 @@ impl SceProcContext {
                 // AverageLv
                 command!(self, SceCommandAverageLv, role_id: i32, offset: i32)
             }
+            146 => command!(self, SceCommandUnavailableActivity::Forge(callback: i32)),
             147 => command!(self, SceCommandSwitch2Menu),
             148 => {
                 // CEft_Load
@@ -981,6 +984,30 @@ impl SceProcContext {
         self.program_counter = addr as usize;
     }
 
+    // Hard-coded exits are valid only in the verified procedures. Match the
+    // entire cleanup sequence (opcode + mask and operands as LE words).
+    pub(super) fn resume_at_checked_exit(
+        &mut self,
+        id: u32,
+        after_entry: usize,
+        length: usize,
+        exit: usize,
+        words: &[u32],
+    ) -> bool {
+        let code = &self.sce.procs[&self.proc_id].inst;
+        if self.proc_id != id || self.program_counter != after_entry || code.len() != length {
+            return false;
+        }
+        let Some(bytes) = code.get(exit..exit + words.len() * 4) else {
+            return false;
+        };
+        if !bytes.chunks_exact(4).zip(words).all(|(b, word)| b == word.to_le_bytes()) {
+            return false;
+        }
+        self.program_counter = exit;
+        true
+    }
+
     fn put(&mut self, count: usize) {
         self.program_counter -= count;
     }
@@ -1050,6 +1077,51 @@ mod data_read {
 mod gameplay_tests {
     use super::*;
     use crate::openpal3::loaders::sce_loader::{SceProc, SceProcHeader};
+
+    #[test]
+    #[ignore = "requires PAL3_ASSET_PATH; optional activities and their cancellation paths"]
+    fn shipped_activity_exits_restore_input_without_running_reward_or_help_scripts() {
+        use SceCommandUnavailableActivity::*;
+        let root = std::env::var("PAL3_ASSET_PATH").unwrap();
+        let vfs = packfs::init_virtual_fs(root, None);
+        for (scene, id, at, next, activity) in [
+            ("Q07", 681, 220, 224, Flies),
+            ("T01", 681, 220, 224, Flies),
+            ("T02", 681, 220, 224, Flies),
+            ("M18", 1001, 828, 832, Cave),
+            ("Q13", 1409, 0, 8, Forge(1410)),
+        ] {
+            let path = format!("/scene/{scene}/{scene}.sce");
+            let sce = crate::openpal3::loaders::sce_loader::sce_load_from_file(&vfs, &path);
+            let mut ctx = SceProcContext::new_from_id(Rc::new(sce), id);
+            ctx.jump_to(at);
+            assert_eq!(ctx.get_next_cmd().unwrap().debug(), format!("{activity:?}"));
+            assert_eq!(ctx.program_counter, next);
+            assert!(activity.resume(&mut ctx), "{scene}");
+            match activity {
+                Flies => assert_eq!(ctx.program_counter, 308),
+                Cave => {
+                    assert_eq!(ctx.program_counter, 1096);
+                    assert!(ctx.get_next_cmd().is_some()); // TeamClose
+                    assert_eq!(ctx.get_next_cmd().unwrap().debug(), "SceCommandCall { proc_id: 122 }");
+                }
+                Forge(_) => {
+                    assert_eq!(ctx.program_counter, 8);
+                    assert!(ctx.get_next_cmd().is_none());
+                    continue;
+                }
+            }
+            assert_eq!(
+                ctx.get_next_cmd().unwrap().debug(),
+                "SceCommandRoleInput { enable_input: 1 }"
+            );
+            ctx.jump_to(next as u32);
+            let code = &mut Rc::get_mut(&mut ctx.sce).unwrap().procs.get_mut(&id).unwrap().inst;
+            code[if id == 681 { 312 } else { 1104 }] ^= 1;
+            assert!(!activity.resume(&mut ctx));
+            assert_eq!(ctx.program_counter, next);
+        }
+    }
 
     #[test]
     #[ignore = "requires PAL3_ASSET_PATH; unlocks, counters and favor branches"]

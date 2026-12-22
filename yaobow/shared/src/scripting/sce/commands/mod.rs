@@ -92,7 +92,7 @@ pub use gameplay::{
     SceCommandFavorAdd, SceCommandFullRoleAtt, SceCommandFullTeamAtt, SceCommandGetFavor,
     SceCommandOpenPawnshop, SceCommandPawnshopQuery, SceCommandInTeam, SceCommandLocationNote,
     SceCommandRemoveItem, SceCommandScriptNotice, SceCommandSetRoleAtt, SceCommandDist,
-    SceCommandSwitch2Menu, SceCommandMenuEnable,
+    SceCommandSwitch2Menu, SceCommandMenuEnable, SceCommandUnavailableActivity,
 };
 pub use get_appr::SceCommandGetAppr;
 pub use get_combat::SceCommandGetCombat;

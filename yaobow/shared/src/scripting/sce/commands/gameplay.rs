@@ -230,6 +230,55 @@ impl SceCommand for SceCommandPawnshopQuery {
     }
 }
 
+/// Temporary exits until the corresponding PAL3 activities are playable.
+/// Never synthesize a win, loss, fee, reward or UI event.
+#[derive(Clone, Copy, Debug)]
+pub enum SceCommandUnavailableActivity {
+    Flies,
+    Cave,
+    Forge(i32),
+}
+
+impl SceCommandUnavailableActivity {
+    pub(crate) fn resume(self, ctx: &mut crate::scripting::sce::vm::SceProcContext) -> bool {
+        match self {
+            // Skip the post-game boast. Both choices end at RoleInput(1).
+            Self::Flies => ctx.resume_at_checked_exit(681, 224, 316, 308, &[27, 1]),
+            // The decline branch leaves the cave via 122, then restores input.
+            Self::Cave => ctx.resume_at_checked_exit(
+                1001, 832, 1236, 1096, &[26, 16, 122, 27, 1, 3, 1236],
+            ),
+            // The operand is only dispatched by a specific event in UI 3.
+            Self::Forge(_) => true,
+        }
+    }
+}
+
+impl SceCommand for SceCommandUnavailableActivity {
+    fn update(&mut self, _: ComRc<ISceneManager>, _: &Ui, state: &mut SceState, _: f32) -> bool {
+        if state.asset_mgr().game() != GameType::PAL3 {
+            return true;
+        }
+        if !self.resume(state.context_mut().current_proc_context_mut()) {
+            log::warn!("PAL3 {self:?} exit did not match this script, keeping the next PC");
+        }
+        let notice = match self {
+            Self::Flies => "打苍蝇暂未开放。",
+            Self::Cave => {
+                // FadeOut immediately precedes Start_Wolf.
+                state.set_curtain(0.);
+                "山洞之狼暂未开放。"
+            }
+            Self::Forge(callback) => {
+                log::info!("PAL3 forge UI unavailable, skipping event callback {callback}");
+                "冶炼暂未开放。"
+            }
+        };
+        state.show_mechanism_notice(notice.into());
+        true
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SceCommandOpenPawnshop(i32);
 
