@@ -89,20 +89,59 @@ impl SceCommand for SceCommandGetFavor {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct SceCommandGetPawnshopRank(i16);
-
-impl SceCommandGetPawnshopRank {
-    pub fn new(var: i16) -> Self { Self(var) }
+#[derive(Clone, Copy, Debug)]
+pub enum SceCommandPawnshopQuery {
+    Rank(i16),
+    Policy(i16),
+    Term(i16),
+    Interest(i16),
+    Forfeiture(i16),
 }
 
-impl SceCommand for SceCommandGetPawnshopRank {
+impl SceCommandPawnshopQuery {
+    // 0x40792f..0x407947. Only the initial, unmanaged shop is available.
+    // Once UI 7 is implemented these queries also need its pending settings.
+    fn initial_value(self) -> (i16, i32) {
+        match self {
+            Self::Rank(var) | Self::Policy(var) => (var, 0),
+            Self::Term(var) | Self::Interest(var) | Self::Forfeiture(var) => (var, 1),
+        }
+    }
+}
+
+impl SceCommand for SceCommandPawnshopQuery {
     fn update(&mut self, _: ComRc<ISceneManager>, _: &Ui, state: &mut SceState, _: f32) -> bool {
-        // The management minigame does not award rank upgrades yet. Native
-        // procedure 241 treats rank zero as the initial 1n01e interior.
-        write_script_var(state, self.0, 0);
+        let (var, value) = self.initial_value();
+        write_script_var(state, var, value);
         true
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct SceCommandOpenPawnshop(i32);
+
+impl SceCommandOpenPawnshop {
+    pub fn new(help_proc: i32) -> Self { Self(help_proc) }
+}
+
+impl SceCommand for SceCommandOpenPawnshop {
+    fn update(&mut self, _: ComRc<ISceneManager>, _: &Ui, state: &mut SceState, _: f32) -> bool {
+        // The operand is a callback for an event inside UI 7. Calling it on
+        // entry would incorrectly run Q01/1297 and consume a random choice.
+        log::info!("PAL3 pawnshop UI unavailable, skipping help callback {}", self.0);
+        state.show_mechanism_notice("新安当经营暂未开放。".into());
+        true
+    }
+}
+
+#[test]
+fn unmanaged_pawnshop_preserves_each_script_destination_and_initial_setting() {
+    use SceCommandPawnshopQuery::*;
+    assert_eq!(Rank(-4).initial_value(), (-4, 0));
+    assert_eq!(Term(1).initial_value(), (1, 1));
+    assert_eq!(Interest(2).initial_value(), (2, 1));
+    assert_eq!(Forfeiture(3).initial_value(), (3, 1));
+    assert_eq!(Policy(4).initial_value(), (4, 0));
 }
 
 #[derive(Clone, Debug)]

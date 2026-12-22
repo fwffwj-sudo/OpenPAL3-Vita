@@ -220,6 +220,12 @@ impl SceVm {
 }
 
 macro_rules! command {
+    ($self:ident, $cmd:ident :: $variant:ident($param:ident : $ty:ident)) => {{
+        let $param = data_read::$ty($self);
+        debug!(concat!(stringify!($cmd), "::", stringify!($variant), " {:?}"), $param);
+        Some(Box::new($cmd::$variant($param)))
+    }};
+
     ($self: ident, $cmd_name: ident $(, $param_names: ident : $param_types: ident)* $(,)*) => {
         command! {@reverse_arg $self, $cmd_name $(, $param_names : $param_types)* [] [$(, $param_names)*]}
     };
@@ -694,11 +700,12 @@ impl SceProcContext {
                 // Deal: opens the merchant named by a DealScript configuration path.
                 command!(self, SceCommandOpenShop, config_path: string)
             }
-            101 => command!(self, SceCommandGetPawnshopRank, var: i16),
+            101 => command!(self, SceCommandPawnshopQuery::Rank(var: i16)),
             102 => {
                 // SwitchRS
                 nop_command!(self, SwitchRS, i32)
             }
+            103 => command!(self, SceCommandOpenPawnshop, help_proc: i32),
             104 => {
                 // APPR Entry
                 Some(Box::new(SceCommandAppraisal::default()))
@@ -754,6 +761,10 @@ impl SceProcContext {
                     after_rest_proc: u32
                 )
             }
+            120 => command!(self, SceCommandPawnshopQuery::Policy(var: i16)),
+            121 => command!(self, SceCommandPawnshopQuery::Term(var: i16)),
+            122 => command!(self, SceCommandPawnshopQuery::Interest(var: i16)),
+            123 => command!(self, SceCommandPawnshopQuery::Forfeiture(var: i16)),
             124 => {
                 // Trigger
                 command!(self, SceCommandTrigger, id: i32)
@@ -1033,6 +1044,42 @@ mod data_read {
 mod gameplay_tests {
     use super::*;
     use crate::openpal3::loaders::sce_loader::{SceProc, SceProcHeader};
+
+    #[test]
+    #[ignore = "requires PAL3_ASSET_PATH; Q01 pawnshop dialogue and management entry"]
+    fn shipped_q01_pawnshop_reads_all_22_operands_without_losing_the_next_command() {
+        let root = std::env::var("PAL3_ASSET_PATH").unwrap();
+        let vfs = packfs::init_virtual_fs(root, None);
+        let sce = Rc::new(crate::openpal3::loaders::sce_loader::sce_load_from_file(
+            &vfs, "/scene/Q01/Q01.sce",
+        ));
+        for (id, interest, forfeiture, policy) in [
+            (1291, 336, 664, None),
+            (1292, 418, 746, None),
+            (1293, 398, 766, None),
+            (1294, 358, 722, Some(1068)),
+            (1295, 380, 718, Some(1076)),
+            (1306, 328, 600, Some(870)),
+        ] {
+            let mut context = SceProcContext::new_from_id(sce.clone(), id);
+            for (offset, expected) in [
+                (Some(36), "Term(1)"),
+                (Some(interest), "Interest(2)"),
+                (Some(forfeiture), "Forfeiture(3)"),
+                (policy, "Policy(4)"),
+            ] {
+                let Some(offset) = offset else { continue };
+                context.jump_to(offset);
+                assert_eq!(context.get_next_cmd().unwrap().debug(), expected, "proc {id}");
+                assert_eq!(context.program_counter, offset as usize + 6);
+                assert!(context.get_next_cmd().is_some());
+            }
+        }
+        let mut entry = SceProcContext::new_from_id(sce, 1326);
+        assert_eq!(entry.get_next_cmd().unwrap().debug(), "SceCommandOpenPawnshop(1297)");
+        assert_eq!(entry.program_counter, 8);
+        assert!(entry.get_next_cmd().is_none());
+    }
 
     #[test]
     fn combat_commands_decode_all_six_slots_and_mark_story_handoff_as_blocking() {
