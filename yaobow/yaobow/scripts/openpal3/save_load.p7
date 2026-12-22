@@ -183,7 +183,7 @@ pub struct Browser(
                         let status = slots.status(slot);
                         let enabled = self.saving || status == 1;
                         let variant = if enabled && over && down && !self.dragged { "2" } else {
-                            if (enabled && over) || self.selected == slot { "1" } else { "0" }
+                            if (enabled && over) || (!blocked && self.selected == slot) { "1" } else { "0" }
                         };
                         c.blit(ROOT + "Note" + variant + ".tga", x, y, 609.0, 92.0);
                         c.text(x + 29.0, y + 30.0, number(slot), false);
