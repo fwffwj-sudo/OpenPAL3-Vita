@@ -1625,18 +1625,41 @@ impl BattleState {
         true
     }
 
+    fn player_escape_chance(&self, source: usize) -> Option<i32> {
+        let player = self.actors[..5].get(source)?.as_ref()?;
+        let enemies = &self.actors[5..];
+        // 0x500d50 asks 0x4ee910 for one enabled enemy still on the field.
+        // The enabled flag can outlive zero HP until the end of the scan.
+        if !enemies.iter().flatten().any(|e| e.vitals.enabled && !e.vitals.removed) {
+            return None;
+        }
+
+        // 0x4f98b0 case 3 includes every occupied enemy slot, even after
+        // defeat or departure. Preserve the x86 signed division and wrapping.
+        let mut levels = 0i32;
+        let mut count = 0;
+        let mut min_luck = 0x00ff_ffff;
+        for enemy in enemies.iter().flatten() {
+            levels = levels.wrapping_add(enemy.level);
+            count += 1;
+            min_luck = min_luck.min(enemy.effective_attributes().luck);
+        }
+        let level_delta = player.level.wrapping_sub(levels / count);
+        let luck_delta = player.effective_attributes().luck.wrapping_sub(min_luck);
+        Some(level_delta.wrapping_mul(luck_delta).wrapping_add(3).wrapping_mul(10))
+    }
+
     pub(super) fn roll_player_escape(&mut self, source: usize) -> Option<bool> {
-        let speed = i64::from(self.actor(source)?.effective_attributes().speed);
-        let fastest_enemy = (5..ACTOR_SLOTS)
-            .filter_map(|slot| self.actor(slot))
-            .filter(|actor| {
-                actor.vitals.enabled && !actor.vitals.removed && actor.vitals.current.hp > 0
-            })
-            .map(|actor| i64::from(actor.effective_attributes().speed))
-            .max()?;
-        // Vita trial rule pending verification against the PC executable.
-        let chance = (50 + 5 * (speed - fastest_enemy)).clamp(15, 85) as i32;
-        Some(self.roll_percent(chance))
+        let chance = self.player_escape_chance(source)?;
+        #[cfg(vita)]
+        let before = self.rng.draws();
+        let escaped = self.roll_percent(chance);
+        #[cfg(vita)]
+        log::info!(
+            "PAL3 player escape roll: slot {source}, raw {chance}, draws {}, success {escaped}",
+            self.rng.draws().wrapping_sub(before)
+        );
+        Some(escaped)
     }
 
     fn validate_effect_pair(&self, source: usize, target: usize, automatic: bool) -> Result<(), AttackError> {
@@ -1799,6 +1822,76 @@ mod tests {
         actor.normal_attack = 924;
         actor.qi_gain = 8;
         actor
+    }
+
+    #[test]
+    fn player_escape_uses_the_native_threshold_and_advances_only_on_positive_chances() {
+        // Slot 4 against a level 10, luck 6 enemy. With equal levels the
+        // threshold is 307/1024 regardless of the speed difference.
+        for (level, luck, seed, raw, escaped) in [
+            (10, 6, 82, 30, true),     // bucket 306
+            (10, 6, 396, 30, false),   // bucket 307
+            (10, 6, 738, 30, false),   // bucket 400
+            (9, 9, 1, 0, false),
+            (8, 9, 1, -30, false),
+            (13, 10, 1556, 150, true), // bucket 1023 still consumes a draw
+        ] {
+            let mut actors = std::array::from_fn(|_| None);
+            let mut hero = actor();
+            hero.level = level;
+            hero.attributes.luck = luck;
+            hero.attributes.speed = 100;
+            actors[4] = Some(hero);
+            let mut enemy = actor();
+            enemy.level = 10;
+            enemy.attributes.luck = 6;
+            actors[10] = Some(enemy);
+            let mut battle = BattleState::new(actors, Opening::PartyReady, seed, 0);
+            assert_eq!(battle.player_escape_chance(4), Some(raw));
+            assert_eq!(battle.roll_player_escape(4), Some(escaped), "seed {seed}");
+            let mut expected = CombatRng::new(seed);
+            if raw > 0 {
+                expected.next_u15();
+            }
+            assert_eq!(*battle.rng(), expected);
+        }
+    }
+
+    #[test]
+    fn player_escape_needs_one_active_enemy_but_counts_all_occupied_slots() {
+        let mut battle = BattleState::new(
+            std::array::from_fn(|slot| matches!(slot, 0 | 5 | 10).then(actor)),
+            Opening::PartyReady, 738, 0,
+        );
+        let hero = battle.actors[0].as_mut().unwrap();
+        hero.level = 13;
+        hero.attributes.luck = 6;
+        hero.turn_effects.attributes[2] = 5; // 6 + round_even(1.5) = 8
+        let first = battle.actors[5].as_mut().unwrap();
+        first.level = 10;
+        first.attributes.luck = 9;
+        first.vitals.current.hp = 0;
+        first.vitals.enabled = false;
+        let last = battle.actors[10].as_mut().unwrap();
+        last.level = 11;
+        last.attributes.luck = 6;
+        last.turn_effects.attributes[2] = -5; // 6 - 2 = 4
+        last.vitals.removed = true;
+        assert_eq!(battle.roll_player_escape(0), None);
+        assert_eq!(battle.rng().draws(), 0);
+
+        // Zero HP can briefly coexist with the enabled flag. The departed
+        // enemy still sets minimum luck and the integer average is 10.
+        battle.actors[5].as_mut().unwrap().vitals.enabled = true;
+        assert_eq!(battle.player_escape_chance(0), Some(150));
+        let last = battle.actors[10].as_mut().unwrap();
+        last.vitals.removed = false;
+        last.vitals.enabled = false;
+        assert_eq!(battle.player_escape_chance(0), Some(150));
+        battle.actors[10] = None;
+        assert_eq!(battle.player_escape_chance(0), Some(0));
+        assert_eq!(battle.roll_player_escape(5), None);
+        assert_eq!(battle.rng().draws(), 0);
     }
 
     #[test]
