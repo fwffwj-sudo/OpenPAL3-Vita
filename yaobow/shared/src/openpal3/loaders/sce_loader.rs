@@ -51,9 +51,21 @@ pub fn sce_load_from_file<P: AsRef<Path>>(vfs: &MiniFs, path: P) -> SceFile {
 
     let proc_num = reader.read_u16::<LittleEndian>().unwrap();
     let mut proc_headers = vec![];
-    for _ in 0..proc_num {
-        let header = read_sce_proc_header(&mut reader);
-        proc_headers.push(header);
+    let mut compact = false;
+    for i in 0..proc_num {
+        let id = reader.read_u32::<LittleEndian>().unwrap();
+        let offset = reader.read_u32::<LittleEndian>().unwrap();
+        if i == 0 {
+            // InvestHS.sce uses an 8-byte directory without the redundant
+            // 64-byte name. The first procedure follows the directory.
+            compact = offset == 7 + u32::from(proc_num) * 8;
+        }
+        let name = if compact {
+            String::new()
+        } else {
+            reader.read_gbk_string(64).unwrap()
+        };
+        proc_headers.push(SceProcHeader { id, offset, name });
     }
 
     let mut procs = HashMap::new();
@@ -61,20 +73,19 @@ pub fn sce_load_from_file<P: AsRef<Path>>(vfs: &MiniFs, path: P) -> SceFile {
         let proc = read_sce_proc(&mut reader);
         procs.insert(proc.id, proc);
     }
+    if compact {
+        for header in &mut proc_headers {
+            if let Some(body) = procs.get(&header.id) {
+                header.name.clone_from(&body.name);
+            }
+        }
+    }
 
     SceFile {
         proc_num,
         proc_headers,
         procs,
     }
-}
-
-fn read_sce_proc_header(reader: &mut dyn Read) -> SceProcHeader {
-    let id = reader.read_u32::<LittleEndian>().unwrap();
-    let offset = reader.read_u32::<LittleEndian>().unwrap();
-    let name = reader.read_gbk_string(64).unwrap();
-
-    SceProcHeader { id, offset, name }
 }
 
 fn read_sce_proc(reader: &mut dyn Read) -> SceProc {

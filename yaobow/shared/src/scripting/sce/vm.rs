@@ -969,8 +969,8 @@ impl SceProcContext {
                 nop_command!(self, CameraFree, i32)
             }
             251 => {
-                // ObjectMove
-                nop_command!(self, ObjectMove, i32, f32, f32, f32, f32)
+                // CameraFocusObject. The following sound is a separate command.
+                nop_command!(self, CameraFocusObject, i32)
             }
             default => {
                 error!("Unsupported command: {}", default);
@@ -1013,16 +1013,9 @@ impl SceProcContext {
     }
 
     fn read_string(&mut self, len: usize) -> String {
-        let proc = self.sce.procs.get(&self.proc_id).unwrap();
-        let end = self.program_counter + len;
-        let text = encoding::all::GBK
-            .decode(
-                &proc.inst[self.program_counter..end - 1],
-                DecoderTrap::Ignore,
-            )
-            .unwrap();
-        self.program_counter = end;
-        text
+        let bytes = self.read(len);
+        let text = bytes.strip_suffix(&[0]).unwrap_or(bytes);
+        encoding::all::GBK.decode(text, DecoderTrap::Ignore).unwrap()
     }
 
     fn read(&mut self, count: usize) -> &[u8] {
@@ -1077,6 +1070,44 @@ mod data_read {
 mod gameplay_tests {
     use super::*;
     use crate::openpal3::loaders::sce_loader::{SceProc, SceProcHeader};
+
+    #[test]
+    #[ignore = "requires PAL3_ASSET_PATH; compact directory and dock camera cues"]
+    fn shipped_compact_directory_and_dock_sound_boundaries() {
+        let root = std::env::var("PAL3_ASSET_PATH").unwrap();
+        let vfs = packfs::init_virtual_fs(root, None);
+        let shop = crate::openpal3::loaders::sce_loader::sce_load_from_file(
+            &vfs, "/basedata/basedata/SubGame/HockShop/Data/InvestHS.sce",
+        );
+        assert_eq!(shop.proc_num, 2);
+        for (header, (id, offset, size)) in shop.proc_headers.iter().zip([(0, 23, 0), (1001, 48, 355)]) {
+            assert_eq!((header.id, header.offset), (id, offset));
+            assert_eq!(shop.procs[&id].inst.len(), size);
+            assert!(!header.name.is_empty());
+            assert_eq!(header.name, shop.procs[&id].name);
+        }
+        // The older shop dialect diverges at byte 20. Only check its known prefix.
+        let mut ctx = SceProcContext::new_from_id(Rc::new(shop), 1001);
+        for pc in [6, 20] {
+            assert!(ctx.get_next_cmd().is_some());
+            assert_eq!(ctx.program_counter, pc);
+        }
+        for (scene, id, at) in [("Q03", 1601, 116), ("Q05", 1602, 96)] {
+            let path = format!("/scene/{scene}/{scene}.sce");
+            let sce = crate::openpal3::loaders::sce_loader::sce_load_from_file(&vfs, &path);
+            let mut ctx = SceProcContext::new_from_id(Rc::new(sce), id);
+            ctx.jump_to(at);
+            assert!(ctx.get_next_cmd().is_some());
+            assert_eq!(ctx.program_counter, at as usize + 8);
+            assert_eq!(
+                ctx.get_next_cmd().unwrap().debug(),
+                "SceCommandPlaySound { name: \"wc017\", times: 1 }"
+            );
+            assert_eq!(ctx.program_counter, at as usize + 24);
+            assert!(ctx.get_next_cmd().is_some()); // ObjectMove
+            assert_eq!(ctx.program_counter, at as usize + 48);
+        }
+    }
 
     #[test]
     #[ignore = "requires PAL3_ASSET_PATH; optional activities and their cancellation paths"]
