@@ -86,4 +86,4 @@ cargo test -p shared --lib -- shift_restarts center_has_no_element special_18_is
 cargo test -p shared --lib -- shipped_transfer_and_cure_spells --ignored --test-threads=1
 ```
 
-下一轮优先从真实战斗指令生产处追踪 256、258、259、260、263，逐条记录来源、角色、目标和首个命中帧。继续对照行动组与阵位变更同帧发生时的处理，并复核阵心节名。保留自然遭遇与指定指令两套记录，随后按[遇敌复测](PAL3_ENCOUNTER_CHECKS.md)补足真机演出、结算、回图与存档验证。
+后续的[敌方发令追踪](PAL3_ENEMY_ORDERS.md)已检查 256、258、259、260、263 的普通选择器、重复指令、心波专用分支及 94 套阵容。仍未找到敌方自然发令条件。继续对照行动组与阵位变更同帧发生时的处理，并复核阵心节名。保留自然遭遇与指定指令两套记录，随后按[遇敌复测](PAL3_ENCOUNTER_CHECKS.md)补足真机演出、结算、回图与存档验证。
