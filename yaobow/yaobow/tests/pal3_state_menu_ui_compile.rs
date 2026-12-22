@@ -1614,10 +1614,20 @@ fn menu_renders_live_party_and_release_latched_inventory_equipment_navigation() 
     assert!(recorder.calls.borrow().iter().any(|call| matches!(call,
         UiCall::ImageRect { texture_com_id, .. }
             if *texture_com_id == sprite_id("ui/GameMainUI/System/MusicBar.tga"))));
+    for tab in [5, 6] {
+        let x = 493. + tab as f64 * 88.;
+        frame(x, 570., true, false, true);
+        frame(x, 570., false, true, false);
+        assert!(has_text("尚未开启"));
+        frame(0., 0., false, false, false);
+        assert!(has_text("1 - 5 / 36"), "locked tabs must leave System open");
+    }
+    state.borrow_mut().set_sword_enabled(true);
+    state.borrow_mut().set_handbook_enabled(true);
     let unchanged = serde_json::to_value(&*state.borrow()).unwrap();
     for (tab, art, x, y, selected_art) in [
         (3, "Magic/ListFrame.tga", 692., 144., "Magic/Shui2.tga"),
-        (4, "Lineup/RoleFrame.tga", 546., 40., "Lineup/Head11.tga"),
+        (4, "Lineup/Head00.tga", 546., 40., "Lineup/Head01.tga"),
         (
             5,
             "Sword/SwordFrame.tga",
@@ -1627,7 +1637,7 @@ fn menu_renders_live_party_and_release_latched_inventory_equipment_navigation() 
         ),
         (
             6,
-            "JusticeBook/UnUp.tga",
+            "JusticeBook/Gods1.tga",
             1142.,
             348.,
             "JusticeBook/Magic1.tga",

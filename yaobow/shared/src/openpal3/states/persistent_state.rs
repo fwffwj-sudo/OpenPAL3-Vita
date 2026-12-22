@@ -53,6 +53,10 @@ pub struct PersistentState {
     magic: MagicState,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     encountered_enemies: BTreeSet<u32>,
+    #[serde(default)]
+    sword_enabled: Option<bool>,
+    #[serde(default)]
+    handbook_enabled: Option<bool>,
     scene: Option<String>,
     sub_scene: Option<String>,
     #[serde(default)]
@@ -81,6 +85,8 @@ impl PersistentState {
             inventory: InventoryState::default(),
             magic: MagicState::default(),
             encountered_enemies: BTreeSet::new(),
+            sword_enabled: Some(false),
+            handbook_enabled: Some(false),
             scene: None,
             sub_scene: None,
             scene_mechanisms: HashMap::new(),
@@ -94,6 +100,26 @@ impl PersistentState {
 
     pub fn encountered_enemies(&self) -> impl Iterator<Item = u32> + '_ {
         self.encountered_enemies.iter().copied()
+    }
+
+    pub fn set_sword_enabled(&mut self, enabled: bool) {
+        self.sword_enabled = Some(enabled);
+    }
+
+    pub fn set_handbook_enabled(&mut self, enabled: bool) {
+        self.handbook_enabled = Some(enabled);
+    }
+
+    // Older ports only saved the story markers written after M08/1002
+    // and M17/1003. Explicit SCE 109/110 writes always take precedence.
+    pub(crate) fn sword_enabled(&self) -> bool {
+        self.sword_enabled
+            .unwrap_or_else(|| self.get_global(i16::MIN).is_some_and(|story| story >= 40100))
+    }
+
+    pub(crate) fn handbook_enabled(&self) -> bool {
+        self.handbook_enabled
+            .unwrap_or_else(|| self.get_global(-32716) == Some(1))
     }
 
     fn get_data_dir(app_name: &str) -> PathBuf {
@@ -1292,6 +1318,31 @@ mod mechanism_tests {
         assert_eq!(mechanism.height, 25.);
         assert_eq!(mechanism.motion, Some(40.));
         assert!(restored.mechanism_states("m18", "d1").is_none());
+    }
+
+    #[test]
+    fn script_menu_unlocks_roundtrip_independently_and_recover_legacy_markers() {
+        let mut state = PersistentState::new(PAL3_APP_NAME.into());
+        assert!(!state.sword_enabled() && !state.handbook_enabled());
+        state.record_encounter([Some(7), None, None, None, None, None]);
+        state.set_handbook_enabled(true);
+        let mut saved = serde_json::to_value(&state).unwrap();
+        let restored: PersistentState = serde_json::from_value(saved.clone()).unwrap();
+        assert!(!restored.sword_enabled() && restored.handbook_enabled());
+        assert_eq!(restored.encountered_enemies().collect::<Vec<_>>(), vec![7]);
+        saved.as_object_mut().unwrap().remove("sword_enabled");
+        saved.as_object_mut().unwrap().remove("handbook_enabled");
+        let mut old: PersistentState = serde_json::from_value(saved).unwrap();
+        old.set_global(i16::MIN, 31400);
+        assert!(!old.sword_enabled() && !old.handbook_enabled());
+        old.set_global(i16::MIN, 40100);
+        assert!(old.sword_enabled() && !old.handbook_enabled());
+        old.set_global(-32716, 1);
+        assert!(old.handbook_enabled());
+        old.set_sword_enabled(false);
+        old.set_handbook_enabled(false);
+        let restored: PersistentState = serde_json::from_value(serde_json::to_value(old).unwrap()).unwrap();
+        assert!(!restored.sword_enabled() && !restored.handbook_enabled());
     }
 
     #[test]

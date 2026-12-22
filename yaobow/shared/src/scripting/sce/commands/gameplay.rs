@@ -184,6 +184,25 @@ fn favor_rank_skips_roles_zero_and_four_and_preserves_native_ties_and_limits() {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub enum SceCommandMenuEnable {
+    Sword(i32),
+    Handbook(i32),
+}
+
+impl SceCommand for SceCommandMenuEnable {
+    fn update(&mut self, _: ComRc<ISceneManager>, _: &Ui, state: &mut SceState, _: f32) -> bool {
+        if state.asset_mgr().game() == GameType::PAL3 {
+            let mut saved = state.global_state_mut().persistent_state_mut();
+            match *self {
+                Self::Sword(value) => saved.set_sword_enabled(value != 0),
+                Self::Handbook(value) => saved.set_handbook_enabled(value != 0),
+            }
+        }
+        true
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 pub enum SceCommandPawnshopQuery {
     Rank(i16),
     Policy(i16),

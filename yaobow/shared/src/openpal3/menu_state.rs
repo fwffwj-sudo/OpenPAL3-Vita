@@ -689,6 +689,15 @@ impl IPal3MenuStateImpl for Pal3MenuState {
         self.data.is_some()
     }
 
+    fn menu_page_enabled(&self, page: i32) -> bool {
+        self.available() && match page {
+            0..=4 | 7 => true,
+            5 => self.state.borrow().sword_enabled(),
+            6 => self.state.borrow().handbook_enabled(),
+            _ => false,
+        }
+    }
+
     fn huaying_status(&self) -> i32 {
         use super::states::persistent_state::HuayingMode;
         let state = self.state.borrow();
@@ -1050,6 +1059,22 @@ mod tests {
             .join("../../target/test-data")
             .join(format!("pal3-audio-{name}-{}-{id}", std::process::id()))
             .join("yaobow.toml")
+    }
+
+    #[test]
+    fn menu_pages_observe_script_unlocks_without_recreating_the_service() {
+        let state = Rc::new(RefCell::new(PersistentState::new("test".into())));
+        let ui = Pal3MenuState::create(state.clone(), Some(Rc::new(test_data())));
+        for page in -1..=8 {
+            assert_eq!(ui.menu_page_enabled(page), matches!(page, 0..=4 | 7));
+        }
+        state.borrow_mut().set_sword_enabled(true);
+        assert!(ui.menu_page_enabled(5) && !ui.menu_page_enabled(6));
+        state.borrow_mut().set_handbook_enabled(true);
+        state.borrow_mut().set_sword_enabled(false);
+        assert!(!ui.menu_page_enabled(5) && ui.menu_page_enabled(6));
+        let unavailable = Pal3MenuState::create(state, None);
+        assert!(!(0..=7).any(|page| unavailable.menu_page_enabled(page)));
     }
 
     #[test]

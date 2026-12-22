@@ -729,10 +729,8 @@ impl SceProcContext {
                 // Get Appr
                 command!(self, SceCommandGetAppr, var: i16)
             }
-            109 => {
-                // Enable_Sword
-                nop_command!(self, Enable_Sword, i32)
-            }
+            109 => command!(self, SceCommandMenuEnable::Sword(value: i32)),
+            110 => command!(self, SceCommandMenuEnable::Handbook(value: i32)),
             111 => {
                 // Specify_Compos
                 nop_command!(self, Specify_Compos, i32)
@@ -1054,11 +1052,13 @@ mod gameplay_tests {
     use crate::openpal3::loaders::sce_loader::{SceProc, SceProcHeader};
 
     #[test]
-    #[ignore = "requires PAL3_ASSET_PATH; counters and favor branches"]
-    fn shipped_counters_and_favor_queries_read_their_destinations_and_next_pc() {
+    #[ignore = "requires PAL3_ASSET_PATH; unlocks, counters and favor branches"]
+    fn shipped_menu_flags_counters_and_favor_queries_read_their_operands_and_next_pc() {
         let root = std::env::var("PAL3_ASSET_PATH").unwrap();
         let vfs = packfs::init_virtual_fs(root, None);
         for (archive, file, id, at, next, expected) in [
+            ("m08", "m08", 1002, 7634, 7642, "Sword(1)"),
+            ("M17", "m17", 1003, 38, 46, "Handbook(1)"),
             ("M11", "m11", 500, 26, 36, "SceCommandAdd(-32722, Immediate(1))"),
             ("M16", "m11", 500, 26, 36, "SceCommandAdd(-32722, Immediate(1))"),
             ("M23", "m11", 500, 26, 36, "SceCommandAdd(-32722, Immediate(1))"),

@@ -152,6 +152,9 @@ pub struct MenuState(
         if ui.mouse_clicked(1) || (self.using_item != 0 && !has_item_target(gameplay, self.using_item)) {
             self.cancel_item(); self.held = -1; self.feedback = "";
         }
+        if (self.tab == 5 || self.tab == 6) && !gameplay.menu_page_enabled(self.tab) {
+            self.tab = 0;
+        }
         let exiting = self.exit_confirmation;
         let modal = self.browser.confirmation > 0 || exiting;
         ui.fill_rect(0.0, 0.0, viewport.w, viewport.h, 0.0, 0.0, 0.0, 0.8);
@@ -240,7 +243,7 @@ pub struct MenuState(
         for i in Range(0, 8) {
             let x = 38.0 + (i as float) * 88.0;
             let over = !modal && inside(nx, ny, x + 35.0, 551.0, 39.0, 40.0);
-            let enabled = gameplay.available();
+            let enabled = gameplay.menu_page_enabled(i);
             let mut name = TOOLBAR + tabs[i] + "0.tga";
             if self.tab == i {
                 name = TOOLBAR + "Un" + tabs[i] + ".tga";
@@ -255,7 +258,9 @@ pub struct MenuState(
                 self.cancel_item(); self.feedback = "";
                 if i == 7 { self.browser.begin(gameplay.save_slots(), gameplay.can_save_here()); }
             }
-            if over && !enabled { c.text(312.0, 524.0, "此功能尚未实现", true); }
+            if over && !enabled {
+                c.text(312.0, 524.0, if gameplay.available() { "尚未开启" } else { "此功能尚未实现" }, true);
+            }
         }
         let exit_over = !modal && inside(nx, ny, 763.0, 547.0, 37.0, 48.0);
         let exit_variant = if exit_over && down { "2" } else { if exit_over { "1" } else { "0" } };

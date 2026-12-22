@@ -292,6 +292,8 @@ interface IPal3MenuState: IUnknown {
     void set_battle_trial_enabled(bool enabled);
     // 0 before meeting, 1 following, 2 in a scripted scene, 3 temporarily away.
     int huaying_status();
+    // Script unlocks for the Sword (5) and JusticeBook (6) toolbar pages.
+    bool menu_page_enabled(int page);
 }
 
 [uuid(367cc58a-61c5-447e-bd05-d855e637bfeb)]
