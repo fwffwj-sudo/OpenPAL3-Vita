@@ -551,6 +551,7 @@ impl SceProcContext {
                 // CameraPopState
                 nop_command!(self, CameraPopState)
             }
+            41 => command!(self, SceCommandSetRoleAtt, role: i32, selector: i32, value: i32),
             42 => {
                 // LK_Ghost
                 command!(self, SceCommandLkGhost, ghost: i32)
@@ -872,6 +873,7 @@ impl SceProcContext {
                 // XJ_Pic
                 nop_command!(self, XJ_Pic)
             }
+            157 => command!(self, SceCommandScriptNotice, text: string),
             158 => {
                 // ObjNotLoad
                 nop_command!(self, ObjNotLoad, i32)
@@ -1079,6 +1081,39 @@ mod gameplay_tests {
         assert_eq!(entry.get_next_cmd().unwrap().debug(), "SceCommandOpenPawnshop(1297)");
         assert_eq!(entry.program_counter, 8);
         assert!(entry.get_next_cmd().is_none());
+    }
+
+    #[test]
+    #[ignore = "requires PAL3_ASSET_PATH; Q12 procedure 1302"]
+    fn shipped_q12_field_event_decodes_both_resource_and_notice_sequences() {
+        let root = std::env::var("PAL3_ASSET_PATH").unwrap();
+        let vfs = packfs::init_virtual_fs(root, None);
+        let sce = Rc::new(crate::openpal3::loaders::sce_loader::sce_load_from_file(
+            &vfs, "/scene/Q12/Q12.sce",
+        ));
+        let mut context = SceProcContext::new_from_id(sce, 1302);
+        let mut first = vec![];
+        for (write, notices, end) in [(7096, 7180, 7241), (7421, 7465, 7526)] {
+            context.jump_to(write);
+            for expected in [
+                "SceCommandSetRoleAtt(0, 0, 1)",
+                "SceCommandSetRoleAtt(0, 2, 1)",
+                "SceCommandFullRoleAtt { role_id: 0, attribute: 1 }",
+            ] {
+                assert_eq!(context.get_next_cmd().unwrap().debug(), expected);
+            }
+            assert_eq!(context.program_counter, write as usize + 44);
+            context.jump_to(notices);
+            let lines: Vec<_> = (0..3).map(|_| context.get_next_cmd().unwrap().debug()).collect();
+            assert!(lines.iter().all(|line| line.starts_with("SceCommandScriptNotice(")));
+            assert!(lines.windows(2).all(|pair| pair[0] != pair[1]));
+            assert_eq!(context.program_counter, end);
+            if first.is_empty() {
+                first = lines;
+            } else {
+                assert_eq!(lines, first);
+            }
+        }
     }
 
     #[test]

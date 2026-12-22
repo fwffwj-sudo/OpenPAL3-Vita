@@ -460,6 +460,19 @@ impl StatsState {
         }
     }
 
+    /// SCE 41 (0x40cbd0) writes a single current value, without the
+    /// equipment or item path's clamp of all three resources.
+    pub(crate) fn set_script_resource(&mut self, role: i32, selector: i32, value: i32) -> bool {
+        let Some(character) = self.characters.get_mut(role as u16 as usize) else {
+            return false;
+        };
+        let Ok(resource) = Resource::try_from(selector) else {
+            return false;
+        };
+        *character.current.get_mut(resource) = value;
+        true
+    }
+
     pub fn set_resource(
         &mut self,
         role_id: i32,
@@ -627,6 +640,24 @@ fn native_round(value: f64) -> i32 {
 mod tests {
     use super::*;
     use crate::openpal3::loaders::stats::test_data;
+
+    #[test]
+    fn q12_script_writes_one_pool_at_a_time_and_restores_only_qi() {
+        let data = test_data();
+        let mut stats = StatsState::default();
+        let mut expected = stats.clone();
+        let qi = stats.attributes(0, &data).unwrap().qi;
+        assert!(stats.set_script_resource(0, 1, 9000));
+        assert!(stats.set_script_resource(0, 0, 1));
+        assert!(stats.set_script_resource(0, 2, 1));
+        assert_eq!(stats.character(0).unwrap().current(), Resources { hp: 1, qi: 9000, mp: 1 });
+        assert!(stats.restore_resource(0, Resource::Qi, &data));
+        expected.characters[0].current = Resources { hp: 1, qi, mp: 1 };
+        assert_eq!(stats, expected);
+        assert!(!stats.set_script_resource(6, 0, 0));
+        assert!(!stats.set_script_resource(0, 3, 0));
+        assert_eq!(stats, expected);
+    }
 
     #[test]
     fn native_inventory_recommendation_weights_poison_twelve_times_without_scaling_deficits() {

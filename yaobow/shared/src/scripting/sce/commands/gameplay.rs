@@ -293,6 +293,43 @@ impl SceCommand for SceCommandAddMoney {
 }
 
 #[derive(Debug, Clone)]
+pub struct SceCommandSetRoleAtt(i32, i32, i32);
+
+impl SceCommandSetRoleAtt {
+    pub fn new(role: i32, selector: i32, value: i32) -> Self { Self(role, selector, value) }
+}
+
+impl SceCommand for SceCommandSetRoleAtt {
+    fn update(&mut self, _: ComRc<ISceneManager>, _: &Ui, state: &mut SceState, _: f32) -> bool {
+        if state.asset_mgr().game() == GameType::PAL3 {
+            let Self(role, selector, value) = *self;
+            let applied = state.global_state_mut().persistent_state_mut().stats_mut()
+                .set_script_resource(role, selector, value);
+            log::info!("PAL3 SCE 41: role {role}, resource {selector}, value {value}, applied {applied}");
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SceCommandScriptNotice(String);
+
+impl SceCommandScriptNotice {
+    pub fn new(text: String) -> Self { Self(text) }
+}
+
+impl SceCommand for SceCommandScriptNotice {
+    fn update(&mut self, _: ComRc<ISceneManager>, _: &Ui, state: &mut SceState, _: f32) -> bool {
+        // 0x410360 appends type-1 notices at 24-pixel intervals. Q12/1302
+        // issues three in the same frame, so a single popup loses two lines.
+        if state.asset_mgr().game() == GameType::PAL3 {
+            state.show_reward_notices(vec![self.0.clone()]);
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct SceCommandFullRoleAtt {
     role_id: i32,
     attribute: i32,
