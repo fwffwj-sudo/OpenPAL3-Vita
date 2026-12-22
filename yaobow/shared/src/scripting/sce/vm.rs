@@ -369,6 +369,27 @@ impl SceProcContext {
         self.proc_id
     }
 
+    fn next_for_execution(&mut self) -> Option<Box<dyn SceCommand>> {
+        // This compact InvestHS procedure diverges from the main SCE table
+        // at +20. Do not apply the ambiguous prefix or guess its next opcode.
+        if self.program_counter == 0
+            && self.proc_id == 1001
+            && self.sce.proc_num == 2
+            && self.sce.proc_headers.first().is_some_and(|h| h.id == 0 && h.offset == 23)
+        {
+            let code = &self.sce.procs[&self.proc_id].inst;
+            if code.len() == 355
+                && code.starts_with(&[101, 0, 1, 0, 0, 0, 67, 0])
+                && code[20..24] == [0, 0, 5, 0]
+            {
+                self.program_counter = code.len();
+                log::warn!("PAL3 compact InvestHS 1001 has an unsupported instruction layout");
+                return Some(Box::new(SceCommandUnavailableActivity::Investment));
+            }
+        }
+        self.get_next_cmd()
+    }
+
     fn get_next_cmd(&mut self) -> Option<Box<dyn SceCommand>> {
         if self.proc_completed() {
             return None;
@@ -759,6 +780,18 @@ impl SceProcContext {
             }
             119 => {
                 // ShowChatRest
+                // T01/T02 contain only a length-prefixed path. They also
+                // lack Q07's three callback procedures (1406..1408).
+                let tail = &self.sce.procs[&self.proc_id].inst[self.program_counter..];
+                if let [lo, hi, path @ ..] = tail
+                    && access_local_var == 0
+                    && usize::from(u16::from_le_bytes([*lo, *hi])) == path.len()
+                    && path.starts_with(b"DealScript\\rest\\")
+                    && path.last() == Some(&0)
+                {
+                    self.program_counter += tail.len();
+                    return Some(Box::new(SceCommandUnavailableActivity::Lodging));
+                }
                 command!(
                     self,
                     SceCommandShowChatRest,
@@ -1087,7 +1120,11 @@ mod gameplay_tests {
             assert_eq!(header.name, shop.procs[&id].name);
         }
         // The older shop dialect diverges at byte 20. Only check its known prefix.
-        let mut ctx = SceProcContext::new_from_id(Rc::new(shop), 1001);
+        let shop = Rc::new(shop);
+        let mut entry = SceProcContext::new_from_id(shop.clone(), 1001);
+        assert_eq!(entry.next_for_execution().unwrap().debug(), "Investment");
+        assert!(entry.proc_completed());
+        let mut ctx = SceProcContext::new_from_id(shop, 1001);
         for pc in [6, 20] {
             assert!(ctx.get_next_cmd().is_some());
             assert_eq!(ctx.program_counter, pc);
@@ -1106,6 +1143,29 @@ mod gameplay_tests {
             assert_eq!(ctx.program_counter, at as usize + 24);
             assert!(ctx.get_next_cmd().is_some()); // ObjectMove
             assert_eq!(ctx.program_counter, at as usize + 48);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires PAL3_ASSET_PATH; lodging procedure with and without callbacks"]
+    fn shipped_lodging_short_records_do_not_consume_the_path_as_procedure_ids() {
+        let root = std::env::var("PAL3_ASSET_PATH").unwrap();
+        let vfs = packfs::init_virtual_fs(root, None);
+        for scene in ["T01", "T02", "Q07"] {
+            let path = format!("/scene/{scene}/{scene}.sce");
+            let sce = crate::openpal3::loaders::sce_loader::sce_load_from_file(&vfs, &path);
+            let mut ctx = SceProcContext::new_from_id(Rc::new(sce), 1404);
+            let cmd = ctx.next_for_execution().unwrap().debug();
+            if scene == "Q07" {
+                assert_eq!(ctx.program_counter, 46);
+                assert!(cmd.contains("enough_money_proc: 1406"));
+                assert!(cmd.contains("not_enough_money_proc: 1407"));
+                assert!(cmd.contains("after_rest_proc: 1408"));
+            } else {
+                assert_eq!(ctx.program_counter, 34);
+                assert_eq!(cmd, "Lodging");
+            }
+            assert!(ctx.proc_completed());
         }
     }
 
@@ -1141,6 +1201,7 @@ mod gameplay_tests {
                     assert!(ctx.get_next_cmd().is_none());
                     continue;
                 }
+                Lodging | Investment => unreachable!(),
             }
             assert_eq!(
                 ctx.get_next_cmd().unwrap().debug(),
@@ -1582,7 +1643,7 @@ impl SceExecutionContext {
             }
         }
 
-        self.proc_stack.last_mut().and_then(|p| p.get_next_cmd())
+        self.proc_stack.last_mut().and_then(|p| p.next_for_execution())
     }
 
     fn proc_begin(&self, proc_id: u32, global_state: &mut GlobalState) {
