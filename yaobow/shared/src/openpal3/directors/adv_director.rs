@@ -499,14 +499,12 @@ impl AdventureDirectorProps {
         let role = RoleController::get_role_controller(role_entity.clone()).unwrap();
         role.inner::<RoleController>().set_active(true);
         if global_state.asset_mgr().game() == crate::GameType::PAL3 {
-            role.inner::<RoleController>().set_nav_layer(
-                global_state
-                    .persistent_state()
-                    .nav_layer()
-                    .min(scn.nav().layer_count().saturating_sub(1)),
-            );
+            let mut saved = global_state.persistent_state_mut();
+            let layer = saved.nav_layer().min(scn.nav().layer_count().saturating_sub(1));
+            role.inner::<RoleController>().set_nav_layer(layer);
+            saved.set_nav_layer(layer);
         }
-        let mut position = global_state.persistent_state_mut().position();
+        let mut position = global_state.persistent_state().position();
         if let Some(bank) = scn.restore_jump_bank(role.inner::<RoleController>().nav_layer(), position) {
             log::info!("PAL3 restored legacy creek position {position:?} to {bank:?}");
             position = bank;
@@ -596,6 +594,29 @@ impl AdventureDirectorProps {
 
         if !scene.treasure_mouse_active() {
             self.track_field_camera(&position);
+        }
+    }
+
+    // Layer strips and ladders run after the frame's mechanism snapshot.
+    // Saving before the next tick must see the landing, not the approach.
+    fn place_field_player(&mut self, position: Vec3, switch_layer: bool) {
+        let layer = self.scene_manager.resolve_role_mut_do(
+            self.sce_vm.state(),
+            -1,
+            |entity, controller| {
+                if switch_layer {
+                    controller.switch_nav_layer();
+                }
+                entity.transform().borrow_mut().set_position(&position);
+                controller.nav_layer()
+            },
+        );
+        if let Some(layer) = layer
+            && self.sce_vm.state().asset_mgr().game() == crate::GameType::PAL3
+        {
+            let mut saved = self.sce_vm.global_state_mut().persistent_state_mut();
+            saved.set_position(position);
+            saved.set_nav_layer(layer);
         }
     }
 
@@ -956,18 +977,7 @@ impl AdventureDirectorProps {
                 }
 
                 if d > 0.0 {
-                    let e = self
-                        .scene_manager
-                        .get_resolved_role(self.sce_vm.state(), -1)
-                        .unwrap();
-                    let r = RoleController::get_role_controller(e).unwrap();
-                    r.inner::<RoleController>().switch_nav_layer();
-                    self.scene_manager
-                        .get_resolved_role(self.sce_vm.state(), -1)
-                        .unwrap()
-                        .transform()
-                        .borrow_mut()
-                        .set_position(&test_coord);
+                    self.place_field_player(test_coord, true);
                     self.layer_switch_triggered = true;
                 }
             }
@@ -1036,21 +1046,7 @@ impl AdventureDirectorProps {
                         &new_layer, &new_position
                     );
 
-                    if new_layer {
-                        let e = self
-                            .scene_manager
-                            .get_resolved_role(self.sce_vm.state(), -1)
-                            .unwrap();
-                        let r = RoleController::get_role_controller(e).unwrap();
-                        r.inner::<RoleController>().switch_nav_layer();
-                    }
-
-                    self.scene_manager
-                        .get_resolved_role(self.sce_vm.state(), -1)
-                        .unwrap()
-                        .transform()
-                        .borrow_mut()
-                        .set_position(&new_position);
+                    self.place_field_player(new_position, new_layer);
                 }
                 Some(LadderTestResult::SceProc(proc_id)) => {
                     debug!("Ladder detected, proc_id {}", &proc_id);

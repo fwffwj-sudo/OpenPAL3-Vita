@@ -21,9 +21,19 @@ impl SceCommand for SceCommandRoleSetLayer {
         state: &mut SceState,
         _delta_sec: f32,
     ) -> bool {
-        scene_manager.resolve_role_mut_do(state, self.role_id, |_e, r| {
-            r.set_nav_layer(self.layer as usize)
+        let layer = self.layer as usize;
+        let applied = scene_manager.resolve_role_mut_do(state, self.role_id, |_, role| {
+            role.set_nav_layer(layer);
         });
+        if applied.is_some()
+            && state.asset_mgr().game() == crate::GameType::PAL3
+            && (self.role_id == -1 || self.role_id == state.global_state().role_controlled())
+        {
+            state
+                .global_state_mut()
+                .persistent_state_mut()
+                .set_nav_layer(layer);
+        }
         true
     }
 }

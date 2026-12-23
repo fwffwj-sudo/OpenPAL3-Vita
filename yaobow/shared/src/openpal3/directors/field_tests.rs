@@ -222,3 +222,5 @@ impl Drop for TestSlot {
 mod dock_tests;
 #[path = "m23_tests.rs"]
 mod m23_tests;
+#[path = "state_tests.rs"]
+mod state_tests;
