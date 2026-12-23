@@ -92,6 +92,44 @@ fn checkpoint(slot: &Slot, state: &PersistentState) -> PersistentState {
 }
 
 #[test]
+fn zero_proceeds_sale_removes_only_the_sold_items_after_reload() {
+    let slot = Slot::new();
+    for id in [6509, 6516, 6522, 6523, 6527] {
+        let mut state = PersistentState::new(PAL3_APP_NAME.into());
+        state.set_scene_name("Q01".into(), "yn02".into());
+        state.add_money(900);
+        for item in [6306, id, 6202] {
+            state
+                .inventory
+                .add_stack(item, if item == id { 2 } else { 1 });
+        }
+        assert_eq!(state.shop_quantity_limit(id, 0, false), 2);
+        let before = state.battle_fields();
+        assert!(!state.trade_shop_item(id, 0, 1, true));
+        assert!(!state.trade_shop_item(id, -1, 1, false));
+        assert!(!state.trade_shop_item(id, 0, 0, false));
+        assert!(!state.trade_shop_item(id, 0, 3, false));
+        assert_eq!(state.battle_fields(), before);
+        for remaining in [1, 0] {
+            assert!(state.trade_shop_item(id, 0, 1, false));
+            state = checkpoint(&slot, &state);
+            assert_eq!(state.inventory.quantity(id), remaining);
+            assert_eq!(state.money(), 900);
+        }
+        assert!(!state.trade_shop_item(id, 0, 1, false));
+        assert_eq!(
+            state
+                .inventory
+                .stacks()
+                .iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>(),
+            [6306, 6202]
+        );
+    }
+}
+
+#[test]
 fn purchases_and_recruitment_resume_once_from_current_and_legacy_slots() {
     for legacy in [false, true] {
         let slot = Slot::new();

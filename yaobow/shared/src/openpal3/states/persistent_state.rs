@@ -415,8 +415,13 @@ impl PersistentState {
         use super::inventory::STACK_LIMIT;
 
         let owned = self.inventory.quantity(id);
-        if price <= 0 || owned < 0 {
+        if price < 0 || owned < 0 {
             return 0;
+        }
+        // PAL3 0x476b7c / 0x475556: selling a one-coin item removes it
+        // even when the half-price proceeds round down to zero.
+        if price == 0 {
+            return if buying { 0 } else { owned.min(STACK_LIMIT) };
         }
         if buying {
             (STACK_LIMIT - owned).max(0).min(self.money / price).max(0)

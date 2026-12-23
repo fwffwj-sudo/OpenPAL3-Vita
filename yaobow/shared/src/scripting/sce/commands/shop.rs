@@ -143,7 +143,7 @@ impl SceCommand for SceCommandOpenShop {
         } else {
             persistent.inventory().stacks().iter().filter_map(|stack| {
                 let item = data.item(stack.id)?;
-                (stack.count > 0 && item.price > 0).then_some((item, (item.price / 2).max(1)))
+                (stack.count > 0 && item.price > 0).then_some((item, item.price / 2))
             }).collect()
         };
         let merchant = catalog.merchant.clone();

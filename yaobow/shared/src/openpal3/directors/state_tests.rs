@@ -270,6 +270,28 @@ fn shipped_shop_cancel_held_confirm_and_reload_apply_each_trade_once() {
         let mut expected = before;
         expected.money = 950;
         assert_eq!(state().battle_fields(), expected);
+
+        // Native sale panel 3 truncates a one-coin tag to zero proceeds.
+        let item = data.item(6509).unwrap();
+        assert_eq!((item.category, item.price), (12, 1));
+        assert!(
+            route
+                .director
+                .sce_vm_mut()
+                .global_state_mut()
+                .persistent_state_mut()
+                .grant_world_item(6509, &data)
+        );
+        let mut shop = open();
+        assert!(!frame(&mut shop));
+        for key in [Key::GamePadWest, Key::GamePadDPadDown, Key::GamePadEast] {
+            route.input.borrow().tap(key);
+            assert!(!frame(&mut shop));
+        }
+        route.input.borrow().tap(Key::GamePadSouth);
+        assert!(frame(&mut shop));
+        assert_eq!(state().money(), 950);
+        assert_eq!(state().battle_fields(), expected);
         state().try_save(1).unwrap();
         drop(route);
         let restored = load();
