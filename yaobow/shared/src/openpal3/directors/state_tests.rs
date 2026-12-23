@@ -127,10 +127,11 @@ fn shipped_script_layer_only_tracks_the_controlled_role() {
         });
         check_layer(&route, slot.app(), 0);
         control(1);
-        check_layer(&route, slot.app(), 1);
-        control(0);
+        // SCE 204 copies the outgoing player's pose and layer over role 1's.
         check_layer(&route, slot.app(), 0);
         set(-1, 1);
+        check_layer(&route, slot.app(), 1);
+        control(0);
         check_layer(&route, slot.app(), 1);
         set(0, 0);
         check_layer(&route, slot.app(), 0);
@@ -144,6 +145,87 @@ fn shipped_script_layer_only_tracks_the_controlled_role() {
                 .set_nav_layer(99);
             props.restore_scene();
         }
+        check_layer(&route, slot.app(), 1);
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_script_control_hands_off_pose_but_loading_keeps_the_saved_player() {
+    use crate::scripting::sce::commands::SceCommandRoleCtrl;
+
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let mut seed = PersistentState::new(slot.app().into());
+        seed.set_scene_name("M01".into(), "3".into());
+        seed.party_mut().set_in_team(2, true);
+        seed.try_save(1).unwrap();
+        let load =
+            || Route::load_with_audio(slot.app(), assets, ui, "wg005", Default::default(), NoHooks);
+        let route = load();
+        let component = route.manager.scn_scene().unwrap();
+        let scene = component.inner::<ScnScene>();
+        let control = |id| {
+            ui.update(1. / 30., |frame| {
+                assert!(SceCommandRoleCtrl::new(id).update(
+                    route.manager.clone(),
+                    frame,
+                    route.director.sce_vm_mut().state_mut(),
+                    0.
+                ));
+            });
+        };
+        let landing = scene.nav_coord_to_scene_coord(1, 39., 94.);
+        for from in 0..5 {
+            for to in 0..5 {
+                for layer in 0..=1 {
+                    control(from);
+                    let source = scene.get_role_entity(from).unwrap();
+                    let target = scene.get_role_entity(to).unwrap();
+                    let source_ctrl = RoleController::get_role_controller(source.clone()).unwrap();
+                    let target_ctrl = RoleController::get_role_controller(target.clone()).unwrap();
+                    target_ctrl
+                        .inner::<RoleController>()
+                        .set_nav_layer(1 - layer);
+                    target
+                        .transform()
+                        .borrow_mut()
+                        .set_position(&Vec3::new(7., 8., 9.));
+                    source_ctrl.inner::<RoleController>().set_nav_layer(layer);
+                    source
+                        .transform()
+                        .borrow_mut()
+                        .set_position(&landing)
+                        .look_at(&Vec3::new(landing.x + 1., landing.y, landing.z + 1.));
+                    let pose = *source.transform().borrow().matrix();
+                    control(to);
+                    assert_eq!(
+                        source_ctrl.inner::<RoleController>().is_active(),
+                        from == to
+                    );
+                    assert!(target_ctrl.inner::<RoleController>().is_active());
+                    assert_eq!(target_ctrl.inner::<RoleController>().nav_layer(), layer);
+                    for row in 0..4 {
+                        assert_eq!(target.transform().borrow().matrix()[row], pose[row]);
+                    }
+                    let vm = route.director.sce_vm();
+                    let s = vm.global_state().persistent_state();
+                    assert_eq!(s.role_controlled(), to);
+                    assert_eq!(s.nav_layer(), layer);
+                    assert_eq!(Vec3::sub(&s.position(), &landing).norm(), 0.);
+                    assert_eq!(s.battle_fields(), seed.battle_fields());
+                }
+            }
+        }
+        control(2);
+        check_layer(&route, slot.app(), 1);
+        drop(component);
+        drop(route);
+        let route = load();
+        let vm = route.director.sce_vm();
+        assert_eq!(vm.global_state().role_controlled(), 2);
+        let restored = route.director.controlled_role_position().unwrap();
+        assert_eq!(Vec3::sub(&restored, &landing).norm(), 0.);
         check_layer(&route, slot.app(), 1);
     });
 }
