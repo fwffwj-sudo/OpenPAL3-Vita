@@ -187,6 +187,7 @@ pub struct BattleArena {
     pub selection: ArenaSelection,
     pub rest_positions: [Option<Vec3>; ACTOR_SLOTS],
     party_positions: [Vec3; 6],
+    combined_positions: [Vec3; 6],
     enemy_positions: [Vec3; ACTOR_SLOTS - 5],
     actors: [Option<ComRc<IEntity>>; ACTOR_SLOTS],
 }
@@ -270,9 +271,92 @@ impl BattleArena {
             selection,
             rest_positions,
             party_positions,
+            combined_positions: config.party_positions(0),
             enemy_positions: std::array::from_fn(|i| config.positions[5 + i]),
             actors: std::array::from_fn(|_| None),
         })
+    }
+
+    /// 0x508930 reads +19c4 even for empty enemy slots. The neutral
+    /// point is FiveLineup on the party side, slot ten on the enemy side.
+    pub(super) fn spell_anchors(&self) -> super::effect_playback::SpellVisualAnchors {
+        let native = |point| {
+            let p = super::movement::reflected(point);
+            [p.x, p.y, p.z]
+        };
+        super::effect_playback::SpellVisualAnchors {
+            party_lineup: native(self.party_positions[5]),
+            enemy_reference: native(self.enemy_positions[5]),
+            actor_rest: std::array::from_fn(|slot| {
+                self.rest_positions[slot]
+                    .or_else(|| (slot >= 5).then(|| self.enemy_positions[slot - 5]))
+                    .map(native)
+            }),
+        }
+    }
+
+    // 0x4ff3d0 uses +5c + formation * 12, the unrotated RolePos table.
+    // Rest coordinates stay unchanged and are restored by 0x4ff740.
+    pub(super) fn stage_combination(
+        &self,
+        battle: &super::battle::BattleState,
+        target: Option<usize>,
+    ) -> Result<()> {
+        for slot in 0..5 {
+            // 0x4ff416 tests +241 and +242. The enemy reference below
+            // uses +241, !+598 and the independent model flag +110.
+            if !battle.actor(slot).is_some_and(|a| a.vitals.enabled) {
+                continue;
+            }
+            let Some(entity) = self.actor(slot) else {
+                continue;
+            };
+            let position = battle
+                .formation_slot(slot)
+                .and_then(|i| i.checked_sub(1))
+                .and_then(|i| self.combined_positions.get(usize::from(i)))
+                .context("No staging position for combination member")?;
+            let transform = entity.transform();
+            let mut pose = transform.borrow_mut();
+            pose.set_position(position);
+            apply_heading(&mut pose, rest_yaw(slot));
+        }
+        if let Some(target) = target.filter(|&slot| slot != 10) {
+            if let Some(entity) = self.actor(10)
+                && battle.actor(10).is_some_and(|a| !a.vitals.removed)
+                && battle.feedback.model_enabled(10)
+            {
+                entity
+                    .transform()
+                    .borrow_mut()
+                    .set_position(&self.enemy_positions[5]);
+                entity.set_visible(false);
+            }
+            if let Some(entity) = self.actor(target) {
+                entity
+                    .transform()
+                    .borrow_mut()
+                    .set_position(&self.enemy_positions[5]);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn restore_combination(&self, battle: &super::battle::BattleState) {
+        for slot in 0..ACTOR_SLOTS {
+            let Some(actor) = battle.actor(slot).filter(|a| !a.vitals.removed) else {
+                continue;
+            };
+            if let Some((entity, position)) = self.actor(slot).zip(self.rest_positions[slot]) {
+                let transform = entity.transform();
+                let mut pose = transform.borrow_mut();
+                pose.set_position(&position);
+                apply_heading(&mut pose, rest_yaw(slot));
+                if slot == 10 && actor.vitals.enabled {
+                    entity.set_visible(true)
+                }
+            }
+        }
     }
 
     pub(super) fn sync_party_formation(&mut self, formation: [Option<u8>; 5]) {
@@ -402,8 +486,23 @@ impl BattleArena {
             .map_err(|error| anyhow::anyhow!("Invalid melee command: {error:?}"))?;
         let result = (|| {
             let entity = self.actor(source).context("Missing melee source")?;
-            let contact = if tasks.is_idle() {
-                self.melee_contact(commands.battle(), source, target)?
+            let actor = commands
+                .battle()
+                .actor(source)
+                .context("Missing melee actor")?;
+            let contact = if MeleePresentation::aims_from_rest(source, actor) {
+                self.actor(target)
+                    .context("Missing ranged target")?
+                    .transform()
+                    .borrow()
+                    .position()
+            } else if tasks.is_idle() {
+                self.attack_contact(
+                    commands.battle(),
+                    source,
+                    target,
+                    commands.melee_contact_mask(id),
+                )?
             } else {
                 entity.transform().borrow().position()
             };
@@ -421,6 +520,54 @@ impl BattleArena {
             let _ = commands.cancel(id);
         }
         result
+    }
+
+    pub(super) fn attack_contact(
+        &self,
+        battle: &super::battle::BattleState,
+        source: usize,
+        target: usize,
+        mask: Option<u16>,
+    ) -> Result<Vec3> {
+        let Some(mask) = mask else {
+            return self.melee_contact(battle, source, target);
+        };
+        let (first, other) = battle
+            .attack_contact_slots(mask)
+            .context("Empty attack group")?;
+        let position = |slot: usize| {
+            // 0x4fbff5 still installs a rest position in empty enemy slots.
+            self.rest_positions[slot]
+                .or_else(|| (slot >= 5).then(|| self.enemy_positions[slot - 5]))
+                .context("Missing attack rest position")
+        };
+        let start = self
+            .actor(source)
+            .context("Missing melee source")?
+            .transform()
+            .borrow()
+            .position();
+        let actor = battle.actor(source).context("Missing melee actor")?;
+        let radii = if other.is_some() {
+            (0., 0.)
+        } else {
+            let target_radius = if first == 10 && self.actor(first).is_none() {
+                // Slots 5 and 7 bracket an unoccupied middle. No model
+                // bounds are available for that virtual anchor.
+                0.
+            } else {
+                self.actor_contact_radius(first)?
+            };
+            (self.actor_contact_radius(source)?, target_radius)
+        };
+        super::movement::group_contact_point(
+            start,
+            position(first)?,
+            other.map(position).transpose()?,
+            radii.0,
+            radii.1,
+            source == 4 && actor.weapon_subtype == 1,
+        )
     }
 
     pub(super) fn melee_contact(

@@ -1,6 +1,13 @@
+#[path = "escape.rs"]
+pub(super) mod escape;
+#[path = "party_commands.rs"]
+pub(super) mod party_commands;
+#[path = "technique_commands.rs"]
+mod technique_commands;
+
 use super::{
     ai::{AiError, EnemyAction, EnemyAiProfile},
-    battle::{AttackError, AttackReport, BattleState, RecoveryEffect},
+    battle::{AttackError, AttackReport, BattleState},
     casting::{
         SpellAnimationSignals, SpellPresentation, SpellPresentationPlan, SpellPresentationSignals,
         SpellPresentationStep, SpellTiming, begin_preparation, enemy_cast_animation,
@@ -30,7 +37,7 @@ impl AttackMarkers {
     // Original gbengine.dll 0x100277e0, stored by PAL3 0x509390/0x50939d.
     pub const NATIVE: Self = Self {
         primary: 0x776f726b,
-        secondary: 0x6f726bce,
+        secondary: 0x20766698, // gbGfxManager initializes the CRC table for work1.
     };
 
     pub fn event_id(name: &str) -> Option<i32> {
@@ -68,6 +75,12 @@ pub enum CommandError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandEvent {
+    Combined {
+        original: ActionId,
+        id: ActionId,
+        source: usize,
+        spell_id: u32,
+    },
     Started {
         id: ActionId,
         source: usize,
@@ -137,7 +150,8 @@ pub struct AcceptedTurn {
     pub processed: i32,
     pub poison: Vec<PoisonTick>,
     pub fire_hide_expired: bool,
-    pub escaped: bool,
+    /// Group 21 was allocated. Actual removal waits for the actor callback.
+    pub started_departure: bool,
     pub summoned: Option<usize>,
 }
 
@@ -145,6 +159,7 @@ pub struct AcceptedTurn {
 pub struct TurnReport {
     pub turns: Vec<AcceptedTurn>,
     pub round_limit_reached: bool,
+    pub departures: [bool; ACTOR_SLOTS],
 }
 
 impl TurnReport {
@@ -158,14 +173,56 @@ impl TurnReport {
 enum CommandKind {
     Attack,
     Defend,
+    Confirm,
     Spell,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum CastKind {
+pub(super) enum CastKind {
     Magic,
     Skill,
     Item,
+    Sword,
+    Combined,
+}
+
+// The PC separates the queue callback, the group and its first task.
+// Replacing a slot has a different effect at each of these boundaries.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum CastDispatch {
+    #[default]
+    Preparing,
+    Handoff,
+    Unclaimed,
+    Claimed,
+    CancelledBeforeClaim,
+    ClaimedAfterCancellation,
+}
+
+impl CastDispatch {
+    fn claim(&mut self) {
+        *self = match self {
+            Self::Unclaimed => Self::Claimed,
+            Self::CancelledBeforeClaim => Self::ClaimedAfterCancellation,
+            _ => *self,
+        };
+    }
+
+    fn cancelled(self) -> bool {
+        matches!(
+            self,
+            Self::CancelledBeforeClaim | Self::ClaimedAfterCancellation
+        )
+    }
+}
+
+impl PendingSpell {
+    fn ready(&self) -> bool {
+        !matches!(
+            self.dispatch,
+            CastDispatch::Preparing | CastDispatch::Handoff
+        )
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -175,7 +232,7 @@ struct PendingSpell {
     spell_id: u32,
     rank: u8,
     targets: SpellTargets,
-    ready: bool,
+    dispatch: CastDispatch,
     presentation: Option<SpellPresentation>,
 }
 
@@ -184,6 +241,8 @@ struct PendingCommand {
     id: ActionId,
     automatic: bool,
     target_was_dying: bool,
+    retained_anchor: bool,
+    attack_mask: u16,
     source: usize,
     target: usize,
     started: bool,
@@ -199,6 +258,9 @@ struct PendingCommand {
 /// Command flow driven by native meter phases and explicit presentation signals.
 pub struct BattleCommands {
     battle: BattleState,
+    escape: escape::EscapeState,
+    manual: party_commands::Manual,
+    theft_notice_available: bool,
     target_at_rest: [bool; ACTOR_SLOTS],
     queue: [Option<PendingCommand>; 1024],
     next_id: u64,
@@ -212,6 +274,9 @@ impl BattleCommands {
     pub fn new(battle: BattleState) -> Self {
         Self {
             battle,
+            escape: escape::EscapeState::default(),
+            manual: party_commands::Manual::default(),
+            theft_notice_available: true,
             target_at_rest: [true; ACTOR_SLOTS],
             queue: [None; 1024],
             next_id: 0,
@@ -222,8 +287,154 @@ impl BattleCommands {
         }
     }
 
+    pub(super) fn install_staged_inventory(
+        &mut self,
+        settlement: &super::settlement::BattleSettlement,
+        data: &crate::openpal3::loaders::stats::StatsData,
+    ) {
+        settlement.install_staged_inventory(&mut self.battle, data);
+    }
+
+    pub(super) fn set_theft_notice_available(&mut self, available: bool) {
+        self.theft_notice_available = available;
+    }
+
+    pub(super) fn begin_feedback(&mut self, now: f32, models: [bool; ACTOR_SLOTS]) {
+        self.battle.feedback.resume(now, models);
+    }
+
+    pub(super) fn feedback_model(&mut self, slot: usize, enabled: bool) {
+        self.battle.feedback.set_model(slot, enabled);
+    }
+
+    pub(super) fn take_revivals(&mut self) -> [bool; ACTOR_SLOTS] {
+        std::mem::take(&mut self.battle.revival_requests)
+    }
+
+    pub(super) fn feedback_group(&mut self, slot: usize, active: bool) {
+        if active {
+            self.battle.feedback.claim(slot)
+        } else {
+            self.battle.feedback.release(slot)
+        }
+    }
+
+    pub(super) fn scan_feedback(
+        &mut self,
+        arena: &super::arena::BattleArena,
+        range: std::ops::Range<usize>,
+        capacity: usize,
+    ) -> anyhow::Result<Vec<(usize, bool)>> {
+        self.battle.scan_feedback(arena, range, capacity)
+    }
+
+    pub(super) fn finish_feedback(&mut self, delta: f64) {
+        self.battle.feedback.end_frame(delta);
+    }
+
     pub fn battle(&self) -> &BattleState {
         &self.battle
+    }
+
+    pub(super) fn move_party_member(&mut self, source: usize, slot: usize, to: u8) -> bool {
+        source < 5
+            && self.ready_actors().any(|i| i == source)
+            && self.battle.move_party_member(slot, to)
+    }
+
+    pub(super) fn confirm_formation(
+        &mut self,
+        source: usize,
+        before: [Option<u8>; 5],
+    ) -> Result<Option<ActionId>, CommandError> {
+        if source >= 5 || !self.ready_actors().any(|i| i == source) {
+            return Err(CommandError::NotReady);
+        }
+        // 0x4ddf4a compares positions on exit, not the number of drops.
+        if self.battle.party_formation() == before {
+            return Ok(None);
+        }
+        self.insert_command(source, source, CommandKind::Confirm)
+            .map(Some)
+    }
+
+    pub(super) fn queue_protect(
+        &mut self,
+        source: usize,
+        target: Option<usize>,
+    ) -> Result<ActionId, CommandError> {
+        if !self.ready_actors().any(|i| i == source) || !self.battle.can_open_protect(source) {
+            return Err(CommandError::NotReady);
+        }
+        if self.battle.protect_target() == target
+            || target.is_some_and(|slot| {
+                !(1..=3).contains(&slot)
+                    || !self
+                        .battle
+                        .actor(slot)
+                        .is_some_and(|ally| ally.vitals.enabled)
+            })
+        {
+            return Err(CommandError::Attack(AttackError::InvalidTarget));
+        }
+        let id = self.insert_command(source, target.unwrap_or(0), CommandKind::Confirm)?;
+        // 0x4dec61 commits the selection before submitting 0x10c.
+        self.battle.set_protect_target(target);
+        Ok(id)
+    }
+
+    pub(super) fn protection_approach(
+        &mut self,
+        id: ActionId,
+        frame: &super::battle::protection::ProtectionFrame,
+    ) -> bool {
+        let Some(cmd) = self.find(id).ok().and_then(|i| self.queue[i]) else {
+            return false;
+        };
+        cmd.started
+            && cmd.kind == CommandKind::Attack
+            && self
+                .battle
+                .try_protect_approach(cmd.source, cmd.target, cmd.attack_mask, frame)
+    }
+
+    pub(super) fn melee_contact_mask(&self, id: ActionId) -> Option<u16> {
+        let cmd = self.queue[self.find(id).ok()?]?;
+        (!cmd.retained_anchor && !self.battle.single_weapon(cmd.source)).then_some(cmd.attack_mask)
+    }
+
+    pub(super) fn attack_targets_for_protection(&self, id: ActionId) -> u16 {
+        let Some(cmd) = self.find(id).ok().and_then(|i| self.queue[i]) else {
+            return 0;
+        };
+        // 0x4fcc50 uses the single index when present and only falls
+        // back to +0x1d for a group. A captured pattern of one is equivalent.
+        cmd.attack_mask
+    }
+
+    pub(super) fn interrupt_protection(&mut self) -> bool {
+        self.battle.interrupt_protection()
+    }
+
+    pub(super) fn scan_protection(
+        &mut self,
+        frame: &super::battle::protection::ProtectionFrame,
+        delta: f64,
+    ) -> anyhow::Result<super::battle::protection::ProtectionStep> {
+        self.battle.advance_protection(frame, delta)
+    }
+
+    pub(super) fn receive_stolen_item(
+        &mut self,
+        id: u32,
+        count: i32,
+        data: &crate::openpal3::loaders::stats::StatsData,
+    ) {
+        self.battle.item_bag.receive(id, count, data);
+    }
+
+    pub(super) fn release_cast_meter(&mut self, slot: usize) {
+        self.battle.timeline_mut().hold_actor(slot, false);
     }
 
     pub(super) fn set_party_group_active(&mut self, active: bool) {
@@ -240,29 +451,113 @@ impl BattleCommands {
     }
 
     pub(super) fn normalize_resources(&mut self) -> [bool; ACTOR_SLOTS] {
+        self.discard_replaced_actor_orders();
         self.battle.normalize_resources()
     }
 
     pub(super) fn refresh_enemy_priorities(&mut self) {
-        self.battle.refresh_enemy_priorities();
+        self.battle.refresh_priorities(|id| {
+            self.queue
+                .iter()
+                .flatten()
+                .any(|command| command.id.task_owner() == id)
+        });
     }
 
-    // A replacement keeps the battle clock and global round count. Pending
-    // orders aimed at the slot survive, orders issued by the old actor expire.
+    // A replacement keeps the battle clock, rounds and target indices.
+    // 0x5136d0 cancels existing groups, 0x509410 drops the old actor's
+    // owner. The pre-group cases are handled separately below.
     fn discard_replaced_actor_orders(&mut self) {
-        if std::mem::take(&mut self.battle.zhonglou_changed) {
-            self.discard_slot_orders(10);
+        let mut changed = std::mem::take(&mut self.battle.zhonglou_changed);
+        while changed != 0 {
+            let slot = changed.trailing_zeros() as usize;
+            changed &= changed - 1;
+            self.discard_slot_orders(slot);
         }
     }
 
     fn discard_slot_orders(&mut self, slot: usize) {
         self.processed_turns[slot] = 0;
         self.target_at_rest[slot] = true;
-        for command in &mut self.queue {
-            if command.is_some_and(|order| order.source == slot) {
-                *command = None;
+        self.manual.replacement();
+        let role = self.battle.actor(slot).and_then(|actor| actor.role_id);
+        for entry in &mut self.queue {
+            let Some(order) = entry.as_mut().filter(|order| order.source == slot) else {
+                continue;
+            };
+            if let Some(role_id) = role.filter(|_| slot >= 5) {
+                // 0x513fd0 does not recheck readiness before acquiring group 11.
+                if order.kind == CommandKind::Attack && !order.started {
+                    continue;
+                }
+                if let Some(spell) = order.spell.as_mut()
+                    && let Some(profile) = spell.profile.as_mut()
+                {
+                    match spell.dispatch {
+                        // A lower queue cell delays 0x514ae0 until the next scan.
+                        CastDispatch::Handoff => {}
+                        // 0x4fcd50 marks tasks +2b, but a pending 0x4fe550
+                        // still acquires the new actor. A busy 0x500220 may
+                        // wait past the effect mark before observing +2b.
+                        CastDispatch::Unclaimed | CastDispatch::CancelledBeforeClaim => {
+                            spell.dispatch = CastDispatch::CancelledBeforeClaim;
+                        }
+                        _ => {
+                            *entry = None;
+                            continue;
+                        }
+                    }
+                    // The packet retains its spell, rank and captured recipients.
+                    profile.role_id = role_id;
+                    continue;
+                }
             }
+            *entry = None;
         }
+    }
+
+    /// 0x514870 sets model mode 4 only after admission. It returns
+    /// to mode 2 before allocating 0x514ae0, even in a lower hole.
+    pub(super) fn preparing_magic(&self, id: ActionId) -> bool {
+        self.queue
+            .iter()
+            .flatten()
+            .find(|cmd| cmd.id == id)
+            .is_some_and(|cmd| {
+                cmd.started
+                    && cmd.spell.is_some_and(|s| {
+                        s.kind == CastKind::Magic && s.dispatch == CastDispatch::Preparing
+                    })
+            })
+    }
+
+    pub(super) fn surviving_order(&self, source: usize) -> Option<ActionId> {
+        self.queue
+            .iter()
+            .flatten()
+            .find(|order| {
+                order.source == source
+                    && ((!order.started && order.kind == CommandKind::Attack)
+                        || order
+                            .spell
+                            .is_some_and(|s| s.dispatch == CastDispatch::Handoff))
+            })
+            .map(|order| order.id)
+    }
+
+    pub(super) fn claim_cast(&mut self, id: ActionId) {
+        if let Ok(index) = self.find(id)
+            && let Some(spell) = self.queue[index].as_mut().and_then(|o| o.spell.as_mut())
+        {
+            spell.dispatch.claim();
+        }
+    }
+
+    pub(super) fn cancelled_before_claim(&self, id: ActionId) -> bool {
+        self.find(id)
+            .ok()
+            .and_then(|index| self.queue[index]?.spell)
+            .is_some_and(|s| s.dispatch.cancelled())
     }
 
     pub(super) fn clear_victory_invulnerability(&mut self) {
@@ -303,14 +598,24 @@ impl BattleCommands {
     pub fn ready_actors(&self) -> impl Iterator<Item = usize> + '_ {
         (0..ACTOR_SLOTS).filter(|&source| {
             self.is_ready(source)
-                && (source >= 5 || self.battle.actor(source).unwrap().automatic_control().is_none())
+                && (source >= 5
+                    || (!self.battle.tactics[source].automatic
+                        && self
+                            .battle
+                            .actor(source)
+                            .unwrap()
+                            .automatic_control()
+                            .is_none()))
         })
     }
 
     pub(super) fn is_ready(&self, source: usize) -> bool {
         self.active
             && self.battle.actor(source).is_some_and(|actor| {
-                actor.vitals.enabled && !actor.vitals.removed && actor.vitals.current.hp > 0
+                actor.vitals.enabled
+                    && !actor.vitals.removed
+                    && actor.vitals.current.hp > 0
+                    && !actor.escaping
                     && !actor.cannot_act()
             })
             && self.battle.timeline().meter(source).is_some_and(|meter| {
@@ -335,30 +640,21 @@ impl BattleCommands {
             return Ok(None);
         };
         let id = match order {
-            Order::Attack(target) => self.queue_attack_internal(
-                source, target, Some(AttackMarkers::NATIVE), true,
-            )?,
+            Order::Attack(target) => {
+                self.queue_attack_internal(source, target, Some(AttackMarkers::NATIVE), true)?
+            }
             Order::Cast { id, rank, targets } => {
                 let spell = data.magic(id).ok_or(CommandError::UnknownEffectLink)?;
                 self.insert_party_spell(source, spell, rank, targets, true)?
             }
-            Order::Throw { id: item_id, targets } => {
-                let id = self.insert_command(source, source, CommandKind::Spell)?;
-                let slot = self.find(id)?;
-                self.queue[slot].as_mut().unwrap().spell = Some(PendingSpell {
-                    profile: None,
-                    kind: CastKind::Item,
-                    spell_id: item_id,
-                    rank: 0,
-                    targets,
-                    ready: false,
-                    presentation: None,
-                });
-                id
-            }
+            Order::Throw {
+                id: item_id,
+                targets,
+            } => self.insert_item_command(source, item_id, targets)?,
         };
         let slot = self.find(id)?;
         self.queue[slot].as_mut().unwrap().automatic = true;
+        self.battle.register_party_order(id.task_owner());
         Ok(Some(id))
     }
 
@@ -371,7 +667,12 @@ impl BattleCommands {
 
     // 0x513b17 opens a manual prompt and returns from the entire slot loop.
     pub(super) fn stop_for_manual_prompt(&mut self, slot: usize) -> bool {
-        if slot < 5 && self.battle.actor(slot).is_some_and(|a| a.automatic_control().is_none())
+        if slot < 5
+            && !self.battle.tactics[slot].automatic
+            && self
+                .battle
+                .actor(slot)
+                .is_some_and(|a| a.automatic_control().is_none())
             && self.is_ready(slot)
         {
             self.battle.begin_party_decision();
@@ -384,14 +685,24 @@ impl BattleCommands {
         self.ready_actors().find(|&slot| slot < 5 && idle[slot])
     }
 
+    #[cfg(test)]
     pub(super) fn consume_recovery_stack(&mut self, id: u32) {
         self.battle.item_bag.consume_one(id);
     }
 
-    pub(super) fn use_recovery(&mut self, source: usize, target: usize, effect: RecoveryEffect) -> bool {
+    #[cfg(test)]
+    pub(super) fn use_recovery(
+        &mut self,
+        source: usize,
+        target: usize,
+        effect: super::battle::RecoveryEffect,
+    ) -> bool {
         if source >= 5
             || target >= 5
-            || self.battle.actor(source).is_none_or(|actor| actor.item_sealed())
+            || self
+                .battle
+                .actor(source)
+                .is_none_or(|actor| actor.item_sealed())
             || effect.amounts.into_iter().any(|amount| amount < 0)
             || !self.ready_actors().any(|actor| actor == source)
             || !self.battle.can_receive_recovery(target, effect)
@@ -403,6 +714,22 @@ impl BattleCommands {
         true
     }
 
+    // 0x500d50 removes issued commands for each other enabled party
+    // member. Orders merely targeting a departing actor are left intact.
+    pub(super) fn leave_for_escape(&mut self, slot: usize) {
+        debug_assert!(slot < 5);
+        for command in &mut self.queue {
+            if command.is_some_and(|c| c.source == slot) {
+                *command = None;
+            }
+        }
+        self.battle.set_defending(slot, false);
+        if slot == 0 {
+            self.battle.cancel_protection();
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn try_player_escape(&mut self, source: usize) -> Option<bool> {
         if source >= 5 || !self.ready_actors().any(|actor| actor == source) {
             return None;
@@ -441,6 +768,10 @@ impl BattleCommands {
         command.markers = markers;
         command.automatic = automatic;
         command.target_was_dying = target_was_dying;
+        command.attack_mask = self.battle.attack_mask(source, target);
+        if !automatic {
+            self.remember_melee(source, target);
+        }
         Ok(id)
     }
 
@@ -466,16 +797,23 @@ impl BattleCommands {
         // 0x513fd0 can launch group 11 during the same native queue pass,
         // before HP normalization. Preserve only this already accepted target
         // across the host's deferred start. Hit markers still check enabled.
-        let target_was_dying = source >= 5 && markers == Some(AttackMarkers::NATIVE)
-            && self.battle.pending_death(target);
+        let target_was_dying =
+            markers == Some(AttackMarkers::NATIVE) && self.battle.pending_death(target);
         self.battle
             .validate_physical(source, target, automatic, target_was_dying)
             .map_err(CommandError::Attack)?;
-        if !self.battle.actor(target).unwrap().vitals.enabled {
+        let recipient = self.battle.actor(target).unwrap();
+        // 0x4f7820 follows the original index on confused single attacks.
+        // The row/column filter has already removed departing targets.
+        let confused_ally = source >= 5 && target >= 5 && automatic;
+        if !recipient.vitals.enabled || (recipient.escaping && !confused_ally) {
             return Err(CommandError::Attack(AttackError::InvalidTarget));
         }
         let actor = self.battle.actor(source).unwrap();
-        if source < 5 && actor.automatic_control().is_some() != automatic {
+        if source < 5
+            && (actor.automatic_control().is_some() || self.battle.tactics[source].automatic)
+                != automatic
+        {
             return Err(CommandError::NotReady);
         }
         if markers.is_none() && source < 5 && actor.hit_divisor > 1 {
@@ -511,7 +849,9 @@ impl BattleCommands {
         if !self.ready_actors().any(|slot| slot == source) {
             return Err(CommandError::NotReady);
         }
-        self.insert_command(source, source, CommandKind::Defend)
+        let id = self.insert_command(source, source, CommandKind::Defend)?;
+        self.remember_defense(source);
+        Ok(id)
     }
 
     pub fn queue_enemy_spell(
@@ -558,7 +898,7 @@ impl BattleCommands {
             spell_id,
             rank,
             targets,
-            ready: false,
+            dispatch: Default::default(),
             presentation: None,
         });
         Ok(id)
@@ -597,21 +937,20 @@ impl BattleCommands {
             .map_err(CommandError::Ai)?;
         let control = self.battle.actor(source).unwrap().automatic_control();
         match choice {
-            Some(EnemyAction::Physical { target }) => self
-                .queue_attack_internal(source, target, markers, control.is_some())
-                .map(Some),
+            Some(EnemyAction::Physical { target }) => {
+                self.queue_selected_enemy_attack(source, target, markers, control.is_some())
+            }
             Some(EnemyAction::Spell { spell_id, target }) => {
-                let recovering = data.magic(spell_id).is_some_and(super::magic::enemy_hp_recovery);
+                let recovering = data
+                    .magic(spell_id)
+                    .is_some_and(super::magic::enemy_hp_recovery);
                 let targets = target.map_or_else(
                     || {
                         SpellTargets::Group(std::array::from_fn(|slot| {
-                            if recovering {
-                                slot >= 5 && self.battle.can_receive_enemy_healing(slot)
-                            } else {
-                                // 0x4f0830 includes fallen team members. Their
-                                // HP stays zero but damage rolls still advance.
-                                slot < 5 && self.battle.actor(slot).is_some_and(|a| !a.vitals.removed)
-                            }
+                            // 0x4f0830 includes full and fallen allies too.
+                            // They retain their position in the RNG sequence.
+                            (slot >= 5) == recovering
+                                && self.battle.actor(slot).is_some_and(|a| !a.vitals.removed)
                         }))
                     },
                     SpellTargets::Single,
@@ -621,7 +960,10 @@ impl BattleCommands {
                 let mut order = *profile;
                 if super::magic::POISON_CHOICES.contains(&spell_id)
                     && !order.spells.contains(&spell_id)
-                    && let Some(slot) = order.spells.iter_mut().find(|id| **id == super::magic::POISON_SELECTOR)
+                    && let Some(slot) = order
+                        .spells
+                        .iter_mut()
+                        .find(|id| **id == super::magic::POISON_SELECTOR)
                 {
                     *slot = spell_id;
                 }
@@ -688,10 +1030,32 @@ impl BattleCommands {
             .battle
             .choose_enemy_physical_with_rest(source, profile, at_rest)
             .map_err(CommandError::Ai)?;
-        let automatic = self.battle.actor(source).unwrap().automatic_control().is_some();
-        choice
-            .map(|target| self.queue_attack_internal(source, target, markers, automatic))
-            .transpose()
+        let automatic = self
+            .battle
+            .actor(source)
+            .unwrap()
+            .automatic_control()
+            .is_some();
+        match choice {
+            Some(target) => self.queue_selected_enemy_attack(source, target, markers, automatic),
+            None => Ok(None),
+        }
+    }
+
+    fn queue_selected_enemy_attack(
+        &mut self,
+        source: usize,
+        target: usize,
+        markers: Option<AttackMarkers>,
+        automatic: bool,
+    ) -> Result<Option<ActionId>, CommandError> {
+        // 0x513fd0 refuses to build group 11 when an entire row or column
+        // disappeared. The selection RNG stays consumed and the meter is full.
+        if self.battle.attack_mask(source, target) == 0 {
+            return Ok(None);
+        }
+        self.queue_attack_internal(source, target, markers, automatic)
+            .map(Some)
     }
 
     /// Native command handlers run before the meter update (0x513060).
@@ -718,7 +1082,7 @@ impl BattleCommands {
         processed_turns: [i32; ACTOR_SLOTS],
         silenced: [bool; ACTOR_SLOTS],
     ) -> Result<Vec<CommandEvent>, CommandError> {
-        self.advance_clock(now, processed_turns, silenced, true, false)
+        self.advance_clock(now, processed_turns, silenced, true)
     }
 
     pub(super) fn advance_trial_clock(
@@ -726,7 +1090,12 @@ impl BattleCommands {
         now: f32,
         advance_readiness: bool,
     ) -> Result<Vec<CommandEvent>, CommandError> {
-        self.advance_clock(now, self.processed_turns, [false; ACTOR_SLOTS], advance_readiness, true)
+        self.advance_clock(
+            now,
+            self.processed_turns,
+            [false; ACTOR_SLOTS],
+            advance_readiness,
+        )
     }
 
     fn advance_clock(
@@ -735,7 +1104,6 @@ impl BattleCommands {
         processed_turns: [i32; ACTOR_SLOTS],
         silenced: [bool; ACTOR_SLOTS],
         advance_readiness: bool,
-        dispatch_completed_charge: bool,
     ) -> Result<Vec<CommandEvent>, CommandError> {
         if !now.is_finite() || now < self.battle.timeline().time() {
             return Err(CommandError::InvalidClock);
@@ -746,7 +1114,17 @@ impl BattleCommands {
             let Some(mut command) = self.queue[slot] else {
                 continue;
             };
+            if command.source == 0
+                && self.battle.protection_owns_actor()
+                && (!command.started || command.spell.is_some_and(|spell| !spell.ready()))
+            {
+                // Group 18 owns the actor's playback, not its meter.
+                continue;
+            }
             if command.kind == CommandKind::Spell {
+                if self.try_combine(slot, command, &mut events)? {
+                    continue;
+                }
                 self.advance_spell_preparation(
                     slot,
                     command,
@@ -761,13 +1139,62 @@ impl BattleCommands {
                 }
                 continue;
             }
-            let validation = match command.kind {
-                CommandKind::Attack => self
-                    .battle
-                    .validate_physical(command.source, command.target, command.automatic, command.target_was_dying),
-                CommandKind::Defend => self.validate_defend(command.source),
-                CommandKind::Spell => unreachable!(),
-            };
+            if command.kind == CommandKind::Confirm {
+                // 0x5158f0 consumes the turn on a changed selection only.
+                self.battle.timeline_mut().reset_progress(command.source);
+                self.queue[slot] = None;
+                continue;
+            }
+            if command.kind == CommandKind::Attack {
+                // The single index is authoritative. Rows and columns
+                // carry -1 and require one eligible bit in the saved mask.
+                let anchor = (command.retained_anchor || self.battle.single_weapon(command.source))
+                    .then_some(command.target);
+                let mask = std::array::from_fn(|i| command.attack_mask & (1 << i) != 0);
+                if !self.battle.packet_has_target(anchor, mask) {
+                    self.battle.timeline_mut().hold_actor(command.source, false);
+                    self.queue[slot] = None;
+                    events.push(CommandEvent::Cancelled {
+                        id: command.id,
+                        reason: AttackError::InvalidTarget,
+                    });
+                    continue;
+                }
+            }
+            // 0x513fd0 tests the captured packet, then 0x4eea70 may
+            // convert it to a combined action even if the victim moved.
+            if self.try_combine(slot, command, &mut events)? {
+                continue;
+            }
+            let validation =
+                match command.kind {
+                    // 0x4f7820 accepts a saved index even after the
+                    // recipient has left. Hit gates still run at the marker.
+                    CommandKind::Attack
+                        if command.retained_anchor
+                            || command.markers == Some(AttackMarkers::NATIVE) =>
+                    {
+                        if !self.battle.actor(command.source).is_some_and(|a| {
+                            a.vitals.enabled && !a.cannot_act() && !a.vitals.removed
+                        }) {
+                            Err(AttackError::InvalidActor)
+                        } else {
+                            self.battle.validate_effect_pair(
+                                command.source,
+                                command.target,
+                                command.automatic,
+                            )
+                        }
+                    }
+                    CommandKind::Attack => self.battle.validate_physical(
+                        command.source,
+                        command.target,
+                        command.automatic,
+                        command.target_was_dying,
+                    ),
+                    CommandKind::Defend => self.validate_defend(command.source),
+                    CommandKind::Confirm | CommandKind::Spell => unreachable!(),
+                };
             if let Err(reason) = validation {
                 self.queue[slot] = None;
                 events.push(CommandEvent::Cancelled {
@@ -796,26 +1223,26 @@ impl BattleCommands {
                     });
                     self.expire_defend(slot, command, &mut events);
                 }
-                CommandKind::Spell => unreachable!(),
+                CommandKind::Confirm | CommandKind::Spell => unreachable!(),
             }
         }
+        let frozen = self.combination_active();
         let enabled = std::array::from_fn(|slot| {
-            self.battle
-                .actor(slot)
-                .is_some_and(|actor| actor.vitals.enabled && !actor.vitals.removed)
+            // 0x4db5c0 gates on +241 and +242. Leaving/removed do not
+            // stop accumulation by themselves. The separate hold still does.
+            !frozen
+                && self
+                    .battle
+                    .actor(slot)
+                    .is_some_and(|actor| actor.vitals.enabled)
         });
-        assert!(self.battle.timeline_mut().advance_with_readiness(now, enabled, advance_readiness));
-        if dispatch_completed_charge {
-            for slot in 0..self.queue.len() {
-                let Some(command) = self.queue[slot] else { continue };
-                if command.spell.is_some_and(|spell| !spell.ready)
-                    && self.battle.timeline().meter(command.source)
-                        .is_some_and(|meter| meter.preparing && meter.action >= READY_THRESHOLD)
-                {
-                    self.advance_spell_preparation(slot, command, silenced[command.source], &mut events);
-                }
-            }
-        }
+        assert!(
+            self.battle
+                .timeline_mut()
+                .advance_with_readiness(now, enabled, advance_readiness)
+        );
+        // 0x5137f0 scans once, before 0x4db5c0. A charge filled by this
+        // tick is eligible for dispatch on the next scan only.
         Ok(events)
     }
 
@@ -827,7 +1254,26 @@ impl BattleCommands {
         events: &mut Vec<CommandEvent>,
     ) {
         let mut spell = command.spell.unwrap();
-        if spell.ready {
+        if spell.ready() {
+            return;
+        }
+        if spell.dispatch == CastDispatch::Handoff {
+            // 0x514ae0 owns the actor and clears the meters before this
+            // scan's clock update. The external action handle stays stable.
+            self.battle.timeline_mut().hold_actor(command.source, true);
+            self.battle.timeline_mut().reset_progress(command.source);
+            spell.dispatch = CastDispatch::Unclaimed;
+            command.spell = Some(spell);
+            self.queue[slot] = Some(command);
+            events.push(CommandEvent::SpellReady {
+                id: command.id,
+                source: command.source,
+                spell_id: spell.spell_id,
+            });
+            return;
+        }
+        if matches!(spell.kind, CastKind::Sword | CastKind::Combined) {
+            self.start_technique(slot, command, spell, events);
             return;
         }
         if spell.kind == CastKind::Item {
@@ -838,29 +1284,47 @@ impl BattleCommands {
             self.battle.timeline_mut().hold_actor(source, true);
             self.battle.timeline_mut().reset_progress(source);
             if self.battle.item_bag.spend_attack_item(spell.spell_id) {
-                events.push(CommandEvent::AttackItemSpent { source, item_id: spell.spell_id });
+                events.push(CommandEvent::AttackItemSpent {
+                    source,
+                    item_id: spell.spell_id,
+                });
             }
             command.started = true;
-            spell.ready = true;
+            spell.dispatch = CastDispatch::Unclaimed;
             command.spell = Some(spell);
             self.queue[slot] = Some(command);
-            events.push(CommandEvent::SpellReady { id: command.id, source, spell_id: spell.spell_id });
-            return;
-        }
-        if !self
-            .battle
-            .actor(command.source)
-            .is_some_and(|actor| actor.vitals.enabled && !actor.cannot_act())
-        {
-            self.battle.timeline_mut().reset_progress(command.source);
-            self.battle.timeline_mut().hold_actor(command.source, false);
-            self.queue[slot] = None;
-            events.push(CommandEvent::SpellCancelled {
+            events.push(CommandEvent::SpellReady {
                 id: command.id,
-                reason: SpellCancelReason::Interrupted,
+                source,
+                spell_id: spell.spell_id,
             });
             return;
         }
+        // 0x514d60 goes straight to group 16 once the combination
+        // test has failed. Only 0x514870 requires a charged meter.
+        if spell.kind == CastKind::Skill {
+            let source = command.source;
+            self.battle.timeline_mut().hold_actor(source, true);
+            self.battle.timeline_mut().reset_progress(source);
+            command.started = true;
+            spell.dispatch = CastDispatch::Unclaimed;
+            command.spell = Some(spell);
+            self.queue[slot] = Some(command);
+            events.push(CommandEvent::SpellPreparing {
+                id: command.id,
+                source,
+                spell_id: spell.spell_id,
+            });
+            events.push(CommandEvent::SpellReady {
+                id: command.id,
+                source,
+                spell_id: spell.spell_id,
+            });
+            return;
+        }
+        // 0x514870 reads the meters and silence. Control and death
+        // normally reset the meters upstream in 0x513840/0x4f3e20.
+        // 0x500220 checks enabled and current MP when the group runs.
         if !command.started {
             let meter = self.battle.timeline().meter(command.source).unwrap();
             if meter.ready < READY_THRESHOLD {
@@ -871,19 +1335,18 @@ impl BattleCommands {
                 });
                 return;
             }
-            if spell.kind == CastKind::Skill {
-                // 0x514d60 holds the actor and enters group 16 directly.
-                // Only magic advances through the rank-based charge meter.
-                self.battle.timeline_mut().hold_actor(command.source, true);
-            } else {
-                let speed = self.battle.actor(command.source).unwrap().effective_attributes().speed;
-                begin_preparation(
-                    self.battle.timeline_mut(),
-                    command.source,
-                    speed,
-                    spell.rank,
-                );
-            }
+            let speed = self
+                .battle
+                .actor(command.source)
+                .unwrap()
+                .effective_attributes()
+                .speed;
+            begin_preparation(
+                self.battle.timeline_mut(),
+                command.source,
+                speed,
+                spell.rank,
+            );
             command.started = true;
             events.push(CommandEvent::SpellPreparing {
                 id: command.id,
@@ -892,25 +1355,32 @@ impl BattleCommands {
             });
         }
         let reason = if self.enemies_disabled() {
-            if spell.kind == CastKind::Skill {
-                self.battle.timeline_mut().hold_actor(command.source, false);
-            }
             Some(SpellCancelReason::EnemiesDefeated)
-        } else if spell.kind == CastKind::Magic && (silenced || self.battle.actor(command.source).unwrap().silenced()) {
+        } else if spell.kind == CastKind::Magic
+            && (silenced || self.battle.actor(command.source).unwrap().silenced())
+        {
             self.battle.timeline_mut().reset_progress(command.source);
             self.battle.timeline_mut().hold_actor(command.source, false);
             Some(SpellCancelReason::Silenced)
         } else {
             let meter = self.battle.timeline().meter(command.source).unwrap();
-            if spell.kind == CastKind::Skill || meter.action >= READY_THRESHOLD {
-                spell.ready = true;
-                events.push(CommandEvent::SpellReady {
-                    id: command.id,
-                    source: command.source,
-                    spell_id: spell.spell_id,
-                });
-                None
-            } else if !meter.preparing {
+            if spell.kind == CastKind::Magic && meter.action >= READY_THRESHOLD {
+                // 0x515b20 allocates before 0x515c50 frees the old entry.
+                // An earlier hole defers the handoff by one full callback scan.
+                if let Some(next) = self.queue.iter().position(Option::is_none) {
+                    spell.dispatch = CastDispatch::Handoff;
+                    command.spell = Some(spell);
+                    self.queue[next] = Some(command);
+                } else {
+                    events.push(CommandEvent::SpellCancelled {
+                        id: command.id,
+                        reason: SpellCancelReason::Interrupted,
+                    });
+                }
+                self.queue[slot] = None;
+                return;
+            }
+            if !meter.preparing {
                 Some(SpellCancelReason::Interrupted)
             } else {
                 None
@@ -928,6 +1398,55 @@ impl BattleCommands {
         }
     }
 
+    /// 0x4fd3d0 copies the highlighted recipients for both single and
+    /// area commands. Automatic and rebuilt masks use 0x4f0830 separately.
+    pub(super) fn queue_party_item(
+        &mut self,
+        source: usize,
+        item: &fileformats::pal3::gdb::ItemDefinition,
+        selected: Option<usize>,
+    ) -> Result<ActionId, CommandError> {
+        if !self.ready_actors().any(|slot| slot == source)
+            || !self.battle.item_bag.usable_item(item.id)
+        {
+            return Err(CommandError::NotReady);
+        }
+        let highlighted = self
+            .battle
+            .party_item_targets(source, item)
+            .ok_or(CommandError::Spell(SpellError::InvalidTarget))?;
+        let targets = match (item.use_scope, selected) {
+            (1 | 3, Some(slot)) if highlighted.get(slot) == Some(&true) => {
+                SpellTargets::Single(slot)
+            }
+            (2 | 4, None) if highlighted.contains(&true) => SpellTargets::Group(highlighted),
+            _ => return Err(CommandError::Spell(SpellError::InvalidTarget)),
+        };
+        let id = self.insert_item_command(source, item.id, targets)?;
+        self.remember_cast(source, item.id, targets, true);
+        Ok(id)
+    }
+
+    fn insert_item_command(
+        &mut self,
+        source: usize,
+        item: u32,
+        targets: SpellTargets,
+    ) -> Result<ActionId, CommandError> {
+        let id = self.insert_command(source, source, CommandKind::Spell)?;
+        let slot = self.find(id)?;
+        self.queue[slot].as_mut().unwrap().spell = Some(PendingSpell {
+            profile: None,
+            kind: CastKind::Item,
+            spell_id: item,
+            rank: 0,
+            targets,
+            dispatch: Default::default(),
+            presentation: None,
+        });
+        Ok(id)
+    }
+
     pub(super) fn queue_party_spell(
         &mut self,
         source: usize,
@@ -938,7 +1457,9 @@ impl BattleCommands {
         if source >= 5 || !self.ready_actors().any(|slot| slot == source) {
             return Err(CommandError::NotReady);
         }
-        self.insert_party_spell(source, spell, rank, targets, false)
+        let id = self.insert_party_spell(source, spell, rank, targets, false)?;
+        self.remember_cast(source, spell.id, targets, false);
+        Ok(id)
     }
 
     fn insert_party_spell(
@@ -956,17 +1477,32 @@ impl BattleCommands {
         if actor.vitals.current.mp < spell.mp_cost || actor.vitals.current.qi < spell.qi_cost {
             return Err(CommandError::Spell(SpellError::InsufficientMp));
         }
-        let eligible = self.battle.party_spell_target_mask(spell);
+        if !self.battle.party_extra_available(source, spell) {
+            return Err(CommandError::Spell(SpellError::UnsupportedPrerequisite));
+        }
+        let eligible = self.battle.manual_spell_targets(spell);
         let valid = match (spell.target_mode, targets) {
-            (3, SpellTargets::Single(target)) if automatic && target < 5 => {
-                self.battle.actor(target).is_some_and(|a| {
-                    a.vitals.enabled && !a.vitals.removed && a.vitals.current.hp > 0
-                })
+            // 0x4d8760 has already selected its recipient. A confused
+            // caster can heal an opponent or use a reviver on a living ally.
+            (1, SpellTargets::Single(target)) if automatic => self.battle.actor(target).is_some(),
+            (2, SpellTargets::Group(mask)) if automatic => {
+                mask.contains(&true)
+                    && mask.iter().enumerate().all(|(i, &selected)| {
+                        selected
+                            == (i < 5 && self.battle.actor(i).is_some_and(|a| !a.vitals.removed))
+                    })
             }
-            (4, SpellTargets::Group(mask)) if automatic => mask.contains(&true)
-                && mask.iter().enumerate().all(|(i, &selected)| {
-                    selected == (i >= 5 && self.battle.actor(i).is_some_and(|a| !a.vitals.removed))
-                }),
+            (3, SpellTargets::Single(target)) if automatic => self
+                .battle
+                .actor(target)
+                .is_some_and(|a| a.vitals.enabled && !a.vitals.removed && a.vitals.current.hp > 0),
+            (4, SpellTargets::Group(mask)) if automatic => {
+                mask.contains(&true)
+                    && mask.iter().enumerate().all(|(i, &selected)| {
+                        selected
+                            == (i >= 5 && self.battle.actor(i).is_some_and(|a| !a.vitals.removed))
+                    })
+            }
             (1 | 3, SpellTargets::Single(target)) => eligible.get(target) == Some(&true),
             (2 | 4, SpellTargets::Group(mask)) => eligible.contains(&true) && mask == eligible,
             _ => false,
@@ -974,29 +1510,13 @@ impl BattleCommands {
         if !valid {
             return Err(CommandError::Spell(SpellError::InvalidTarget));
         }
-        let id = self.insert_command(source, source, CommandKind::Spell)?;
-        let slot = self.find(id)?;
-        self.queue[slot].as_mut().unwrap().spell = Some(PendingSpell {
-            profile: None,
-            kind: if spell.kind == 0 { CastKind::Skill } else { CastKind::Magic },
-            spell_id: spell.id,
-            rank,
-            targets,
-            ready: false,
-            presentation: None,
-        });
-        Ok(id)
+        self.insert_preselected_spell(source, spell.id, spell.kind == 0, rank, targets)
     }
 
     pub(super) fn spell_action(&self, id: ActionId) -> Result<(usize, u32), CommandError> {
         let command = self.queue[self.find(id)?].unwrap();
         let spell = command.spell.ok_or(CommandError::WrongCommand)?;
         Ok((command.source, spell.spell_id))
-    }
-
-    pub(super) fn is_attack_item(&self, id: ActionId) -> bool {
-        self.find(id).ok().and_then(|slot| self.queue[slot]?.spell)
-            .is_some_and(|spell| spell.kind == CastKind::Item)
     }
 
     pub(super) fn spell_targets(&self, id: ActionId) -> Option<SpellTargets> {
@@ -1013,7 +1533,7 @@ impl BattleCommands {
         let slot = self.find(id)?;
         let command = self.queue[slot].as_mut().unwrap();
         let spell = command.spell.as_mut().ok_or(CommandError::WrongCommand)?;
-        if !spell.ready {
+        if !spell.ready() {
             return Err(CommandError::NotStarted);
         }
         if spell.presentation.is_some() {
@@ -1022,7 +1542,12 @@ impl BattleCommands {
         if !timing.valid() {
             return Err(CommandError::InvalidSpellTiming);
         }
-        spell.presentation = Some(SpellPresentation::new(timing));
+        let presentation = SpellPresentation::new(timing);
+        spell.presentation = Some(match spell.kind {
+            CastKind::Magic => presentation,
+            CastKind::Combined => presentation.combined(),
+            CastKind::Skill | CastKind::Item | CastKind::Sword => presentation.committed(),
+        });
         self.battle.timeline_mut().hold_actor(command.source, true);
         self.battle.timeline_mut().reset_progress(command.source);
         Ok(())
@@ -1045,15 +1570,30 @@ impl BattleCommands {
         let animation = match spell.profile {
             Some(profile) => enemy_cast_animation(data, profile.role_id, spell.spell_id)
                 .map_err(CommandError::Spell)?,
-            None if spell.kind == CastKind::Item => super::weapons::THROW_CLIP,
-            None => "z06",
+            None => match spell.kind {
+                CastKind::Item if matches!(spell.spell_id, 6201..=6204 | 6209..=6213) => {
+                    super::weapons::MEDICINE_CLIP
+                }
+                CastKind::Item => super::weapons::THROW_CLIP,
+                CastKind::Skill if spell.spell_id == 4101 => super::weapons::STEAL_CLIP,
+                CastKind::Skill => super::weapons::SKILL_CLIP,
+                CastKind::Sword => super::weapons::SWORD_CLIP,
+                CastKind::Combined => "",
+                CastKind::Magic => "z06",
+            },
         };
         self.start_spell_presentation(
             id,
             SpellTiming {
                 first_visual: link.stages[0].start_time,
                 second_visual: link.stages[1].start_time,
-                effect: link.effect_time,
+                // 0x4fff60 waits for the first visual handle to retire. The
+                // link's ordinary +0x1c damage timestamp is never read there.
+                effect: if spell.kind == CastKind::Sword {
+                    link.stages[0].start_time
+                } else {
+                    link.effect_time
+                },
             },
         )?;
         Ok(SpellPresentationPlan {
@@ -1080,7 +1620,7 @@ impl BattleCommands {
     pub(super) fn advance_cast_with_visual(
         &mut self,
         id: ActionId,
-        elapsed: f32,
+        elapsed: impl Into<f64>,
         signals: SpellAnimationSignals,
         at_rest: [bool; ACTOR_SLOTS],
         data: &crate::openpal3::loaders::stats::StatsData,
@@ -1089,37 +1629,68 @@ impl BattleCommands {
         let slot = self.find(id)?;
         let command = self.queue[slot].unwrap();
         let mut spell = command.spell.ok_or(CommandError::WrongCommand)?;
+        spell.dispatch.claim();
         let presentation = spell
             .presentation
             .as_mut()
             .ok_or(CommandError::NotStarted)?;
         let actor = self.battle.actor(command.source).unwrap();
-        let definition = if spell.kind == CastKind::Item {
+        let definition = if matches!(spell.kind, CastKind::Item | CastKind::Combined) {
             None
         } else {
-            Some(data.magic(spell.spell_id).ok_or(CommandError::Spell(SpellError::UnknownSpell))?)
+            Some(
+                data.magic(spell.spell_id)
+                    .ok_or(CommandError::Spell(SpellError::UnknownSpell))?,
+            )
         };
+        // During 0x4ffa90 the actor task is enqueued before the last idle
+        // check. A zero link time for 4101 cannot steal in that same scan.
+        let just_queued = !presentation.started();
         let step = presentation
             .advance_with_visual(
                 elapsed,
                 SpellPresentationSignals {
                     group_valid: signals.group_valid,
                     actor_idle: signals.actor_idle,
-                    aborted: signals.aborted,
+                    aborted: signals.aborted || spell.dispatch.cancelled(),
                     actor_enabled: actor.vitals.enabled,
-                    affordable: definition.is_none_or(|definition| {
-                        actor.vitals.current.mp >= definition.mp_cost
-                            && (spell.profile.is_some() || actor.vitals.current.qi >= definition.qi_cost)
-                    }),
+                    affordable: spell.kind != CastKind::Magic
+                        || definition.is_none_or(|definition| {
+                            // 0x500220 rechecks MP and +242. Removed and
+                            // manual prerequisites were tested at admission.
+                            actor.vitals.current.mp >= definition.mp_cost
+                        }),
                 },
-                wait_for_visual,
+                |start| {
+                    let waiting = wait_for_visual(start);
+                    // 0x4ffa90 defers 4101 until both the effect mark and
+                    // the end of the caster's motion. A steal is never retried.
+                    waiting
+                        || (spell.kind == CastKind::Skill
+                            && spell.spell_id == 4101
+                            && (just_queued || !signals.actor_idle))
+                },
             )
             .ok_or(CommandError::InvalidClock)?;
         let effect = if !step.apply_effect {
             None
+        } else if spell.kind == CastKind::Combined {
+            let rule = self
+                .battle
+                .combinations
+                .iter()
+                .find(|rule| rule.id == spell.spell_id)
+                .cloned()
+                .ok_or(CommandError::UnknownEffectLink)?;
+            Some(
+                self.battle
+                    .resolve_party_combined(command.source, &rule, spell.targets)
+                    .map_err(CommandError::Spell)?,
+            )
         } else if let Some(definition) = definition {
-            Some(match &spell.profile {
-                Some(profile) => self.battle.resolve_enemy_spell_packet(
+            Some(
+                match &spell.profile {
+                    Some(profile) => self.battle.resolve_enemy_spell_packet(
                         command.source,
                         profile,
                         spell.spell_id,
@@ -1128,14 +1699,50 @@ impl BattleCommands {
                         data,
                         command.automatic,
                     ),
-                None => self.battle.resolve_party_spell_packet(
-                    command.source, definition, spell.targets, at_rest, command.automatic,
-                ),
-            }.map_err(CommandError::Spell)?)
+                    None if spell.kind == CastKind::Sword => self.battle.resolve_party_sword(
+                        command.source,
+                        definition,
+                        spell.targets,
+                        self.battle.sword_cultivation,
+                    ),
+                    None => self.battle.resolve_party_spell_with_notice(
+                        command.source,
+                        definition,
+                        spell.targets,
+                        at_rest,
+                        command.automatic,
+                        self.theft_notice_available,
+                    ),
+                }
+                .map_err(CommandError::Spell)?,
+            )
         } else {
-            let item = data.item(spell.spell_id).ok_or(CommandError::UnknownEffectLink)?;
-            Some(self.battle.resolve_attack_item(command.source, item, spell.targets, at_rest))
+            let item = data
+                .item(spell.spell_id)
+                .ok_or(CommandError::UnknownEffectLink)?;
+            Some(
+                self.battle
+                    .resolve_attack_item(command.source, item, spell.targets, at_rest),
+            )
         };
+        if command.source < 5 && spell.kind == CastKind::Magic && effect.is_some() {
+            self.battle
+                .record_party_cast(command.source, spell.spell_id);
+        }
+        if let Some(report) = &effect {
+            if spell.kind == CastKind::Item && spell.spell_id == 6114 {
+                // 0x4f20e9 is called once for each resolved enemy slot.
+                for target in report.targets.iter().filter(|t| !t.missed) {
+                    self.queue_ghost_escape(command.source, target.target)?;
+                }
+            }
+            if let Some((id, count)) = report.stolen_item {
+                self.battle.item_bag.receive(id, count, data);
+            }
+            for &(slot, _) in &report.summons {
+                self.discard_slot_orders(slot);
+            }
+        }
         self.queue[slot].as_mut().unwrap().spell = Some(spell);
         self.discard_replaced_actor_orders();
         Ok(CastingReport {
@@ -1156,7 +1763,7 @@ impl BattleCommands {
         self.max_rounds = max_rounds;
     }
 
-    /// Run once after meter/presentation updates, before admitting new actions.
+    /// The resident command sees the previous frame’s meter crossings.
     /// 0x513840/0x4ecb20 accept at most one crossing per idle present actor.
     /// The native round counter advances only on accepted slot-10 turns.
     pub fn accept_turns(&mut self, gates: TurnGates) -> Result<TurnReport, TurnError> {
@@ -1173,6 +1780,7 @@ impl BattleCommands {
         let mut report = TurnReport {
             turns: vec![],
             round_limit_reached: false,
+            departures: [false; ACTOR_SLOTS],
         };
         if !self.active || !gates.external_mode_allows_turns || self.enemies_disabled() {
             return Ok(report);
@@ -1199,8 +1807,16 @@ impl BattleCommands {
         }
         for slot in 0..ACTOR_SLOTS {
             if !gates.actor_idle[slot]
-                || self.battle.actor(slot).is_none_or(|actor| actor.vitals.removed)
+                || self
+                    .battle
+                    .actor(slot)
+                    .is_none_or(|actor| actor.vitals.removed)
             {
+                continue;
+            }
+            // +597 prevents a second roll. +598 belongs to 0x50f590,
+            // independently of older attacks still targeting this slot.
+            if self.battle.actor(slot).unwrap().escaping {
                 continue;
             }
             if self.rounds >= self.max_rounds {
@@ -1219,13 +1835,13 @@ impl BattleCommands {
                 let poison = self.battle.process_turn_effects(slot).unwrap();
                 let fire_hide_expired = hidden && !self.battle.actor(slot).unwrap().fire_hidden();
                 self.discard_replaced_actor_orders();
-                let escaped = self.battle.actor(slot).unwrap().turn_escape_chance > 0.
-                    && poison.iter().all(|tick| tick.hp_change >= 0)
-                    && !self.queue.iter().flatten().any(|command| {
-                        command.source == slot
-                            || (command.kind == CommandKind::Attack && command.target == slot)
-                    })
-                    && self.battle.try_enemy_escape(slot);
+                self.battle.roll_enemy_departure(slot);
+                let started_departure = self.battle.actor(slot).unwrap().escaping;
+                if started_departure {
+                    // 0x513aa3 -> 0x4db750 before 0x4db5c0, without a hold.
+                    self.battle.timeline_mut().reset_progress(slot);
+                    report.departures[slot] = true;
+                }
                 let processed = self.processed_turns[slot];
                 let summoned = self.battle.special_turn(slot, processed);
                 if let Some(destination) = summoned {
@@ -1236,7 +1852,7 @@ impl BattleCommands {
                     processed,
                     poison,
                     fire_hide_expired,
-                    escaped,
+                    started_departure,
                     summoned,
                 });
             }
@@ -1254,6 +1870,10 @@ impl BattleCommands {
             }
         }
         Ok(report)
+    }
+
+    pub(super) fn finish_enemy_departure(&mut self, slot: usize) -> bool {
+        self.battle.finish_enemy_departure(slot)
     }
 
     fn enemies_disabled(&self) -> bool {
@@ -1348,9 +1968,16 @@ impl BattleCommands {
         if count == 0 {
             return Ok(vec![]);
         }
-        let result = self.battle
-            .resolve_physical_batch(
-                command.source, command.target, command.automatic, count, self.target_at_rest, allocate_notice,
+        let result = self
+            .battle
+            .resolve_captured_hits(
+                command.source,
+                command.target,
+                command.automatic,
+                command.attack_mask,
+                count,
+                self.target_at_rest,
+                allocate_notice,
             )
             .map_err(CommandError::Attack);
         self.discard_replaced_actor_orders();
@@ -1388,7 +2015,8 @@ impl BattleCommands {
         if command.kind == CommandKind::Defend && command.started {
             self.battle.set_defending(command.source, false);
         } else if command.kind == CommandKind::Spell && command.started {
-            if command.spell.unwrap().presentation.is_some() {
+            let spell = command.spell.unwrap();
+            if spell.presentation.is_some() || spell.ready() {
                 self.battle.timeline_mut().hold_actor(command.source, false);
             } else {
                 self.battle.timeline_mut().cancel_action(command.source);
@@ -1524,10 +2152,12 @@ impl BattleCommands {
     }
 
     fn source_busy(&self, source: usize) -> bool {
-        self.queue
-            .iter()
-            .flatten()
-            .any(|command| command.source == source && !command.presentation_done)
+        self.escape_busy(source)
+            || self
+                .queue
+                .iter()
+                .flatten()
+                .any(|command| command.source == source && !command.presentation_done)
     }
 
     fn insert_command(
@@ -1551,6 +2181,8 @@ impl BattleCommands {
             id,
             automatic: false,
             target_was_dying: false,
+            retained_anchor: false,
+            attack_mask: 0,
             source,
             target,
             kind,
@@ -1578,7 +2210,7 @@ mod tests {
     use super::*;
     use crate::openpal3::{
         combat::{
-            battle::{AttackOutcome, PhysicalActor},
+            battle::{AttackOutcome, PhysicalActor, RecoveryEffect},
             timeline::Opening,
         },
         states::stats::{Attributes, Resources},
@@ -1742,7 +2374,14 @@ mod tests {
         assert!(commands.accept_turns(gates).unwrap().turns.is_empty());
         assert_eq!(commands.battle().rng().draws(), 0);
         let report = commands.accept_turns(idle_turns()).unwrap();
-        assert!(report.turns.iter().any(|turn| turn.source == 5 && turn.escaped));
+        assert!(
+            report
+                .turns
+                .iter()
+                .any(|turn| turn.source == 5 && turn.started_departure)
+        );
+        assert!(!commands.battle().actor(5).unwrap().vitals.removed);
+        assert!(commands.finish_enemy_departure(5));
         let escaped = commands.battle().actor(5).unwrap();
         assert!(escaped.vitals.enabled && escaped.vitals.removed);
         assert_eq!(escaped.vitals.current.hp, 10000);
@@ -1750,19 +2389,38 @@ mod tests {
         assert!(!commands.take_deaths()[5]);
         assert!(!commands.ready_actors().any(|slot| slot == 5));
         assert_eq!(commands.battle().rng().draws(), 1);
-        assert!(commands.accept_turns(idle_turns()).unwrap().turns.is_empty());
+        assert!(
+            commands
+                .accept_turns(idle_turns())
+                .unwrap()
+                .turns
+                .is_empty()
+        );
         assert_eq!(commands.battle().rng().draws(), 1);
     }
 
     #[test]
-    fn an_enemy_cannot_escape_under_a_pending_hit() {
+    fn a_pending_hit_does_not_delay_the_departure_order() {
         let mut commands = encounter_with_fleeing_enemy();
-        commands.queue_attack(0, 5).unwrap();
+        let id = commands.queue_attack(0, 5).unwrap();
         commands.advance_to(0.1).unwrap();
         let report = commands.accept_turns(idle_turns()).unwrap();
-        assert!(report.turns.iter().any(|turn| turn.source == 5 && !turn.escaped));
+        assert!(
+            report
+                .turns
+                .iter()
+                .any(|turn| turn.source == 5 && turn.started_departure)
+        );
         assert!(!commands.battle().actor(5).unwrap().vitals.removed);
-        assert_eq!(commands.battle().rng().draws(), 0);
+        assert!(commands.battle().actor(5).unwrap().escaping);
+        assert_eq!(commands.battle().rng().draws(), 1);
+        assert!(!commands.is_ready(5));
+        commands.hit(id).unwrap();
+        commands.complete(id).unwrap();
+        let draws = commands.battle().rng().draws();
+        assert!(commands.finish_enemy_departure(5));
+        assert!(!commands.accept_turns(idle_turns()).unwrap().departures[5]);
+        assert_eq!(commands.battle().rng().draws(), draws);
     }
 
     #[test]
@@ -1794,37 +2452,79 @@ mod tests {
         commands.set_running(true);
         let initial = commands.battle().timeline().meter(5).unwrap().ready;
         commands.advance_trial_clock(1., false).unwrap();
-        assert_eq!(commands.battle().timeline().meter(5).unwrap().ready, initial);
-        assert!(commands.queue_party_spell(0, &spell, 1, SpellTargets::Single(0)).is_err());
-        let id = commands.queue_party_spell(0, &spell, 1, SpellTargets::Single(5)).unwrap();
+        assert_eq!(
+            commands.battle().timeline().meter(5).unwrap().ready,
+            initial
+        );
+        assert!(
+            commands
+                .queue_party_spell(0, &spell, 1, SpellTargets::Single(0))
+                .is_err()
+        );
+        let id = commands
+            .queue_party_spell(0, &spell, 1, SpellTargets::Single(5))
+            .unwrap();
+        assert!(!commands.preparing_magic(id));
         assert!(matches!(
             commands.advance_trial_clock(2., false).unwrap().as_slice(),
             [CommandEvent::SpellPreparing { .. }]
         ));
         assert!(commands.battle().timeline().meter(0).unwrap().action > 0);
+        assert!(commands.preparing_magic(id));
+        assert!(commands.advance_trial_clock(10., false).unwrap().is_empty());
+        assert_eq!(
+            commands.battle().timeline().meter(0).unwrap().action,
+            READY_THRESHOLD
+        );
         assert_eq!(
             commands.advance_trial_clock(10., false).unwrap(),
-            [CommandEvent::SpellReady { id, source: 0, spell_id: 301 }],
+            [CommandEvent::SpellReady {
+                id,
+                source: 0,
+                spell_id: 301
+            }],
         );
+        assert!(!commands.preparing_magic(id));
         assert!(commands.advance_trial_clock(10., false).unwrap().is_empty());
-        assert_eq!(commands.battle().timeline().meter(5).unwrap().ready, initial);
+        assert_eq!(
+            commands.battle().timeline().meter(5).unwrap().ready,
+            initial
+        );
 
-        commands.start_spell_presentation(id, spell_timing()).unwrap();
+        commands
+            .start_spell_presentation(id, spell_timing())
+            .unwrap();
         let signals = SpellAnimationSignals {
             group_valid: true,
             actor_idle: true,
             aborted: false,
         };
-        assert!(commands.advance_spell_presentation(id, 0., signals, [true; ACTOR_SLOTS], &data)
-            .unwrap().effect.is_none());
-        let animating = SpellAnimationSignals { actor_idle: false, ..signals };
-        let report = commands.advance_spell_presentation(id, 1., animating, [true; ACTOR_SLOTS], &data)
-            .unwrap().effect.unwrap();
+        assert!(
+            commands
+                .advance_spell_presentation(id, 0., signals, [true; ACTOR_SLOTS], &data)
+                .unwrap()
+                .effect
+                .is_none()
+        );
+        let animating = SpellAnimationSignals {
+            actor_idle: false,
+            ..signals
+        };
+        let report = commands
+            .advance_spell_presentation(id, 1., animating, [true; ACTOR_SLOTS], &data)
+            .unwrap()
+            .effect
+            .unwrap();
         assert_eq!(report.targets[0].hp_change, -49);
         assert_eq!(report.mp_change, -4);
         assert_eq!(commands.battle().actor(0).unwrap().vitals.current.mp, 96);
-        assert!(commands.advance_spell_presentation(id, 1., signals, [true; ACTOR_SLOTS], &data)
-            .unwrap().effect.is_none());
+        assert!(
+            commands
+                .advance_spell_presentation(id, 1., signals, [true; ACTOR_SLOTS], &data)
+                .unwrap()
+                .effect
+                .is_none()
+        );
     }
 
     #[test]
@@ -1848,7 +2548,7 @@ mod tests {
         let restored = commands.battle().actor(1).unwrap();
         assert!(restored.vitals.enabled);
         assert_eq!(restored.vitals.current.hp, 1000);
-        assert_eq!(commands.battle().timeline().meter(1).unwrap().ready, 0);
+        assert_eq!(commands.battle().timeline().meter(1).unwrap().ready, 7666);
     }
 
     #[test]
@@ -1937,7 +2637,7 @@ mod tests {
     }
 
     #[test]
-    fn authored_presentation_rejects_missing_or_invalid_timing_before_holding_caster() {
+    fn invalid_timing_does_not_rewind_a_dispatched_group_and_can_be_retried() {
         use fileformats::pal3::effect_link::EffectLinks;
         let (mut commands, profile, data) = caster();
         let id = commands
@@ -1959,10 +2659,16 @@ mod tests {
             commands.start_authored_spell_presentation(id, &invalid, &data),
             Err(CommandError::InvalidSpellTiming)
         );
-        assert!(!commands.battle().timeline().meter(5).unwrap().held());
-        assert_eq!(
-            commands.battle().timeline().meter(5).unwrap().action,
-            READY_THRESHOLD
+        let meter = commands.battle().timeline().meter(5).unwrap();
+        assert!(meter.held() && !meter.preparing);
+        assert_eq!((meter.ready, meter.action), (0, 0));
+        assert!(
+            commands.queue[commands.find(id).unwrap()]
+                .unwrap()
+                .spell
+                .unwrap()
+                .presentation
+                .is_none()
         );
         bytes[28..32].copy_from_slice(&2.0f32.to_le_bytes());
         let links = EffectLinks::read(&bytes).unwrap();
@@ -2290,6 +2996,40 @@ mod tests {
     }
 
     #[test]
+    fn magic_handoff_into_a_lower_slot_waits_one_scan_and_does_not_repeat_validation() {
+        let (mut commands, profile, data) = caster();
+        let hole = commands.insert_command(0, 0, CommandKind::Defend).unwrap();
+        let id = commands
+            .queue_enemy_spell(5, &profile, 215, SpellTargets::Single(0), &data)
+            .unwrap();
+        assert_eq!(commands.find(id), Ok(1));
+        commands.cancel(hole).unwrap();
+        assert!(matches!(
+            commands.advance_trial_clock(0., true).unwrap().as_slice(),
+            [CommandEvent::SpellPreparing { .. }]
+        ));
+        assert_eq!(commands.find(id), Ok(0));
+        assert_eq!(
+            commands.battle().timeline().meter(5).unwrap().action,
+            READY_THRESHOLD
+        );
+        assert!(!commands.battle().timeline().meter(5).unwrap().held());
+        let events = commands
+            .advance_to_with_casting_signals(0.1, [0; ACTOR_SLOTS], [true; ACTOR_SLOTS])
+            .unwrap();
+        assert_eq!(
+            events,
+            [CommandEvent::SpellReady {
+                id,
+                source: 5,
+                spell_id: 215
+            }]
+        );
+        assert!(commands.battle().timeline().meter(5).unwrap().held());
+        assert!(commands.advance_trial_clock(0.2, true).unwrap().is_empty());
+    }
+
+    #[test]
     fn fourth_spell_is_instant_but_interrupted_preparation_keeps_half_readiness() {
         let (mut commands, profile, data) = caster();
         let id = commands
@@ -2311,8 +3051,11 @@ mod tests {
             ]
         );
         assert_eq!(commands.complete(id), Err(CommandError::NotStarted));
+        // Instant casting already passed 0x514ae0. Only cancellation
+        // while still preparing (below) returns half of readiness.
         commands.cancel(id).unwrap();
-        assert_eq!(commands.battle().timeline().meter(5).unwrap().ready, 5750);
+        let meter = commands.battle().timeline().meter(5).unwrap();
+        assert_eq!((meter.ready, meter.action, meter.held()), (0, 0, false));
         commands
             .battle
             .timeline_mut()
@@ -2543,7 +3286,7 @@ mod tests {
     }
 
     #[test]
-    fn swamp_replacement_discards_only_orders_from_the_dead_slot_and_resets_its_clock() {
+    fn swamp_replacement_keeps_undispatched_orders_and_resets_the_occupied_clock() {
         let fixture = battle();
         let mut actors = std::array::from_fn(|slot| fixture.actor(slot).cloned());
         let mut swamp = fixture.actor(5).unwrap().clone();
@@ -2556,10 +3299,16 @@ mod tests {
         let mut commands = BattleCommands::new(BattleState::new(actors, Opening::PartyReady, 1, 0));
         commands.set_running(true);
         for turn in 1..=3 {
-            commands.battle.timeline_mut().set_progress(10, READY_THRESHOLD - 1, 0, false);
+            commands
+                .battle
+                .timeline_mut()
+                .set_progress(10, READY_THRESHOLD - 1, 0, false);
             commands.advance_to(turn as f32).unwrap();
             if turn < 3 {
-                assert_eq!(commands.accept_turns(idle_turns()).unwrap().turns[0].summoned, None);
+                assert_eq!(
+                    commands.accept_turns(idle_turns()).unwrap().turns[0].summoned,
+                    None
+                );
             }
         }
         let old = commands.insert_command(5, 0, CommandKind::Attack).unwrap();
@@ -2569,14 +3318,23 @@ mod tests {
         commands.battle.timeline_mut().hold_actor(5, true);
         let report = commands.accept_turns(idle_turns()).unwrap();
         assert_eq!(report.turns[0].summoned, Some(5));
-        assert_eq!(commands.find(old), Err(CommandError::UnknownAction));
+        assert_eq!(commands.surviving_order(5), Some(old));
         assert!(commands.find(incoming).is_ok());
         assert_eq!((commands.processed_turns()[5], commands.rounds()), (0, 3));
         let meter = commands.battle().timeline().meter(5).unwrap();
-        assert_eq!((meter.ready, meter.action, meter.ready_crossings), (0, 0, 0));
+        assert_eq!(
+            (meter.ready, meter.action, meter.ready_crossings),
+            (0, 0, 0)
+        );
         assert_eq!((meter.ready_rate, meter.action_rate), (45, 45));
         assert!(!meter.held() && !meter.preparing);
-        assert!(commands.accept_turns(idle_turns()).unwrap().turns.is_empty());
+        assert!(
+            commands
+                .accept_turns(idle_turns())
+                .unwrap()
+                .turns
+                .is_empty()
+        );
         assert_eq!(commands.battle().rng().draws(), 1);
     }
 
@@ -2850,7 +3608,7 @@ mod tests {
                 false,
             );
             commands.advance_to(0.0).unwrap();
-            if !commands.queue[slot].unwrap().spell.unwrap().ready {
+            if !commands.queue[slot].unwrap().spell.unwrap().ready() {
                 match case["phase"].as_str().unwrap() {
                     "ready" => {
                         commands
@@ -2908,7 +3666,7 @@ mod tests {
                 expected["preparing"].as_bool().unwrap(),
                 "{case}"
             );
-            let active = commands.queue[slot].is_some_and(|c| !c.spell.unwrap().ready);
+            let active = commands.queue[slot].is_some_and(|c| !c.spell.unwrap().ready());
             assert_eq!(active, case["active"].as_bool().unwrap(), "{case}");
         }
         for case in fixtures["presentations"].as_array().unwrap() {
@@ -3628,6 +4386,8 @@ mod tests {
             id: ActionId(42),
             automatic: false,
             target_was_dying: false,
+            retained_anchor: false,
+            attack_mask: 0,
             source: 4,
             target: 5,
             kind: CommandKind::Attack,
@@ -3652,9 +4412,15 @@ mod tests {
 
     #[test]
     fn attack_914_consumes_one_primary_marker_only() {
-        use crate::openpal3::{loaders::stats::test_data_with_combat_items, states::inventory::InventoryState};
+        use crate::openpal3::{
+            loaders::stats::test_data_with_combat_items, states::inventory::InventoryState,
+        };
         use fileformats::pal3::gdb::ItemDefinition;
-        let mut herb = ItemDefinition { id: 6201, category: 1, ..Default::default() };
+        let mut herb = ItemDefinition {
+            id: 6201,
+            category: 1,
+            ..Default::default()
+        };
         herb.amounts[0] = 100;
         let data = test_data_with_combat_items(&[], &[], &[herb]);
         let mut bag = InventoryState::default();
@@ -3880,6 +4646,8 @@ mod tests {
                 id,
                 automatic: false,
                 target_was_dying: false,
+                retained_anchor: false,
+                attack_mask: 0,
                 source,
                 target,
                 started: false,

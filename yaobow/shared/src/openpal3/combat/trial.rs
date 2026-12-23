@@ -1,7 +1,10 @@
 use std::{collections::VecDeque, rc::Rc};
 
+#[cfg(test)]
+use super::battle::RecoveryEffect;
 use anyhow::{Context, Result, bail};
 use crosscom::ComRc;
+#[cfg(test)]
 use fileformats::pal3::gdb::ItemDefinition;
 use imgui::Ui;
 use radiance::comdef::{IEntityExt, IScene, ISceneExt, ISceneManager};
@@ -16,7 +19,7 @@ use crate::openpal3::{
 use super::{
     CombatRng,
     arena::{ArenaConfig, BattleArena, party_battle_model},
-    battle::{AttackOutcome, AttackReport, RecoveryEffect},
+    battle::{AttackOutcome, AttackReport},
     commands::BattleCommands,
     ending_group::{EndingEvent, VictoryEvent},
     ending_music::EndingMusicState,
@@ -25,10 +28,10 @@ use super::{
     lifecycle::{
         BattleId, BattleOutcome, BattleReturn, BattleTerminal, StoryBattleRequest, TerminalPhase,
     },
-    magic::{SpellStatus, SpellTargets, party_hp_effect},
+    magic::{SpellStatus, SpellTargets},
     presentation_host::BattlePresentationHost,
     settlement::BattleSettlement,
-    setup::{BattleSetup, shuffle_enemy_slots},
+    setup::BattleSetup,
     timeline::{ACTOR_SLOTS, Opening},
 };
 
@@ -43,6 +46,7 @@ pub(crate) fn enable_requested(state: &mut GlobalState) {
 #[derive(Default)]
 pub(crate) struct StoryBattleTrial {
     active: Option<ActiveTrial>,
+    session: super::commands::party_commands::PartySession,
     blocked: Option<String>,
     game_over: bool,
     return_to_title: bool,
@@ -68,10 +72,10 @@ struct ActiveTrial {
     opening: Opening,
     opening_notice_secs: f32,
     escape_failure_secs: f32,
-    theft_notices: VecDeque<(String, f32)>,
-    recovery_page: usize,
-    showing_recovery: bool,
-    recovery_touch_y: Option<f32>,
+    loss_notices: VecDeque<(String, f32)>,
+    item_page: usize,
+    showing_items: bool,
+    item_touch_y: Option<f32>,
     impacts: [f32; ACTOR_SLOTS],
     spell_flashes: [f32; ACTOR_SLOTS],
     damage_numbers: [VecDeque<DamageNumber>; ACTOR_SLOTS],
@@ -116,12 +120,11 @@ impl ResultPanel {
         }
     }
 
-    fn animation_input(&mut self, pressed: bool, ending_elapsed: f32) -> bool {
+    fn animation_input(&mut self, pressed: bool, animated: bool) -> bool {
         let click = std::mem::take(&mut self.pending_click);
-        if self.age.is_none() {
-            return pressed && ending_elapsed >= 0.8;
-        }
-        let accepted = pressed && self.interactive();
+        // The native callbacks own their individual input windows. Applying
+        // a second guard here would lose edges during the first 0.8 seconds.
+        let accepted = pressed && (animated || self.interactive());
         self.confirmed |= accepted;
         accepted || click
     }
@@ -134,8 +137,17 @@ impl ResultPanel {
         }
     }
 
-    fn can_commit(&self, animated: bool, terminal: &BattleTerminal, outcome: BattleOutcome) -> bool {
-        self.confirmed && (!animated || terminal.outcome() == Some(outcome))
+    fn can_commit(
+        &self,
+        animated: bool,
+        terminal: &BattleTerminal,
+        outcome: BattleOutcome,
+    ) -> bool {
+        if animated {
+            terminal.outcome() == Some(outcome)
+        } else {
+            self.confirmed
+        }
     }
 }
 
@@ -285,14 +297,14 @@ impl StoryBattleTrial {
                 Ok(trial)
             });
             match result {
-                Ok(trial) => {
+                Ok(mut trial) => {
+                    trial.host.restore_session(self.session);
                     log::info!(
                         "PAL3 combat trial started: {:?}, enemies={:?}, opening={:?}",
                         request.id,
                         request.enemies,
-                        request.opening
+                        trial.opening
                     );
-                    state.persistent_state_mut().record_encounter(request.enemies);
                     self.active = Some(trial);
                 }
                 Err(error)
@@ -307,15 +319,25 @@ impl StoryBattleTrial {
             return true;
         }
         state.update(delta);
-        let result = self
-            .active
-            .as_mut()
-            .unwrap()
-            .advance(state, scenes, ui, delta, item_page_step, confirm_pressed);
+        let result = self.active.as_mut().unwrap().advance(
+            state,
+            scenes,
+            ui,
+            delta,
+            item_page_step,
+            confirm_pressed,
+        );
         match result {
             Ok(Some(action)) => {
                 self.game_over = action == BattleReturn::GameOver;
                 self.return_to_title |= self.game_over;
+                self.session = self
+                    .active
+                    .as_ref()
+                    .unwrap()
+                    .host
+                    .commands()
+                    .party_session();
                 self.active = None;
             }
             Ok(None) => {}
@@ -341,6 +363,12 @@ impl StoryBattleTrial {
     }
 }
 
+enum EndingProgress {
+    Waiting,
+    Panel,
+    Escaped,
+}
+
 impl ActiveTrial {
     // Keep the battle setup's large temporaries out of the idle update's stack frame.
     #[cfg_attr(target_os = "vita", inline(never))]
@@ -362,41 +390,48 @@ impl ActiveTrial {
         let assets = state.asset_mgr();
         let data = assets.stats_data();
         // Asset fixtures need reproducible outcomes; live battles stay random.
-        let mut rng = CombatRng::new(if cfg!(test) { 6 } else { rand::random() });
-        let mut enemies = request.enemies;
-        if request.encounter_role.is_some() {
-            shuffle_enemy_slots(&mut enemies, &mut rng);
-        }
+        let rng = CombatRng::new(if cfg!(test) { 6 } else { rand::random() });
         let mut setup = {
             let persistent = state.persistent_state();
-            BattleSetup::new(
+            BattleSetup::for_request(
                 persistent.party(),
                 persistent.stats(),
                 &data,
-                enemies,
-                request.opening,
+                &request,
                 rng,
                 persistent.money(),
+                persistent.encounter_items(),
             )
             .map_err(|error| anyhow::anyhow!("Unsupported combat setup: {error:?}"))?
         };
         setup.battle.set_must_fail(request.settings.must_fail);
-        setup.battle.item_bag.load(state.persistent_state().inventory(), &data);
+        setup
+            .battle
+            .set_party_magic(state.persistent_state().magic().clone());
+        setup
+            .battle
+            .item_bag
+            .load(state.persistent_state().inventory(), &data);
         if request.encounter_role.is_some() {
             for (index, profile) in setup.enemy_profiles.iter().enumerate() {
                 let Some(profile) = profile else { continue };
-                let actor = setup.battle.actor(index + 5).context("Missing encounter actor")?;
-                if actor.unsupported_turn_effects
-                    || !actor.supports_enemy_normal_attack()
-                {
-                    bail!("Encounter enemy {} uses unsupported turn or attack effects", profile.role_id);
+                let actor = setup
+                    .battle
+                    .actor(index + 5)
+                    .context("Missing encounter actor")?;
+                if actor.unsupported_turn_effects || !actor.supports_enemy_normal_attack() {
+                    bail!(
+                        "Encounter enemy {} uses unsupported turn or attack effects",
+                        profile.role_id
+                    );
                 }
             }
         }
         let config = ArenaConfig::load(&assets)?;
-        // Trial-only visual limitation: use the authored default terrain map.
-        // Native terrain selection and encounter activation remain separate.
-        let selection = config.select(scn.name(), scn.sub_name(), 0)?;
+        // PC 0x407320 selects from the leader's cell for both story and map
+        // battles. Keep the authored default for synthetic scenes with no actor.
+        let terrain = scn.battle_terrain(state.role_controlled()).unwrap_or(0);
+        let selection = config.select(scn.name(), scn.sub_name(), terrain)?;
         setup.battle.set_arena_element(selection.element);
         let [width, height] = ui.io().display_size;
         let (mut arena, entry) = BattleArena::load_ordinary_entry(
@@ -438,8 +473,13 @@ impl ActiveTrial {
                 let effective = actor.effective_attributes();
                 log::info!(
                     "PAL3 enemy slot {slot} id {id}: Lv={} HP={} MP={} ATK={} DEF={} SPD={} LUK={}",
-                    actor.level, actor.vitals.maximum.hp, actor.vitals.maximum.mp,
-                    effective.attack, effective.defense, effective.speed, effective.luck,
+                    actor.level,
+                    actor.vitals.maximum.hp,
+                    actor.vitals.maximum.mp,
+                    effective.attack,
+                    effective.defense,
+                    effective.speed,
+                    effective.luck,
                 );
             }
             arena.add_actor(
@@ -480,6 +520,9 @@ impl ActiveTrial {
         )?);
         host.enable_trial_casting(&assets)?;
         host.set_max_rounds(request.settings.max_rounds);
+        // Only encounter requests have a map enemy to release. Keep story
+        // battles under the same restriction for manual and item escapes.
+        host.block_escape(request.encounter_role.is_none());
         Ok(Self {
             id: request.id,
             host,
@@ -496,13 +539,13 @@ impl ActiveTrial {
             ending_fade: [0; 4],
             result_panel: ResultPanel::default(),
             game_over_on_defeat: request.settings.game_over_enabled,
-            opening: request.opening,
+            opening: setup.opening,
             opening_notice_secs: 2.5,
             escape_failure_secs: 0.,
-            theft_notices: VecDeque::new(),
-            recovery_page: 0,
-            showing_recovery: false,
-            recovery_touch_y: None,
+            loss_notices: VecDeque::new(),
+            item_page: 0,
+            showing_items: false,
+            item_touch_y: None,
             impacts: [0.; ACTOR_SLOTS],
             spell_flashes: [0.; ACTOR_SLOTS],
             damage_numbers: std::array::from_fn(|_| VecDeque::new()),
@@ -530,7 +573,8 @@ impl ActiveTrial {
             state,
             ui,
             confirm_pressed || ui.is_key_pressed_no_repeat(imgui::Key::Escape),
-        )? else {
+        )?
+        else {
             return Ok(None);
         };
         for time in &mut self.impacts {
@@ -546,84 +590,97 @@ impl ActiveTrial {
             numbers.retain(|number| number.elapsed < DAMAGE_NUMBER_SECS);
         }
         let confirm = confirm_pressed || ui.is_key_pressed_no_repeat(imgui::Key::Enter);
+        let mut first_scan = false;
         if self.result.is_none() {
-            if let Some(role) = self.encounter_role
-                && let Some(escaped) = self.host.try_trial_escape()
-            {
-                if escaped {
-                    state
-                        .escape_encounter(self.id, self.host.commands().battle())
-                        .map_err(|error| anyhow::anyhow!("Cannot escape battle: {error:?}"))?;
-                    let action = state
-                        .take_battle_return(self.id)
-                        .map_err(|error| anyhow::anyhow!("Cannot return from escape: {error:?}"))?
-                        .context("Battle escape return already consumed")?;
-                    scenes.pop_scene();
-                    self.adventure.set_active(self.adventure_active);
-                    if let Some(scene) = scenes.scn_scene() {
-                        scene.inner::<ScnScene>().mark_escaped_encounter(role);
-                    }
-                    log::info!("PAL3 player escaped: {:?}, map role {role}", self.id);
-                    return Ok(Some(action));
-                }
-                self.escape_failure_secs = 2.5;
-                log::info!("PAL3 player escape failed: {:?}, map role {role}", self.id);
-            }
             scene.set_active(true);
-            let first_form = self.host.commands().battle().actor(10)
-                .is_some_and(|actor| actor.role_id == Some(738));
-            let step = self
-                .host
-                .advance_trial(f64::from(delta), &mut self.terminal, state.persistent_state().magic())?;
-            // Group 17 dispatch precedes hit callbacks, including attack 914.
-            for &item in &step.spent_items {
-                if !state.persistent_state_mut().spend_attack_item(item) {
-                    bail!("Inventory changed before automatic item {item} could be spent");
-                }
+            self.host.poll_shortcuts(ui);
+            let first_form: [bool; ACTOR_SLOTS] = std::array::from_fn(|slot| {
+                slot >= 5
+                    && self
+                        .host
+                        .commands()
+                        .battle()
+                        .actor(slot)
+                        .is_some_and(|actor| actor.role_id == Some(738))
+            });
+            let step = self.host.advance_trial_input(
+                f64::from(delta),
+                &mut self.terminal,
+                state.persistent_state().magic(),
+                confirm,
+            )?;
+            if step.escaped {
+                return self.finish_escape(state, scenes).map(Some);
             }
-            if first_form && self.host.commands().battle().actor(10)
-                .is_some_and(|actor| actor.role_id == Some(739))
-            {
-                self.names[10] = state.asset_mgr().stats_data().combat_role(739)
-                    .context("Missing second form")?.name.clone();
+            if step.escape_notices.iter().any(|(_, success)| !success) {
+                self.escape_failure_secs = 3.;
             }
+            // Publish all item mutations atomically in their callback order.
+            step.publish_live_inventory(&mut state.persistent_state_mut())
+                .context("Inventory changed before the battle callbacks could be applied")?;
             if step.entry_finished && !std::mem::replace(&mut self.framed_formation, true) {
                 self.host.arena().frame_formation(true);
             }
             step.play_motion_audio(state)?;
-            if let Some(turns) = &step.turns
-                && turns.turns.iter().any(|turn| turn.summoned.is_some())
-            {
+            let mut replaced = std::array::from_fn::<_, ACTOR_SLOTS, _>(|slot| {
+                step.turns
+                    .as_ref()
+                    .is_some_and(|turns| turns.replaced(slot))
+                    || (first_form[slot]
+                        && self
+                            .host
+                            .commands()
+                            .battle()
+                            .actor(slot)
+                            .is_some_and(|actor| actor.role_id == Some(739)))
+            });
+            for (_, cast) in &step.casts {
+                if let Some(effect) = cast.callback.as_ref().and_then(|cb| cb.effect.as_ref()) {
+                    for &(slot, _) in &effect.summons {
+                        replaced[slot] = true;
+                    }
+                }
+            }
+            if replaced.contains(&true) {
                 let data = state.asset_mgr().stats_data();
                 for (slot, name) in self.names.iter_mut().enumerate().skip(5) {
-                    if turns.replaced(slot) {
+                    if replaced[slot] {
                         self.damage_numbers[slot].clear();
                         self.spell_flashes[slot] = 0.;
                         self.impacts[slot] = 0.;
                     }
-                    let Some(id) = self.host.commands().battle().actor(slot).and_then(|a| a.role_id)
-                        else { continue };
+                    let Some(id) = self
+                        .host
+                        .commands()
+                        .battle()
+                        .actor(slot)
+                        .and_then(|a| a.role_id)
+                    else {
+                        continue;
+                    };
                     let role = data.combat_role(id).context("Missing enemy after summon")?;
-                    *name = if role.name.is_empty() { role.model.clone() } else { role.name.clone() };
+                    *name = if role.name.is_empty() {
+                        role.model.clone()
+                    } else {
+                        role.name.clone()
+                    };
                 }
                 number_duplicate_enemies(&mut self.names);
             }
             for (source, melee) in &step.melees {
                 for hit in &melee.hits {
                     if let Some(loss) = hit.stack_loss {
-                        // Like recovery items, losses are already in the live
-                        // bag when victory, defeat or escape is prepared.
-                        if !state.persistent_state_mut().lose_battle_stack(loss) {
-                            bail!("Inventory changed before attack 914 could remove {loss:?}");
-                        }
+                        // The packet has already removed this stack exactly once.
                         let data = state.asset_mgr().stats_data();
-                        let name = data.item(loss.id).map_or_else(|| loss.id.to_string(), |item| item.name.clone());
+                        let name = data
+                            .item(loss.id)
+                            .map_or_else(|| loss.id.to_string(), |item| item.name.clone());
                         log::info!("PAL3 attack 914 removed {loss:?}");
-                        self.theft_notices.push_back((format!("被偷走了 {name} × {}", loss.count), 2.5));
+                        self.loss_notices
+                            .push_back((format!("被偷走了 {name} × {}", loss.count), 2.5));
                     }
                     let target = hit.recipient.unwrap_or(hit.target);
                     let value = DamageValue::physical(hit);
-                    self.show_damage(target, value);
                     if hit.hp_change < 0 {
                         self.impacts[target] = 0.26;
                     }
@@ -636,8 +693,13 @@ impl ActiveTrial {
                     let defender = battle.actor(target).unwrap();
                     log::info!(
                         "PAL3 melee {source}({:?}) -> {target}: {value:?}, hp_packet={}, hp_delta={}, hp_after_update={}, reflected={}, attack={}, defense={}",
-                        attacker.role_id, hit.hp_delta, hit.hp_change, defender.vitals.current.hp, hit.reflected,
-                        attacker.effective_attributes().attack, defender.effective_attributes().defense,
+                        attacker.role_id,
+                        hit.hp_delta,
+                        hit.hp_change,
+                        defender.vitals.current.hp,
+                        hit.reflected,
+                        attacker.effective_attributes().attack,
+                        defender.effective_attributes().defense,
                     );
                 }
             }
@@ -650,15 +712,23 @@ impl ActiveTrial {
                         Some(SpellTargets::Single(slot)) => self.spell_flashes[slot] = 0.45,
                         Some(SpellTargets::Group(mask)) => {
                             for (flash, selected) in self.spell_flashes.iter_mut().zip(mask) {
-                                if selected { *flash = 0.45; }
+                                if selected {
+                                    *flash = 0.45;
+                                }
                             }
                         }
                         None => self.spell_flashes[*source] = 0.45,
                     }
                 }
                 if let Some(effect) = cast.callback.as_ref().and_then(|step| step.effect.as_ref()) {
-                    let changes_hp = cast.attack_item || state.asset_mgr().stats_data().magic(cast.spell_id)
-                        .is_some_and(|spell| spell.resource_amounts[0] != 0);
+                    let data = state.asset_mgr().stats_data();
+                    let changes_hp = if cast.attack_item {
+                        data.item(cast.spell_id)
+                            .is_some_and(|item| item.amounts[0] != 0)
+                    } else {
+                        data.magic(cast.spell_id)
+                            .is_some_and(|spell| spell.resource_amounts[0] != 0)
+                    };
                     for packet in &effect.targets {
                         if !packet.missed {
                             self.spell_flashes[packet.target] = 0.45;
@@ -667,16 +737,39 @@ impl ActiveTrial {
                             self.impacts[packet.target] = 0.26;
                         }
                         if packet.charge_restarted {
-                            self.show_damage(packet.target, DamageValue::ChargeRestarted);
-                            log::info!("PAL3 spell restarted preparation on slot {}", packet.target);
+                            let restarting = self
+                                .host
+                                .commands()
+                                .battle()
+                                .timeline()
+                                .meter(packet.target)
+                                .is_some_and(|m| m.preparing);
+                            self.show_damage(
+                                packet.target,
+                                if restarting {
+                                    DamageValue::ChargeRestarted
+                                } else {
+                                    DamageValue::ChargeInterrupted
+                                },
+                            );
                         }
                         if let Some(status) = packet.status_applied {
                             self.show_damage(packet.target, DamageValue::Status(status));
                         } else if packet.missed || packet.hp_change != 0 || changes_hp {
-                            let value = if packet.missed { DamageValue::Missed }
-                                else { DamageValue::Hp(if packet.hp_delta > 0 { packet.hp_change } else { packet.hp_delta }) };
-                            self.show_damage(packet.target, value);
-                            log::info!("PAL3 spell {} {source} -> {}: {value:?}", cast.spell_id, packet.target);
+                            let value = if packet.missed {
+                                DamageValue::Missed
+                            } else {
+                                DamageValue::Hp(if packet.hp_delta > 0 {
+                                    packet.hp_change
+                                } else {
+                                    packet.hp_delta
+                                })
+                            };
+                            log::info!(
+                                "PAL3 spell {} {source} -> {}: {value:?}",
+                                cast.spell_id,
+                                packet.target
+                            );
                         }
                     }
                 }
@@ -688,18 +781,13 @@ impl ActiveTrial {
                     }
                     for poison in &turn.poison {
                         if poison.hp_change != 0 {
-                            self.show_damage(turn.source, DamageValue::Hp(poison.hp_change));
-                            log::info!("PAL3 poison slot {}: hp_delta={}", turn.source, poison.hp_change);
+                            log::info!(
+                                "PAL3 poison slot {}: hp_delta={}",
+                                turn.source,
+                                poison.hp_change
+                            );
                         }
                     }
-                }
-            }
-            for (source, cast) in &step.casts {
-                if *source < 5 && !cast.attack_item
-                    && cast.callback.as_ref().is_some_and(|step| step.effect.is_some())
-                {
-                    state.persistent_state_mut().magic_mut().record_cast(*source, cast.spell_id);
-                    log::info!("PAL3 party action resolved: slot {source}, spell {}", cast.spell_id);
                 }
             }
             if let Some(Err(error)) = step.ui_command {
@@ -709,13 +797,6 @@ impl ActiveTrial {
                 bail!("Battle animation stopped: {reason}");
             }
             if self.terminal.phase() != TerminalPhase::Fighting {
-                if self.host.has_pending_presentations() {
-                    if delta > 0. {
-                        scene.update(delta);
-                    }
-                    scene.set_active(false);
-                    return Ok(None);
-                }
                 let outcome = match self.terminal.phase() {
                     TerminalPhase::Victory => BattleOutcome::Victory,
                     TerminalPhase::Defeat => BattleOutcome::Defeat,
@@ -726,12 +807,27 @@ impl ActiveTrial {
                     &state.persistent_state(),
                     &state.asset_mgr().stats_data(),
                     outcome,
-                    true,
+                    self.host.victory_reward_available(),
                 )
                 .map_err(|error| anyhow::anyhow!("Cannot settle combat trial: {error:?}"))?;
+                // Live post-award packets such as 914 address the bag after
+                // loot insertion. HP and wallet copyback stay at this boundary.
+                self.host
+                    .install_staged_inventory(&plan, &state.asset_mgr().stats_data());
+                // The original publishes a missing group 23 on the next
+                // terminal check, without displaying a reward panel.
+                if outcome == BattleOutcome::Victory && !self.host.victory_reward_available() {
+                    self.result = Some((outcome, plan));
+                    self.animated_ending = true;
+                    scene.set_active(false);
+                    return Ok(None);
+                }
                 let report = (outcome == BattleOutcome::Victory).then(|| plan.report());
                 self.animated_ending = match self.host.begin_ending(
-                    &state.asset_mgr(), &self.terminal, report, EndingMusicState::default(),
+                    &state.asset_mgr(),
+                    &self.terminal,
+                    report,
+                    EndingMusicState::default(),
                 ) {
                     Ok(()) => true,
                     Err(error) => {
@@ -740,45 +836,36 @@ impl ActiveTrial {
                     }
                 };
                 self.result = Some((outcome, plan));
+                first_scan = step.selected_ending;
                 super::weapons::synchronize(&scene);
                 scene.set_active(false);
                 log::info!(
                     "PAL3 combat trial result staged: {:?}, {outcome:?}, animated={}",
-                    self.id, self.animated_ending,
+                    self.id,
+                    self.animated_ending,
                 );
-                return Ok(None);
+                if !first_scan {
+                    return Ok(None);
+                }
             } else {
                 self.host
                     .queue_ready_trial_orders(state.persistent_state().magic())?;
                 self.host
                     .draw_trial_ui(ui, &self.names, self.encounter_role.is_some());
                 self.draw_combat_feedback(ui);
-                self.draw_recovery_items(state, ui, item_page_step);
+                self.draw_battle_items(state, ui, item_page_step);
                 self.draw_party_actions(state, ui);
-                if !self.theft_notices.is_empty() || self.escape_failure_secs > 0. {
-                    let notice = if let Some((text, remaining)) = self.theft_notices.front_mut() {
-                        *remaining -= delta;
-                        text.as_str()
-                    } else {
-                        self.escape_failure_secs -= delta;
-                        "逃跑失败，已消耗本次行动"
-                    };
-                    let _font = radiance::imgui::game_font(radiance::imgui::GameFontSize::LARGE)
-                        .map(|font| ui.push_font(font));
-                    ui.window("PAL3 combat notice")
-                        .title_bar(false)
-                        .movable(false)
-                        .no_inputs()
-                        .always_auto_resize(true)
-                        .position(
-                            [ui.io().display_size[0] * 0.5, 92.],
-                            imgui::Condition::Always,
-                        )
-                        .position_pivot([0.5, 0.])
-                        .build(|| ui.text(notice));
-                    if self.theft_notices.front().is_some_and(|(_, time)| *time <= 0.) {
-                        self.theft_notices.pop_front();
+                if let Some(notice) = self.host.theft_notice() {
+                    Self::draw_notice(ui, notice);
+                } else if let Some((notice, remaining)) = self.loss_notices.front_mut() {
+                    *remaining -= delta;
+                    Self::draw_notice(ui, notice);
+                    if *remaining <= 0. {
+                        self.loss_notices.pop_front();
                     }
+                } else if self.escape_failure_secs > 0. {
+                    self.escape_failure_secs -= delta;
+                    Self::draw_notice(ui, "逃跑失败，已消耗本次行动");
                 } else if self.opening != Opening::Normal
                     && self.opening_notice_secs > 0.
                     && self.host.entry_finished()
@@ -791,35 +878,56 @@ impl ActiveTrial {
                         .movable(false)
                         .no_inputs()
                         .always_auto_resize(true)
-                        .position([ui.io().display_size[0] * 0.5, 92.], imgui::Condition::Always)
+                        .position(
+                            [ui.io().display_size[0] * 0.5, 92.],
+                            imgui::Condition::Always,
+                        )
                         .position_pivot([0.5, 0.])
-                        .build(|| ui.text(match self.opening {
-                            Opening::PartyReady => "偷袭成功，我方先手",
-                            Opening::EnemiesReady => "遭到偷袭，敌方先手",
-                            Opening::Normal => "",
-                        }));
+                        .build(|| {
+                            ui.text(match self.opening {
+                                Opening::PartyReady => "偷袭成功，我方先手",
+                                Opening::EnemiesReady => "遭到偷袭，敌方先手",
+                                Opening::Normal => "",
+                            })
+                        });
                 }
                 if delta > 0. {
-                    // Arena playback must share the trial clock, not renderer wall time.
-                    scene.update(delta);
+                    self.host.update_models(delta);
                 }
                 scene.set_active(false);
                 return Ok(None);
             }
         }
         let outcome = self.result.as_ref().unwrap().0;
-        self.ending_elapsed += delta;
-        let pressed = self.result_panel.animation_input(confirm, self.ending_elapsed);
+        if outcome == BattleOutcome::Victory && !self.host.victory_reward_available() {
+            self.terminal.finish(super::lifecycle::TerminalSignals {
+                rounds: self.host.commands().rounds(),
+                blocking_hit_group: false,
+                victory_group_active: false,
+                active_presentations: self.host.occupied_groups() as i32,
+            });
+        }
+        if !first_scan {
+            self.ending_elapsed += delta;
+        }
+        let pressed = self
+            .result_panel
+            .animation_input(confirm, self.animated_ending);
         let mut panel_ready = false;
         if self.animated_ending && self.terminal.outcome().is_none() {
             scene.set_active(true);
-            let presentation = self.advance_ending(state, delta, pressed);
+            let presentation = self.advance_ending(state, first_scan, delta, pressed);
             if presentation.is_ok() && self.terminal.outcome().is_none() && delta > 0. {
-                scene.update(delta);
+                self.host.update_models(delta);
             }
             scene.set_active(false);
             match presentation {
-                Ok(ready) => panel_ready = ready,
+                Ok(EndingProgress::Escaped) => return self.finish_escape(state, scenes).map(Some),
+                Ok(EndingProgress::Waiting) => {}
+                Ok(EndingProgress::Panel) => panel_ready = true,
+                Err(error) if error.is::<super::settlement::SettlementFailure>() => {
+                    return Err(error);
+                }
                 Err(error) => {
                     log::warn!("PAL3 result animation stopped: {error:#}");
                     self.animated_ending = false;
@@ -831,19 +939,31 @@ impl ActiveTrial {
         if !self.animated_ending {
             panel_ready = self.ending_elapsed >= 0.85;
         }
+        if self.animated_ending && panel_ready && self.result_panel.age.is_none() {
+            self.result_panel.age = Some(ResultPanel::REVEAL);
+        }
         self.result_panel.advance(panel_ready, delta);
-        if self.result_panel.age.is_none() {
-            self.draw_ending_transition(ui, outcome);
-            return Ok(None);
-        }
-        let (_, plan) = self.result.as_ref().unwrap();
-        // Do not redraw the panel over the completed fade on an early confirm.
-        if !(self.result_panel.confirmed && self.terminal.outcome().is_some())
-            && self.draw_result(ui, state, outcome, plan, item_page_step)
+        if !self
+            .result_panel
+            .can_commit(self.animated_ending, &self.terminal, outcome)
         {
-            self.result_panel.click();
+            if self.result_panel.age.is_none() || (self.animated_ending && !panel_ready) {
+                self.draw_combat_feedback(ui);
+                self.draw_ending_transition(ui, outcome);
+                if let Some(text) = self.host.theft_notice() {
+                    Self::draw_notice(ui, text);
+                }
+                return Ok(None);
+            }
+            let (_, plan) = self.result.as_ref().unwrap();
+            if self.draw_result(ui, state, outcome, plan, item_page_step) {
+                self.result_panel.click();
+            }
         }
-        if !self.result_panel.can_commit(self.animated_ending, &self.terminal, outcome) {
+        if !self
+            .result_panel
+            .can_commit(self.animated_ending, &self.terminal, outcome)
+        {
             return Ok(None);
         }
         let (outcome, plan) = self.result.take().unwrap();
@@ -875,18 +995,78 @@ impl ActiveTrial {
         Ok(Some(action))
     }
 
-    fn advance_ending(&mut self, state: &mut GlobalState, delta: f32, pressed: bool) -> Result<bool> {
+    fn finish_escape(
+        &self,
+        state: &mut GlobalState,
+        scenes: &ComRc<ISceneManager>,
+    ) -> Result<BattleReturn> {
+        let role = self
+            .encounter_role
+            .context("Missing escaped map encounter")?;
+        let defeat = match self.result.as_ref() {
+            None => None,
+            Some((BattleOutcome::Defeat, plan)) => Some(plan),
+            _ => bail!("Already settled encounter cannot escape"),
+        };
+        state
+            .escape_encounter(
+                self.id,
+                self.host.commands().battle(),
+                self.host.occupied_groups() < super::ending_group::GROUP_CAPACITY,
+                defeat,
+            )
+            .map_err(|error| anyhow::anyhow!("Cannot escape battle: {error:?}"))?;
+        let action = state
+            .take_battle_return(self.id)
+            .map_err(|error| anyhow::anyhow!("Cannot return from escape: {error:?}"))?
+            .context("Battle escape return already consumed")?;
+        scenes.pop_scene();
+        self.adventure.set_active(self.adventure_active);
+        if let Some(scene) = scenes.scn_scene() {
+            scene.inner::<ScnScene>().mark_escaped_encounter(role);
+        }
+        log::info!("PAL3 player escaped: {:?}, map role {role}", self.id);
+        Ok(action)
+    }
+
+    fn advance_ending(
+        &mut self,
+        state: &mut GlobalState,
+        first_scan: bool,
+        delta: f32,
+        pressed: bool,
+    ) -> Result<EndingProgress> {
         // PC 0x513060 checks 0x4ecb00 before scanning tasks (0x4fca80).
         // A release during this scan is observed on the next update.
-        let signals = self.host.ending_terminal_signals().context("Missing ending signals")?;
-        if self.terminal.finish(signals).is_some() {
-            return Ok(true);
+        let signals = self
+            .host
+            .ending_terminal_signals()
+            .context("Missing ending signals")?;
+        if !first_scan && self.terminal.finish(signals).is_some() {
+            return Ok(EndingProgress::Panel);
         }
         let step = self.host.advance_trial_ending(
-            delta, EndingUiInput { pressed, ..Default::default() }, state.has_battle_bgm(),
+            first_scan,
+            delta,
+            EndingUiInput {
+                pressed,
+                ..Default::default()
+            },
+            state.has_battle_bgm(),
         )?;
+        if step.escaped {
+            return Ok(EndingProgress::Escaped);
+        }
+        self.result
+            .as_mut()
+            .context("Missing staged settlement")?
+            .1
+            .apply_late_inventory(&step)
+            .context("Cannot apply late battle inventory packet")?;
         step.play_motion_audio(state)?;
-        let Some(ending) = &step.ending else { bail!("Missing battle ending frame") };
+        let Some(ending) = &step.ending else {
+            bail!("Missing battle ending frame")
+        };
         ending.play_audio(state)?;
         let mut apply = |step: &EndingUiStep| {
             if let Some((_, visible)) = step.banner {
@@ -913,8 +1093,18 @@ impl ActiveTrial {
                         _ => {}
                     }
                 }
-                Ok(self.host.ending().and_then(|ending| ending.victory_presentation())
-                    .is_some_and(|victory| victory.panel().visible()))
+                Ok(
+                    if self
+                        .host
+                        .ending()
+                        .and_then(|ending| ending.victory_presentation())
+                        .is_some_and(|victory| victory.panel().visible())
+                    {
+                        EndingProgress::Panel
+                    } else {
+                        EndingProgress::Waiting
+                    },
+                )
             }
             EndingGroupStep::Defeat(group) => {
                 for event in &group.events {
@@ -922,7 +1112,7 @@ impl ActiveTrial {
                         apply(step);
                     }
                 }
-                Ok(false)
+                Ok(EndingProgress::Waiting)
             }
         }
     }
@@ -950,6 +1140,22 @@ impl ActiveTrial {
         }
     }
 
+    fn draw_notice(ui: &Ui, text: &str) {
+        let _font = radiance::imgui::game_font(radiance::imgui::GameFontSize::LARGE)
+            .map(|font| ui.push_font(font));
+        ui.window("PAL3 combat notice")
+            .title_bar(false)
+            .movable(false)
+            .no_inputs()
+            .always_auto_resize(true)
+            .position(
+                [ui.io().display_size[0] * 0.5, 92.],
+                imgui::Condition::Always,
+            )
+            .position_pivot([0.5, 0.])
+            .build(|| ui.text(text));
+    }
+
     fn draw_result(
         &self,
         ui: &Ui,
@@ -965,102 +1171,145 @@ impl ActiveTrial {
         let age = self.result_panel.age.unwrap_or_default();
         let reveal = (age / ResultPanel::REVEAL).clamp(0., 1.);
         let animating = self.animated_ending && self.terminal.outcome().is_none();
-        let presentation = animating.then(|| self.host.ending()).flatten()
+        let presentation = animating
+            .then(|| self.host.ending())
+            .flatten()
             .and_then(|ending| ending.victory_presentation());
         let native_panel = presentation.map(|victory| victory.panel());
-        let notice = presentation.and_then(|victory| {
-            let index = self.result_panel.notice?;
-            victory.gain_notice(index).map(|gain| gain.text())
-                .or_else(|| victory.reward_notice(index).map(|reward| reward.text()))
-        });
+        let notice = presentation
+            .and_then(|victory| {
+                let index = self.result_panel.notice?;
+                victory
+                    .gain_notice(index)
+                    .map(|gain| gain.text())
+                    .or_else(|| victory.reward_notice(index).map(|reward| reward.text()))
+            })
+            .or_else(|| self.host.theft_notice());
         let _font = radiance::imgui::game_font(radiance::imgui::GameFontSize::LARGE)
             .map(|font| ui.push_font(font));
         ui.get_background_draw_list()
             .add_rect([0., 0.], [width, height], [0.03, 0.04, 0.07, 0.78 * reveal])
             .filled(true)
             .build();
-        if animating && self.result_panel.confirmed && self.ending_fade[3] > 0 {
+        if animating && self.ending_fade[3] > 0 {
             ui.get_foreground_draw_list()
-                .add_rect([0., 0.], [width, height], self.ending_fade.map(|v| f32::from(v) / 255.))
+                .add_rect(
+                    [0., 0.],
+                    [width, height],
+                    self.ending_fade.map(|v| f32::from(v) / 255.),
+                )
                 .filled(true)
                 .build();
         }
         let _alpha = ui.push_style_var(imgui::StyleVar::Alpha(reveal));
         ui.window("##PAL3 battle result")
-            .position([width * 0.5, height * 0.5 + (1. - reveal) * 28.], imgui::Condition::Always)
+            .position(
+                [width * 0.5, height * 0.5 + (1. - reveal) * 28.],
+                imgui::Condition::Always,
+            )
             .position_pivot([0.5, 0.5])
-            .size([size[0].min(width * 0.94), size[1].min(height * 0.94)], imgui::Condition::Always)
+            .size(
+                [size[0].min(width * 0.94), size[1].min(height * 0.94)],
+                imgui::Condition::Always,
+            )
             .title_bar(false)
             .movable(false)
             .resizable(false)
             .collapsible(false)
             .scroll_bar(false)
             .build(|| {
-                let title = if victory { "战斗结算" } else { "战斗失败" };
+                let title = if victory {
+                    "战斗结算"
+                } else {
+                    "战斗失败"
+                };
                 ui.text_colored([1., 0.85, 0.53, 1.], notice.unwrap_or(title));
                 ui.separator();
                 if victory {
                     let report = settlement.report();
                     let data = state.asset_mgr().stats_data();
-                    ui.child_window("##PAL3 rewards").size([0., -48.]).build(|| {
-                        if scroll_step != 0 {
-                            ui.set_scroll_y((ui.scroll_y() + scroll_step as f32 * 64.)
-                                .clamp(0., ui.scroll_max_y()));
-                        }
-                        ui.text(format!("获得金钱  {}", report.money_gained));
-                        ui.separator();
-                        for (role, card) in report.result_cards.iter().enumerate() {
-                            let Some(card) = card else { continue };
-                            let level = report.levels[role];
-                            let row = native_panel.and_then(|panel| panel.rows().iter().find(|row| row.role == role));
-                            // A defeated killer can have pending EXP that was
-                            // never applied. Never animate an unearned award.
-                            let applied = report.applied_experience[role];
-                            let experience = if applied == card.earned_experience {
-                                row.map_or(applied, |row| row.experience.unwrap_or(0))
-                            } else {
-                                applied
-                            };
-                            let condition = [(2, "水毒"), (3, "火毒"), (1, "雷毒"), (0, "风毒"), (4, "土毒")]
+                    ui.child_window("##PAL3 rewards")
+                        .size([0., -48.])
+                        .build(|| {
+                            if scroll_step != 0 {
+                                ui.set_scroll_y(
+                                    (ui.scroll_y() + scroll_step as f32 * 64.)
+                                        .clamp(0., ui.scroll_max_y()),
+                                );
+                            }
+                            ui.text(format!("获得金钱  {}", report.money_gained));
+                            ui.separator();
+                            for (role, card) in report.result_cards.iter().enumerate() {
+                                let Some(card) = card else { continue };
+                                let level = report.levels[role];
+                                let row = native_panel.and_then(|panel| {
+                                    panel.rows().iter().find(|row| row.role == role)
+                                });
+                                // The card animates the pending award even for a KO
+                                // killer. Only settlement writes applied_experience.
+                                let experience = row.map_or(card.earned_experience, |row| {
+                                    row.experience.unwrap_or(0)
+                                });
+                                let condition = [
+                                    (2, "水毒"),
+                                    (3, "火毒"),
+                                    (1, "雷毒"),
+                                    (0, "风毒"),
+                                    (4, "土毒"),
+                                ]
                                 .into_iter()
                                 .find_map(|(index, name)| card.conditions[index].then_some(name))
                                 .unwrap_or("");
-                            let resources = row.map_or([card.current.hp, card.current.qi, card.current.mp],
-                                |row| row.gauges.map(|gauge| gauge.displayed_value()));
-                            ui.text(format!(
-                                "{}   {}级   经验 +{}{}",
-                                self.names[role],
-                                level,
-                                experience,
-                                if self.host.commands().battle().actor(role)
-                                    .is_some_and(|actor| level > actor.level) { "   升级" } else { "" },
-                            ));
-                            ui.text_disabled(format!(
-                                "精 {}/{}    气 {}/{}    神 {}/{}    {}",
-                                resources[0], card.maximum.hp,
-                                resources[1], card.maximum.qi,
-                                resources[2], card.maximum.mp,
-                                condition,
-                            ));
-                        }
-                        ui.separator();
-                        ui.text("获得道具");
-                        if report.items.is_empty() {
-                            ui.text_disabled("无");
-                        }
-                        for (id, count) in &report.items {
-                            let name = data
-                                .item(*id)
-                                .map_or_else(|| id.to_string(), |item| item.name.clone());
-                            ui.text(format!("{name} ×{count}"));
-                        }
-                        for (role, id) in &report.learned_spells {
-                            let name = data
-                                .magic(*id)
-                                .map_or_else(|| id.to_string(), |spell| spell.name.clone());
-                            ui.text(format!("{} 习得 {name}", self.names[*role as usize]));
-                        }
-                    });
+                                let resources = row.map_or(
+                                    [card.current.hp, card.current.qi, card.current.mp],
+                                    |row| row.gauges.map(|gauge| gauge.displayed_value()),
+                                );
+                                ui.text(format!(
+                                    "{}   {}级   经验 +{}{}",
+                                    self.names[role],
+                                    level,
+                                    experience,
+                                    if self
+                                        .host
+                                        .commands()
+                                        .battle()
+                                        .actor(role)
+                                        .is_some_and(|actor| level > actor.level)
+                                    {
+                                        "   升级"
+                                    } else {
+                                        ""
+                                    },
+                                ));
+                                ui.text_disabled(format!(
+                                    "精 {}/{}    气 {}/{}    神 {}/{}    {}",
+                                    resources[0],
+                                    card.maximum.hp,
+                                    resources[1],
+                                    card.maximum.qi,
+                                    resources[2],
+                                    card.maximum.mp,
+                                    condition,
+                                ));
+                            }
+                            ui.separator();
+                            ui.text("获得道具");
+                            if report.items.is_empty() {
+                                ui.text_disabled("无");
+                            }
+                            for (id, count) in &report.items {
+                                let name = data
+                                    .item(*id)
+                                    .map_or_else(|| id.to_string(), |item| item.name.clone());
+                                ui.text(format!("{name} ×{count}"));
+                            }
+                            for (role, id) in &report.learned_spells {
+                                let name = data
+                                    .magic(*id)
+                                    .map_or_else(|| id.to_string(), |spell| spell.name.clone());
+                                ui.text(format!("{} 习得 {name}", self.names[*role as usize]));
+                            }
+                        });
                 } else if game_over {
                     ui.dummy([0., 18.]);
                     ui.text("胜败乃兵家常事，大侠请重新再来");
@@ -1088,60 +1337,120 @@ impl ActiveTrial {
     }
 
     fn draw_combat_feedback(&self, ui: &Ui) {
-        if !self.impacts.iter().chain(&self.spell_flashes).any(|&time| time > 0.)
+        if !self
+            .impacts
+            .iter()
+            .chain(&self.spell_flashes)
+            .any(|&time| time > 0.)
             && self.damage_numbers.iter().all(VecDeque::is_empty)
+            && self.host.commands().battle().feedback.occupied() == 0
         {
             return;
         }
         let arena = self.host.arena();
         let camera = arena.scene.camera();
         let matrix = Mat44::multiplied(
-            camera.projection_matrix(), &Mat44::inversed(&camera.transform().matrix()),
+            camera.projection_matrix(),
+            &Mat44::inversed(&camera.transform().matrix()),
         );
         let draw = ui.get_background_draw_list();
-        for (slot, &time) in self.spell_flashes.iter().enumerate().filter(|(_, time)| **time > 0.) {
-            let Some(actor) = arena.actor(slot) else { continue };
+        for (slot, &time) in self
+            .spell_flashes
+            .iter()
+            .enumerate()
+            .filter(|(_, time)| **time > 0.)
+        {
+            let Some(actor) = arena.actor(slot) else {
+                continue;
+            };
             let mut position: Vec3 = actor.world_transform().position();
             position.y += 36.;
-            let Some(center) = crate::scripting::sce::project_world_point(
-                &matrix, position, ui.io().display_size,
-            ) else { continue };
+            let Some(center) =
+                crate::scripting::sce::project_world_point(&matrix, position, ui.io().display_size)
+            else {
+                continue;
+            };
             let alpha = time / 0.45;
             draw.add_circle(center, 14. + (1. - alpha) * 26., [0.44, 0.86, 1., alpha])
                 .thickness(2.5)
                 .build();
         }
-        for (slot, &time) in self.impacts.iter().enumerate().filter(|(_, time)| **time > 0.) {
-            let Some(actor) = arena.actor(slot) else { continue };
+        for (slot, &time) in self
+            .impacts
+            .iter()
+            .enumerate()
+            .filter(|(_, time)| **time > 0.)
+        {
+            let Some(actor) = arena.actor(slot) else {
+                continue;
+            };
             let mut position: Vec3 = actor.world_transform().position();
             position.y += 48.;
-            let Some([x, y]) = crate::scripting::sce::project_world_point(
-                &matrix, position, ui.io().display_size,
-            ) else { continue };
+            let Some([x, y]) =
+                crate::scripting::sce::project_world_point(&matrix, position, ui.io().display_size)
+            else {
+                continue;
+            };
             let alpha = time / 0.26;
             let radius = 8. + (1. - alpha) * 22.;
-            draw.add_circle([x, y], radius, [1., 0.68, 0.22, alpha]).thickness(2.).build();
+            draw.add_circle([x, y], radius, [1., 0.68, 0.22, alpha])
+                .thickness(2.)
+                .build();
             for [dx, dy] in [[-1., -0.7], [0.8, -1.], [1., 0.55], [-0.5, 1.]] {
                 draw.add_line(
                     [x + dx * radius * 0.32, y + dy * radius * 0.32],
                     [x + dx * radius, y + dy * radius],
                     [1., 0.94, 0.64, alpha],
-                ).thickness(2.).build();
+                )
+                .thickness(2.)
+                .build();
             }
         }
         let draw = ui.get_foreground_draw_list();
         let _font = radiance::imgui::game_font(radiance::imgui::GameFontSize::LARGE)
             .map(|font| ui.push_font(font));
-        for (slot, numbers) in self.damage_numbers.iter().enumerate().filter(|(_, list)| !list.is_empty()) {
-            let Some(actor) = arena.actor(slot) else { continue };
+        // Numbers retain the world point sampled at their first display
+        // scan. A later replacement, turn or return cannot drag them along.
+        for label in self.host.commands().battle().feedback.labels() {
+            let Some([x, y]) = crate::scripting::sce::project_world_point(
+                &matrix,
+                label.position,
+                ui.io().display_size,
+            ) else {
+                continue;
+            };
+            let position = [
+                x.trunc() + label.offset[0] as f32,
+                y.trunc() + label.offset[1] as f32,
+            ];
+            draw.add_text(
+                position,
+                label.color.map(|v| f32::from(v) / 255.),
+                &label.text,
+            );
+        }
+        for (slot, numbers) in self
+            .damage_numbers
+            .iter()
+            .enumerate()
+            .filter(|(_, list)| !list.is_empty())
+        {
+            let Some(actor) = arena.actor(slot) else {
+                continue;
+            };
             let mut position = actor.world_transform().position();
             let height = crate::openpal3::scene::RoleController::get_role_controller(actor)
-                .and_then(|role| role.inner::<crate::openpal3::scene::RoleController>().collision_bounds())
+                .and_then(|role| {
+                    role.inner::<crate::openpal3::scene::RoleController>()
+                        .collision_bounds()
+                })
                 .map_or(75., |(_, top)| top.y);
             position.y += height + 16.;
-            let Some([x, y]) = crate::scripting::sce::project_world_point(
-                &matrix, position, ui.io().display_size,
-            ) else { continue };
+            let Some([x, y]) =
+                crate::scripting::sce::project_world_point(&matrix, position, ui.io().display_size)
+            else {
+                continue;
+            };
             for (index, number) in numbers.iter().rev().enumerate() {
                 let (label, [r, g, b]) = number.value.label();
                 let alpha = ((DAMAGE_NUMBER_SECS - number.elapsed) / 0.35).clamp(0., 1.);
@@ -1156,21 +1465,21 @@ impl ActiveTrial {
         }
     }
 
-    fn draw_recovery_items(&mut self, state: &mut GlobalState, ui: &Ui, page_step: i32) {
-        if self.host.trial_item_source().is_none() {
-            self.showing_recovery = false;
-            self.recovery_touch_y = None;
+    fn draw_battle_items(&mut self, state: &mut GlobalState, ui: &Ui, page_step: i32) {
+        let Some(source) = self.host.trial_item_source() else {
+            self.showing_items = false;
+            self.item_touch_y = None;
             return;
-        }
-        if !std::mem::replace(&mut self.showing_recovery, true) {
-            self.recovery_page = 0;
+        };
+        if !std::mem::replace(&mut self.showing_items, true) {
+            self.item_page = 0;
         }
         let data = state.asset_mgr().stats_data();
         let mut choice = None;
         let [width, height] = ui.io().display_size;
         let _font = radiance::imgui::game_font(radiance::imgui::GameFontSize::LARGE)
             .map(|font| ui.push_font(font));
-        ui.window("恢复道具##battle-recovery")
+        ui.window("战斗道具##battle-items")
             .position([12., 102.], imgui::Condition::Always)
             .size(
                 [width.min(960.) * 0.4, height.min(544.) * 0.53],
@@ -1181,26 +1490,12 @@ impl ActiveTrial {
             .collapsible(false)
             .bg_alpha(0.96)
             .build(|| {
-                let persistent = state.persistent_state();
-                let mut rows = Vec::new();
-                for stack in persistent.inventory().stacks() {
-                    if stack.count <= 0 {
-                        continue;
-                    }
-                    let Some(item) = data.item(stack.id) else {
-                        continue;
-                    };
-                    let Some(effect) = recovery_effect(item) else {
-                        continue;
-                    };
-                    let targets: Vec<_> = (0..5)
-                        .filter(|&target| self.host.can_use_trial_recovery(target, effect)).collect();
-                    if !targets.is_empty() {
-                        rows.push((stack.id, stack.count, &item.name, effect, targets));
-                    }
-                }
+                // 0x4f95f0 and 0x40d6b0(3) sort a working copy of the
+                // live battle bag. Keep zero-use pearls and signed stacks.
+                let battle = self.host.commands().battle();
+                let rows = battle.party_item_rows(&data);
                 if rows.is_empty() {
-                    ui.text("当前没有可用的恢复道具");
+                    ui.text("当前没有可用的战斗道具");
                     return;
                 }
                 const ITEMS_PER_PAGE: usize = 2;
@@ -1210,116 +1505,178 @@ impl ActiveTrial {
                 if ui.is_window_hovered() && wheel != 0. {
                     step -= wheel.signum() as i32;
                 }
-                if ui.button("上一页") { step -= 1; }
+                if ui.button("上一页") {
+                    step -= 1;
+                }
                 ui.same_line();
-                if ui.button("下一页") { step += 1; }
+                if ui.button("下一页") {
+                    step += 1;
+                }
                 let controls_bottom = ui.item_rect_max()[1];
                 let pointer_y = ui.io().mouse_pos[1];
-                if ui.is_window_hovered() && pointer_y > controls_bottom
+                if ui.is_window_hovered()
+                    && pointer_y > controls_bottom
                     && ui.is_mouse_clicked(imgui::MouseButton::Left)
                 {
-                    self.recovery_touch_y = Some(pointer_y);
+                    self.item_touch_y = Some(pointer_y);
                 }
                 let swipe = if ui.is_mouse_released(imgui::MouseButton::Left) {
-                    self.recovery_touch_y.take().map_or(0, |start| {
+                    self.item_touch_y.take().map_or(0, |start| {
                         let distance = start - pointer_y;
-                        if distance.abs() >= 28. { distance.signum() as i32 } else { 0 }
+                        if distance.abs() >= 28. {
+                            distance.signum() as i32
+                        } else {
+                            0
+                        }
                     })
                 } else {
                     0
                 };
                 step += swipe;
-                self.recovery_page = self.recovery_page.saturating_add_signed(step as isize).min(pages - 1);
+                self.item_page = self
+                    .item_page
+                    .saturating_add_signed(step as isize)
+                    .min(pages - 1);
                 ui.same_line();
-                ui.text(format!("{}/{}", self.recovery_page + 1, pages));
-                for (id, count, name, effect, targets) in rows.into_iter()
-                    .skip(self.recovery_page * ITEMS_PER_PAGE).take(ITEMS_PER_PAGE)
+                ui.text(format!("{}/{}", self.item_page + 1, pages));
+                for row in rows
+                    .into_iter()
+                    .skip(self.item_page * ITEMS_PER_PAGE)
+                    .take(ITEMS_PER_PAGE)
                 {
                     ui.separator();
-                    ui.text(format!("{name}  数量 {count}"));
-                    for (index, target) in targets.into_iter().enumerate() {
+                    let item = row.item;
+                    let id = item.id;
+                    let category = ["恢复", "攻击", "状态"][row.page];
+                    let _row = ui.begin_disabled(!row.enabled);
+                    if let Some(left) = row.remaining {
+                        ui.text(format!("{category}  {}  剩余 {left} 次", item.name));
+                    } else {
+                        ui.text(format!("{category}  {}  数量 {}", item.name, row.count));
+                    }
+                    let Some(targets) = battle.party_item_targets(source, item) else {
+                        ui.text_disabled("当前无法使用");
+                        continue;
+                    };
+                    let _buttons = ui.begin_disabled(
+                        row.count <= 0
+                            || !battle.item_bag.usable_item(id)
+                            || !self.host.has_party_spell_timing(id),
+                    );
+                    if matches!(item.use_scope, 2 | 4) {
+                        if ui.button(format!("敌方全体##item-{}-{id}", row.page)) && swipe == 0
+                        {
+                            choice = Some((item, None));
+                        }
+                        continue;
+                    }
+                    for (index, target) in
+                        (0..ACTOR_SLOTS).filter(|&slot| targets[slot]).enumerate()
+                    {
                         if index % 3 != 0 {
                             ui.same_line();
                         }
-                        if ui.button(format!("{}##{id}-{target}", self.names[target])) && swipe == 0 {
-                            choice = Some((id, target, effect));
+                        if ui.button(format!(
+                            "{}##{}-{id}-{target}",
+                            self.names[target], row.page
+                        )) && swipe == 0
+                        {
+                            choice = Some((item, Some(target)));
                         }
                     }
                 }
             });
-        if let Some((id, target, effect)) = choice
-            && self.host.use_trial_recovery(id, target, effect)
+        if let Some((item, target)) = choice
+            && let Err(error) = self.host.use_trial_item(item, target)
         {
-            state.persistent_state_mut().consume_battle_item(id);
-            log::info!("PAL3 combat recovery item {id} used on party slot {target}");
+            log::warn!("PAL3 item {} rejected for {source}: {error:?}", item.id);
         }
     }
 
     fn draw_party_actions(&mut self, state: &GlobalState, ui: &Ui) {
-        let Some((source, skill)) = self.host.trial_party_action_source() else { return };
+        let Some((source, skill)) = self.host.trial_party_action_source() else {
+            return;
+        };
         let persistent = state.persistent_state();
         let data = state.asset_mgr().stats_data();
         let battle = self.host.commands().battle();
-        let current = battle.actor(source).unwrap().vitals.current;
         let [width, height] = ui.io().display_size;
         let _font = radiance::imgui::game_font(radiance::imgui::GameFontSize::LARGE)
             .map(|font| ui.push_font(font));
         let mut choice = None;
-        ui.window(if skill { "特技##battle-party-action" } else { "仙术##battle-party-action" })
-            .position([12., 102.], imgui::Condition::Always)
-            .size(
-                [width.min(960.) * 0.4, height.min(544.) * 0.42],
-                imgui::Condition::Always,
-            )
-            .resizable(false)
-            .movable(false)
-            .collapsible(false)
-            .bg_alpha(0.96)
-            .build(|| {
-                let mut any = false;
-                for spell in data.magics().filter(|spell| skill == (spell.kind == 0)) {
-                    let Some(progress) = persistent.magic().progress(source as i32, spell.id) else {
-                        continue;
-                    };
-                    if (party_hp_effect(spell).is_none() && !super::magic::condition_packet(spell))
-                        || !self.host.has_party_spell_timing(spell.id)
-                    {
-                        continue;
+        ui.window(if skill {
+            "特技##battle-party-action"
+        } else {
+            "仙术##battle-party-action"
+        })
+        .position([12., 102.], imgui::Condition::Always)
+        .size(
+            [width.min(960.) * 0.4, height.min(544.) * 0.42],
+            imgui::Condition::Always,
+        )
+        .resizable(false)
+        .movable(false)
+        .collapsible(false)
+        .bg_alpha(0.96)
+        .build(|| {
+            let rows = battle.party_spell_rows(&data, persistent.magic(), source, skill);
+            if rows.is_empty() {
+                ui.text("当前没有可用招式");
+            }
+            for (index, row) in rows.into_iter().enumerate() {
+                if index != 0 {
+                    ui.separator();
+                }
+                let spell = row.spell;
+                let rank = row.rank;
+                let _row = ui.begin_disabled(!row.enabled);
+                if skill {
+                    ui.text(format!("{}  气 {}", spell.name, spell.qi_cost));
+                } else {
+                    let element = ["水", "火", "雷", "风", "土", "双系"][row.page];
+                    ui.text(format!(
+                        "{element}  {}  神 {}  {rank}级  {}次",
+                        spell.name, spell.mp_cost, row.uses
+                    ));
+                }
+                let mask = battle.manual_spell_targets(spell);
+                let _buttons = ui.begin_disabled(
+                    !mask.contains(&true) || !self.host.has_party_spell_timing(spell.id),
+                );
+                if matches!(spell.target_mode, 2 | 4) {
+                    if ui.button(format!(
+                        "{}##party-spell-{}",
+                        if spell.target_mode == 2 {
+                            "我方全体"
+                        } else {
+                            "敌方全体"
+                        },
+                        spell.id
+                    )) {
+                        choice = Some((spell, rank, SpellTargets::Group(mask)));
                     }
-                    if any {
-                        ui.separator();
+                    continue;
+                }
+                let mut visible = 0;
+                for (slot, name) in self
+                    .names
+                    .iter()
+                    .enumerate()
+                    .filter(|(slot, _)| mask[*slot])
+                {
+                    if visible % 3 != 0 {
+                        ui.same_line();
                     }
-                    any = true;
-                    ui.text(format!("{}  气 {}  神 {}", spell.name, spell.qi_cost, spell.mp_cost));
-                    let rank = progress.level.min(3) + 1;
-                    let mask = battle.party_spell_target_mask(spell);
-                    let _disabled = ui.begin_disabled(
-                        current.qi < spell.qi_cost || current.mp < spell.mp_cost || !mask.contains(&true),
-                    );
-                    if matches!(spell.target_mode, 2 | 4) {
-                        if ui.button(format!("{}##party-spell-{}", if spell.target_mode == 2 { "我方全体" } else { "敌方全体" }, spell.id)) {
-                            choice = Some((spell, rank, SpellTargets::Group(mask)));
-                        }
-                        continue;
-                    }
-                    let mut visible = 0;
-                    for (slot, name) in self.names.iter().enumerate().filter(|(slot, _)| mask[*slot]) {
-                        if visible % 3 != 0 {
-                            ui.same_line();
-                        }
-                        visible += 1;
-                        if ui.button(format!("{name}##party-spell-{}-{slot}", spell.id)) {
-                            choice = Some((spell, rank, SpellTargets::Single(slot)));
-                        }
-                    }
-                    if visible == 0 {
-                        ui.text_disabled("当前没有适用目标");
+                    visible += 1;
+                    if ui.button(format!("{name}##party-spell-{}-{slot}", spell.id)) {
+                        choice = Some((spell, rank, SpellTargets::Single(slot)));
                     }
                 }
-                if !any {
-                    ui.text("当前没有可用招式");
+                if visible == 0 {
+                    ui.text_disabled("当前没有适用目标");
                 }
-            });
+            }
+        });
         if let Some((spell, rank, targets)) = choice
             && let Err(error) = self.host.use_trial_party_spell(spell, rank, targets)
         {
@@ -1328,6 +1685,7 @@ impl ActiveTrial {
     }
 }
 
+#[cfg(test)]
 fn recovery_effect(item: &ItemDefinition) -> Option<RecoveryEffect> {
     if item.category != 1
         || item.use_kind != 0
@@ -1406,8 +1764,14 @@ mod tests {
         let mut actors = std::array::from_fn(|_| None);
         actors[0] = Some(PhysicalActor::new(
             1,
-            Attributes { hp: 10, ..Default::default() },
-            Resources { hp: 10, ..Default::default() },
+            Attributes {
+                hp: 10,
+                ..Default::default()
+            },
+            Resources {
+                hp: 10,
+                ..Default::default()
+            },
         ));
         let battle = BattleState::new(actors, Opening::PartyReady, 1, 0);
         let mut terminal = BattleTerminal::new(BattleSettings::default());
@@ -1417,24 +1781,27 @@ mod tests {
             victory_group_active: true,
             active_presentations: 2,
         };
-        assert_eq!(terminal.select(&battle, signals), Some(TerminalPhase::Victory));
+        assert_eq!(
+            terminal.select(&battle, signals),
+            Some(TerminalPhase::Victory)
+        );
 
         let mut panel = ResultPanel::default();
-        assert!(panel.animation_input(true, 1.));
+        assert!(panel.animation_input(true, true));
         panel.advance(true, 0.);
-        panel.click();
-        assert!(!panel.animation_input(true, 1.1));
-        assert!(!panel.confirmed);
+        assert!(panel.animation_input(true, true));
+        assert!(!panel.animation_input(false, true));
         panel.advance(true, ResultPanel::REVEAL);
         panel.click();
-        assert!(panel.animation_input(false, 1.5));
-        assert!(!panel.animation_input(false, 1.6));
+        assert!(panel.animation_input(false, true));
+        assert!(!panel.animation_input(false, true));
         assert_eq!(terminal.finish(signals), None);
         assert!(!panel.can_commit(true, &terminal, BattleOutcome::Victory));
         signals.victory_group_active = false;
         signals.active_presentations = 1;
         assert_eq!(terminal.finish(signals), Some(BattleOutcome::Victory));
         assert!(panel.can_commit(true, &terminal, BattleOutcome::Victory));
+        assert!(ResultPanel::default().can_commit(true, &terminal, BattleOutcome::Victory));
         assert!(!panel.can_commit(true, &terminal, BattleOutcome::Defeat));
         assert_eq!(terminal.finish(signals), None);
     }
@@ -1446,8 +1813,8 @@ mod tests {
         panel.advance(true, 0.);
         panel.advance(false, ResultPanel::REVEAL);
         assert!(!panel.can_commit(false, &terminal, BattleOutcome::Defeat));
-        assert!(panel.animation_input(true, 1.5));
-        assert!(!panel.animation_input(false, 1.6));
+        assert!(panel.animation_input(true, false));
+        assert!(!panel.animation_input(false, false));
         assert!(!panel.can_commit(true, &terminal, BattleOutcome::Defeat));
         assert!(panel.can_commit(false, &terminal, BattleOutcome::Defeat));
     }
@@ -1522,16 +1889,28 @@ mod tests {
         let _ui = TRIAL_UI.lock().unwrap_or_else(|error| error.into_inner());
         for outcome in [BattleOutcome::Victory, BattleOutcome::Defeat] {
             let trained = outcome == BattleOutcome::Victory || case.boss == 738;
-            run_story_case(&case, outcome, trained);
+            run_story_case(&case, outcome, trained, 60., false);
+        }
+        if case.boss == 717 {
+            // A natural seal is probabilistic. Exercise both the untouched
+            // roster and an extra positive control through the same scene.
+            run_story_case(&case, BattleOutcome::Victory, true, 30., false);
+            run_story_case(&case, BattleOutcome::Victory, true, 30., true);
         }
         if case.boss == 732 {
             // Keep the original level-99 attack-only run without weapons.
             // Native prompt rolls change this deterministic route to a loss.
-            run_story_case(&case, BattleOutcome::Defeat, true);
+            run_story_case(&case, BattleOutcome::Defeat, true, 60., false);
         }
     }
 
-    fn run_story_case(case: &StoryCase, expected: BattleOutcome, trained: bool) {
+    fn run_story_case(
+        case: &StoryCase,
+        expected: BattleOutcome,
+        trained: bool,
+        hz: f32,
+        force_928: bool,
+    ) {
         let victory = expected == BattleOutcome::Victory;
         let m25 = case.boss == 738;
         let assets = Rc::new(AssetManager::new(
@@ -1566,21 +1945,29 @@ mod tests {
                     if slot != 0 {
                         assert!(save.equip_item(slot, 5, weapon, &data));
                     }
-                    assert_eq!(save.stats().character(slot).unwrap().equipment()[5], Some(weapon as u32));
+                    assert_eq!(
+                        save.stats().character(slot).unwrap().equipment()[5],
+                        Some(weapon as u32)
+                    );
                 }
                 if m25 {
                     use crate::openpal3::states::stats::Attributes;
                     assert!(save.stats_mut().add_base_attributes(
-                        slot, Attributes {
+                        slot,
+                        Attributes {
                             hp: if victory { 5000 } else { 1000 },
                             attack: 500,
                             ..Default::default()
-                        }, &data,
+                        },
+                        &data,
                     ));
                 }
             }
         }
-        persistent.borrow_mut().stats_mut().fill_all_resources(&data);
+        persistent
+            .borrow_mut()
+            .stats_mut()
+            .fill_all_resources(&data);
         let mut state = GlobalState::new(assets.clone(), Rc::new(SilentAudio), persistent.clone());
         let scenes: ComRc<ISceneManager> = ComRc::from_object(DefaultSceneManager::new());
         let adventure = assets.load_scn(case.scene, case.area);
@@ -1603,11 +1990,20 @@ mod tests {
         let returned = victory || m25;
         if m25 {
             script.jump_to(1618);
-            assert!(script.get_next_cmd(&mut state).unwrap().debug().contains("NotGameOver"));
-            state.story_battle_mut().configure(BattleSettings {
-                game_over_enabled: false,
-                ..Default::default()
-            }).unwrap();
+            assert!(
+                script
+                    .get_next_cmd(&mut state)
+                    .unwrap()
+                    .debug()
+                    .contains("NotGameOver")
+            );
+            state
+                .story_battle_mut()
+                .configure(BattleSettings {
+                    game_over_enabled: false,
+                    ..Default::default()
+                })
+                .unwrap();
         }
         script.jump_to(case.offset);
         let boss_command = script.get_next_cmd(&mut state).unwrap();
@@ -1627,7 +2023,7 @@ mod tests {
         let mut normal_attack = false;
         let mut sealed = false;
         let mut attacks = 0;
-        let dt = 1. / 60.;
+        let dt = 1. / hz;
         let mut transformed = false;
         let mut heart_wave = false;
         for frame in 0..36000 {
@@ -1637,6 +2033,11 @@ mod tests {
                 assert!(state.story_battle().suspended());
                 assert!(!adventure.is_active());
                 assert_eq!(persistent.borrow().battle_fields(), before);
+                if force_928 && !opening_checked {
+                    let b = active.host.commands_mut_for_test().battle_mut_for_test();
+                    assert_eq!(b.actor(10).unwrap().normal_attack, 928);
+                    b.actor_mut_for_test(10).attributes.luck = 200;
+                }
                 let battle = active.host.commands().battle();
                 let boss = battle.actor(10).unwrap();
                 if m25 && boss.role_id == Some(739) {
@@ -1647,7 +2048,10 @@ mod tests {
                         assert_eq!(boss.vitals.current.mp, 500);
                         assert!(boss.death_credit.is_none());
                         assert!(active.result.is_none());
-                        assert_eq!(active.host.arena().actor(10).unwrap().name(), "trial-zhonglou-739");
+                        assert_eq!(
+                            active.host.arena().actor(10).unwrap().name(),
+                            "trial-zhonglou-739-10"
+                        );
                         transformed = true;
                     }
                     if !heart_wave && boss.vitals.current.mp != 500 {
@@ -1664,29 +2068,47 @@ mod tests {
                     assert_eq!(boss.has_magic_barrier(), case.boss == 717);
                     opening_checked = true;
                 }
-                barrier_expired |= case.boss == 717 && boss.vitals.enabled && !boss.has_magic_barrier();
-                let role = RoleController::get_role_controller(
-                    active.host.arena().actor(10).unwrap(),
-                ).unwrap();
+                barrier_expired |=
+                    case.boss == 717 && boss.vitals.enabled && !boss.has_magic_barrier();
+                let role =
+                    RoleController::get_role_controller(active.host.arena().actor(10).unwrap())
+                        .unwrap();
                 normal_attack |= role.inner::<RoleController>().active_animation_name() == "g";
-                sealed |= [0, 1, 4].iter().any(|&slot| {
-                    battle.actor(slot).unwrap().item_sealed()
-                });
+                sealed |= [0, 1, 4]
+                    .iter()
+                    .any(|&slot| battle.actor(slot).unwrap().item_sealed());
                 if let Some((outcome, plan)) = &active.result {
-                    assert_eq!(*outcome, expected, "frame {frame}, attacks {attacks}, boss {:?}", boss.role_id);
+                    assert_eq!(
+                        *outcome, expected,
+                        "frame {frame}, attacks {attacks}, boss {:?}",
+                        boss.role_id
+                    );
                     assert_eq!(boss.vitals.enabled, !victory);
                     if victory {
                         assert!(active.animated_ending);
                     }
                     money = Some(plan.report().money_gained);
                     if active.result_panel.interactive() && !confirmed {
-                        eprintln!("{} {expected:?}, frame {frame}, attacks {attacks}, money {money:?}", case.scene);
+                        eprintln!(
+                            "{} {expected:?}, frame {frame}, attacks {attacks}, money {money:?}",
+                            case.scene
+                        );
                         press = true;
                         confirmed = true;
                     }
                 } else if active.host.entry_finished() && boss.vitals.enabled {
                     for slot in [0, 1, 4] {
-                        if active.host.select_source(slot) && active.host.select_attack_target(10) {
+                        if !active.host.select_source(slot) {
+                            continue;
+                        }
+                        // The 1000 HP bonus no longer guarantees a loss under
+                        // native hit rolls. Play defensively after the swap so
+                        // both script branches use a real 739 and Heart Wave.
+                        if m25 && transformed && !victory {
+                            assert!(active.host.select_defend(), "F{frame} defend slot {slot}");
+                            break;
+                        }
+                        if active.host.select_attack_target(10) {
                             attacks += 1;
                             break;
                         }
@@ -1695,20 +2117,35 @@ mod tests {
             }
             let handled = driver.update(&mut state, &scenes, context.frame(), dt, 0, press);
             context.render();
-            assert!(driver.blocked.is_none(), "frame {frame}: {:?}", driver.blocked);
+            assert!(
+                driver.blocked.is_none(),
+                "frame {frame}: {:?}",
+                driver.blocked
+            );
             assert!(handled);
             if driver.active.is_none() {
                 break;
             }
             scenes.scene().unwrap().update(dt);
         }
-        assert!(driver.active.is_none(), "{} still active after {attacks} attacks", case.scene);
-        assert!(confirmed && (m25 || normal_attack));
+        assert!(
+            driver.active.is_none(),
+            "{} still active after {attacks} attacks",
+            case.scene
+        );
+        assert_eq!(
+            confirmed, victory,
+            "only the victory card offers a confirmation"
+        );
+        assert!(m25 || normal_attack);
         if m25 {
             assert!(transformed && heart_wave);
         }
         assert_eq!(adventure.is_active(), returned);
-        assert_eq!(std::ptr::eq(&*scenes.scene().unwrap(), &*adventure), returned);
+        assert_eq!(
+            std::ptr::eq(&*scenes.scene().unwrap(), &*adventure),
+            returned
+        );
         assert!(!state.adv_input_enabled());
         assert_eq!(state.story_battle().suspended(), !returned);
         assert_eq!(state.story_battle().script_result(), Some(victory));
@@ -1718,7 +2155,6 @@ mod tests {
             assert!(!victory || attacks > 0);
             if case.boss == 717 {
                 assert!(barrier_expired, "opening magic barrier lasted until death");
-                assert!(sealed, "928 never sealed item use");
             } else {
                 assert!(!sealed);
             }
@@ -1768,11 +2204,21 @@ mod tests {
             assert!(driver.game_over);
         }
         let settled = persistent.borrow().battle_fields();
-        assert_eq!(driver.update(&mut state, &scenes, context.frame(), dt, 0, false), !returned);
+        assert_eq!(
+            driver.update(&mut state, &scenes, context.frame(), dt, 0, false),
+            !returned
+        );
         context.render();
         assert_eq!(persistent.borrow().battle_fields(), settled);
         assert_eq!(driver.take_return_to_title(), !returned);
         scenes.unload_all_scenes();
+        eprintln!(
+            "{} {hz} Hz {expected:?} 928 control={force_928} seal={sealed}",
+            case.scene
+        );
+        if force_928 {
+            assert!(sealed, "928 did not seal an item in the positive control");
+        }
     }
 
     #[test]
@@ -1794,13 +2240,20 @@ mod tests {
     }
 
     fn run_confused_item_trial(
-        item: u32, seed: u32, manual_middle: bool, final_hp: [i32; 3], final_rng: (u32, u32),
+        item: u32,
+        seed: u32,
+        manual_middle: bool,
+        final_hp: [i32; 3],
+        final_rng: (u32, u32),
     ) {
         use super::super::battle::BattleState;
         let _ui = TRIAL_UI.lock().unwrap_or_else(|error| error.into_inner());
         let assets = Rc::new(AssetManager::new(
             Rc::new(UnusedFactory),
-            Rc::new(packfs::init_virtual_fs(std::env::var("PAL3_ASSET_PATH").unwrap(), None)),
+            Rc::new(packfs::init_virtual_fs(
+                std::env::var("PAL3_ASSET_PATH").unwrap(),
+                None,
+            )),
         ));
         let data = assets.stats_data();
         let mut save = PersistentState::new("OpenPAL3".into());
@@ -1866,6 +2319,13 @@ mod tests {
         battle.timeline_mut().hold_actor(10, true);
         let magic = persistent.borrow().magic().clone();
         let mut threw = [false; 2];
+        // The pre-feedback seeds describe selection and impact. Each
+        // successful throw then starts one damage-number callback.
+        let mut after_labels = crate::openpal3::combat::CombatRng::new(final_rng.1);
+        for _ in 0..if manual_middle { 1 } else { 2 } {
+            after_labels.next_u15();
+        }
+        let expected_rng = (final_rng.0 + after_labels.draws(), after_labels.state());
         for frame in 0..240 {
             driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false);
             context.render();
@@ -1875,40 +2335,45 @@ mod tests {
             let bag = persistent.borrow();
             if manual_middle {
                 assert_eq!(host.command_ui().selected_source(), Some(1));
-                assert_eq!(b.timeline().meter(4).unwrap().ready, super::super::timeline::READY_THRESHOLD);
-                assert_eq!(b.rng().draws(), 1028);
+                assert_eq!(
+                    b.timeline().meter(4).unwrap().ready,
+                    super::super::timeline::READY_THRESHOLD
+                );
+                let resolved = b.actor(10).unwrap().vitals.current.hp != 10000;
+                assert_eq!(b.rng().draws(), 1028 + u32::from(resolved));
             }
             if item == 6121 {
                 assert_eq!(bag.inventory().quantity(item), 1);
-                assert_eq!(bag.inventory().pearl_uses.remaining(item), Some(u8::from(frame == 0)));
+                assert_eq!(bag.inventory().pearl_uses.remaining(item), Some(0));
             } else {
-                assert_eq!(bag.inventory().quantity(item), i32::from(frame == 0));
+                assert_eq!(bag.inventory().quantity(item), 0);
             }
             assert_eq!(bag.inventory().quantity(6110), 1);
             assert_eq!(bag.magic(), &magic);
             assert_eq!(b.actor(0).unwrap().vitals.current.hp, 10000);
             let hp = [0, 1, 10].map(|slot| b.actor(slot).unwrap().vitals.current.hp);
             if item == 6121 {
-                // Count battle ticks only. Name and debit on tick 2, visual
-                // admission on 3 (strict zero delay), movies on 5, hits on 6.
+                // 0x513840 and 0x514fe0 run in the same command scan.
+                // Name and debit on tick 1, strict delay on 2, movies on 4.
                 let tick = ((b.timeline().time() - time) * 60.).round() as i32;
-                if tick < 6 {
+                if tick < 5 {
                     assert_eq!(hp, [10000; 3], "early hit at tick {tick}");
                 } else {
                     assert_eq!(hp, final_hp, "missing hit at tick {tick}");
                 }
             }
             for (slot, seen) in threw.iter_mut().enumerate() {
-                let role = RoleController::get_role_controller(host.arena().actor(slot).unwrap()).unwrap();
+                let role =
+                    RoleController::get_role_controller(host.arena().actor(slot).unwrap()).unwrap();
                 *seen |= role.inner::<RoleController>().active_animation_name() == "z12";
             }
-            if frame == 0 || (item == 6101 && frame <= 80) {
+            if frame == 0 || (item == 6101 && frame <= 79) {
                 assert_eq!(hp, [10000; 3]);
             }
             if frame > 90 && !host.has_pending_presentations() {
                 assert_eq!(hp, final_hp);
                 assert_eq!(threw, [item == 6101, item == 6101 && !manual_middle]);
-                assert_eq!((b.rng().draws(), b.rng().state()), final_rng);
+                assert_eq!((b.rng().draws(), b.rng().state()), expected_rng);
                 drop(bag);
                 scenes.unload_all_scenes();
                 return;
@@ -1924,7 +2389,10 @@ mod tests {
         let _ui = TRIAL_UI.lock().unwrap_or_else(|error| error.into_inner());
         let assets = Rc::new(AssetManager::new(
             Rc::new(UnusedFactory),
-            Rc::new(packfs::init_virtual_fs(std::env::var("PAL3_ASSET_PATH").unwrap(), None)),
+            Rc::new(packfs::init_virtual_fs(
+                std::env::var("PAL3_ASSET_PATH").unwrap(),
+                None,
+            )),
         ));
         let data = assets.stats_data();
         let persistent = Rc::new(RefCell::new(PersistentState::new("OpenPAL3".into())));
@@ -1937,7 +2405,9 @@ mod tests {
         context.set_ini_filename(None);
         context.io_mut().display_size = [960., 544.];
         context.fonts().build_rgba32_texture();
-        state.request_story_battle([7302, 7378, 7395, 7372, 0, 0]).unwrap();
+        state
+            .request_story_battle([7302, 7378, 7395, 7372, 0, 0])
+            .unwrap();
         let mut driver = StoryBattleTrial::default();
         for _ in 0..600 {
             driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false);
@@ -1972,7 +2442,10 @@ mod tests {
             for slot in 6..=8 {
                 timeline.set_progress(slot, READY_THRESHOLD - 1, 0, false);
             }
-            assert!(timeline.advance_to(i as f32 * 0.01, std::array::from_fn(|s| (6..=8).contains(&s))));
+            assert!(timeline.advance_to(
+                i as f32 * 0.01,
+                std::array::from_fn(|s| (6..=8).contains(&s))
+            ));
         }
         for slot in 5..=8 {
             timeline.reset_progress(slot);
@@ -1989,23 +2462,42 @@ mod tests {
         let active = driver.active.as_mut().unwrap();
         let host = &mut active.host;
         assert_ne!(host.arena().actor(5).unwrap().name(), old);
-        assert_eq!(host.commands().battle().actor(8).unwrap().effective_attributes().attack, 288);
+        assert_eq!(
+            host.commands()
+                .battle()
+                .actor(8)
+                .unwrap()
+                .effective_attributes()
+                .attack,
+            288
+        );
         assert_eq!(host.commands().battle().rng().draws(), 2);
         for (slot, id, ordinal) in [(5, 7378, 1), (9, 7395, 2)] {
             assert!(host.arena().actor_at_rest(slot).unwrap());
-            assert_eq!(active.names[slot], format!("{} {ordinal}", data.combat_role(id).unwrap().name));
-            assert_eq!(host.commands().battle().actor(slot).unwrap().role_id, Some(id));
+            assert_eq!(
+                active.names[slot],
+                format!("{} {ordinal}", data.combat_role(id).unwrap().name)
+            );
+            assert_eq!(
+                host.commands().battle().actor(slot).unwrap().role_id,
+                Some(id)
+            );
             assert_eq!(host.commands().processed_turns()[slot], 0);
-            host.commands_mut_for_test().battle_mut_for_test().timeline_mut()
+            host.commands_mut_for_test()
+                .battle_mut_for_test()
+                .timeline_mut()
                 .set_progress(slot, READY_THRESHOLD, 0, false);
         }
         assert_eq!(host.commands().ready_actors().collect::<Vec<_>>(), [5, 9]);
         let mut acted = [false; ACTOR_SLOTS];
         host.arena().scene.set_active(true);
         for _ in 0..600 {
-            host.queue_ready_trial_orders(persistent.borrow().magic()).unwrap();
-            let step = host.advance_trial(1. / 60., &mut active.terminal, persistent.borrow().magic()).unwrap();
-            host.arena().scene.update(1. / 60.);
+            host.queue_ready_trial_orders(persistent.borrow().magic())
+                .unwrap();
+            let step = host
+                .advance_trial(1. / 60., &mut active.terminal, persistent.borrow().magic())
+                .unwrap();
+            host.update_models(1. / 60.);
             for (slot, melee) in step.melees {
                 acted[slot] |= !melee.hits.is_empty();
             }
@@ -2016,7 +2508,109 @@ mod tests {
                 break;
             }
         }
-        assert!(acted[5] && acted[9], "{acted:?}");
+        let b = host.commands().battle();
+        assert!(
+            acted[5] && acted[9],
+            "summoned actors {acted:?}, ready {:?}, bars {:?}, input {:?}, RNG {:?}, pending {}, phase {:?}",
+            host.commands().ready_actors().collect::<Vec<_>>(),
+            [5, 9].map(|i| b.timeline().meter(i)),
+            host.command_ui().selected_source(),
+            b.rng(),
+            host.has_pending_presentations(),
+            active.terminal.phase()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires PAL3_ASSET_PATH; 0x51571c vs defeat, round_cast moving[6]"]
+    fn shipped_escape_supersedes_defeat_before_commit() {
+        use super::super::presentation_host::PresentationHostStep;
+        let _ui = TRIAL_UI.lock().unwrap_or_else(|error| error.into_inner());
+        let assets = Rc::new(AssetManager::new(
+            Rc::new(UnusedFactory),
+            Rc::new(packfs::init_virtual_fs(
+                std::env::var("PAL3_ASSET_PATH").unwrap(),
+                None,
+            )),
+        ));
+        let mut save = PersistentState::new("OpenPAL3".into());
+        assert!(save.add_item(6001, 2, &assets.stats_data()));
+        let before = save.battle_fields();
+        let persistent = Rc::new(RefCell::new(save));
+        let mut state = GlobalState::new(assets.clone(), Rc::new(SilentAudio), persistent.clone());
+        let scenes: ComRc<ISceneManager> = ComRc::from_object(DefaultSceneManager::new());
+        let adventure = assets.load_scn("q01", "x");
+        scenes.push_scene(adventure.clone());
+        adventure.set_active(true);
+        let mut context = imgui::Context::create();
+        context.set_ini_filename(None);
+        context.io_mut().display_size = [800., 600.];
+        context.fonts().build_rgba32_texture();
+        state.set_adv_input_enabled(true);
+        let id = state
+            .request_encounter(250, [7301, 0, 0, 0, 0, 0], Opening::Normal)
+            .unwrap();
+        let mut driver = StoryBattleTrial::default();
+        let mut step = |driver: &mut StoryBattleTrial, state: &mut GlobalState| {
+            driver.update(state, &scenes, context.frame(), 1. / 30., 0, false);
+            context.render();
+            assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
+        };
+        for _ in 0..300 {
+            step(&mut driver, &mut state);
+            if driver.active.as_ref().unwrap().host.entry_finished() {
+                break;
+            }
+        }
+        let host = &mut driver.active.as_mut().unwrap().host;
+        assert!(host.entry_finished());
+        let cmd = host.commands_mut_for_test();
+        let target = (5..ACTOR_SLOTS)
+            .find(|&i| cmd.battle().actor(i).is_some())
+            .unwrap();
+        cmd.battle_mut_for_test()
+            .timeline_mut()
+            .hold_actor(target, true);
+        cmd.queue_ghost_escape(0, target).unwrap();
+        step(&mut driver, &mut state); // F1: 515200, group 20.
+        driver
+            .active
+            .as_mut()
+            .unwrap()
+            .host
+            .commands_mut_for_test()
+            .battle_mut_for_test()
+            .silent_knockout_for_test(0);
+        for frame in 2..=5 {
+            step(&mut driver, &mut state);
+            let active = driver.active.as_mut().unwrap();
+            assert_eq!(active.terminal.phase(), TerminalPhase::Defeat, "F{frame}");
+            assert!(active.animated_ending);
+            if frame == 3 {
+                // A controlled late bag write checks the additional world
+                // transaction. It must survive the switch of outcome.
+                let mut late = PresentationHostStep::default();
+                late.spent_items.push(6001);
+                active
+                    .result
+                    .as_mut()
+                    .unwrap()
+                    .1
+                    .apply_late_inventory(&late)
+                    .unwrap();
+            }
+            assert_eq!(persistent.borrow().battle_fields(), before);
+        }
+        step(&mut driver, &mut state); // F6: 51571c wins before result 3.
+        assert!(driver.active.is_none() && !driver.game_over && state.adv_input_enabled());
+        assert!(std::ptr::eq(&*scenes.scene().unwrap(), &*adventure));
+        assert_eq!(state.story_battle().script_result(), Some(true));
+        assert!(state.take_battle_return(id).is_err());
+        let saved = persistent.borrow();
+        assert_eq!(saved.inventory().quantity(6001), 1);
+        assert_eq!(saved.stats().character(0).unwrap().current().hp, 0);
+        assert_eq!(saved.battle_fields().favor, before.favor);
+        scenes.unload_all_scenes();
     }
 
     #[test]
@@ -2026,7 +2620,10 @@ mod tests {
         let _ui = TRIAL_UI.lock().unwrap_or_else(|error| error.into_inner());
         let assets = Rc::new(AssetManager::new(
             Rc::new(UnusedFactory),
-            Rc::new(packfs::init_virtual_fs(std::env::var("PAL3_ASSET_PATH").unwrap(), None)),
+            Rc::new(packfs::init_virtual_fs(
+                std::env::var("PAL3_ASSET_PATH").unwrap(),
+                None,
+            )),
         ));
         let data = assets.stats_data();
         let mut save = PersistentState::new("OpenPAL3".into());
@@ -2042,9 +2639,13 @@ mod tests {
         context.set_ini_filename(None);
         context.io_mut().display_size = [800., 600.];
         context.fonts().build_rgba32_texture();
-        state.story_battle_mut().configure(BattleSettings {
-            game_over_enabled: false, ..Default::default()
-        }).unwrap();
+        state
+            .story_battle_mut()
+            .configure(BattleSettings {
+                game_over_enabled: false,
+                ..Default::default()
+            })
+            .unwrap();
         state.request_story_battle([7394, 0, 0, 0, 0, 0]).unwrap();
         let mut driver = StoryBattleTrial::default();
         driver.update(&mut state, &scenes, context.frame(), 0., 0, false);
@@ -2076,10 +2677,13 @@ mod tests {
         let bag = std::mem::take(&mut b.item_bag);
         *b = BattleState::new(actors, Opening::EnemiesReady, 0, b.money());
         b.item_bag = bag;
-        host.queue_ready_trial_orders(persistent.borrow().magic()).unwrap();
+        host.queue_ready_trial_orders(persistent.borrow().magic())
+            .unwrap();
         let mut saw_loss = false;
         for _ in 0..3600 {
-            let Some(active) = driver.active.as_mut() else { break };
+            let Some(active) = driver.active.as_mut() else {
+                break;
+            };
             active.host.arena().scene.set_active(true);
             let confirm = active.result_panel.interactive();
             driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, confirm);
@@ -2087,7 +2691,8 @@ mod tests {
             assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
             scenes.scene().unwrap().update(1. / 60.);
             if let Some(active) = &driver.active
-                && !active.theft_notices.is_empty() && active.result.is_none()
+                && !active.loss_notices.is_empty()
+                && active.result.is_none()
             {
                 saw_loss = true;
                 assert_eq!(persistent.borrow().inventory().quantity(6001), 0);
@@ -2128,9 +2733,9 @@ mod tests {
         context.io_mut().display_size = [800., 600.];
         context.fonts().build_rgba32_texture();
 
-        // A genuine unsupported authored boss must leave the adventure intact.
+        // Unknown role IDs must leave the adventure intact. 739 is a valid actor.
         let mut rejected = StoryBattleLifecycle::default();
-        rejected.request([739, 0, 0, 0, 0, 0], true).unwrap();
+        rejected.request([999, 0, 0, 0, 0, 0], true).unwrap();
         let error = ActiveTrial::prepare(
             &state,
             &scenes,
@@ -2138,7 +2743,7 @@ mod tests {
             *rejected.current().unwrap(),
         )
         .err()
-        .expect("Unsupported special boss must not enter trial execution");
+        .expect("Unknown role must not enter trial execution");
         context.render();
         assert!(
             error.to_string().to_lowercase().contains("unsupported"),
@@ -2169,9 +2774,12 @@ mod tests {
                 1,
                 Some("after_effect"),
             ),
+            // With group 6 drawing from the same CRT stream Xue Jian
+            // lands her authored hits but loses to the two B06s. Exercise
+            // the defeat return without game over and keep the hit check.
             (
                 706,
-                BattleOutcome::Victory,
+                BattleOutcome::Defeat,
                 true,
                 false,
                 i32::MAX,
@@ -2444,8 +3052,29 @@ mod tests {
                         .enabled
                 );
                 if cast_stage.is_some() {
-                    assert!(!active.host.has_pending_presentations(), "{cast_stage:?}");
+                    assert!(
+                        !active.host.commands().battle().timeline().paused(),
+                        "{cast_stage:?}"
+                    );
                     assert!(round_armed);
+                    assert_eq!(
+                        active
+                            .host
+                            .commands()
+                            .battle()
+                            .actor(5)
+                            .unwrap()
+                            .vitals
+                            .current
+                            .mp,
+                        initial_enemy_mp
+                            - if cast_stage == Some("after_effect") {
+                                20
+                            } else {
+                                0
+                            }
+                    );
+                    assert!(active.animated_ending);
                 }
                 let resources = active
                     .host
@@ -2463,14 +3092,37 @@ mod tests {
                     .unwrap()
                     .poison
                     .clone();
-                for _ in 0..240 {
+                let snapshot = active.result.as_ref().unwrap().1.report().clone();
+                for _ in 0..360 {
                     driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false);
                     context.render();
                     scenes.scene().unwrap().update(1. / 60.);
+                    assert!(
+                        driver.blocked.is_none(),
+                        "{cast_stage:?} {:?}",
+                        driver.blocked
+                    );
                 }
-                let frozen = driver.active.as_ref().unwrap();
+                let ending = driver.active.as_ref().unwrap();
+                assert_eq!(ending.result.as_ref().unwrap().1.report(), &snapshot);
+                assert_eq!(persistent.borrow().battle_fields(), before);
+                if cast_stage.is_some() {
+                    assert_eq!(
+                        ending
+                            .host
+                            .commands()
+                            .battle()
+                            .actor(5)
+                            .unwrap()
+                            .vitals
+                            .current
+                            .mp,
+                        initial_enemy_mp - 20,
+                        "{cast_stage:?}"
+                    );
+                }
                 assert_eq!(
-                    frozen
+                    ending
                         .host
                         .commands()
                         .battle()
@@ -2480,10 +3132,16 @@ mod tests {
                         .current,
                     resources
                 );
-                assert_eq!(
-                    frozen.host.commands().battle().actor(0).unwrap().poison,
-                    poison
-                );
+                let late = &ending.host.commands().battle().actor(0).unwrap().poison;
+                if matches!(cast_stage, Some("preparing" | "casting")) {
+                    assert!(
+                        !poison.active[0] && late.active[0],
+                        "{cast_stage:?} {poison:?} -> {late:?}"
+                    );
+                    assert!(!snapshot.result_cards[0].as_ref().unwrap().conditions[0]);
+                } else {
+                    assert_eq!(*late, poison);
+                }
             } else if outcome == BattleOutcome::Victory {
                 assert!(attacks > 0);
                 assert!(checked_pause);
@@ -2542,26 +3200,39 @@ mod tests {
                 .1
                 .report()
                 .clone();
-            for _ in 0..600 {
-                if driver.active.as_ref().unwrap().result_panel.interactive() {
-                    break;
+            let automatic_defeat =
+                outcome == BattleOutcome::Defeat && driver.active.as_ref().unwrap().animated_ending;
+            if automatic_defeat {
+                assert!(driver.active.as_ref().unwrap().result_panel.age.is_none());
+            } else {
+                for _ in 0..600 {
+                    if driver.active.as_ref().unwrap().result_panel.interactive() {
+                        break;
+                    }
+                    driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false);
+                    context.render();
                 }
+                let active = driver.active.as_ref().unwrap();
+                assert!(active.result_panel.interactive());
+                let waiting = active.animated_ending && active.terminal.outcome().is_none();
+                context.io_mut().add_key_event(imgui::Key::Enter, true);
                 driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false);
                 context.render();
-            }
-            let active = driver.active.as_ref().unwrap();
-            assert!(active.result_panel.interactive());
-            let waiting = active.animated_ending && active.terminal.outcome().is_none();
-            context.io_mut().add_key_event(imgui::Key::Enter, true);
-            driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false);
-            context.render();
-            context.io_mut().add_key_event(imgui::Key::Enter, false);
-            if waiting && outcome == BattleOutcome::Victory {
-                assert!(driver.active.is_some(), "confirmation skipped the victory group");
+                context.io_mut().add_key_event(imgui::Key::Enter, false);
+                if waiting && outcome == BattleOutcome::Victory {
+                    assert!(
+                        driver.active.is_some(),
+                        "confirmation skipped the victory group"
+                    );
+                }
             }
             for _ in 0..3600 {
-                let Some(active) = driver.active.as_ref() else { break };
-                assert!(active.animated_ending && active.result_panel.confirmed);
+                let Some(active) = driver.active.as_ref() else {
+                    break;
+                };
+                assert!(
+                    active.animated_ending && (automatic_defeat || active.result_panel.confirmed)
+                );
                 assert!(active.terminal.outcome().is_none());
                 assert!(state.story_battle().suspended());
                 assert_eq!(persistent.borrow().battle_fields(), before);
@@ -2587,6 +3258,12 @@ mod tests {
                 before.money + expected.money_gained
             );
             let settled = persistent.borrow().battle_fields();
+            if matches!(cast_stage, Some("preparing" | "casting")) {
+                assert_eq!(
+                    persistent.borrow().stats().character(0).unwrap().poisons()[0],
+                    0
+                );
+            }
             assert_eq!(
                 driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false),
                 !returned

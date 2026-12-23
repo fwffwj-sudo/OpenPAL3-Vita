@@ -47,6 +47,8 @@ pub(super) fn idle_clip(slot: usize, actor: &PhysicalActor) -> &'static str {
         "z18"
     } else if actor.vitals.defending {
         "z141"
+    } else if actor.cannot_act() {
+        "z16"
     } else if actor.vitals.current.hp < actor.vitals.maximum.hp / 4 {
         "z17"
     } else {
@@ -85,7 +87,7 @@ pub(in crate::openpal3) fn restore_status_opacity(
 }
 
 enum Phase {
-    Reaction(ActorAnimation),
+    Reaction(Option<ActorAnimation>),
     RestoreIdle,
     Done,
 }
@@ -230,6 +232,7 @@ mod tests {
                 assert_eq!(case["steps"][2]["finished"], true, "{case}");
                 let expected_idle = match idle_clip(slot, &actor) {
                     "z04" => 32,
+                    "z16" => 45,
                     "z17" => 46,
                     "z18" => 47,
                     "z141" => 42,
@@ -243,9 +246,8 @@ mod tests {
 impl HitReaction {
     pub fn preflight(battle: &BattleState, slot: usize, entity: &ComRc<IEntity>) -> Result<()> {
         let actor = battle.actor(slot).context("Missing reaction actor")?;
-        if !matches!(slot, 0 | 1 | 2 | 4 | 5..=10)
-            || (slot >= 5
-                && (actor.role_id.is_none() || matches!(actor.role_id, Some(720))))
+        if slot >= 11
+            || (slot >= 5 && actor.role_id.is_none())
             || actor.unsupported_turn_effects
             || actor.vitals.removed
         {
@@ -263,7 +265,10 @@ impl HitReaction {
         } else {
             &["z1"][..]
         };
-        for name in std::iter::once(clip).chain(idle.iter().copied()) {
+        for name in std::iter::once(clip)
+            .chain(idle.iter().copied())
+            .chain((slot < 5 && actor.cannot_act()).then_some("z16"))
+        {
             if !role.prepare_anim(name) {
                 bail!("Missing reaction/idle animation {name}");
             }
@@ -272,13 +277,36 @@ impl HitReaction {
     }
 
     pub fn start(battle: &BattleState, slot: usize, entity: ComRc<IEntity>) -> Result<Self> {
+        Self::start_for(battle, slot, entity, false)
+    }
+
+    pub(super) fn start_for(
+        battle: &BattleState,
+        slot: usize,
+        entity: ComRc<IEntity>,
+        dodge: bool,
+    ) -> Result<Self> {
         Self::preflight(battle, slot, &entity)?;
         let actor = battle.actor(slot).unwrap();
         let controller = RoleController::get_role_controller(entity.clone()).unwrap();
         let current = controller.inner::<RoleController>().active_animation_name();
-        let animation =
-            ActorAnimation::start(controller.clone(), reaction_clip(slot, actor, &current))
-                .map_err(|error| anyhow::anyhow!("Cannot start hit reaction: {error:?}"))?;
+        // 0x50eb33 still emits the impact sound for condition 14.
+        // It keeps the current clip and completes on the next actor scan.
+        let animation = if actor.immobilized() && !dodge {
+            None
+        } else {
+            Some(
+                ActorAnimation::start(
+                    controller.clone(),
+                    if dodge {
+                        "z15"
+                    } else {
+                        reaction_clip(slot, actor, &current)
+                    },
+                )
+                .map_err(|error| anyhow::anyhow!("Cannot start hit reaction: {error:?}"))?,
+            )
+        };
         Ok(Self {
             slot,
             role_id: actor.role_id,
@@ -290,13 +318,34 @@ impl HitReaction {
                 .playback_id(),
             entity,
             initializing: true,
-            sound: party_reaction_sound(slot, actor.vitals.defending),
+            sound: if dodge {
+                None
+            } else if slot < 5 {
+                party_reaction_sound(slot, actor.vitals.defending)
+            } else {
+                super::enemy_cues::enemy_reaction_sound(actor)
+            },
             phase: Phase::Reaction(animation),
         })
     }
 
     pub fn advance(&mut self, battle: &BattleState, group_valid: bool) -> Result<ReactionStep> {
         self.advance_inner(battle, group_valid, true)
+    }
+
+    pub(super) fn adopt_effect_clip(&mut self) -> Result<()> {
+        if let Phase::Reaction(Some(animation)) = &mut self.phase {
+            animation.adopt_effect_clip()?;
+        }
+        let controller = RoleController::get_role_controller(self.entity.clone())
+            .context("Missing reaction actor")?;
+        let role = controller.inner::<RoleController>();
+        self.playback_id = role.playback_id();
+        self.mesh_playback_id = role
+            .active_animation()
+            .inner::<AnimatedMeshComponent>()
+            .playback_id();
+        Ok(())
     }
 
     pub(super) fn validate(&self, battle: &BattleState) -> Result<()> {
@@ -358,11 +407,17 @@ impl HitReaction {
         match &mut self.phase {
             Phase::Reaction(animation) => {
                 let step = animation
-                    .poll()
+                    .as_mut()
+                    .map(ActorAnimation::poll)
+                    .transpose()
                     .map_err(|error| anyhow::anyhow!("Invalidated hit animation: {error:?}"))?;
                 // gbActor::Update (0x100034a2) generates over independently of
                 // MV3 descriptors after updating the terminal pose.
-                if step.finished || step.events.iter().any(|event| event.name == "over") {
+                if actor.immobilized()
+                    || step.is_none_or(|step| {
+                        step.finished || step.events.iter().any(|event| event.name == "over")
+                    })
+                {
                     // Native 0x50ed79 clears task visibility at over. Party
                     // rendering ignores that flag (0x509e28); enemy rendering does not.
                     let hidden = self.slot >= 5 && !actor.vitals.enabled;
@@ -387,7 +442,10 @@ impl HitReaction {
             }
             Phase::RestoreIdle => {
                 let clip = idle_clip(self.slot, actor);
-                if !role.try_play_anim(clip, RoleAnimationRepeatMode::Loop) {
+                if (role.active_animation_name() != clip
+                    || role.repeat_mode() != RoleAnimationRepeatMode::Loop)
+                    && !role.try_play_anim(clip, RoleAnimationRepeatMode::Loop)
+                {
                     bail!("Missing reaction idle animation {clip}");
                 }
                 self.playback_id = role.playback_id();
