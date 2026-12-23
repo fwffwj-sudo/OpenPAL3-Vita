@@ -45,13 +45,23 @@ fn check_bishan_return(escape: bool) {
             saved.scene_encounters("M01", "1"),
             expected.scene_encounters("M01", "1")
         );
-        assert!(saved.encountered_enemies().eq(expected.encountered_enemies()));
+        assert!(
+            saved
+                .encountered_enemies()
+                .eq(expected.encountered_enemies())
+        );
     };
     with_scene_assets(|assets, ui| {
         for _ in 0..2 {
             check(&PersistentState::try_load(slot.app(), 1).unwrap());
-            let route =
-                Route::load_with_audio(slot.app(), assets, ui, "wg005", Default::default(), NoHooks);
+            let route = Route::load_with_audio(
+                slot.app(),
+                assets,
+                ui,
+                "wg005",
+                Default::default(),
+                NoHooks,
+            );
             let component = route.manager.scn_scene().unwrap();
             let scene = component.inner::<ScnScene>();
             for (id, enabled) in [(11, false), (13, true)] {
