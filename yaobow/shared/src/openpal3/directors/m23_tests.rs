@@ -170,11 +170,15 @@ fn shipped_m23_continuous_plate_route() {
         for (order, reload) in [([4, 2, 1, 3], false), ([3, 1, 4, 2], true)] {
             let slot = TestSlot::new();
             let mut seed = PersistentState::new(slot.app().into());
-            seed.stats_mut().fill_all_resources(&assets.stats_data());
+            let data = assets.stats_data();
+            seed.stats_mut().fill_all_resources(&data);
             seed.add_money(281);
-            assert!(seed.grant_world_item(6306, &assets.stats_data()));
-            assert!(seed.grant_world_item(6202, &assets.stats_data()));
-            assert!(seed.trade_shop_item(6202, 50, 1, true));
+            assert!(seed.grant_world_item(6306, &data));
+            assert!(seed.grant_world_item(6202, &data));
+            let price = data.item(6202).unwrap().price;
+            assert!(seed.trade_shop_item(6202, price, 1, true));
+            assert_eq!((seed.money(), seed.inventory().quantity(6202)), (1, 2));
+            assert!(!seed.trade_shop_item(6202, price, 1, true));
             seed.add_favor(1, 5);
             seed.add_favor(5, 7);
             seed.set_sword_enabled(true);
