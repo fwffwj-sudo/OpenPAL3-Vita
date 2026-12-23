@@ -22,22 +22,6 @@ fn check_layer(route: &Route, app: &str, expected: usize) {
     assert_eq!([p.x, p.y, p.z], [position.x, position.y, position.z]);
 }
 
-fn heading(route: &Route) -> [f32; 2] {
-    let vm = route.director.sce_vm();
-    let player = route.manager.get_resolved_role(vm.state(), -1).unwrap();
-    let pose = *player.transform().borrow().matrix();
-    [-pose[0][2], -pose[2][2]]
-}
-
-fn check_heading(route: &Route, expected: [f32; 2]) {
-    for (actual, want) in heading(route).into_iter().zip(expected) {
-        assert!(
-            (actual - want).abs() < 0.00001,
-            "heading {actual} vs {want}"
-        );
-    }
-}
-
 #[test]
 #[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
 fn shipped_layer_transition_is_saved_before_the_next_tick() {

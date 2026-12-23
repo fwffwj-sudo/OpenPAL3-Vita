@@ -176,6 +176,23 @@ impl Route {
         );
     }
 }
+
+fn heading(route: &Route) -> [f32; 2] {
+    let vm = route.director.sce_vm();
+    let player = route.manager.get_resolved_role(vm.state(), -1).unwrap();
+    let pose = *player.transform().borrow().matrix();
+    [-pose[0][2], -pose[2][2]]
+}
+
+fn check_heading(route: &Route, expected: [f32; 2]) {
+    for (actual, want) in heading(route).into_iter().zip(expected) {
+        assert!(
+            (actual - want).abs() < 0.00001,
+            "heading {actual} vs {want}"
+        );
+    }
+}
+
 fn with_scene_assets(run: impl FnOnce(&Rc<AssetManager>, &Rc<UiManager>)) {
     let _lock = TRIAL_UI.lock().unwrap_or_else(|err| err.into_inner());
     let mut platform = Platform::new();

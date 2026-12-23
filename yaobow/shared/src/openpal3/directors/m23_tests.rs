@@ -166,10 +166,12 @@ impl Route {
 #[test]
 #[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
 fn shipped_m23_continuous_plate_route() {
+    use crate::openpal3::states::persistent_state::PAL3_APP_NAME;
+
     with_scene_assets(|assets, ui| {
         for (order, reload) in [([4, 2, 1, 3], false), ([3, 1, 4, 2], true)] {
             let slot = TestSlot::new();
-            let mut seed = PersistentState::new(slot.app().into());
+            let mut seed = PersistentState::new(PAL3_APP_NAME.into());
             let data = assets.stats_data();
             seed.stats_mut().fill_all_resources(&data);
             seed.add_money(281);
@@ -189,6 +191,11 @@ fn shipped_m23_continuous_plate_route() {
             for (role, joined) in [(1, true), (1, false), (2, true), (1, true)] {
                 assert!(seed.party_mut().set_in_team(role, joined));
             }
+            // Use PAL3's actual starting stats, but open the route in a temporary slot.
+            seed.set_scene_name("M23".into(), "2".into());
+            seed.save_to_path(&slot.0.join("seed.json")).unwrap();
+            let seed = PersistentState::load_from_path(slot.app(), &slot.0.join("seed.json")).unwrap();
+            assert_eq!((seed.favor(1), seed.favor(5)), (25, 27));
             run_route(assets, ui, order, reload, seed);
         }
     });
@@ -209,8 +216,11 @@ fn check_carried_state(route: &Route, expected: &PersistentState) {
     assert_eq!(state.favor(5), expected.favor(5));
     assert_eq!(state.huaying_mode(), expected.huaying_mode());
     assert_eq!(state.huaying_joined(), expected.huaying_joined());
-    for id in [i16::MIN, -32716] {
-        assert_eq!(state.get_global(id), expected.get_global(id));
+    // Of the 53 globals in the PC samples, only the plate counter changes.
+    for id in i16::MIN..=-32716 {
+        if id != -32720 {
+            assert_eq!(state.get_global(id), expected.get_global(id), "global {id}");
+        }
     }
     assert_eq!(state.sword_enabled(), expected.sword_enabled());
     assert_eq!(state.handbook_enabled(), expected.handbook_enabled());
@@ -256,9 +266,11 @@ fn run_route(
             // The only authored save point is type 42, object 14.
             route.walk((289, 56));
             route.check_progress(&trace, used, "3");
+            let facing = heading(&route);
             route.save();
             drop(route);
             route = load();
+            check_heading(&route, facing);
             assert!(route.director.can_save_here());
             route.check_arrival("3", 289.5, 56.5);
             route.check_progress(&trace, used, "3");
@@ -276,9 +288,11 @@ fn run_route(
     route.check_progress(&trace, &order, "4");
     if reload {
         route.walk((88, 190));
+        let facing = heading(&route);
         route.save();
         drop(route);
         route = load();
+        check_heading(&route, facing);
         route.check_arrival("4", 88.5, 190.5);
         route.check_progress(&trace, &order, "4");
     }
