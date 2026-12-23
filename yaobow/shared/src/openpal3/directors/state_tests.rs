@@ -232,6 +232,50 @@ fn shipped_script_control_hands_off_pose_but_loading_keeps_the_saved_player() {
 
 #[test]
 #[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_script_turn_adds_degrees_to_each_absolute_direction() {
+    use crate::scripting::sce::commands::{SceCommandRoleSetFace, SceCommandRoleTurnFace};
+
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let mut seed = PersistentState::new(slot.app().into());
+        seed.set_scene_name("M01".into(), "3".into());
+        seed.try_save(1).unwrap();
+        let route =
+            Route::load_with_audio(slot.app(), assets, ui, "wg005", Default::default(), NoHooks);
+        ui.update(1. / 30., |frame| {
+            let mut vm = route.director.sce_vm_mut();
+            for role in -1..5 {
+                let actor = route.manager.get_resolved_role(vm.state(), role).unwrap();
+                for direction in 0..8 {
+                    for turn in [-450, -90, -45, -17, 0, 45, 90, 450] {
+                        SceCommandRoleSetFace::new(role, direction).update(
+                            route.manager.clone(),
+                            frame,
+                            vm.state_mut(),
+                            0.,
+                        );
+                        SceCommandRoleTurnFace::new(role, turn).update(
+                            route.manager.clone(),
+                            frame,
+                            vm.state_mut(),
+                            0.,
+                        );
+                        let pose = *actor.transform().borrow().matrix();
+                        let heading = ((direction * 45 + turn) as f32).to_radians();
+                        assert!(
+                            (-pose[0][2] - heading.sin()).abs() < 0.00001,
+                            "role {role} direction {direction} turn {turn}"
+                        );
+                        assert!((-pose[2][2] - heading.cos()).abs() < 0.00001);
+                    }
+                }
+            }
+        });
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
 fn shipped_ladder_saves_the_landing_even_without_a_layer_change() {
     with_scene_assets(|assets, ui| {
         for (map, block, x, z, expected_layer) in

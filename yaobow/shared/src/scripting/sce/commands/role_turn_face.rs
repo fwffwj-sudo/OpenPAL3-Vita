@@ -21,10 +21,19 @@ impl SceCommand for SceCommandRoleTurnFace {
         state: &mut SceState,
         _delta_sec: f32,
     ) -> bool {
+        // PAL3 0x4362b1 adds to the heading saved at actor +0x21f0.
+        // For the five player models, south + 90 must match RoleSetFace(2).
+        let radians = if state.asset_mgr().game() == crate::GameType::PAL3
+            && (-1..=4).contains(&self.role_id)
+        {
+            self.degree.to_radians()
+        } else {
+            -self.degree.to_radians()
+        };
         scene_manager.resolve_role_mut_do(state, self.role_id, |e, _r| {
             e.transform()
                 .borrow_mut()
-                .rotate_axis_angle_local(&Vec3::UP, -self.degree.to_radians());
+                .rotate_axis_angle_local(&Vec3::UP, radians);
         });
         true
     }
