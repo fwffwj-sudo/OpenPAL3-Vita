@@ -212,6 +212,23 @@ fn checkpoint(slot: &Slot, state: &PersistentState) -> PersistentState {
 }
 
 #[test]
+fn repeated_loads_preserve_elapsed_seconds_at_the_minute_boundary() {
+    let slot = Slot::new();
+    let mut state = PersistentState::new(PAL3_APP_NAME.into());
+    state.set_scene_name("M23".into(), "4".into());
+    // One value from a fourth-floor save and one just below two minutes.
+    for seconds in [1933.6700883330777, 120.0_f64.next_down()] {
+        state.play_seconds = seconds;
+        for _ in 0..3 {
+            state.save_to_path(&slot.0).unwrap();
+            state = slot.load();
+            assert_eq!(state.play_seconds(), seconds as i32);
+            assert_eq!(state.play_seconds.to_bits(), seconds.to_bits());
+        }
+    }
+}
+
+#[test]
 fn scene_encounters_roundtrip_by_block_without_replacing_missing_roles() {
     let slot = Slot::new();
     let mut state = PersistentState::new(PAL3_APP_NAME.into());
