@@ -122,28 +122,16 @@ pub struct ScnRole {
 }
 
 impl ScnRole {
-    pub(crate) fn encounter_enemies(&self) -> Option<[i32; 6]> {
-        if self.b1 != 2 || self.dw74 == 0 {
-            return None;
-        }
-        let [Ok(first), Ok(second), Ok(third)] = [self.dw74, self.dw78, self.dw7c].map(i32::try_from)
-        else {
-            return None;
-        };
-        let types = [first, second, third];
-        let available = types.into_iter().filter(|&id| id != 0);
-        // 0x80 is the encounter size for type 2. Its next byte is the
-        // patrol mode. An old record can have several types but only one slot.
-        let fallback = available.clone().count();
-        let count = match (self.path_mode & 0xff) as usize {
-            0 => fallback,
-            count => count.min(6),
-        };
-        let mut lineup = [0; 6];
-        for (slot, id) in lineup.iter_mut().zip(available.cycle().take(count)) {
-            *slot = id;
-        }
-        Some(lineup)
+    /// A field record gives a palette, not the finished enemy formation.
+    /// 0x417040 looks up the first entry for the field movement profile.
+    pub(crate) fn encounter_palette(&self) -> Option<(u8, [u32; 3])> {
+        let count = self.path_mode as u8;
+        let palette = [self.dw74, self.dw78, self.dw7c];
+        (self.b1 == 2
+            && self.dw74 != 0
+            && (1..=6).contains(&count)
+            && palette.iter().all(|&id| i32::try_from(id).is_ok()))
+        .then_some((count, palette))
     }
 
     pub(crate) fn patrol_mode(&self) -> u32 {
@@ -395,12 +383,21 @@ mod tests {
         record[0x80] = 5;
         record[0x81] = 1;
         let role = read_scn_role(&mut Cursor::new(record));
-        assert_eq!(role.encounter_enemies(), Some([7301, 7303, 7304, 7301, 7303, 0]));
+        assert_eq!(role.encounter_palette(), Some((5, [7301, 7303, 7304])));
         assert_eq!(role.patrol_mode(), 1);
 
         record[1] = 4;
         let guard = read_scn_role(&mut Cursor::new(record));
-        assert_eq!(guard.encounter_enemies(), None);
+        assert_eq!(guard.encounter_palette(), None);
+        record[1] = 2;
+        for invalid in [0, 7, 255] {
+            record[0x80] = invalid;
+            assert!(
+                read_scn_role(&mut Cursor::new(record))
+                    .encounter_palette()
+                    .is_none()
+            );
+        }
     }
 
     #[test]

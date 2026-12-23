@@ -168,6 +168,11 @@ impl RoleController {
         *self.is_active.borrow()
     }
 
+    /// 0x4125d0 captures the model box before movement changes the active clip.
+    pub(crate) fn initial_collision_bounds(&self) -> Option<(Vec3, Vec3)> {
+        self.animation_bounds(&self.idle_anim_name)
+    }
+
     pub fn collision_bounds(&self) -> Option<(Vec3, Vec3)> {
         let name = self.active_anim_name.borrow();
         self.animation_bounds(name.as_str())

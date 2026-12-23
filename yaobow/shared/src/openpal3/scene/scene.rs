@@ -7,7 +7,7 @@ use super::{
     },
 };
 use crate::openpal3::asset_manager::AssetManager;
-use crate::openpal3::combat::timeline::Opening;
+use crate::openpal3::combat::{lifecycle::contact, timeline::Opening};
 use crate::openpal3::comdef::IRoleController;
 use crate::openpal3::loaders::nav_loader::{NavFile, NavMapPoint};
 use crate::openpal3::loaders::scn_loader::{ScnFile, ScnNode, ScnRole};
@@ -24,20 +24,9 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy)]
-struct EncounterPursuit {
-    anchor: Vec3,
-    chasing: bool,
-}
-
-fn horizontal_facing_cosine(forward: &Vec3, direction: &Vec3) -> f32 {
-    let length = forward.x.hypot(forward.z) * direction.x.hypot(direction.z);
-    if length > f32::EPSILON {
-        (forward.x * direction.x + forward.z * direction.z) / length
-    } else {
-        0.
-    }
-}
+#[path = "encounter.rs"]
+mod encounter;
+use encounter::EncounterPursuit;
 
 pub struct ScnScene {
     scene: ComRc<IScene>,
@@ -62,7 +51,7 @@ pub struct ScnScene {
     warehouse_guard_detected: Cell<bool>,
     encounter_contact: Cell<Option<u8>>,
     encounter_pursuits: RefCell<BTreeMap<u8, EncounterPursuit>>,
-    escaped_encounters: RefCell<HashSet<u8>>,
+    encounter_sight: OnceCell<Vec<OnceCell<Vec<u8>>>>,
     mechanism_player: RefCell<Option<(ComRc<IEntity>, usize)>>,
     party_count: Cell<usize>,
     mechanism_notices: RefCell<Vec<String>>,
@@ -157,7 +146,7 @@ impl ScnScene {
             warehouse_guard_detected: Cell::new(false),
             encounter_contact: Cell::new(None),
             encounter_pursuits: RefCell::new(BTreeMap::new()),
-            escaped_encounters: RefCell::new(HashSet::new()),
+            encounter_sight: OnceCell::new(),
             mechanism_player: RefCell::new(None),
             party_count: Cell::new(1),
             mechanism_notices: RefCell::new(vec![]),
@@ -2521,61 +2510,6 @@ impl ScnScene {
         }
     }
 
-    pub(crate) fn detect_encounter(
-        &self,
-        layer: usize,
-        position: &Vec3,
-        player_forward: &Vec3,
-    ) -> Option<(u8, [i32; 6], Opening)> {
-        let escaped = self.escaped_encounters.borrow();
-        let contact = self
-            .scn_file
-            .roles
-            .iter()
-            .filter_map(|role| {
-                let enemies = role.encounter_enemies()?;
-                if escaped.contains(&role.index) {
-                    return None;
-                }
-                let entity = self.get_role_entity(i32::from(role.index))?;
-                let controller = RoleController::get_role_controller(entity.clone())?;
-                let controller = controller.inner::<RoleController>();
-                if !entity.visible() || !controller.is_active() || controller.nav_layer() != layer {
-                    return None;
-                }
-                let transform = entity.transform();
-                let transform = transform.borrow();
-                let enemy_position = transform.position();
-                let delta = Vec3::sub(position, &enemy_position);
-                // Use the encounter model bounds and allow room for the leader's body.
-                let radius = controller.collision_bounds().map_or(40., |(min, max)| {
-                    20. + 0.5 * (max.x - min.x).max(max.z - min.z)
-                });
-                let distance = delta.x.hypot(delta.z);
-                if delta.y.abs() > 30.
-                    || distance > radius
-                    || self.nav.walkable_segment_height(layer, position, &enemy_position).is_none()
-                {
-                    return None;
-                }
-                let matrix = transform.matrix();
-                let enemy_forward = Vec3::new(-matrix[0][2], 0., -matrix[2][2]);
-                let player_to_enemy = Vec3::new(-delta.x, 0., -delta.z);
-                let opening = Opening::from_contact(
-                    horizontal_facing_cosine(player_forward, &player_to_enemy),
-                    horizontal_facing_cosine(&enemy_forward, &delta),
-                );
-                Some((distance, role.index, enemies, opening))
-            })
-            .min_by(|left, right| left.0.total_cmp(&right.0))
-            .map(|(_, role, enemies, opening)| (role, enemies, opening));
-        let current_role = contact.map(|(role, _, _)| role);
-        if self.encounter_contact.replace(current_role) == current_role {
-            return None;
-        }
-        contact
-    }
-
     pub(crate) fn clear_defeated_encounter(&self, role: u8) {
         self.encounter_pursuits.borrow_mut().remove(&role);
         if let Some(controller) = self
@@ -2587,7 +2521,8 @@ impl ScnScene {
     }
 
     pub(crate) fn mark_escaped_encounter(&self, role: u8) {
-        self.escaped_encounters.borrow_mut().insert(role);
+        // 0x405b06 clears +278 on successful escape as well as victory.
+        self.clear_defeated_encounter(role);
         self.mechanism_notices.borrow_mut().push("逃跑成功".into());
     }
 
@@ -2746,7 +2681,7 @@ impl ScnScene {
     /// Advance ambient NPC patrols by `delta_sec`. Only roles that were given a
     /// patrol path at load time (non-scripted townsfolk) move; scripted roles
     /// are untouched. Movement is ground-snapped via the role's nav layer.
-    pub(crate) fn step_patrols(&self, delta_sec: f32, pursuit_target: Option<(usize, Vec3)>) {
+    pub(crate) fn step_patrols(&self, delta_sec: f32, encounters_enabled: bool) {
         // Default walk speed when the role record carries no per-role speed
         // (0x150 is zero for most patrol roles).
         const DEFAULT_PATROL_SPEED: f32 = 60.;
@@ -2759,13 +2694,10 @@ impl ScnScene {
             if !controller.is_active() {
                 continue;
             }
-            if let Some(role) = entity
-                .name()
-                .strip_prefix("ROLE_")
-                .and_then(|index| index.parse::<u8>().ok())
-                .and_then(|index| self.scn_file.roles.iter().find(|role| role.index == index))
-                .filter(|role| role.encounter_enemies().is_some())
-                && self.step_encounter_pursuit(role, &entity, controller, pursuit_target, delta_sec)
+            if encounters_enabled && entity.name().strip_prefix("ROLE_")
+                .and_then(|value| value.parse::<u8>().ok())
+                .is_some_and(|id| self.scn_file.roles.iter().any(|role|
+                    role.index == id && role.encounter_palette().is_some()))
             {
                 continue;
             }
@@ -2805,96 +2737,6 @@ impl ScnScene {
                 .set_position(&new_position);
             controller.walk();
         }
-    }
-
-    /// Returns whether the encounter owns this role's movement for the frame.
-    fn step_encounter_pursuit(
-        &self,
-        record: &ScnRole,
-        entity: &ComRc<IEntity>,
-        controller: &RoleController,
-        player: Option<(usize, Vec3)>,
-        delta: f32,
-    ) -> bool {
-        const SIGHT_DISTANCE: f32 = 120.;
-        const LEASH_DISTANCE: f32 = 200.;
-        const CHASE_SPEED: f32 = 110.;
-        const RETURN_SPEED: f32 = 65.;
-
-        let role = record.index;
-        let mut pursuits = self.encounter_pursuits.borrow_mut();
-        let Some((player_layer, player)) = player.filter(|_| entity.visible()) else {
-            return pursuits.contains_key(&role);
-        };
-        let layer = controller.nav_layer();
-        let (position, forward) = {
-            let transform = entity.transform();
-            let transform = transform.borrow();
-            let matrix = transform.matrix();
-            (transform.position(), Vec3::new(-matrix[0][2], 0., -matrix[2][2]))
-        };
-        let previous = pursuits.get(&role).copied();
-        let anchor = previous.map_or(position, |pursuit| pursuit.anchor);
-        let to_player = Vec3::sub(&player, &position);
-        let distance = to_player.x.hypot(to_player.z);
-        let mut escaped = self.escaped_encounters.borrow_mut();
-        if layer != player_layer || distance > SIGHT_DISTANCE {
-            escaped.remove(&role);
-        }
-        if record.sce_proc_id != 0 {
-            return false;
-        }
-        let pursue = layer == player_layer
-            && !escaped.contains(&role)
-            && to_player.y.abs() <= 30.
-            && distance <= SIGHT_DISTANCE
-            && (previous.is_some_and(|pursuit| pursuit.chasing)
-                || horizontal_facing_cosine(&forward, &to_player) >= 0.25)
-            && (player.x - anchor.x).hypot(player.z - anchor.z) <= LEASH_DISTANCE
-            && self
-                .nav
-                .walkable_segment_height(layer, &position, &player)
-                .is_some_and(|height| (player.y - height).abs() <= 30.);
-        let (target, speed) = if pursue {
-            if !previous.is_some_and(|pursuit| pursuit.chasing) {
-                log::debug!("PAL3 encounter pursuit {}/{} role {role}", self.name(), self.sub_name());
-            }
-            pursuits.insert(role, EncounterPursuit { anchor, chasing: true });
-            (player, CHASE_SPEED)
-        } else if let Some(pursuit) = pursuits.get_mut(&role) {
-            pursuit.chasing = false;
-            (anchor, RETURN_SPEED)
-        } else {
-            return false;
-        };
-        let to = Vec3::sub(&target, &position);
-        let distance = to.x.hypot(to.z);
-        let step = speed * delta.clamp(0., 0.1);
-        if distance <= 1. && !pursue {
-            pursuits.remove(&role);
-            controller.idle();
-            return true;
-        }
-        if distance <= f32::EPSILON || step <= 0. {
-            return true;
-        }
-        let amount = (step / distance).min(1.);
-        let mut next = Vec3::new(position.x + to.x * amount, position.y, position.z + to.z * amount);
-        if let Some(height) = self.nav.walkable_segment_height(layer, &position, &next)
-            && (!pursue || self.nav.walkable_segment_height(layer, &next, &anchor).is_some())
-        {
-            next.y = height;
-            let look_at = Vec3::new(next.x + to.x, next.y, next.z + to.z);
-            entity.transform().borrow_mut().look_at(&look_at).set_position(&next);
-            if pursue {
-                controller.run();
-            } else {
-                controller.walk();
-            }
-        } else {
-            controller.idle();
-        }
-        true
     }
 
     fn test_sphere_aabb(s: &Vec3, r: f32, aabb1: &Vec3, aabb2: &Vec3) -> bool {
@@ -3212,17 +3054,28 @@ impl ScnScene {
             } else {
                 self.get_height(layer, nav_coord)
             };
-            // Role model's authored forward is +Z (SOUTH); apply the role's
-            // facing (degrees, 0x44) on top of that base. Sign mirrors
-            // SceCommandRoleTurnFace (`-degree.to_radians()`). The base is a
-            // single tunable constant for visual calibration.
-            const ROLE_FACING_BASE: f32 = std::f32::consts::PI;
-            let facing = ROLE_FACING_BASE - role.facing.to_radians();
-            entity
-                .transform()
-                .borrow_mut()
-                .set_position(&Vec3::new(role.position_x, height, role.position_z))
-                .rotate_axis_angle_local(&Vec3::UP, facing);
+            let encounter = self.asset_mgr.game() == crate::GameType::PAL3
+                && role.encounter_palette().is_some();
+            {
+                let transform = entity.transform();
+                let mut pose = transform.borrow_mut();
+                pose.set_position(&Vec3::new(role.position_x, height, role.position_z));
+                if encounter {
+                    // 0x416620. Preserve the sign of the tiny orthogonal
+                    // component at 90 degrees. Patrol and SCE updates
+                    // subsequently replace this initial basis.
+                    let [x, _, z] = contact::map_forward(role.facing);
+                    let mut matrix = *pose.matrix();
+                    matrix[0][0] = -z;
+                    matrix[2][0] = x;
+                    matrix[0][2] = -x;
+                    matrix[2][2] = -z;
+                    pose.set_matrix(matrix);
+                } else {
+                    let facing = std::f32::consts::PI - role.facing.to_radians();
+                    pose.rotate_axis_angle_local(&Vec3::UP, facing);
+                }
+            }
 
             let role_controller = entity.get_component(IRoleController::uuid()).unwrap();
             let role_controller = role_controller
@@ -3254,11 +3107,11 @@ impl ScnScene {
                     rc.set_proc_id(role.sce_proc_id as i32);
                 };
             }
-            if self.asset_mgr.game() == crate::GameType::PAL3
-                && role.flag_0x54 != 0
-                && role.encounter_enemies().is_some()
-            {
-                role_controller.inner::<RoleController>().set_active(true);
+            if encounter {
+                // 0x4171f0 takes the low byte even for a patrol or script role.
+                role_controller
+                    .inner::<RoleController>()
+                    .set_active(role.flag_0x54 as u8 != 0);
             }
 
             Some(entity)
