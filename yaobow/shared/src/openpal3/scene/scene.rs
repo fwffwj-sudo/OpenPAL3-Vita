@@ -51,6 +51,7 @@ pub struct ScnScene {
     item_triggers: RefCell<Vec<SceItemTrigger>>,
     ladder_triggers: RefCell<Vec<LadderTrigger>>,
     mechanisms: RefCell<Vec<Mechanism>>,
+    object_motion: RefCell<BTreeMap<i32, super::object_motion::ObjectMotion>>,
     pressure_plates: OnceCell<Vec<(u16, MechanismFloor)>>,
     last_pressure_plate: Cell<Option<u16>>,
     mechanism_procs: RefCell<Vec<u32>>,
@@ -145,6 +146,7 @@ impl ScnScene {
             item_triggers: RefCell::new(vec![]),
             ladder_triggers: RefCell::new(vec![]),
             mechanisms: RefCell::new(mechanisms),
+            object_motion: RefCell::default(),
             pressure_plates: OnceCell::new(),
             last_pressure_plate: Cell::new(None),
             mechanism_procs: RefCell::new(vec![]),
@@ -2667,6 +2669,17 @@ impl ScnScene {
         )
     }
 
+    pub(crate) fn move_object(&self, id: i32, delta: Vec3, duration: f32) {
+        let Some(entity) = self.get_root_object(id) else { return };
+        self.object_motion.borrow_mut().entry(id)
+            .or_insert_with(|| super::object_motion::ObjectMotion::new(entity, false))
+            .start(delta, duration);
+    }
+
+    pub(crate) fn advance_object_motion(&self, dt: f32, fast: bool) {
+        self.object_motion.borrow_mut().retain(|_, motion| motion.advance(dt, fast));
+    }
+
     pub fn get_object(&self, id: i32) -> Option<ComRc<IEntity>> {
         self.scene
             .entities()
@@ -3080,6 +3093,14 @@ impl ScnScene {
                 obj.rendered_pitch().to_radians(),
             );
             cvd_entity::configure_scene_playback(p, obj.node_type, obj.ladder_nav_coord1.1);
+            if self.asset_mgr.game() == crate::GameType::PAL3
+                && obj.node_type == 17 && obj.ladder_nav_coord2.0 == 1
+            {
+                p.set_visible(obj.active != 0);
+                self.object_motion.borrow_mut().insert(
+                    i32::from(obj.index), super::object_motion::ObjectMotion::new(p.clone(), true),
+                );
+            }
             cvd_entity::configure_scene_materials(
                 p,
                 &self.scene.lighting(),

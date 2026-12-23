@@ -7,6 +7,7 @@ use radiance::comdef::ISceneManager;
 #[derive(Debug, Clone)]
 pub struct SceCommandFadeOut {
     spent: f32,
+    ticket: Option<usize>,
 }
 
 impl SceCommand for SceCommandFadeOut {
@@ -17,6 +18,9 @@ impl SceCommand for SceCommandFadeOut {
         state: &mut SceState,
         delta_sec: f32,
     ) -> bool {
+        if state.asset_mgr().game() == crate::GameType::PAL3 {
+            return state.field.fades.poll(&mut self.ticket, false);
+        }
         let opacity = self.spent / SCE_COMMAND_FADE_IN_TIMEOUT;
 
         state.set_curtain(opacity);
@@ -33,6 +37,9 @@ impl SceCommand for SceCommandFadeOut {
 
 impl SceCommandFadeOut {
     pub fn new() -> Self {
-        Self { spent: 0. }
+        Self {
+            spent: 0.,
+            ticket: None,
+        }
     }
 }

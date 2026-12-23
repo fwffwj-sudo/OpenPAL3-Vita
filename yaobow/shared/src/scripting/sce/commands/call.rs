@@ -16,6 +16,10 @@ impl SceCommand for SceCommandCall {
         state: &mut SceState,
         _delta_sec: f32,
     ) -> bool {
+        // PAL3's 0x432170 submits the new task for the next scheduler tick.
+        // In mode 2 it can start while the caller still has pending waits.
+        state.parallel_start =
+            state.asset_mgr().game() == crate::GameType::PAL3 && state.run_mode() == 2;
         state.call_proc(self.proc_id);
         true
     }

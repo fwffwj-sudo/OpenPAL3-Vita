@@ -15,9 +15,10 @@ impl SceCommand for SceCommandCameraMove {
         &mut self,
         scene_manager: ComRc<ISceneManager>,
         _ui: &Ui,
-        _state: &mut SceState,
+        state: &mut SceState,
         _delta_sec: f32,
     ) -> bool {
+        state.field.camera = None;
         let scene = scene_manager.scene().unwrap();
         {
             let mut c = scene.camera_mut();

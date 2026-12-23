@@ -9,6 +9,7 @@ mod mechanism;
 #[cfg(test)]
 pub(crate) mod mechanism_tests;
 mod msh_actor;
+mod object_motion;
 mod path;
 mod role_controller;
 mod scene;

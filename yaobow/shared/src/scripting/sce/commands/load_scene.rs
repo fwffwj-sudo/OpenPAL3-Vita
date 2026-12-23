@@ -90,6 +90,11 @@ impl SceCommand for SceCommandLoadScene {
                 .or(Some(true))
                 .unwrap();
 
+            // Do not carry an unfinished object path or camera reference into
+            // another scene (Q05/1602 leaves before the boat reaches its end).
+            state.field.camera = None;
+            state.field.object = None;
+            state.field.tracking = false;
             scene_manager.pop_scene();
             let scene = if staged {
                 state

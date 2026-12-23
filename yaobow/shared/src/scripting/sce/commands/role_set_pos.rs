@@ -40,6 +40,7 @@ impl SceCommand for SceCommandRoleSetPos {
         role.transform().borrow_mut().set_position(&position);
 
         if self.role_id == -1 || self.role_id == state.global_state().role_controlled() {
+            state.field.snap_object();
             state.global_state_mut().persistent_state_mut().set_position(position);
         }
 

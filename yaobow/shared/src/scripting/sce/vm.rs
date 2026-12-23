@@ -95,52 +95,59 @@ impl SceVm {
             return None;
         }
         self.draw_curtain();
+        let next = self.advance_script(delta_sec);
+        if self.state.asset_mgr().game() == crate::GameType::PAL3
+            && !self.is_loading()
+            && !self.state.global_state().story_battle().suspended()
+        {
+            let fast = self.state.fast_forward();
+            let field = &mut self.state.field;
+            field.update(&self.scene_manager, delta_sec, fast, &mut self.state.curtain);
+        }
+        next
+    }
 
+    fn advance_script(&mut self, delta_sec: f32) -> Option<ComRc<IDirector>> {
         let ui = self.ui.ui();
-        if self.active_commands.len() == 0 {
-            loop {
-                match self.state.get_next_cmd() {
-                    Some(mut cmd) => {
-                        cmd.initialize(self.scene_manager.clone(), &mut self.state);
-                        if !cmd.update(self.scene_manager.clone(), ui, &mut self.state, delta_sec) {
-                            let blocks_script = cmd.blocks_script();
-                            self.active_commands.push(cmd);
-                            if blocks_script {
-                                break;
-                            }
-                        }
-                    }
-                    None => {
-                        self.state.global_state_mut().set_adv_input_enabled(true);
-                        self.state
-                            .render_status(delta_sec, self.scene_manager.clone());
-                        return None;
-                    }
-                };
-
-                if self.state.run_mode() == 1 && !self.active_commands.is_empty() {
+        let start_child = std::mem::take(&mut self.state.parallel_start);
+        if !self.active_commands.is_empty() {
+            let state = &mut self.state;
+            if let Some(index) = self.active_commands.iter().position(|cmd| cmd.blocks_script()) {
+                if self.active_commands[index].update(self.scene_manager.clone(), ui, state, delta_sec) {
+                    self.active_commands.remove(index);
+                }
+                return None;
+            }
+            self.active_commands.retain_mut(|cmd| {
+                !cmd.update(self.scene_manager.clone(), ui, state, delta_sec)
+            });
+            if !start_child {
+                return None;
+            }
+        }
+        // A mode-2 call may overlap a wait (M04/1001 launches Q03/1601
+        // during a fade). Only the child's own waits halt its first batch.
+        let inherited = self.active_commands.len();
+        loop {
+            let Some(mut cmd) = self.state.get_next_cmd() else {
+                if self.active_commands.is_empty() {
+                    self.state.global_state_mut().set_adv_input_enabled(true);
+                    self.state.render_status(delta_sec, self.scene_manager.clone());
+                }
+                return None;
+            };
+            cmd.initialize(self.scene_manager.clone(), &mut self.state);
+            if !cmd.update(self.scene_manager.clone(), ui, &mut self.state, delta_sec) {
+                let blocks_script = cmd.blocks_script();
+                self.active_commands.push(cmd);
+                if blocks_script {
                     break;
                 }
             }
-        } else {
-            let state = &mut self.state;
-            if let Some(index) = self
-                .active_commands
-                .iter()
-                .position(|cmd| cmd.blocks_script())
+            if self.state.parallel_start
+                || (self.state.run_mode() == 1 && self.active_commands.len() > inherited)
             {
-                if self.active_commands[index].update(
-                    self.scene_manager.clone(),
-                    ui,
-                    state,
-                    delta_sec,
-                ) {
-                    self.active_commands.remove(index);
-                }
-            } else {
-                self.active_commands.retain_mut(|cmd| {
-                    !cmd.update(self.scene_manager.clone(), ui, state, delta_sec)
-                });
+                break;
             }
         }
 
@@ -200,6 +207,12 @@ impl SceVm {
 
     pub fn state(&self) -> &SceState {
         &self.state
+    }
+
+    #[cfg(all(test, target_os = "windows"))]
+    pub(crate) fn script_progress(&self) -> (Option<usize>, usize, bool) {
+        let pc = self.state.context().proc_stack.last().map(|p| p.program_counter);
+        (pc, self.active_commands.len(), self.state.field.object.is_some())
     }
 
     pub fn is_loading(&self) -> bool {
@@ -272,6 +285,7 @@ macro_rules! nop_command {
 pub struct SceProcContext {
     sce: Rc<SceFile>,
     proc_id: u32,
+    pub(super) run_mode: i32,
     program_counter: usize,
     local_vars: HashMap<i16, i32>,
     dlgsel: i32,
@@ -341,6 +355,7 @@ impl SceProcContext {
         Self {
             sce,
             proc_id,
+            run_mode: 1,
             program_counter: 0,
             local_vars: HashMap::new(),
             dlgsel: 0,
@@ -537,7 +552,7 @@ impl SceProcContext {
             }
             33 => {
                 // CameraRotate
-                command!(self, SceCommandCameraRotate, to_rot_x: f32, to_rot_y: f32, duration: f32, _unknown: i32)
+                command!(self, SceCommandCameraRotate, to_rot_x: f32, to_rot_y: f32, duration: f32, easing: i32)
             }
             34 => {
                 // CameraMove
@@ -562,7 +577,7 @@ impl SceProcContext {
                     SceCommandCameraSet,
                     y_rot: f32,
                     x_rot: f32,
-                    unknown: f32,
+                    radius: f32,
                     x: f32,
                     y: f32,
                     z: f32,
@@ -716,10 +731,7 @@ impl SceProcContext {
                     position_z: f32
                 )
             }
-            90 => {
-                // ObjectMove
-                nop_command!(self, ObjectMove, i32, f32, f32, f32, f32)
-            }
+            90 => command!(self, SceCommandObjectMove, id: i32, x: f32, y: f32, z: f32, duration: f32),
             91 => {
                 // FadeInWhite
                 command!(self, SceCommandFadeInWhite)
@@ -994,14 +1006,8 @@ impl SceProcContext {
                 // RoleEndAction
                 command!(self, SceCommandRoleEndAction, role_id: i32)
             }
-            250 => {
-                // CameraFree
-                nop_command!(self, CameraFree, i32)
-            }
-            251 => {
-                // CameraFocusObject. The following sound is a separate command.
-                nop_command!(self, CameraFocusObject, i32)
-            }
+            250 => command!(self, SceCommandCameraFree, enabled: i32),
+            251 => command!(self, SceCommandCameraFocusObject, id: i32),
             default => {
                 error!("Unsupported command: {}", default);
                 self.put(4);
@@ -1623,6 +1629,10 @@ impl SceExecutionContext {
     /// `current_script_fn` does for AngelScript.
     pub fn current_proc_id(&self) -> Option<u32> {
         self.proc_stack.last().map(|p| p.proc_id())
+    }
+
+    pub(super) fn current_run_mode(&self) -> i32 {
+        self.proc_stack.last().map_or(1, |p| p.run_mode)
     }
 
     /// Name of the proc on top of the call stack, when one is running.

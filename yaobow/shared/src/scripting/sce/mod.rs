@@ -27,6 +27,7 @@ use crate::openpal3::{
 use self::vm::{SceExecutionContext, SceExecutionOptions};
 
 pub mod commands;
+mod field;
 pub mod vm;
 
 /// The scripted PAL3 dialog-box renderer, threaded from `Pal3Service`
@@ -110,6 +111,8 @@ pub struct SceState {
     context: SceExecutionContext,
     // ObjNotLoad applies to the next scripted scene restore, never to a save slot.
     skip_object_restore: Vec<u16>,
+    field: field::ScriptedField,
+    parallel_start: bool,
     run_mode: i32,
     curtain: f32,
     /// Agent-server fast-forward flag, refreshed once per frame from
@@ -224,6 +227,8 @@ impl SceState {
             global_state,
             context: SceExecutionContext::new(sce, sce_name, options),
             skip_object_restore: Vec::new(),
+            field: Default::default(),
+            parallel_start: false,
             run_mode: 1,
             curtain: 1.,
             fast_forward: false,
@@ -268,10 +273,17 @@ impl SceState {
     }
 
     pub fn run_mode(&self) -> i32 {
+        if self.asset_mgr.game() == crate::GameType::PAL3 {
+            return self.context.current_run_mode();
+        }
         self.run_mode
     }
 
     pub fn set_run_mode(&mut self, run_mode: i32) {
+        if self.asset_mgr.game() == crate::GameType::PAL3 {
+            self.context.current_proc_context_mut().run_mode = run_mode;
+            return;
+        }
         self.run_mode = run_mode;
     }
 
