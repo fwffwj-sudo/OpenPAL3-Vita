@@ -157,6 +157,37 @@ impl Route {
         });
     }
 
+    // Existing temporary slots only. Exercise backup selection and retry on
+    // a disposable copy without corrupting the slot used for the next leg.
+    fn save(&self) {
+        use std::fs;
+
+        assert!(self.director.can_save_here());
+        let vm = self.director.sce_vm();
+        let state = vm.global_state().persistent_state();
+        let app = state.app_name();
+        let primary = std::path::Path::new(app).join("Save/1.json");
+        assert!(primary.is_absolute());
+        let before = fs::read(&primary).unwrap();
+        let previous = PersistentState::try_load(app, 1).unwrap();
+        state.try_save(1).unwrap();
+        let backup = primary.with_extension("json.bak");
+        assert_eq!(fs::read(&backup).unwrap(), before);
+
+        let scratch = TestSlot::new();
+        let copy = scratch.0.join("1.json");
+        fs::copy(backup, copy.with_extension("json.bak")).unwrap();
+        fs::write(&copy, b"{").unwrap();
+        let read = || {
+            let saved = PersistentState::load_from_path(app, &copy).unwrap();
+            serde_json::to_value(saved).unwrap()
+        };
+        assert_eq!(read(), serde_json::to_value(previous).unwrap());
+        state.save_to_path(&copy).unwrap();
+        assert_eq!(read(), serde_json::to_value(&*state).unwrap());
+        assert_eq!(fs::read(copy.with_extension("json.bak")).unwrap(), before);
+    }
+
     fn settle(&self) {
         for _ in 0..1200 {
             self.tick(1. / 30.);

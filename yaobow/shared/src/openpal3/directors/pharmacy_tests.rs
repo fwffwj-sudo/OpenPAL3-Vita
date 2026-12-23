@@ -201,16 +201,9 @@ fn visit_pharmacy(
         assert!(expected.party_mut().set_in_team(role, enabled));
     };
     let reload = |route: Route| {
-        assert!(route.director.can_save_here());
         let pos = route.director.controlled_role_position().unwrap();
         let angle = heading(&route);
-        route
-            .director
-            .sce_vm()
-            .global_state()
-            .persistent_state()
-            .try_save(1)
-            .unwrap();
+        route.save();
         drop(route);
         let restored = load();
         check_heading(&restored, angle);

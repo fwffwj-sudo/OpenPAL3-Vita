@@ -142,16 +142,6 @@ impl Route {
         assert_eq!(trace.finished.borrow().as_slice(), expected);
     }
 
-    fn save(&self) {
-        assert!(self.director.can_save_here());
-        self.director
-            .sce_vm()
-            .global_state()
-            .persistent_state()
-            .try_save(1)
-            .unwrap();
-    }
-
     fn check_arrival(&self, block: &str, x: f32, z: f32) {
         let component = self.manager.scn_scene().unwrap();
         let scene = component.inner::<ScnScene>();
