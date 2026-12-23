@@ -5,6 +5,11 @@ use std::{
 
 use fileformats::pal3::effect::{EffectCatalog, EffectKind, EffectObject, EffectTemplate};
 
+#[path = "party_action.rs"]
+mod party_action;
+use party_action::ActionClock;
+pub(super) use party_action::ActorTrack;
+
 use super::{
     audio_playback::{AudioCue, AudioPlayback},
     effect_instances::{EffectGroupIds, EffectInstancePool, InstanceError},
@@ -37,6 +42,7 @@ impl From<InstanceError> for EffectWorldError {
 
 #[derive(Clone)]
 struct PlannedObject {
+    timing_only: bool,
     template: EffectTemplate,
     object: EffectObject,
 }
@@ -61,7 +67,39 @@ impl PlannedObject {
                 &self.object,
                 now,
             )?),
+            EffectKind::Quad if self.timing_only => {
+                let mut clock = QuadTimeline::new(now)?;
+                for track in &self.object.tracks {
+                    clock.queue(track)?;
+                }
+                Playback::QuadClock(Box::new(clock))
+            }
             EffectKind::Quad => Playback::Quad(QuadPlayback::new(self, origin, now)?),
+            // Combat groups 11 and 12 poll the lifetime of their graph, even
+            // when the desktop scene does not own the renderer for an object.
+            // These scheduled classes use delay/duration words 18/19. Keep
+            // callbacks, audio, and the four-phase quad path distinct.
+            EffectKind::Action if self.timing_only => {
+                Playback::Action(ActionClock::new(&self.object, group, now)?)
+            }
+            EffectKind::Camera
+            | EffectKind::Cylinder
+            | EffectKind::Explosive
+            | EffectKind::Grid
+            | EffectKind::Meteor
+            | EffectKind::Model
+            | EffectKind::Particle
+            | EffectKind::Quake
+            | EffectKind::Time
+            | EffectKind::Shock
+                if self.timing_only =>
+            {
+                let mut clock = CallbackPlayback::new(origin, group, now)?;
+                for track in &self.object.tracks {
+                    clock.queue(track)?;
+                }
+                Playback::Clock(clock, self.template.kind)
+            }
             _ => return Err(PlaybackError::UnsupportedKind.into()),
         })
     }
@@ -72,10 +110,29 @@ impl PlannedObject {
 pub struct EffectPlan {
     root: i32,
     effects: BTreeMap<i32, Vec<PlannedObject>>,
+    // Only a group with an actor-aware host may take model ownership.
+    pub(super) drive_actors: bool,
 }
 
 impl EffectPlan {
     pub fn prepare(catalog: &EffectCatalog, root: i32) -> Result<Self, EffectWorldError> {
+        Self::from_catalog(catalog, root, false)
+    }
+
+    /// CPU group clocks are deliberately opt-in. A timing probe must not
+    /// make an unsupported render graph pass full rendering preflight.
+    pub(super) fn prepare_clocks(
+        catalog: &EffectCatalog,
+        root: i32,
+    ) -> Result<Self, EffectWorldError> {
+        Self::from_catalog(catalog, root, true)
+    }
+
+    fn from_catalog(
+        catalog: &EffectCatalog,
+        root: i32,
+        timing_only: bool,
+    ) -> Result<Self, EffectWorldError> {
         Self::prepare_with(root, |id| {
             catalog
                 .effect(id)
@@ -84,6 +141,7 @@ impl EffectPlan {
                 .iter()
                 .map(|object| {
                     Ok(PlannedObject {
+                        timing_only,
                         template: catalog
                             .template(object.template_id)
                             .ok_or(PlaybackError::UnknownTemplate)?
@@ -115,7 +173,7 @@ impl EffectPlan {
             for object in &objects {
                 // Vita has no quad renderer.
                 #[cfg(vita)]
-                if object.template.kind == EffectKind::Quad {
+                if !object.timing_only && object.template.kind == EffectKind::Quad {
                     return Err(PlaybackError::UnsupportedKind.into());
                 }
                 object.instantiate([0.; 3], 1, 0.)?;
@@ -136,14 +194,21 @@ impl EffectPlan {
         }
         let mut effects = BTreeMap::new();
         visit(root, &mut effects, &mut BTreeSet::new(), &mut resolve)?;
-        Ok(Self { root, effects })
+        Ok(Self {
+            root,
+            effects,
+            drive_actors: false,
+        })
     }
 }
 
 enum Playback {
     Callback(CallbackPlayback),
+    Action(ActionClock),
     Audio(AudioPlayback),
     Quad(QuadPlayback),
+    QuadClock(Box<QuadTimeline>),
+    Clock(CallbackPlayback, EffectKind),
 }
 
 struct QuadPlayback {
@@ -195,16 +260,22 @@ struct Instance {
 /// audio bank; collecting/clearing a finished track must not stop its sample.
 pub struct EffectWorld {
     pool: EffectInstancePool<Instance>,
+    actor_tracks: Vec<ActorTrack>,
     time: f32,
     faulted: bool,
+    #[cfg(test)]
+    pub(super) children: Vec<i32>,
 }
 
 impl EffectWorld {
     pub fn new(now: f32) -> Result<Self, EffectWorldError> {
         Ok(Self {
             pool: EffectInstancePool::new(now)?,
+            actor_tracks: Vec::new(),
             time: now,
             faulted: false,
+            #[cfg(test)]
+            children: Vec::new(),
         })
     }
 
@@ -262,6 +333,7 @@ impl EffectWorld {
                     playback: Playback::Quad(mut quad),
                     ..
                 }) = old
+                    && !object.timing_only
                 {
                     quad.reset(object, origin)
                         .map_err(|_| InstanceError::Initialization)?;
@@ -291,6 +363,21 @@ impl EffectWorld {
     }
 
     pub fn advance_to(&mut self, now: f32) -> Result<Vec<AudioCue>, EffectWorldError> {
+        self.advance_cast(now, now, now - self.time, &mut 1., 0)
+    }
+
+    pub(super) fn actor_tracks(&self) -> &[ActorTrack] {
+        &self.actor_tracks
+    }
+
+    pub(super) fn advance_cast(
+        &mut self,
+        now: f32,
+        raw: f32,
+        raw_dt: f32,
+        scale: &mut f32,
+        previous_over: u16,
+    ) -> Result<Vec<AudioCue>, EffectWorldError> {
         if self.faulted {
             return Err(EffectWorldError::Faulted);
         }
@@ -298,15 +385,19 @@ impl EffectWorld {
             return Err(PlaybackError::InvalidClock.into());
         }
         let mut cues = Vec::new();
+        self.actor_tracks.clear();
         let result: Result<(), EffectWorldError> = self.pool.advance_with(now, |pool, id, now| {
             let instance = pool.payload_mut(id)?;
             let plan = instance.plan.clone();
+            let dt = now - instance.clock;
             instance.clock = now;
             match &mut instance.playback {
                 Playback::Callback(playback) => {
                     let children = playback.advance_to(now)?;
                     let finished = playback.finished();
                     for child in children {
+                        #[cfg(test)]
+                        self.children.push(child.effect_id);
                         Self::spawn(
                             pool,
                             plan.clone(),
@@ -322,7 +413,33 @@ impl EffectWorld {
                     cues.extend(playback.advance_to(now)?);
                     Ok(playback.finished())
                 }
+                Playback::Action(clock) => Ok(clock.advance(
+                    now,
+                    dt,
+                    previous_over,
+                    plan.drive_actors.then_some(&mut self.actor_tracks),
+                )?),
                 Playback::Quad(playback) => Ok(playback.advance_to(now)?),
+                Playback::QuadClock(clock) => {
+                    clock.advance_with(now, |_| {})?;
+                    Ok(clock.finished())
+                }
+                Playback::Clock(clock, kind) => {
+                    let was_finished = clock.finished();
+                    if *kind == EffectKind::Time {
+                        clock.advance_time(now, raw, raw_dt, scale)?;
+                    } else {
+                        clock.advance_with(now, |_, _| {})?;
+                    }
+                    // 0x4c8e10 writes Grid's +8 after drawing its last
+                    // primitive. The empty draw list at the CPU boundary
+                    // retires on the following 0x4cdb70 manager scan.
+                    Ok(if *kind == EffectKind::Grid {
+                        was_finished
+                    } else {
+                        clock.finished()
+                    })
+                }
             }
         });
         self.time = now;
@@ -364,12 +481,20 @@ impl EffectWorld {
         )?)
     }
 
+    #[cfg(test)]
+    pub(super) fn has_audio(&self) -> bool {
+        self.pool
+            .instances()
+            .any(|(_, record)| !record.finished && record.kind == EffectKind::Audio)
+    }
+
     pub fn collect_finished(&mut self) {
         self.pool.collect_finished();
     }
 
     pub fn clear(&mut self) {
         self.pool.clear();
+        self.actor_tracks.clear();
         self.faulted = false;
     }
 }
@@ -436,6 +561,7 @@ mod tests {
         words[0] = child.to_bits();
         words[22] = 1;
         PlannedObject {
+            timing_only: false,
             template: EffectTemplate {
                 id,
                 kind,
@@ -855,6 +981,7 @@ mod tests {
                             .map(|object| {
                                 let template_id = object["template_id"].as_u64().unwrap() as u32;
                                 PlannedObject {
+                                    timing_only: false,
                                     template: templates[&template_id].clone(),
                                     object: EffectObject {
                                         template_id,
@@ -925,6 +1052,9 @@ mod tests {
                                             Playback::Callback(playback) => playback.finished(),
                                             Playback::Audio(playback) => playback.finished(),
                                             Playback::Quad(playback) => playback.timeline.finished(),
+                                            Playback::QuadClock(clock) => clock.finished(),
+                                            Playback::Action(clock) => clock.finished(),
+                                            Playback::Clock(clock, _) => clock.finished(),
                                         };
                                         json!({
                                             "slot": id.slot, "template_id": instance.template_id, "group": instance.group_id,
