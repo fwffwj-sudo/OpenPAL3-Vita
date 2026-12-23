@@ -197,7 +197,9 @@ impl AdventureDirector {
             log::error!("Cannot load save {slot}: saved scene is not installed");
             return None;
         }
-        p_state.set_scene_name(scene_name.clone(), sub_scene_name.to_owned());
+        if sub_scene_name != saved_block {
+            p_state.set_scene_name(scene_name.clone(), sub_scene_name.to_owned());
+        }
 
         let show_loading = asset_mgr.game() == crate::GameType::PAL3;
         let mut global_state = GlobalState::new(
@@ -490,6 +492,7 @@ impl AdventureDirectorProps {
         let scn = component.inner::<crate::openpal3::scene::ScnScene>();
         let global_state = self.sce_vm.global_state_mut();
         scn.restore_mechanisms(&global_state.persistent_state());
+        scn.bind_current_roles(&mut global_state.persistent_state_mut());
         let role_entity = scn
             .get_role_entity(global_state.role_controlled())
             .unwrap_or_else(|| {

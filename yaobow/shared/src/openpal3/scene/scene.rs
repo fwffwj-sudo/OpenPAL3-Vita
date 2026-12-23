@@ -286,6 +286,16 @@ impl ScnScene {
         }
     }
 
+    pub(crate) fn bind_current_roles(&self, state: &mut PersistentState) {
+        use crate::openpal3::states::scene_roles::SceneRoles;
+        if self.asset_mgr.game() == crate::GameType::PAL3 {
+            state.bind_current_roles(
+                SceneRoles::bind(self.scene.root_entities(), &self.scn_file.roles),
+                self.nav.layer_count(),
+            );
+        }
+    }
+
     pub(crate) fn snapshot_encounters(&self, state: &mut PersistentState) {
         let roles = self.saved_encounter_roles.borrow();
         if !roles.is_empty() {

@@ -192,6 +192,41 @@ fn scene_encounters_roundtrip_by_block_without_replacing_missing_roles() {
 }
 
 #[test]
+fn scene_checkpoint_preserves_empty_ordinals_and_expires_on_reentry() {
+    let slot = Slot::new();
+    let mut state = PersistentState::new(PAL3_APP_NAME.into());
+    state.set_scene_name("q03".into(), "q03".into());
+    state.record_scene_encounters("M01", "1", [(11, false)]);
+    let mut old = serde_json::to_value(&state).unwrap();
+    assert!(old.get("current_roles").is_none());
+    let record = |id, procedure| {
+        serde_json::json!({
+            "id":id, "active":false, "position":{"x":1., "y":2., "z":3.},
+            "layer":0, "facing_degrees":-430., "procedure":procedure
+        })
+    };
+    old["current_roles"] = serde_json::json!({
+        "players":[record(0,0),null,null,null,null],
+        "actors":[record(12,1102),null,record(11,1004)]
+    });
+    let loaded: PersistentState = serde_json::from_value(old.clone()).unwrap();
+    let mut restored = checkpoint(&slot, &loaded);
+    assert_eq!(
+        serde_json::to_value(&restored).unwrap()["current_roles"],
+        old["current_roles"]
+    );
+    restored.set_scene_name("q03".into(), "q03".into());
+    let fresh = checkpoint(&slot, &restored);
+    assert!(
+        serde_json::to_value(&fresh)
+            .unwrap()
+            .get("current_roles")
+            .is_none()
+    );
+    assert!(!fresh.scene_encounters("m01", "1").unwrap()[&11]);
+}
+
+#[test]
 fn facing_roundtrips_without_overwriting_the_legacy_default_or_position() {
     let slot = Slot::new();
     let mut state = PersistentState::new(PAL3_APP_NAME.into());

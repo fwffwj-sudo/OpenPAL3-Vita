@@ -13,6 +13,7 @@ use super::inventory::{InventoryState, linked_items};
 use super::magic::MagicState;
 use super::party::PartyState;
 use super::save_file;
+use super::scene_roles::{self, SceneRoles};
 use super::stats::{Resource, StatsState};
 use crate::openpal3::combat::settlement::{BattleFields, SettlementFailure};
 
@@ -68,6 +69,8 @@ pub struct PersistentState {
     scene_object_visibility: HashMap<String, HashMap<u16, bool>>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     scene_encounters: HashMap<String, BTreeMap<u8, bool>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    current_roles: Option<SceneRoles>,
 }
 
 impl PersistentState {
@@ -106,6 +109,7 @@ impl PersistentState {
             scene_mechanisms: HashMap::new(),
             scene_object_visibility: HashMap::new(),
             scene_encounters: HashMap::new(),
+            current_roles: None,
         }
     }
 
@@ -281,18 +285,14 @@ impl PersistentState {
     // PAL3 0x41bc30 records a heading in degrees. South is zero, east
     // is +90. The engine looks along the negative third matrix column.
     pub(crate) fn capture_facing(&mut self, transform: &Transform) {
-        let matrix = transform.matrix();
-        let (x, z) = (-matrix[0][2], -matrix[2][2]);
-        if x.is_finite() && z.is_finite() && (x != 0. || z != 0.) {
-            self.facing_degrees = Some(x.atan2(z).to_degrees().rem_euclid(360.));
+        if let Some(degrees) = scene_roles::facing(transform) {
+            self.facing_degrees = Some(degrees);
         }
     }
 
     pub(crate) fn restore_facing(&self, transform: &mut Transform) {
         if let Some(degrees) = self.facing_degrees {
-            transform
-                .clear_rotation()
-                .rotate_axis_angle_local(&Vec3::UP, (degrees - 180.).to_radians());
+            scene_roles::face(transform, degrees);
         }
     }
 
@@ -699,8 +699,21 @@ impl PersistentState {
     }
 
     pub fn set_scene_name(&mut self, scene: String, sub_scene: String) {
+        // SCE LoadScene starts a fresh visit even when the names are equal.
+        self.release_current_roles();
         self.scene = Some(scene);
         self.sub_scene = Some(sub_scene);
+    }
+
+    pub(crate) fn release_current_roles(&mut self) {
+        self.current_roles = None;
+    }
+
+    pub(crate) fn bind_current_roles(&mut self, roles: SceneRoles, layers: usize) {
+        if let Some(saved) = self.current_roles.as_ref() {
+            roles.restore_from(saved, layers);
+        }
+        self.current_roles = Some(roles);
     }
 
     pub fn scene_name(&self) -> Option<String> {

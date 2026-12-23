@@ -850,6 +850,20 @@ fn shipped_bishan_remembers_local_encounters_across_sce_transitions_and_reload()
             scene.finish_encounter(19, true);
             assert!(!active(&route, 19));
         }
+        // The file checkpoint also includes the patrol. Only a new
+        // visit, via SCE LoadScene, should restore its authored state.
+        route
+            .director
+            .sce_vm()
+            .global_state()
+            .persistent_state()
+            .try_save(1)
+            .unwrap();
+        drop(route);
+        let route = load();
+        assert!(!active(&route, 12), "file load revived the patrol");
+        assert!(!active(&route, 11));
+        assert!(!active(&route, 19));
         enter(&route, "2");
         assert!(active(&route, 11), "same ID on a different map");
         assert!(!active(&route, 14));
@@ -871,6 +885,13 @@ fn shipped_bishan_remembers_local_encounters_across_sce_transitions_and_reload()
             assert!(active(route, 21), "an unrelated encounter must survive");
         };
         check(&route);
+        // The new map must also have live bindings before its first tick.
+        route
+            .manager
+            .scn_scene()
+            .unwrap()
+            .inner::<ScnScene>()
+            .finish_encounter(14, true);
         route
             .director
             .sce_vm()
@@ -881,6 +902,7 @@ fn shipped_bishan_remembers_local_encounters_across_sce_transitions_and_reload()
         drop(route);
         let route = load();
         check(&route);
+        assert!(!active(&route, 14));
         assert_eq!(
             route
                 .director
@@ -890,5 +912,78 @@ fn shipped_bishan_remembers_local_encounters_across_sce_transitions_and_reload()
                 .battle_fields(),
             seed.battle_fields()
         );
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_checkpoint_keeps_inactive_player_and_npc_poses_without_moving_the_leader() {
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let mut seed = PersistentState::new(slot.app().into());
+        seed.set_scene_name("M01".into(), "3".into());
+        seed.stats_mut().fill_all_resources(&assets.stats_data());
+        seed.try_save(1).unwrap();
+        let load =
+            || Route::load_with_audio(slot.app(), assets, ui, "wg005", Default::default(), NoHooks);
+        let route = load();
+        let leader = route.director.controlled_role_position().unwrap();
+        let snapshots = |route: &Route, write: bool| {
+            let component = route.manager.scn_scene().unwrap();
+            let scene = component.inner::<ScnScene>();
+            for (id, x, z, proc_id) in [(2, 39., 94., 1121), (11, 40., 95., 1204)] {
+                let entity = scene.get_role_entity(id).unwrap();
+                let c = RoleController::get_role_controller(entity.clone()).unwrap();
+                let role = c.inner::<RoleController>();
+                let point = scene.nav_coord_to_scene_coord(1, x, z);
+                let transform = entity.transform();
+                if write {
+                    role.set_active(false);
+                    role.set_nav_layer(1);
+                    role.set_proc_id(proc_id);
+                    transform
+                        .borrow_mut()
+                        .set_position(&point)
+                        .look_at(&Vec3::new(point.x + 1., point.y, point.z));
+                } else {
+                    assert!(!role.is_active() && !entity.visible());
+                    assert_eq!(role.nav_layer(), 1, "layer of role {id}");
+                    assert_eq!(role.proc_id(), proc_id);
+                    let pose = transform.borrow();
+                    assert!(Vec3::sub(&pose.position(), &point).norm() < 0.001);
+                    assert!((pose.matrix()[0][2] + 1.).abs() < 0.00001);
+                }
+            }
+        };
+        snapshots(&route, true);
+        let state = route
+            .director
+            .sce_vm()
+            .global_state()
+            .persistent_state()
+            .clone();
+        // The clone is a checkpoint. Later changes to live actors cannot alter it.
+        let component = route.manager.scn_scene().unwrap();
+        let other = component.inner::<ScnScene>().get_role_entity(2).unwrap();
+        RoleController::get_role_controller(other)
+            .unwrap()
+            .inner::<RoleController>()
+            .set_proc_id(9876);
+        state.try_save(1).unwrap();
+        drop(component);
+        drop(route);
+        for _ in 0..2 {
+            let route = load();
+            snapshots(&route, false);
+            assert!(
+                Vec3::sub(&route.director.controlled_role_position().unwrap(), &leader).norm()
+                    < 0.001
+            );
+            let vm = route.director.sce_vm();
+            let restored = vm.global_state().persistent_state();
+            assert_eq!(restored.role_controlled(), 0);
+            assert_eq!(restored.battle_fields(), seed.battle_fields());
+            restored.try_save(1).unwrap();
+        }
     });
 }
