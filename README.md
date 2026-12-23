@@ -11,6 +11,10 @@
 
 《仙剑奇侠传三》开源实现。仙三开源版仍处于早期开发阶段，存在很多未实现的功能及 Bug，暂无完善的游戏体验。
 
+## PAL3 逆向
+
+当前在 `reverse/main` 汇总战斗、地形、机关、商店、剧情及存档六个专题。先看[执行计划与分支索引](docs/PAL3_REVERSE_PLAN.md)和[已验证进度](docs/PROGRESS.md)。Vita 开发与打包暂停。
+
 ## PlayStation Vita 私有 Beta
 
 [当前进度与下轮验收](docs/PROGRESS.md) · [逆向进度与 Vita 接入清单](docs/PAL3_REVERSE_ROADMAP.md) · [Git 与文档规范](AGENTS.md) · [历次实机回归](docs/VITA_BETA_B0.md)
