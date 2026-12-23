@@ -346,7 +346,9 @@ impl PersistentState {
         if self.inventory.pearl_uses.remaining(id).is_some() {
             return self.inventory.pearl_uses.spend(id);
         }
-        if self.inventory.quantity(id) <= 0 {
+        // 0x514fe0 spends a committed throw via 0x40cf60. This
+        // looks up a row even after its quantity became nonpositive.
+        if !self.inventory.contains(id) {
             return false;
         }
         self.inventory.remove_one(id);
