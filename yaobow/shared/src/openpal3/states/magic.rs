@@ -69,6 +69,37 @@ impl MagicState {
         }
     }
 
+    /// 0x489ed0 stores the menu's 16-bit count through the one-byte field
+    /// catalog. 0x489ba0 promotes just the selected spell, once per use.
+    pub(crate) fn record_field_cast(
+        &mut self,
+        role: i32,
+        id: u32,
+        level: i32,
+        data: &StatsData,
+    ) -> Option<u32> {
+        let definition = data.magic(id)?;
+        if !matches!(definition.kind, 1..=3) {
+            return None;
+        }
+        let progress = self.learned.get_mut(role as usize)?.get_mut(&id)?;
+        let uses = u16::from(progress.uses) + 1;
+        progress.uses = uses as u8;
+        if progress.level >= 3
+            || uses < u16::from(definition.proficiency_uses[progress.level as usize])
+        {
+            return None;
+        }
+        progress.level += 1;
+        let next = definition.successor;
+        (progress.level == 3
+            && level >= i32::from(definition.learning_level)
+            && definition.successor_rank < 4
+            && next != 0
+            && self.learn_new(role, next, data))
+        .then_some(next)
+    }
+
     pub fn learn(&mut self, role: i32, id: u32, data: &StatsData) -> bool {
         let Some(definition) = data.magic(id) else {
             return false;
