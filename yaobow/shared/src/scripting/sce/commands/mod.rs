@@ -106,7 +106,7 @@ pub use hy_fly::{SceCommandHyFly, SceCommandHyMode};
 pub use idle::SceCommandIdle;
 pub use if_in_team::SceCommandIfInTeam;
 pub use lk_ghost::SceCommandLkGhost;
-pub use load_scene::SceCommandLoadScene;
+pub use load_scene::{SceCommandLoadScene, SceCommandObjNotLoad};
 pub use mechanism::{SceCommandGetSwitch, SceCommandOpenDoor, SceCommandTrigger};
 pub use movie::SceCommandMovie;
 pub use music::SceCommandMusic;

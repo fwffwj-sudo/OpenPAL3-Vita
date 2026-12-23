@@ -108,6 +108,8 @@ pub struct SceState {
     asset_mgr: Rc<AssetManager>,
     global_state: GlobalState,
     context: SceExecutionContext,
+    // ObjNotLoad applies to the next scripted scene restore, never to a save slot.
+    skip_object_restore: Vec<u16>,
     run_mode: i32,
     curtain: f32,
     /// Agent-server fast-forward flag, refreshed once per frame from
@@ -221,6 +223,7 @@ impl SceState {
             asset_mgr: asset_mgr.clone(),
             global_state,
             context: SceExecutionContext::new(sce, sce_name, options),
+            skip_object_restore: Vec::new(),
             run_mode: 1,
             curtain: 1.,
             fast_forward: false,

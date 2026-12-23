@@ -312,6 +312,10 @@ impl ScnScene {
     }
 
     pub fn restore_mechanisms(&self, state: &PersistentState) {
+        self.restore_mechanisms_except(state, &[]);
+    }
+
+    pub(crate) fn restore_mechanisms_except(&self, state: &PersistentState, skip: &[u16]) {
         self.last_pressure_plate.set(None);
         self.mechanism_procs.borrow_mut().clear();
         self.pickup_rewards.borrow_mut().clear();
@@ -323,7 +327,10 @@ impl ScnScene {
         self.nav.floors.borrow_mut().clear();
         let saved = state.mechanism_states(self.name(), self.sub_name());
         for mechanism in self.mechanisms.borrow_mut().iter_mut() {
-            if let Some(state) = saved.and_then(|s| s.get(&mechanism.id)) {
+            if let Some(state) = saved
+                .and_then(|s| s.get(&mechanism.id))
+                .filter(|_| !skip.contains(&mechanism.id))
+            {
                 mechanism.restore(state);
             } else if mechanism.kind == 22 {
                 if let Some(node) = self.scn_file.nodes.iter().find(|n| n.index == mechanism.id) {
@@ -349,6 +356,9 @@ impl ScnScene {
         }
         if let Some(visibility) = state.object_visibility(self.name(), self.sub_name()) {
             for (&id, &visible) in visibility {
+                if skip.contains(&id) {
+                    continue;
+                }
                 self.set_mechanism_active(id, visible);
                 if let Some(entity) = self.get_root_object(id as i32) {
                     entity.set_visible(visible);

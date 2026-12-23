@@ -7,6 +7,37 @@ use imgui::Ui;
 use radiance::comdef::ISceneManager;
 use std::rc::Rc;
 
+/// PAL3 158 (0x438f30) queues an ID for the next 0x538d60 restore.
+/// The SCN object still loads, with its authored state and visibility.
+#[derive(Debug, Clone)]
+pub struct SceCommandObjNotLoad {
+    id: i32,
+}
+
+impl SceCommandObjNotLoad {
+    pub fn new(id: i32) -> Self {
+        Self { id }
+    }
+}
+
+impl SceCommand for SceCommandObjNotLoad {
+    fn update(
+        &mut self,
+        _scene_manager: ComRc<ISceneManager>,
+        _ui: &Ui,
+        state: &mut SceState,
+        _delta_sec: f32,
+    ) -> bool {
+        if state.asset_mgr().game() == crate::GameType::PAL3
+            && let Ok(id) = u16::try_from(self.id)
+            && !state.skip_object_restore.contains(&id)
+        {
+            state.skip_object_restore.push(id);
+        }
+        true
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SceCommandLoadScene {
     name: String,
@@ -87,10 +118,13 @@ impl SceCommand for SceCommandLoadScene {
                 return false;
             }
         }
+        // Consume once after the staged load, even on a first visit with no
+        // saved objects (0x538e07 and 0x538f20). Never edit the source snapshot.
+        let skip = std::mem::take(&mut state.skip_object_restore);
         if let Some(scene) = scene_manager.scn_scene() {
             scene
                 .inner::<crate::openpal3::scene::ScnScene>()
-                .restore_mechanisms(&state.global_state().persistent_state());
+                .restore_mechanisms_except(&state.global_state().persistent_state(), &skip);
         }
         #[cfg(target_os = "vita")]
         log::info!("vita: restored PAL3 scene mechanisms {}/{}", self.name, self.sub_name);

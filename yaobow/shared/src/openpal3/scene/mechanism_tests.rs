@@ -6425,6 +6425,31 @@ fn rooftop_door_uses_only_its_own_navigation_layer() {
 }
 
 #[test]
+fn obj_not_load_keeps_only_selected_scn_defaults_without_erasing_the_save() {
+    let make_scene = || scene(vec![node(1, 23, u16::MAX), node(6, 23, u16::MAX)]);
+    let prior = make_scene();
+    for id in [1, 6] {
+        prior.trigger_mechanism(id);
+        assert_eq!(prior.switch_state(id), 1);
+        prior.get_root_object(id.into()).unwrap().set_visible(false);
+    }
+    let mut save = PersistentState::new("OpenPAL3".into());
+    prior.snapshot_mechanisms(&mut save);
+
+    let loaded = make_scene();
+    loaded.restore_mechanisms_except(&save, &[1, 99]);
+    assert_eq!(loaded.switch_state(1), 0);
+    assert!(loaded.get_root_object(1).unwrap().visible());
+    assert_eq!(loaded.switch_state(6), 1);
+    assert!(!loaded.get_root_object(6).unwrap().visible());
+
+    let ordinary = make_scene();
+    ordinary.restore_mechanisms(&save);
+    assert_eq!(ordinary.switch_state(1), 1);
+    assert!(!ordinary.get_root_object(1).unwrap().visible());
+}
+
+#[test]
 fn mechanism_links_wait_for_completion_and_survive_scene_restore() {
     let switch = node(9, 23, 3);
     let mut platform = node(3, 22, u16::MAX);

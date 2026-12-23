@@ -914,10 +914,7 @@ impl SceProcContext {
                 nop_command!(self, XJ_Pic)
             }
             157 => command!(self, SceCommandScriptNotice, text: string),
-            158 => {
-                // ObjNotLoad
-                nop_command!(self, ObjNotLoad, i32)
-            }
+            158 => command!(self, SceCommandObjNotLoad, id: i32),
             159 => {
                 // InitFlower
                 nop_command!(self, InitFlower)
@@ -1490,6 +1487,9 @@ mod mechanism_tests {
     #[test]
     fn trigger_and_get_switch_decode_reversed_arguments_without_losing_alignment() {
         let mut inst = vec![];
+        inst.extend_from_slice(&158u16.to_le_bytes());
+        inst.extend_from_slice(&0u16.to_le_bytes());
+        inst.extend_from_slice(&5i32.to_le_bytes());
         inst.extend_from_slice(&124u16.to_le_bytes());
         inst.extend_from_slice(&0u16.to_le_bytes());
         inst.extend_from_slice(&8i32.to_le_bytes());
@@ -1517,6 +1517,10 @@ mod mechanism_tests {
             )]),
         });
         let mut context = SceProcContext::new_from_id(sce, 500);
+        assert_eq!(
+            context.get_next_cmd().unwrap().debug(),
+            "SceCommandObjNotLoad { id: 5 }"
+        );
         assert_eq!(
             context.get_next_cmd().unwrap().debug(),
             "SceCommandTrigger { id: 8 }"
