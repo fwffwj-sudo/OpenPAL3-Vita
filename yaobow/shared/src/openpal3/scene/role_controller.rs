@@ -76,6 +76,9 @@ pub struct RoleController {
     animations: DashMap<String, ComRc<IAnimatedMeshComponent>>,
     active_anim_name: RefCell<String>,
     playback_id: Cell<u64>,
+    /// Allocated only for a model driven by the PAL3 battle clock.
+    pub(crate) battle_playback:
+        RefCell<Option<Box<crate::openpal3::combat::actor_animation::BattlePlayback>>>,
     model_alpha: Cell<Option<f32>>,
     weapon_meshes: RefCell<Vec<ComRc<IStaticMeshComponent>>>,
     idle_anim_name: String,
@@ -135,6 +138,7 @@ impl RoleController {
             animations,
             active_anim_name: RefCell::new(idle_anim_name.clone()),
             playback_id: Cell::new(0),
+            battle_playback: RefCell::new(None),
             model_alpha: Cell::new(None),
             weapon_meshes: RefCell::new(Vec::new()),
             idle_anim_name,
