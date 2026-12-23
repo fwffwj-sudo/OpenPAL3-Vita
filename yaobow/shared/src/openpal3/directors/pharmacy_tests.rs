@@ -8,6 +8,10 @@ fn shipped_q01_pharmacy_purchase_and_party_survive_store_exit_and_reentry() {
         let mut seed = PersistentState::new("OpenPAL3".into());
         let data = assets.stats_data();
         seed.stats_mut().fill_all_resources(&data);
+        // The shop sells medicine. Neither buying it nor leaving and
+        // rejoining the party should cure the absent member.
+        assert!(seed.stats_mut().set_poison(1, 0, 6));
+        assert!(seed.stats_mut().set_poison(1, 2, 8));
         seed.add_money(281);
         for id in [6306, 6205, 6227] {
             assert!(seed.grant_world_item(id, &data));
@@ -17,7 +21,12 @@ fn shipped_q01_pharmacy_purchase_and_party_survive_store_exit_and_reentry() {
         seed.add_favor(5, 7);
         seed.set_sword_enabled(true);
         seed.set_handbook_enabled(false);
-        let restored = visit_pharmacy(assets, ui, seed, &Q01);
+        let slot = TestSlot::new();
+        let restored = visit_pharmacy(assets, ui, seed, &Q01, &slot);
+        assert_eq!(
+            restored.stats().character(1).unwrap().poisons(),
+            &[6, 0, 8, 0, 0]
+        );
         assert_eq!(restored.money(), 201);
         assert_eq!(
             restored
@@ -32,6 +41,9 @@ fn shipped_q01_pharmacy_purchase_and_party_survive_store_exit_and_reentry() {
             [0, 1, 2].map(|id| restored.party().formation_slot(id)),
             [Some(3), Some(2), Some(1)]
         );
+        // Reposition the same slot at the M23 entrance. Both reloads now
+        // start from western plates, with the exit active on the last trip.
+        super::m23_tests::run_route(assets, ui, [2, 4, 1, 3], true, restored);
     });
 }
 
@@ -48,7 +60,7 @@ fn shipped_q07_pharmacy_reloads_both_paid_and_insufficient_funds_visits() {
                 assert!(seed.grant_world_item(id, &data));
             }
             seed.set_global(i16::MIN, 40500);
-            let restored = visit_pharmacy(assets, ui, seed, &Q07);
+            let restored = visit_pharmacy(assets, ui, seed, &Q07, &TestSlot::new());
             assert_eq!(restored.money(), balance);
             assert_eq!(
                 restored
@@ -114,6 +126,7 @@ fn visit_pharmacy(
     ui: &Rc<UiManager>,
     mut expected: PersistentState,
     route_data: &Pharmacy,
+    slot: &TestSlot,
 ) -> PersistentState {
     use crate::scripting::sce::{SceCommand, commands::SceCommandInTeam};
     #[derive(Clone, Default)]
@@ -126,7 +139,6 @@ fn visit_pharmacy(
             }
         }
     }
-    let slot = TestSlot::new();
     let stops = Stops::default();
     let Pharmacy {
         map,

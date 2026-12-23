@@ -30,6 +30,11 @@ impl Route {
         let pos = self.director.controlled_role_position().unwrap();
         let (x, z) = scene.scene_coord_to_nav_coord(0, &pos);
         let start = (x.floor() as i32, z.floor() as i32);
+        // Once 5 opens, the shortest path between either southern plate and
+        // the save point cuts across its 72 trigger cells (native 0x421d10).
+        let avoid_exit = scene.sub_name() == "3"
+            && goal != (177, 123)
+            && scene.get_root_object(5).unwrap().visible();
         let mut via = HashMap::from([(start, start)]);
         let mut queue = VecDeque::from([start]);
         while let Some((x, z)) = queue.pop_front() {
@@ -37,6 +42,9 @@ impl Route {
                 break;
             }
             for cell in [(x + 1, z), (x - 1, z), (x, z + 1), (x, z - 1)] {
+                if avoid_exit && matches!(cell, (173..=180, 118..=126)) {
+                    continue;
+                }
                 if !via.contains_key(&cell)
                     && scene
                         .nav()
@@ -245,7 +253,7 @@ fn check_carried_state(route: &Route, expected: &PersistentState) {
     );
 }
 
-fn run_route(
+pub(super) fn run_route(
     assets: &Rc<AssetManager>,
     ui: &Rc<UiManager>,
     order: [u16; 4],
@@ -277,8 +285,8 @@ fn run_route(
         route.check_progress(&trace, used, "3");
         if reload && matches!(used.len(), 2 | 4) {
             assert!(!route.director.can_save_here());
-            // Both checkpoints in the second run are on the eastern plates.
-            route.walk((329, cell.1));
+            // Step seven cells toward the center before retriggering.
+            route.walk((if cell.0 == 19 { 26 } else { 329 }, cell.1));
             route.walk(cell);
             route.check_progress(&trace, used, "3");
             // The only authored save point is type 42, object 14.
