@@ -188,6 +188,7 @@ fn shipped_m23_continuous_plate_route() {
             seed.set_global(-32716, 1);
             seed.set_handbook_enabled(false);
             seed.record_encounter([Some(7), None, None, None, None, None]);
+            assert!(seed.party_mut().set_formation_flags(0, [false; 6]));
             for (role, joined) in [(1, true), (1, false), (2, true), (1, true)] {
                 assert!(seed.party_mut().set_in_team(role, joined));
             }
@@ -208,6 +209,10 @@ fn check_carried_state(route: &Route, expected: &PersistentState) {
     assert_eq!(state.battle_fields(), expected.battle_fields());
     assert_eq!(state.role_controlled(), expected.role_controlled());
     for role in 0..5 {
+        assert_eq!(
+            state.party().formation_flags(role),
+            expected.party().formation_flags(role)
+        );
         assert_eq!(
             state.party().formation_slot(role),
             expected.party().formation_slot(role)

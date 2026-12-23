@@ -336,6 +336,14 @@ fn center_swaps_only_present_members_and_reentry_uses_the_first_free_slot() {
     for role in 1..5 {
         assert!(state.party.set_in_team(role, true));
     }
+    let old = serde_json::to_value(&state).unwrap();
+    assert!(old["party"].get("formation_flags").is_none());
+    state = checkpoint(&slot, &state);
+    let initial = [false, false, false, false, false, true];
+    assert_eq!(state.party.formation_flags(4), Some(initial));
+    let custom = [true, false, true, false, true, false];
+    assert!(state.party.set_formation_flags(4, custom));
+    assert!(state.party.set_formation_flags(0, [false; 6]));
     for invalid in [0, 7, 255] {
         assert!(!state.party.place_member(0, invalid));
     }
@@ -345,12 +353,16 @@ fn center_swaps_only_present_members_and_reentry_uses_the_first_free_slot() {
     assert_eq!(state.party.formation_slot(4), Some(6));
     state = checkpoint(&slot, &state);
     assert!(state.party.set_in_team(4, false));
+    assert!(!state.party.set_formation_flags(4, [false; 6]));
     assert!(!state.party.place_member(4, 2));
     assert!(state.party.place_member(0, 6));
     assert_eq!(state.party.formation_slot(4), Some(6));
     state = checkpoint(&slot, &state);
     assert!(state.party.set_in_team(4, true));
     let loaded = checkpoint(&slot, &state);
+    assert_eq!(loaded.party.formation_flags(4), Some(custom));
+    assert_eq!(loaded.party.formation_flags(0), Some([false; 6]));
+    assert_eq!(loaded.party.formation_flags(2), Some(initial));
     assert_eq!(
         [0, 1, 2, 3, 4].map(|r| loaded.party.formation_slot(r).unwrap()),
         [6, 1, 5, 4, 2]
