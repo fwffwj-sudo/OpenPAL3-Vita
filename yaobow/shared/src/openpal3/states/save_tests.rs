@@ -29,6 +29,78 @@ impl Drop for Slot {
 }
 
 #[test]
+fn menu_snapshot_tracks_only_published_trades_and_party_changes() {
+    use crate::openpal3::{loaders::stats::test_data, menu_state::Pal3MenuState};
+    use std::{cell::RefCell, rc::Rc};
+
+    let slot = Slot::new();
+    let dir = slot.0.parent().unwrap();
+    assert!(dir.is_absolute());
+    let app = dir.to_str().unwrap();
+    let mut seed = PersistentState::new(app.into());
+    seed.set_scene_name("M23".into(), "2".into());
+    seed.add_money(281);
+    seed.inventory.add_stack(6202, 1);
+    seed.party.set_in_team(1, true);
+    let state = Rc::new(RefCell::new(seed));
+    let ui = Pal3MenuState::create(state.clone(), Some(Rc::new(test_data())));
+    let menu = ui.inner::<Pal3MenuState>();
+    assert!(!ui.save_slot(36));
+    menu.set_save_allowed(true);
+    for invalid in [0, 37] {
+        assert!(!ui.save_slot(invalid));
+        assert!(!ui.request_load(invalid));
+    }
+    assert!(ui.save_slot(36));
+    let before = ui.save_slots();
+    assert_eq!(before.money(36), 281);
+    assert_eq!(before.member_role(36, 1), 1);
+    {
+        let mut s = state.borrow_mut();
+        assert!(s.trade_shop_item(6202, 280, 1, true));
+        s.party.set_in_team(1, false);
+        s.party.set_in_team(4, true);
+        s.set_scene_name("M23".into(), "4".into());
+    }
+    assert!(ui.save_slot(36));
+    let published = ui.save_slots();
+    assert_eq!(before.money(36), 281);
+    assert_eq!(published.money(36), 1);
+    assert_eq!(published.member_role(36, 1), 4);
+    assert_eq!(published.role_level(36, 4), 13);
+    assert_eq!(published.scene(36), "M23 / 4");
+    let path = dir.join("Save/36.json");
+    let bytes = fs::read(&path).unwrap();
+    state.borrow_mut().add_money(500);
+    state.borrow_mut().set_position(Vec3::new(0., f32::NAN, 0.));
+    assert!(!ui.save_slot(36));
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(ui.save_slots().money(36), 1);
+    assert!(ui.request_load(36));
+    assert_eq!(menu.take_requested_load(), Some(36));
+    assert_eq!(menu.take_requested_load(), None);
+    assert_eq!(
+        PersistentState::try_load(app, 36)
+            .unwrap()
+            .inventory
+            .quantity(6202),
+        2
+    );
+
+    fs::write(&path, b"{").unwrap();
+    let recovered = ui.save_slots();
+    assert_eq!(recovered.money(36), 281);
+    assert_eq!(recovered.member_role(36, 1), 1);
+    assert_eq!(
+        PersistentState::try_load(app, 36)
+            .unwrap()
+            .inventory
+            .quantity(6202),
+        1
+    );
+}
+
+#[test]
 fn unreadable_overwrite_keeps_primary_and_backup_intact() {
     let slot = Slot::new();
     let mut state = PersistentState::new(PAL3_APP_NAME.into());
