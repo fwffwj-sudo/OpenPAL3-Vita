@@ -34,8 +34,8 @@ pub struct AdventureDirector {
 }
 
 #[cfg(all(test, target_os = "windows"))]
-#[path = "m23_tests.rs"]
-mod m23_tests;
+#[path = "field_tests.rs"]
+mod field_tests;
 
 fn apply_pickup_rewards(
     persistent: &mut PersistentState,

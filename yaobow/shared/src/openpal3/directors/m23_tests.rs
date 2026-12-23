@@ -1,103 +1,4 @@
-//! Exercise SCN entry detection, the SCE VM and scene replacement together.
 use super::*;
-use crate::openpal3::{
-    combat::trial::TRIAL_UI,
-    comdef::{IPal3DialogRendererImpl, IPal3MenuState, IPal3StatusRendererImpl},
-    scene::mechanism_tests::UnusedFactory,
-};
-use crate::scripting::sce::vm::SceProcHooks;
-use radiance::{
-    application::Platform,
-    audio::{AudioCustomDecoderSource, AudioMemorySource, AudioSource, AudioSourceState, Codec},
-    comdef::IUiHost,
-    input::{Axis, AxisState, KeyState, SyntheticInputBridge},
-    scene::DefaultSceneManager,
-};
-use radiance_scripting::comdef::services::IInputService;
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
-
-// Match the actual WAV submitted to the audio backend. Count play requests
-// rather than merely checking whether the SCE contains a sound command.
-#[derive(Clone)]
-struct PortalAudio {
-    wav: Arc<Vec<u8>>,
-    plays: Arc<AtomicUsize>,
-}
-struct Source(PortalAudio, bool);
-impl AudioEngine for PortalAudio {
-    fn create_source(&self) -> Box<dyn AudioMemorySource> {
-        Box::new(Source(self.clone(), false))
-    }
-    fn create_custom_decoder_source(&self) -> Box<dyn AudioCustomDecoderSource> {
-        unreachable!()
-    }
-}
-impl AudioMemorySource for Source {
-    fn set_data(&mut self, data: Vec<u8>, codec: Codec) {
-        self.1 = codec == Codec::Wav && data == *self.0.wav;
-    }
-}
-impl AudioSource for Source {
-    fn update(&mut self) {}
-    fn play(&mut self, looping: bool) {
-        if self.1 {
-            assert!(!looping);
-            self.0.plays.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-    fn restart(&mut self) {
-        self.play(false);
-    }
-    fn pause(&mut self) {}
-    fn resume(&mut self) {}
-    fn stop(&mut self) {}
-    fn state(&self) -> AudioSourceState {
-        AudioSourceState::Stopped
-    }
-}
-
-struct Dialog;
-ComObject_Pal3DialogRenderer!(super::Dialog);
-impl IPal3DialogRendererImpl for Dialog {
-    fn render_dialog(&self, _: ComRc<IUiHost>, _: &str, _: f32) {}
-    fn render_curtain(&self, _: ComRc<IUiHost>) {}
-    fn set_avatar(&self, _: &str, _: &str, _: i32) {}
-    fn clear_avatar(&self) {}
-    fn advance_page(&self) -> bool {
-        true
-    }
-    fn set_curtain(&self, _: f32) {}
-}
-
-struct Hud;
-ComObject_Pal3StatusRenderer!(super::Hud);
-impl IPal3StatusRendererImpl for Hud {
-    fn render_status(&self, _: ComRc<IUiHost>, _: f32, _: ComRc<IPal3MenuState>) {}
-    fn render_notice(&self, _: ComRc<IUiHost>, _: &str) {}
-    fn render_reward_notice(&self, _: ComRc<IUiHost>, _: &str, _: f32, _: i32) {}
-    fn render_loading(&self, _: ComRc<IUiHost>, _: f32, _: f32) -> bool {
-        true
-    }
-    fn set_menu_open(&self, _: bool) {}
-    fn open_save_menu(&self) {}
-    fn set_save_input(&self, _: ComRc<IInputService>) {}
-    fn is_menu_open(&self) -> bool {
-        false
-    }
-}
-
-struct IdleInput;
-impl InputEngine for IdleInput {
-    fn get_key_state(&self, _: Key) -> KeyState {
-        KeyState::default()
-    }
-    fn get_axis_state(&self, _: Axis) -> AxisState {
-        AxisState::default()
-    }
-}
 
 #[derive(Clone, Default)]
 struct Trace {
@@ -115,70 +16,10 @@ impl SceProcHooks for Trace {
     }
 }
 
-struct Route {
-    director: AdventureDirector,
-    manager: ComRc<ISceneManager>,
-    input: Rc<RefCell<SyntheticInputBridge>>,
-    ui: Rc<UiManager>,
-}
-
 impl Route {
-    fn load(path: &str, assets: &Rc<AssetManager>, ui: &Rc<UiManager>, trace: &Trace) -> Self {
-        let manager: ComRc<ISceneManager> = ComRc::from_object(DefaultSceneManager::new());
-        let input = Rc::new(RefCell::new(SyntheticInputBridge::new(Rc::new(
-            RefCell::new(IdleInput),
-        ))));
-        let audio = PortalAudio {
-            wav: Arc::new(assets.load_snd_data("wg005").unwrap()),
-            plays: trace.plays.clone(),
-        };
-        let director = AdventureDirector::load(
-            path,
-            assets.clone(),
-            Rc::new(audio),
-            input.clone(),
-            ui.clone(),
-            manager.clone(),
-            Some(SceExecutionOptions {
-                proc_hooks: vec![Box::new(trace.clone())],
-            }),
-            1,
-            ComRc::from_object(Dialog),
-            ComRc::from_object(Hud),
-        )
-        .unwrap();
-        let route = Self {
-            director,
-            manager,
-            input,
-            ui: ui.clone(),
-        };
-        route.settle();
-        route
+    fn load(path:&str,assets:&Rc<AssetManager>,ui:&Rc<UiManager>,trace:&Trace)->Self{
+        Self::load_with_audio(path,assets,ui,"wg005",trace.plays.clone(),trace.clone())
     }
-
-    fn tick(&self, dt: f32) {
-        self.ui.update(dt, |_| {
-            assert!(self.director.update(dt).is_none());
-            // The director is owned by this test. Tick the loaded scene
-            // after its director, as DefaultSceneManager does in game.
-            self.manager.update(dt);
-        });
-    }
-
-    fn settle(&self) {
-        for _ in 0..1200 {
-            self.tick(1. / 30.);
-            if !self.director.is_loading() && !self.director.sce_vm().is_busy() {
-                self.tick(1. / 30.);
-                if !self.director.sce_vm().is_busy() {
-                    return;
-                }
-            }
-        }
-        panic!("M23 script did not finish");
-    }
-
     // Plan on walkable NAV cells only. Drive the left stick through the
     // director for every step, including departures from consumed plates.
     fn walk(&self, goal: (i32, i32)) {
@@ -318,36 +159,15 @@ impl Route {
 #[test]
 #[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
 fn shipped_m23_continuous_plate_route() {
-    let _lock = TRIAL_UI.lock().unwrap_or_else(|err| err.into_inner());
-    let mut platform = Platform::new();
-    let ui = Rc::new(UiManager::new(&mut platform));
-    ui.imgui_context()
-        .context_mut()
-        .fonts()
-        .build_rgba32_texture();
-    let assets = Rc::new(AssetManager::new(
-        Rc::new(UnusedFactory),
-        Rc::new(packfs::init_virtual_fs(
-            std::env::var("PAL3_ASSET_PATH").unwrap(),
-            None,
-        )),
-    ));
-    run_route(&assets, &ui, [4, 2, 1, 3], false);
-    run_route(&assets, &ui, [3, 1, 4, 2], true);
+    with_scene_assets(|assets,ui| {
+    run_route(assets, ui, [4, 2, 1, 3], false);
+    run_route(assets, ui, [3, 1, 4, 2], true);
+    });
 }
 
 fn run_route(assets: &Rc<AssetManager>, ui: &Rc<UiManager>, order: [u16; 4], reload: bool) {
-    let path = std::env::temp_dir().join(format!(
-        "pal3-m23-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    assert!(path.is_absolute());
-    std::fs::create_dir(&path).unwrap();
-    let app_name = path.to_str().unwrap();
+    let slot = TestSlot::new();
+    let app_name = slot.app();
     let mut seed = PersistentState::new(app_name.into());
     seed.stats_mut().fill_all_resources(&assets.stats_data());
     seed.set_scene_name("M23".into(), "2".into());
@@ -424,5 +244,4 @@ fn run_route(assets: &Rc<AssetManager>, ui: &Rc<UiManager>, order: [u16; 4], rel
         }
         assert!(!save.object_visibility("M23", "3").unwrap()[&5]);
     }
-    std::fs::remove_dir_all(path).unwrap();
 }
