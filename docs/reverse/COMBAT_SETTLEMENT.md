@@ -535,3 +535,12 @@ $env:PAL3_SETTLEMENT_ROUTES = (Resolve-Path 'target/settlement/routes.json').Pat
 [桌面结算测试](../../yaobow/shared/src/openpal3/combat/settlement.rs) 中 `native_settlement_and_corpse_gates_match_pc_trace` 用原始资源与上述 JSON 核对 55 组结算、253 次进入尸块判定的输出和随机终值。其入口为 PC 实测终局前快照，撤退是否获准、增援选位、实际施法及屏障仍需各自的流程测试。PC 探针另测 41 次在进入尸块判定前被拦截的施法。普通单测覆盖无原始资源时的图鉴条件、施法次数复制、熟练等级、库存资格和阈值分界，见 [loot.rs](../../yaobow/shared/src/openpal3/combat/loot.rs)。
 
 组满、满量溢出、异常奖励 ID 与倒地后强改精为人工边界。背包和图鉴已覆盖内存写入。当前逆向没有改动玩家存档和游戏安装内容，也未执行 Vita 构建。
+
+## 同帧背包的实际运行顺序
+
+2026-12-23 · [战斗状态写回](../../yaobow/shared/src/openpal3/combat/settlement.rs) · [终局迟到包](../../yaobow/shared/src/openpal3/combat/ending_late.rs) · [实战接线](../../yaobow/shared/src/openpal3/combat/presentation_scenarios.rs)
+
+`0x5137f0` 下发的暗器在分发时先扣。随后按 `0x4fca80` 实际组序提交特技，最后在 `0x5099a0` 的模型顺序提交近战，914 使用此刻的物品位置。最初桌面把飞龙探云手与其他命中分开收集，回写时可能把较晚的偷取挪到消耗之前。现在普通战斗的 `publish_live_inventory` 与终局的 `apply_late_inventory` 共用同一顺序，先在临时背包应用整帧，再校验并提交。物品行号、编号或堆叠数不符均拒绝本帧写回。组 28 的提示不再次发物品。
+
+- 受控顺序为 4401 消耗最后一份 6113，4101 再获得 6113。再次获得的行排在 6202 之后，随后 914 取第 0 行，不能提前叠到原行。
+- 另将景天的 4101 指向 7348，7394 在第 30 帧发起对另一人的攻击。桌面模型和中央命令均自然推进，第 68 帧先得到 6206×1，紧随的 914 按位置 0 取走这一堆。逐帧核对世界库存与战斗副本一致。这是接线样本，独立 PC 时序依据见上文 108 场同帧探针。

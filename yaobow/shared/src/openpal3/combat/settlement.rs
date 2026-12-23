@@ -662,6 +662,18 @@ fn native_truncate(value: f64) -> i32 {
 }
 
 #[cfg(test)]
+#[path = "ending_flow.rs"]
+mod ending_flow;
+
+#[cfg(test)]
+#[path = "ending_progression.rs"]
+mod ending_progression;
+
+#[cfg(test)]
+#[path = "ending_late.rs"]
+mod ending_late;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::openpal3::{
