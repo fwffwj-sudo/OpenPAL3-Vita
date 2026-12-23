@@ -136,23 +136,34 @@ impl PersistentState {
     pub(crate) fn load_from_path(app_name: &str, path: &Path) -> io::Result<Self> {
         let mut state = save_file::load(path, Self::read_save)?;
         state.app_name = app_name.to_owned();
+        // The requested game owns migration, even for a renamed or recovered slot.
+        if app_name == PAL3_APP_NAME {
+            state.restore_huaying_mode();
+        }
         Ok(state)
     }
 
     fn read_save(path: &Path) -> io::Result<Self> {
-        let content = std::fs::read_to_string(path)?;
-        let mut state: Self = serde_json::from_str(&content)
+        Self::decode_save(&std::fs::read(path)?)
+    }
+
+    fn decode_save(content: &[u8]) -> io::Result<Self> {
+        let state: Self = serde_json::from_slice(content)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        if state.scene.as_deref().is_none_or(str::is_empty)
-            || state.sub_scene.as_deref().is_none_or(str::is_empty)
+        if state.scene.as_deref().is_none_or(|name| name.trim().is_empty())
+            || state.sub_scene.as_deref().is_none_or(|name| name.trim().is_empty())
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Save has no scene",
             ));
         }
-        if state.app_name == PAL3_APP_NAME {
-            state.restore_huaying_mode();
+        let Vec3 { x, y, z } = state.position;
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid save position",
+            ));
         }
         Ok(state)
     }
@@ -172,10 +183,11 @@ impl PersistentState {
     }
 
     pub(crate) fn save_to_path(&self, path: &Path) -> anyhow::Result<()> {
-        let content = serde_json::to_string_pretty(self)?;
-        save_file::save(path, content.as_bytes(), |path| {
-            Self::read_save(path).is_ok()
-        })?;
+        let content = serde_json::to_vec_pretty(self)?;
+        // serde_json can successfully encode non-finite floats as null. Check
+        // the exact bytes with the loader before rotating either good copy.
+        Self::decode_save(&content)?;
+        save_file::save(path, &content, |path| Self::read_save(path).is_ok())?;
         Ok(())
     }
 
@@ -669,6 +681,10 @@ impl PersistentState {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "save_tests.rs"]
+mod save_tests;
 
 #[cfg(test)]
 mod gameplay_tests {
