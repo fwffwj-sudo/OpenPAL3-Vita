@@ -460,6 +460,14 @@ impl StatsState {
         }
     }
 
+    /// PAL3 0x40f468..0x40f49e recomputes the equipped limits on load,
+    /// including absent party members. SCE 41 itself stores the raw value.
+    pub(crate) fn clamp_resources_on_load(&mut self, data: &StatsData) {
+        for character in &mut self.characters {
+            character.clamp_resources(data, &self.magic_sword);
+        }
+    }
+
     /// SCE 41 (0x40cbd0) writes a single current value, without the
     /// equipment or item path's clamp of all three resources.
     pub(crate) fn set_script_resource(&mut self, role: i32, selector: i32, value: i32) -> bool {
@@ -640,6 +648,30 @@ fn native_round(value: f64) -> i32 {
 mod tests {
     use super::*;
     use crate::openpal3::loaders::stats::test_data;
+
+    #[test]
+    fn loading_uses_equipped_pool_limits_without_refilling_or_changing_other_fields() {
+        let data = test_data();
+        let mut stats = StatsState::default();
+        stats.characters[1].equipment[0] = Some(99999);
+        stats.characters[1].poisons = [1, 0, 3, 0, 0];
+        let mut expected = stats.clone();
+        for role in 0..5 {
+            assert!(stats.set_script_resource(role, 0, i32::MAX));
+            assert!(stats.set_script_resource(role, 1, -1));
+            assert!(stats.set_script_resource(role, 2, role));
+            expected.characters[role as usize].current = Resources {
+                hp: stats.attributes(role, &data).unwrap().hp,
+                qi: 0,
+                mp: role,
+            };
+        }
+        assert_eq!(expected.characters[1].current.hp, 107);
+        stats.clamp_resources_on_load(&data);
+        assert_eq!(stats, expected);
+        stats.clamp_resources_on_load(&data);
+        assert_eq!(stats, expected);
+    }
 
     #[test]
     fn q12_script_writes_one_pool_at_a_time_and_restores_only_qi() {

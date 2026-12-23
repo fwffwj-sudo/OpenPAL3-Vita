@@ -710,3 +710,60 @@ fn shipped_scripted_walk_and_run_publish_only_the_players_destination() {
         check_heading(&route, before);
     });
 }
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_save_restores_script_pools_after_equipment_for_every_role() {
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let data = assets.stats_data();
+        let mut seed = PersistentState::new(slot.app().into());
+        seed.set_scene_name("M01".into(), "3".into());
+        seed.stats_mut().fill_all_resources(&data);
+        seed.add_money(281);
+        assert!(seed.trade_shop_item(6202, 280, 1, true));
+        assert!(seed.party_mut().set_in_team(1, true));
+        assert!(seed.party_mut().set_in_team(1, false));
+        let mut expected = seed.battle_fields();
+        for id in 0..5 {
+            let raw = seed.stats_mut();
+            assert!(raw.set_script_resource(id, 0, i32::MAX));
+            assert!(raw.set_script_resource(id, 1, i32::MIN));
+            assert!(raw.set_script_resource(id, 2, id + 1));
+            assert!(expected.stats.set_script_resource(id, 1, 0));
+            assert!(expected.stats.set_script_resource(id, 2, id + 1));
+        }
+        seed.try_save(1).unwrap();
+        // The slot reader and the live SCE command both preserve the raw values.
+        let raw = PersistentState::try_load(slot.app(), 1).unwrap();
+        assert_eq!(raw.battle_fields(), seed.battle_fields());
+
+        for _ in 0..2 {
+            let route = Route::load_with_audio(
+                slot.app(),
+                assets,
+                ui,
+                "wg005",
+                Default::default(),
+                NoHooks,
+            );
+            let vm = route.director.sce_vm();
+            let live = vm.global_state().persistent_state();
+            for id in 0..5 {
+                assert_eq!(
+                    live.stats().character(id).unwrap().current(),
+                    expected.stats.character(id).unwrap().current(),
+                    "role {id}"
+                );
+            }
+            assert_eq!(live.battle_fields(), expected);
+            live.try_save(1).unwrap();
+        }
+        assert_eq!(
+            PersistentState::try_load(slot.app(), 1)
+                .unwrap()
+                .battle_fields(),
+            expected
+        );
+    });
+}

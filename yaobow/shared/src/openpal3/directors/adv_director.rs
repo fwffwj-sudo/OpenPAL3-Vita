@@ -499,7 +499,9 @@ impl AdventureDirectorProps {
         let role = RoleController::get_role_controller(role_entity.clone()).unwrap();
         role.inner::<RoleController>().set_active(true);
         if global_state.asset_mgr().game() == crate::GameType::PAL3 {
+            let data = global_state.asset_mgr().stats_data();
             let mut saved = global_state.persistent_state_mut();
+            saved.stats_mut().clamp_resources_on_load(&data);
             let layer = saved.nav_layer().min(scn.nav().layer_count().saturating_sub(1));
             role.inner::<RoleController>().set_nav_layer(layer);
             saved.set_nav_layer(layer);
