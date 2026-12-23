@@ -30,7 +30,7 @@ struct Pose {
 // Read the actual controller at save time, even mid-command or before the
 // first field tick. Cloning the persistent state freezes its current values.
 #[derive(Deserialize)]
-#[serde(from = "Pose")]
+#[serde(try_from = "Pose")]
 enum Role {
     Stored(Pose),
     Live {
@@ -40,9 +40,18 @@ enum Role {
     },
 }
 
-impl From<Pose> for Role {
-    fn from(pose: Pose) -> Self {
-        Self::Stored(pose)
+impl TryFrom<Pose> for Role {
+    type Error = &'static str;
+
+    fn try_from(pose: Pose) -> Result<Self, Self::Error> {
+        let Vec3 { x, y, z } = pose.position;
+        if ![x, y, z, pose.facing_degrees]
+            .into_iter()
+            .all(f32::is_finite)
+        {
+            return Err("Invalid saved role pose");
+        }
+        Ok(Self::Stored(pose))
     }
 }
 

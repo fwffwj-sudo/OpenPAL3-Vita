@@ -177,14 +177,19 @@ impl PersistentState {
                 "Save has no scene",
             ));
         }
-        let Vec3 { x, y, z } = state.position;
-        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+        state.validate_player_pose()?;
+        Ok(state)
+    }
+
+    fn validate_player_pose(&self) -> io::Result<()> {
+        let Vec3 { x, y, z } = self.position;
+        if ![x, y, z].into_iter().chain(self.facing_degrees).all(f32::is_finite) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "Invalid save position",
+                "Invalid saved player pose",
             ));
         }
-        Ok(state)
+        Ok(())
     }
 
     pub fn try_save(&self, slot: i32) -> anyhow::Result<()> {
@@ -202,6 +207,8 @@ impl PersistentState {
     }
 
     pub(crate) fn save_to_path(&self, path: &Path) -> anyhow::Result<()> {
+        // An infinite optional heading would otherwise serialize as a missing one.
+        self.validate_player_pose()?;
         let content = serde_json::to_vec_pretty(self)?;
         // serde_json can successfully encode non-finite floats as null. Check
         // the exact bytes with the loader before rotating either good copy.

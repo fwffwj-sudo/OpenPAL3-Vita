@@ -124,8 +124,56 @@ fn unreadable_overwrite_keeps_primary_and_backup_intact() {
     reject(&invalid);
     invalid.set_scene_name(" ".into(), "3".into());
     reject(&invalid);
+    invalid = state.clone();
+    invalid.facing_degrees = Some(f32::INFINITY);
+    reject(&invalid);
     state.set_position(Vec3::new(1., f32::NAN, 3.));
     reject(&state);
+}
+
+#[test]
+fn overflowed_checkpoint_coordinates_and_headings_recover_the_last_good_slot() {
+    let slot = Slot::new();
+    let mut state = PersistentState::new(PAL3_APP_NAME.into());
+    state.set_scene_name("M01".into(), "1".into());
+    state.add_money(281);
+    state.save_to_path(&slot.0).unwrap();
+    state.add_money(-280);
+    state.save_to_path(&slot.0).unwrap();
+    let mut sample = serde_json::to_value(&state).unwrap();
+    let pose = |id| {
+        serde_json::json!({
+            "id": id, "active": true, "layer": 1, "position": {"x":1., "y":2., "z":3.},
+            "facing_degrees": 90., "procedure": 0
+        })
+    };
+    sample["current_roles"] = serde_json::json!({
+        "players": [null, null, pose(2), null, null], "actors": [pose(11)]
+    });
+    fs::write(&slot.0, serde_json::to_vec(&sample).unwrap()).unwrap();
+    assert_eq!(slot.load().money(), 1);
+    // JSON permits numbers that are finite in f64 but overflow f32.
+    for field in [
+        "/facing_degrees",
+        "/current_roles/players/2/position/x",
+        "/current_roles/players/2/facing_degrees",
+        "/current_roles/actors/0/position/z",
+        "/current_roles/actors/0/facing_degrees",
+    ] {
+        let mut damaged = sample.clone();
+        damaged["facing_degrees"] = 45.into();
+        *damaged.pointer_mut(field).unwrap() = 1e40_f64.into();
+        fs::write(&slot.0, serde_json::to_vec(&damaged).unwrap()).unwrap();
+        assert_eq!(slot.load().money(), 281, "{field}");
+        state.save_to_path(&slot.0).unwrap();
+        assert_eq!(slot.load().money(), 1);
+        assert_eq!(
+            PersistentState::read_save(&slot.0.with_extension("json.bak"))
+                .unwrap()
+                .money(),
+            281
+        );
+    }
 }
 
 #[test]
