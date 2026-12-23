@@ -306,3 +306,106 @@ fn shipped_shop_cancel_held_confirm_and_reload_apply_each_trade_once() {
         );
     });
 }
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_pickup_save_during_animation_and_after_claim_grants_one_reward() {
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let data = assets.stats_data();
+        let mut seed = PersistentState::new(slot.app().into());
+        seed.set_scene_name("M01".into(), "1".into());
+        seed.stats_mut().fill_all_resources(&data);
+        seed.add_money(281);
+        assert!(seed.grant_world_item(8101, &data));
+        assert!(seed.trade_shop_item(6202, data.item(6202).unwrap().price, 1, true));
+        seed.try_save(1).unwrap();
+
+        let sounds = Arc::new(AtomicUsize::new(0));
+        let load =
+            || Route::load_with_audio(slot.app(), assets, ui, "wg011", sounds.clone(), NoHooks);
+        let snapshot = |route: &Route| {
+            route
+                .director
+                .sce_vm()
+                .global_state()
+                .persistent_state()
+                .clone()
+        };
+        let interact = |route: &Route| {
+            route.input.borrow().tap(Key::F);
+            route.tick(1. / 30.);
+            route.input.borrow().end_frame();
+        };
+        let route = load();
+        let component = route.manager.scn_scene().unwrap();
+        let scene = component.inner::<ScnScene>();
+        // Approach the path beside the blocked mesh origin.
+        let mut pos = scene
+            .get_root_object(83)
+            .unwrap()
+            .transform()
+            .borrow()
+            .position();
+        pos.z -= 40.;
+        pos.y = scene.get_height(0, scene.scene_coord_to_nav_coord(0, &pos));
+        assert!(route.director.teleport_controlled_role(pos));
+        interact(&route);
+        for _ in 0..120 {
+            route.tick(1. / 30.);
+            if sounds.load(Ordering::Relaxed) > 0 {
+                break;
+            }
+        }
+        assert_eq!(sounds.load(Ordering::Relaxed), 1);
+        assert!(scene.mechanism_input_locked());
+        route.tick(1. / 15.);
+        let pending = snapshot(&route);
+        assert_eq!(pending.battle_fields(), seed.battle_fields());
+        assert!(
+            pending.mechanism_states("M01", "1").unwrap()[&83]
+                .animation_time
+                .is_some_and(|t| t > 0.)
+        );
+        // Exercise the file path directly even while the menu is locked.
+        pending.try_save(1).unwrap();
+        drop(component);
+        drop(route);
+
+        let route = load();
+        for _ in 0..120 {
+            route.tick(1. / 30.);
+            let vm = route.director.sce_vm();
+            if vm
+                .global_state()
+                .persistent_state()
+                .inventory()
+                .quantity(8101)
+                == 2
+            {
+                break;
+            }
+        }
+        assert!(seed.grant_world_item(8101, &data));
+        let claimed = snapshot(&route);
+        assert_eq!(claimed.battle_fields(), seed.battle_fields());
+        assert!(!claimed.object_visibility("M01", "1").unwrap()[&83]);
+        assert_eq!(sounds.load(Ordering::Relaxed), 1);
+        claimed.try_save(1).unwrap();
+        drop(route);
+
+        let route = load();
+        assert!(route.director.teleport_controlled_role(pos));
+        interact(&route);
+        for _ in 0..120 {
+            route.tick(1. / 30.);
+        }
+        let repeated = snapshot(&route);
+        assert_eq!(repeated.battle_fields(), seed.battle_fields());
+        assert!(!repeated.object_visibility("M01", "1").unwrap()[&83]);
+        assert_eq!(sounds.load(Ordering::Relaxed), 1);
+        repeated.try_save(1).unwrap();
+        let saved = PersistentState::try_load(slot.app(), 1).unwrap();
+        assert_eq!(saved.battle_fields(), seed.battle_fields());
+    });
+}
