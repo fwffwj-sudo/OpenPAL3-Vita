@@ -35,6 +35,7 @@ impl SceCommand for SceCommandRoleTurnFace {
                 .borrow_mut()
                 .rotate_axis_angle_local(&Vec3::UP, radians);
         });
+        state.snapshot_if_controlled(&scene_manager, self.role_id);
         true
     }
 }

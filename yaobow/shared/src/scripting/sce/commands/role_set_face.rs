@@ -27,6 +27,7 @@ impl SceCommand for SceCommandRoleSetFace {
 
             e.transform().borrow_mut().look_at(&target);
         });
+        state.snapshot_if_controlled(&scene_manager, self.role_id);
         true
     }
 }

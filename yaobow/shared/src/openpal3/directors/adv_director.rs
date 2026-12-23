@@ -503,6 +503,7 @@ impl AdventureDirectorProps {
             let layer = saved.nav_layer().min(scn.nav().layer_count().saturating_sub(1));
             role.inner::<RoleController>().set_nav_layer(layer);
             saved.set_nav_layer(layer);
+            saved.restore_facing(&mut role_entity.transform().borrow_mut());
         }
         let mut position = global_state.persistent_state().position();
         if let Some(bank) = scn.restore_jump_bank(role.inner::<RoleController>().nav_layer(), position) {
@@ -582,10 +583,13 @@ impl AdventureDirectorProps {
                 .look_at(&look_at)
                 .set_position(&target_position);
 
-            self.sce_vm
-                .global_state_mut()
-                .persistent_state_mut()
-                .set_position(target_position);
+            let global = self.sce_vm.global_state_mut();
+            let pal3 = global.asset_mgr().game() == crate::GameType::PAL3;
+            let mut saved = global.persistent_state_mut();
+            saved.set_position(target_position);
+            if pal3 {
+                saved.capture_facing(&role.transform().borrow());
+            }
 
             position = target_position
         } else {
@@ -642,10 +646,12 @@ impl AdventureDirectorProps {
         role.transform().borrow_mut().set_position(&position);
         self.track_field_camera(&ground);
         if landed {
-            if let Some(controller) = RoleController::get_role_controller(role) {
+            if let Some(controller) = RoleController::get_role_controller(role.clone()) {
                 controller.inner::<RoleController>().idle();
             }
-            self.sce_vm.global_state_mut().persistent_state_mut().set_position(ground);
+            let mut saved = self.sce_vm.global_state_mut().persistent_state_mut();
+            saved.set_position(ground);
+            saved.capture_facing(&role.transform().borrow());
             log::info!("PAL3 field jump landed at {ground:?}");
         } else {
             self.field_jump = Some(jump);
@@ -807,11 +813,12 @@ impl AdventureDirectorProps {
                     log::info!("PAL3 chest reward: {reward:?}");
                 }
                 scene.snapshot_mechanisms(&mut persistent);
-                if let Some((entity, _)) = player.filter(|_| native_pal3) {
-                    persistent.set_position(entity.transform().borrow().position());
-                    if let Some(controller) = RoleController::get_role_controller(entity) {
-                        persistent.set_nav_layer(controller.inner::<RoleController>().nav_layer());
-                    }
+                if let Some((entity, layer)) = player.filter(|_| native_pal3) {
+                    let transform = entity.transform();
+                    let pose = transform.borrow();
+                    persistent.set_position(pose.position());
+                    persistent.set_nav_layer(layer);
+                    persistent.capture_facing(&pose);
                 }
             }
             if !notices.is_empty() {

@@ -22,6 +22,22 @@ fn check_layer(route: &Route, app: &str, expected: usize) {
     assert_eq!([p.x, p.y, p.z], [position.x, position.y, position.z]);
 }
 
+fn heading(route: &Route) -> [f32; 2] {
+    let vm = route.director.sce_vm();
+    let player = route.manager.get_resolved_role(vm.state(), -1).unwrap();
+    let pose = *player.transform().borrow().matrix();
+    [-pose[0][2], -pose[2][2]]
+}
+
+fn check_heading(route: &Route, expected: [f32; 2]) {
+    for (actual, want) in heading(route).into_iter().zip(expected) {
+        assert!(
+            (actual - want).abs() < 0.00001,
+            "heading {actual} vs {want}"
+        );
+    }
+}
+
 #[test]
 #[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
 fn shipped_layer_transition_is_saved_before_the_next_tick() {
@@ -60,10 +76,12 @@ fn shipped_layer_transition_is_saved_before_the_next_tick() {
         assert!(landing.z < to.z);
         assert!(scene.get_distance_to_border_by_scene_coord(1, &landing) > 0.);
         check_layer(&route, slot.app(), 1);
+        let before = heading(&route);
         drop(component);
         drop(route);
         let route = load();
         check_layer(&route, slot.app(), 1);
+        check_heading(&route, before);
         let restored = route.director.controlled_role_position().unwrap();
         assert_eq!(
             [restored.x, restored.y, restored.z],
@@ -219,9 +237,11 @@ fn shipped_script_control_hands_off_pose_but_loading_keeps_the_saved_player() {
         }
         control(2);
         check_layer(&route, slot.app(), 1);
+        let before = heading(&route);
         drop(component);
         drop(route);
         let route = load();
+        check_heading(&route, before);
         let vm = route.director.sce_vm();
         assert_eq!(vm.global_state().role_controlled(), 2);
         let restored = route.director.controlled_role_position().unwrap();
@@ -271,6 +291,34 @@ fn shipped_script_turn_adds_degrees_to_each_absolute_direction() {
                 }
             }
         });
+        // A final turn by a different actor must not change the player's save.
+        ui.update(1. / 30., |frame| {
+            let mut vm = route.director.sce_vm_mut();
+            SceCommandRoleSetFace::new(-1, 0).update(
+                route.manager.clone(),
+                frame,
+                vm.state_mut(),
+                0.,
+            );
+            SceCommandRoleTurnFace::new(0, 17).update(
+                route.manager.clone(),
+                frame,
+                vm.state_mut(),
+                0.,
+            );
+            SceCommandRoleSetFace::new(1, 5).update(
+                route.manager.clone(),
+                frame,
+                vm.state_mut(),
+                0.,
+            );
+        });
+        check_layer(&route, slot.app(), 0);
+        drop(route);
+        let route =
+            Route::load_with_audio(slot.app(), assets, ui, "wg005", Default::default(), NoHooks);
+        let angle = 17_f32.to_radians();
+        check_heading(&route, [angle.sin(), angle.cos()]);
     });
 }
 

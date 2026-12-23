@@ -1,4 +1,4 @@
-use radiance::math::Vec3;
+use radiance::math::{Transform, Vec3};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::io;
@@ -31,6 +31,8 @@ pub struct PersistentState {
     app_name: String,
     global_vars: HashMap<i16, i32>,
     position: Vec3,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    facing_degrees: Option<f32>,
     #[serde(default)]
     nav_layer: usize,
     #[serde(default)]
@@ -76,6 +78,7 @@ impl PersistentState {
             app_name,
             global_vars: HashMap::new(),
             position: Vec3::new(0., 0., 0.),
+            facing_degrees: None,
             nav_layer: 0,
             role_controlled: 0,
             party: PartyState::default(),
@@ -270,6 +273,24 @@ impl PersistentState {
 
     pub fn set_position(&mut self, position: Vec3) {
         self.position = position;
+    }
+
+    // PAL3 0x41bc30 records a heading in degrees. South is zero, east
+    // is +90. The engine looks along the negative third matrix column.
+    pub(crate) fn capture_facing(&mut self, transform: &Transform) {
+        let matrix = transform.matrix();
+        let (x, z) = (-matrix[0][2], -matrix[2][2]);
+        if x.is_finite() && z.is_finite() && (x != 0. || z != 0.) {
+            self.facing_degrees = Some(x.atan2(z).to_degrees().rem_euclid(360.));
+        }
+    }
+
+    pub(crate) fn restore_facing(&self, transform: &mut Transform) {
+        if let Some(degrees) = self.facing_degrees {
+            transform
+                .clear_rotation()
+                .rotate_axis_angle_local(&Vec3::UP, (degrees - 180.).to_radians());
+        }
     }
 
     pub fn nav_layer(&self) -> usize {

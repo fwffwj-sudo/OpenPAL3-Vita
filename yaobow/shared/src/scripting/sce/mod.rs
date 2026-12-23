@@ -415,8 +415,17 @@ impl SceState {
             return;
         };
         let mut saved = self.global_state.persistent_state_mut();
-        saved.set_position(role.transform().borrow().position());
+        let transform = role.transform();
+        let pose = transform.borrow();
+        saved.set_position(pose.position());
         saved.set_nav_layer(controller.inner::<RoleController>().nav_layer());
+        saved.capture_facing(&pose);
+    }
+
+    fn snapshot_if_controlled(&mut self, scenes: &ComRc<ISceneManager>, role_id: i32) {
+        if role_id == -1 || role_id == self.global_state.role_controlled() {
+            self.snapshot_controlled_role(scenes);
+        }
     }
 
     /// Compose the top-right status indicator for this frame. Called only

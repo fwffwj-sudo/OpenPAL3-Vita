@@ -47,6 +47,7 @@ impl SceCommand for SceCommandRoleFaceRole {
                 position.unwrap().y,
                 target_position.unwrap().z,
             ));
+        state.snapshot_if_controlled(&scene_manager, self.role_id);
         true
     }
 }

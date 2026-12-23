@@ -164,6 +164,42 @@ fn checkpoint(slot: &Slot, state: &PersistentState) -> PersistentState {
 }
 
 #[test]
+fn facing_roundtrips_without_overwriting_the_legacy_default_or_position() {
+    let slot = Slot::new();
+    let mut state = PersistentState::new(PAL3_APP_NAME.into());
+    state.set_scene_name("M01".into(), "1".into());
+    let mut actor = Transform::new();
+    actor
+        .set_position(&Vec3::new(15., 8., 37.))
+        .rotate_axis_angle_local(&Vec3::UP, 0.75);
+    let initial = *actor.matrix();
+    assert!(
+        serde_json::to_value(&state)
+            .unwrap()
+            .get("facing_degrees")
+            .is_none()
+    );
+    checkpoint(&slot, &state).restore_facing(&mut actor);
+    assert_eq!(actor.matrix().floats(), initial.floats());
+
+    for degrees in [0_f32, 45., 90., 180., 255.02919, 278.6505, 359.75] {
+        let radians = degrees.to_radians();
+        let mut source = Transform::new();
+        source.look_at(&Vec3::new(radians.sin(), 0., radians.cos()));
+        state.capture_facing(&source);
+        for _ in 0..2 {
+            state = checkpoint(&slot, &state);
+            state.restore_facing(&mut actor);
+            let pose = actor.matrix();
+            assert!((-pose[0][2] - radians.sin()).abs() < 0.00001);
+            assert!((-pose[2][2] - radians.cos()).abs() < 0.00001);
+            assert_eq!([pose[0][3], pose[1][3], pose[2][3]], [15., 8., 37.]);
+            state.capture_facing(&actor);
+        }
+    }
+}
+
+#[test]
 fn zero_proceeds_sale_removes_only_the_sold_items_after_reload() {
     let slot = Slot::new();
     for id in [6509, 6516, 6522, 6523, 6527] {
