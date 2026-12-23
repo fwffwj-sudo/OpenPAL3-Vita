@@ -865,7 +865,11 @@ impl ActiveTrial {
                 && let Some(role) = self.encounter_role
                 && let Some(scene) = scenes.scn_scene()
             {
-                scene.inner::<ScnScene>().clear_defeated_encounter(role);
+                // Exploration starts on the next frame. Publish the cleared
+                // encounter alongside the settlement before returning.
+                let scene = scene.inner::<ScnScene>();
+                scene.clear_defeated_encounter(role);
+                scene.snapshot_encounters(&mut state.persistent_state_mut());
             }
         }
         log::info!(
@@ -2098,6 +2102,89 @@ mod tests {
         assert_eq!(state.story_battle().script_result(), Some(false));
         assert_eq!(persistent.borrow().inventory().quantity(6001), 0);
         assert!(std::ptr::eq(&*scenes.scene().unwrap(), &*adventure));
+        scenes.unload_all_scenes();
+    }
+
+    #[test]
+    #[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+    fn shipped_bishan_victory_publishes_the_encounter_with_the_reward() {
+        let _ui = TRIAL_UI.lock().unwrap_or_else(|error| error.into_inner());
+        let assets = Rc::new(AssetManager::new(
+            Rc::new(UnusedFactory),
+            Rc::new(packfs::init_virtual_fs(
+                std::env::var("PAL3_ASSET_PATH").unwrap(),
+                None,
+            )),
+        ));
+        let mut save = PersistentState::new("OpenPAL3".into());
+        save.set_scene_name("M01".into(), "1".into());
+        let data = assets.stats_data();
+        for _ in 0..39 {
+            assert!(save.advance_level(0, &data));
+        }
+        save.stats_mut().fill_all_resources(&data);
+        let scenes: ComRc<ISceneManager> = ComRc::from_object(DefaultSceneManager::new());
+        scenes.push_scene(assets.load_scn("M01", "1"));
+        let component = scenes.scn_scene().unwrap();
+        let scene = component.inner::<ScnScene>();
+        scene.snapshot_mechanisms(&mut save);
+        let money = save.money();
+        let active = |s: &PersistentState| s.scene_encounters("M01", "1").unwrap()[&11];
+        assert!(active(&save));
+        let saved = Rc::new(RefCell::new(save));
+        let mut state = GlobalState::new(assets.clone(), Rc::new(SilentAudio), saved.clone());
+        state.set_adv_input_enabled(true);
+        state
+            .request_encounter(11, [7301, 0, 0, 0, 0, 0], Opening::PartyReady)
+            .unwrap();
+        let mut context = imgui::Context::create();
+        context.set_ini_filename(None);
+        context.io_mut().display_size = [800., 600.];
+        context.fonts().build_rgba32_texture();
+        let mut driver = StoryBattleTrial::default();
+        for _ in 0..12000 {
+            let mut confirm = false;
+            if let Some(trial) = &mut driver.active {
+                let host = &mut trial.host;
+                host.arena().scene.set_active(true);
+                if trial.result.is_none()
+                    && host.commands().ready_actors().any(|slot| slot == 0)
+                    && !host.has_pending_presentations()
+                    && host.select_source(0)
+                {
+                    let target = (5..ACTOR_SLOTS)
+                        .find(|&i| {
+                            host.commands().battle().actor(i).is_some_and(|enemy| {
+                                enemy.vitals.enabled && enemy.vitals.current.hp > 0
+                            })
+                        })
+                        .unwrap();
+                    assert!(host.select_attack_target(target));
+                }
+                confirm = trial.result_panel.interactive();
+            }
+            assert!(active(&saved.borrow()));
+            assert_eq!(saved.borrow().money(), money);
+            assert!(driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, confirm));
+            context.render();
+            assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
+            if driver.active.is_none() {
+                break;
+            }
+            scenes.scene().unwrap().update(1. / 60.);
+        }
+        assert!(driver.active.is_none() && state.adv_input_enabled());
+        // The field director has not resumed yet. A save on this frame
+        // must contain both the reward and the disabled role.
+        let settled = saved.borrow();
+        assert!(settled.money() > money);
+        assert!(!scene.get_role_entity(11).unwrap().visible());
+        assert!(!active(&settled));
+        let slot: PersistentState =
+            serde_json::from_slice(&serde_json::to_vec(&*settled).unwrap()).unwrap();
+        assert_eq!(slot.battle_fields(), settled.battle_fields());
+        assert!(!active(&slot));
+        assert!(slot.scene_encounters("M01", "1").unwrap()[&13]);
         scenes.unload_all_scenes();
     }
 
