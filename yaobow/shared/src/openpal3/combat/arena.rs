@@ -23,6 +23,9 @@ use super::{
     timeline::ACTOR_SLOTS,
 };
 
+#[path = "party_range.rs"]
+pub(super) mod party_range;
+
 /// Native 0x50a520 reads the active clip's collision OBBox Z extent, not
 /// its sphere radius, height, or a yaw-transformed world AABB.
 fn contact_radius(slot: usize, min: Vec3, max: Vec3) -> Result<f32> {
@@ -350,9 +353,12 @@ impl BattleArena {
         let entity = self.actor(slot).context("Missing battle actor")?;
         let controller = RoleController::get_role_controller(entity)
             .context("Missing battle role controller")?;
-        let (min, max) = controller
-            .inner::<RoleController>()
-            .collision_bounds()
+        // 0x5096d0 records the rest mesh's width at actor installation.
+        // An active hit, approach or spell must not change contact distance.
+        let role = controller.inner::<RoleController>();
+        let (min, max) = role
+            .animation_bounds(if slot < 5 { "z04" } else { "z1" })
+            .or_else(|| role.collision_bounds())
             .context("Missing battle actor collision bounds")?;
         contact_radius(slot, min, max)
     }
@@ -371,14 +377,9 @@ impl BattleArena {
             .copied()
             .flatten()
             .context("Missing battle rest position")?;
-        let delta = Vec3::sub(&position, &rest);
-        if ![delta.x, delta.y, delta.z].into_iter().all(f32::is_finite) {
-            bail!("Invalid battle actor position");
-        }
-        Ok(
-            (f64::from(delta.x).powi(2) + f64::from(delta.y).powi(2) + f64::from(delta.z).powi(2))
-                .sqrt()
-                <= 13.,
+        party_range::at_rest(
+            [position.x, position.y, position.z],
+            [rest.x, rest.y, rest.z],
         )
     }
 
