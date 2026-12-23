@@ -11,6 +11,10 @@ use super::{
 };
 use crate::openpal3::loaders::stats::StatsData;
 
+/// 0x4fc700 searches 256 slots. A diagnostic at 246 does not stop allocation.
+pub(super) const GROUP_CAPACITY: usize = 256;
+const GROUP_TASKS: usize = 32;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Waiting,
@@ -39,7 +43,7 @@ impl EndingGroup {
     pub fn new(start: f32, delays: &[f32]) -> Result<Self> {
         if !start.is_finite()
             || delays.is_empty()
-            || delays.len() > 32
+            || delays.len() > GROUP_TASKS
             || delays.iter().any(|delay| !delay.is_finite())
         {
             bail!("Invalid ending group");
@@ -64,6 +68,10 @@ impl EndingGroup {
 
     pub fn active(&self) -> bool {
         self.active
+    }
+
+    pub(super) fn cancel(&mut self) {
+        self.cancelled = true;
     }
 
     /// The callback receives (index, activation time, cancellation), returning

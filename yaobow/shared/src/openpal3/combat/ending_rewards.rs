@@ -10,6 +10,10 @@ use crate::openpal3::{asset_manager::AssetManager, loaders::stats::StatsData};
 
 use super::ending_ui::{EndingUiInput, EndingUiKind, EndingUiStep, EndingUiTask};
 
+#[path = "ending_theft.rs"]
+mod ending_theft;
+pub use ending_theft::TheftNotices;
+
 #[derive(Debug, Clone, Copy)]
 pub enum Reward {
     Money(i32),
@@ -77,6 +81,16 @@ impl RewardNotice {
         data: &StatsData,
         start: f32,
     ) -> Result<Self> {
+        Self::create(reward, labels, data, start, None)
+    }
+
+    fn create(
+        reward: Reward,
+        labels: &RewardLabels,
+        data: &StatsData,
+        start: f32,
+        duration_override: Option<f32>,
+    ) -> Result<Self> {
         let (text, duration) = match reward {
             Reward::Money(amount) if amount > 0 => {
                 (format!("{} {amount} {}", labels.get_item, labels.money), 5.)
@@ -99,7 +113,12 @@ impl RewardNotice {
         };
         Ok(Self {
             text,
-            task: EndingUiTask::new(EndingUiKind::RewardNotice, start, duration, [0; 3])?,
+            task: EndingUiTask::new(
+                EndingUiKind::RewardNotice,
+                start,
+                duration_override.unwrap_or(duration),
+                [0; 3],
+            )?,
         })
     }
 
