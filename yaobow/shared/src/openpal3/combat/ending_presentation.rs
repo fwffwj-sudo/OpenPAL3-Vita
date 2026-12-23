@@ -88,8 +88,8 @@ impl VictoryPose {
         entity: &ComRc<IEntity>,
     ) -> Result<()> {
         let actor = battle.actor(slot).context("Missing victory survivor")?;
-        // Conditions14/17 skip the native pose, but are not yet represented by
-        // this bounded physical host. Do not silently animate those actors.
+        // A late condition 14/17 is checked by group 24 after the old
+        // actor task releases the survivor, before enqueuing the pose.
         if slot >= 5
             || !actor.vitals.enabled
             || actor.vitals.current.hp <= 0
@@ -118,20 +118,21 @@ impl VictoryPose {
         entity: ComRc<IEntity>,
         rest_yaw: f32,
     ) -> Result<Self> {
-        Self::start_with_guard(battle, slot, entity, rest_yaw, false)
+        // Standalone callers have no group owner or task queue to verify.
+        Self::preflight(battle, slot, &entity)?;
+        Self::start_owned(battle, slot, entity, rest_yaw)
     }
 
-    fn start_with_guard(
+    fn start_owned(
         battle: &BattleState,
         slot: usize,
         entity: ComRc<IEntity>,
         rest_yaw: f32,
-        held_guard: bool,
     ) -> Result<Self> {
         if !rest_yaw.is_finite() {
             bail!("Invalid victory rest yaw");
         }
-        Self::preflight_idle(battle, slot, &entity, held_guard)?;
+        Self::preflight_resources(battle, slot, &entity)?;
         let actor = battle.actor(slot).unwrap();
         let controller = RoleController::get_role_controller(entity.clone()).unwrap();
         let animation = ActorAnimation::start(controller.clone(), "z20")
@@ -220,7 +221,6 @@ struct SurvivorGroup {
     playback_id: u64,
     mesh_playback_id: u64,
     awaiting_return: bool,
-    held_guard: bool,
     pose: Option<VictoryPose>,
 }
 
@@ -238,10 +238,10 @@ impl SurvivorGroup {
         {
             bail!("Invalid held guard handoff");
         }
-        if awaiting_return {
-            VictoryPose::preflight_resources(battle, slot, &entity)?;
+        if held_guard {
+            VictoryPose::preflight_idle(battle, slot, &entity, true)?;
         } else {
-            VictoryPose::preflight_idle(battle, slot, &entity, held_guard)?;
+            VictoryPose::preflight_resources(battle, slot, &entity)?;
         }
         let controller = RoleController::get_role_controller(entity.clone()).unwrap();
         Ok(Self {
@@ -254,7 +254,6 @@ impl SurvivorGroup {
                 .inner::<AnimatedMeshComponent>()
                 .playback_id(),
             awaiting_return,
-            held_guard,
             entity,
             pose: None,
         })
@@ -273,17 +272,25 @@ impl SurvivorGroup {
         let playback_id = &mut self.playback_id;
         let mesh_playback_id = &mut self.mesh_playback_id;
         let awaiting_return = &mut self.awaiting_return;
-        let held_guard = self.held_guard;
         self.group.advance_to(now, false, true, |index, _, _| {
             let controller = RoleController::get_role_controller(entity.clone())
                 .context("Missing ending survivor controller")?;
             let role = controller.inner::<RoleController>();
-            if index == 0 && *awaiting_return {
-                // Native group24 acquire waits for the protected action owner.
-                // The physical host validates every generation until release.
-                if return_pending {
-                    return Ok(false);
+            // Group 24 is protected against takeover, but a late damage
+            // task can interrupt its victory pose. Only the host can signal
+            // a known animation handoff. Unexpected changes still fail below.
+            if return_pending {
+                *awaiting_return = true;
+                return Ok(false);
+            }
+            if *awaiting_return {
+                if battle.actor(slot).is_none_or(|a| !a.vitals.enabled || a.vitals.current.hp == 0 || a.vitals.removed) {
+                    return Ok(true);
                 }
+                if index == 2 {
+                    return Ok(true);
+                }
+                *pose = None;
                 *playback_id = role.playback_id();
                 *mesh_playback_id = role
                     .active_animation()
@@ -303,18 +310,24 @@ impl SurvivorGroup {
                 bail!("Invalidated ending survivor ownership");
             }
             match index {
-                0 => {
-                    VictoryPose::preflight_idle(battle, slot, entity, held_guard)?;
-                    Ok(true)
-                }
+                // 0x4fe550 acquires ownership. 0x501cf0 checks that
+                // owner (0x50a980) and an empty actor queue (0x50a6f0).
+                // A released reaction or guard can leave a non-idle
+                // clip on the mesh; its name is not a task count.
+                0 => Ok(true),
                 1 => {
                     if pose.is_none() {
-                        *pose = Some(VictoryPose::start_with_guard(
+                        // 0x501dbb / 0x501dcc. The victory cleanup cleared
+                        // earlier effects, but a late hit can apply one anew.
+                        if battle.actor(slot).is_some_and(|actor| actor.cannot_act()) {
+                            apply_heading(&mut entity.transform().borrow_mut(), rest_yaw(slot));
+                            return Ok(true);
+                        }
+                        *pose = Some(VictoryPose::start_owned(
                             battle,
                             slot,
                             entity.clone(),
                             rest_yaw(slot),
-                            held_guard,
                         )?);
                         *playback_id = role.playback_id();
                         *mesh_playback_id = role
@@ -337,9 +350,9 @@ impl SurvivorGroup {
                 2 => {
                     // Native release is unconditional. Never let a stale
                     // group reach it after a newer animation has taken over.
-                    pose.as_mut()
-                        .context("Missing survivor pose at release")?
-                        .advance(battle, true)?;
+                    if let Some(pose) = pose {
+                        pose.advance(battle, true)?;
+                    }
                     Ok(true)
                 }
                 _ => unreachable!(),
