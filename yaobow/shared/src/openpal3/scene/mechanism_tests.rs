@@ -1716,7 +1716,7 @@ fn shipped_melee_presentation_applies_hits_only_in_attack_and_releases_after_res
 
 #[test]
 #[ignore = "requires original game assets via PAL3_ASSET_PATH"]
-fn shipped_melee_queue_interrupts_actual_reflected_hits_without_replay_or_early_release() {
+fn shipped_melee_separates_reflection_from_an_incoming_interrupt_without_replay() {
     use super::{RoleAnimationRepeatMode, RoleController};
     use crate::openpal3::{
         combat::{
@@ -1735,7 +1735,12 @@ fn shipped_melee_queue_interrupts_actual_reflected_hits_without_replay_or_early_
         )),
     ));
     for (source, model, idle) in [(0, "101", "z04"), (4, "102", "z04"), (5, "B06", "z1")] {
-        for (replay, lethal) in [(false, false), (true, false), (false, true)] {
+        for (replay, lethal, interrupt) in [
+            (false, false, false),
+            (false, false, true),
+            (true, false, true),
+            (false, true, false),
+        ] {
             let target = if source < 5 { 5 } else { 0 };
             let mut actors = std::array::from_fn(|_| None);
             for slot in [source, target] {
@@ -1812,7 +1817,7 @@ fn shipped_melee_queue_interrupts_actual_reflected_hits_without_replay_or_early_
                 }
                 if lethal && !step.hits.is_empty() {
                     assert!(!step.cancelled && !step.finished && step.failure.is_none());
-                    assert_eq!(step.queued_reaction, Some(source));
+                    assert!(step.reaction.is_none());
                     assert_eq!(
                         commands.battle().actor(source).unwrap().vitals.current.hp,
                         0
@@ -1821,13 +1826,18 @@ fn shipped_melee_queue_interrupts_actual_reflected_hits_without_replay_or_early_
                         .advance(&mut commands, 0., true, || false)
                         .unwrap();
                     assert!(released.finished && !released.cancelled && released.hits.is_empty());
-                    assert_eq!(released.released_reaction, Some(source));
+                    assert!(released.released_reaction.is_none());
                     finished = true;
                     break;
                 }
                 assert!(!step.cancelled && step.failure.is_none());
-                if !step.hits.is_empty() {
-                    assert_eq!(step.queued_reaction, Some(source));
+                if !step.hits.is_empty() && interrupt {
+                    // 0x4f0ee4 passes zero on reflection. Only an independent
+                    // 0x4fee60 interrupt should put this actor into hitstun.
+                    presentation.receive_damage(&commands).unwrap();
+                }
+                if !interrupt {
+                    assert!(step.reaction.is_none());
                 }
                 if let Some((slot, reaction)) = step.reaction {
                     assert_eq!(slot, source);
@@ -1877,7 +1887,7 @@ fn shipped_melee_queue_interrupts_actual_reflected_hits_without_replay_or_early_
             assert!(!commands.battle().timeline().meter(source).unwrap().held());
             assert_eq!(commands.complete(id), Err(CommandError::UnknownAction));
             if !lethal && !replay {
-                assert!(frozen && over);
+                assert_eq!((frozen, over), (interrupt, interrupt));
                 assert_eq!(role.active_animation_name(), idle);
                 let position = entity.transform().borrow().position();
                 assert_eq!((position.x, position.y, position.z), (0., 0., 0.));
@@ -4235,8 +4245,79 @@ fn shipped_concurrent_melee_interrupts_owned_approach_attack_and_return() {
 }
 
 #[test]
-#[ignore = "requires PAL3_ASSET_PATH, PAL3_CENTRAL_INTERRUPTION_ORACLE and PAL3_COUNTER_ORACLE"]
-fn shipped_reflection_counter_host_follows_native_central_release_and_reaction_handoffs() {
+#[ignore = "requires PAL3_CENTRAL_INTERRUPTION_ORACLE"]
+fn explicit_damage_releases_lethal_owners_before_requesting_hitstun() {
+    // The damage in this capture was injected with animation enabled.
+    // 0x4f0ee4 calls the same HP routine with animation disabled.
+    let native: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(std::env::var("PAL3_CENTRAL_INTERRUPTION_ORACLE").unwrap()).unwrap(),
+    )
+    .unwrap();
+    for source in [0, 4, 5] {
+        for lethal in [false, true] {
+            let reference = native["cases"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|case| {
+                    case["source"] == source
+                        && case["delta"] == if lethal { -200 } else { -10 }
+                        && case["over_frame"] == 5
+                })
+                .unwrap();
+            let admission = reference["frames"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|frame| {
+                    frame["journal"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|event| event[1] == 0x4fee60)
+                })
+                .unwrap();
+            assert_eq!(admission["before"]["owner"].is_null(), lethal);
+            let journal = admission["journal"].as_array().unwrap();
+            if lethal {
+                let release = journal
+                    .iter()
+                    .position(|event| event[1] == 0x4fe600)
+                    .unwrap();
+                let reaction = journal
+                    .iter()
+                    .position(|event| event[1] == 0x4fee60)
+                    .unwrap();
+                assert!(release < reaction);
+            }
+            let over_reference = reference["frames"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|frame| frame["event"] == 0x6f766572)
+                .unwrap();
+            assert_eq!(over_reference["after"]["owner"].is_null(), lethal);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH"]
+fn shipped_mirror_reflects_without_interrupting_the_owner() {
+    reflected_owner(None);
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and PAL3_COUNTER_ORACLE"]
+fn shipped_counter_reflects_without_interrupting_the_owner() {
+    let counters: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(std::env::var("PAL3_COUNTER_ORACLE").unwrap()).unwrap(),
+    )
+    .unwrap();
+    reflected_owner(Some(&counters));
+}
+
+fn reflected_owner(counters: Option<&serde_json::Value>) {
     use super::{RoleAnimationRepeatMode, RoleController};
     use crate::openpal3::{
         combat::{
@@ -4249,11 +4330,6 @@ fn shipped_reflection_counter_host_follows_native_central_release_and_reaction_h
         states::stats::{Attributes, Resources},
     };
     use radiance::comdef::ISceneExt;
-    let read_oracle = |name| -> serde_json::Value {
-        serde_json::from_slice(&std::fs::read(std::env::var(name).unwrap()).unwrap()).unwrap()
-    };
-    let native = read_oracle("PAL3_CENTRAL_INTERRUPTION_ORACLE");
-    let counters = read_oracle("PAL3_COUNTER_ORACLE");
     let assets = Rc::new(AssetManager::new(
         Rc::new(UnusedFactory),
         Rc::new(packfs::init_virtual_fs(
@@ -4263,346 +4339,254 @@ fn shipped_reflection_counter_host_follows_native_central_release_and_reaction_h
     ));
     let config = ArenaConfig::load(&assets).unwrap();
     for source in [0, 4, 5] {
-        for counter in [false, true] {
-            for (lethal, stale) in [(false, false), (true, false), (true, true)] {
-                if counter && stale {
-                    continue;
-                }
-                let target = if source < 5 { 5 } else { 0 };
-                let reference = native["cases"]
+        let counter = counters.is_some();
+        for (lethal, stale) in [(false, false), (true, false), (true, true)] {
+            if counter && stale {
+                continue;
+            }
+            let target = if source < 5 { 5 } else { 0 };
+            let native_slot = if source < 5 { 0 } else { 5 };
+            let counter_case = counters.map(|trace| {
+                let case = trace["cases"]
                     .as_array()
                     .unwrap()
                     .iter()
-                    .find(|case| {
-                        case["source"] == source
-                            && case["delta"] == if lethal { -200 } else { -10 }
-                            && case["over_frame"] == 5
-                    })
+                    .find(|case| case["input"]["source"] == native_slot)
                     .unwrap();
-                let admission = reference["frames"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|frame| {
-                        frame["journal"]
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .any(|event| event[1] == 0x4fee60)
-                    })
-                    .unwrap();
-                assert_eq!(admission["before"]["owner"].is_null(), lethal);
-                let journal = admission["journal"].as_array().unwrap();
-                if lethal {
-                    let release = journal
-                        .iter()
-                        .position(|event| event[1] == 0x4fe600)
-                        .unwrap();
-                    let reaction = journal
-                        .iter()
-                        .position(|event| event[1] == 0x4fee60)
-                        .unwrap();
-                    assert!(release < reaction);
-                }
-                let over_reference = reference["frames"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|frame| frame["event"] == 0x6f766572)
-                    .unwrap();
-                assert_eq!(over_reference["after"]["owner"].is_null(), lethal);
-                let counter_case = counters["cases"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|case| case["input"]["source"] == if source < 5 { 0 } else { 5 })
-                    .unwrap();
-                assert!(counter_case["result"]["reflected"].as_bool().unwrap());
-                let seed = if counter {
-                    counter_case["input"]["seed"].as_u64().unwrap() as u32
-                } else {
-                    1
+                assert!(case["result"]["reflected"].as_bool().unwrap());
+                case
+            });
+            let seed =
+                counter_case.map_or(1, |case| case["input"]["seed"].as_u64().unwrap() as u32);
+            let mut actors = std::array::from_fn(|_| None);
+            for slot in [source, target] {
+                let mut actor = PhysicalActor::new(
+                    20,
+                    Attributes {
+                        hp: 10000,
+                        qi: 100,
+                        mp: 100,
+                        attack: 350,
+                        defense: 30,
+                        speed: 3,
+                        luck: 2,
+                        ..Default::default()
+                    },
+                    Resources {
+                        hp: if slot == source && lethal { 1 } else { 10000 },
+                        qi: 0,
+                        mp: 100,
+                    },
+                );
+                actor.normal_attack = 924;
+                actor.role_id = (slot >= 5).then_some(706);
+                actor.weapon_subtype = if slot == 4 { 2 } else { 0 };
+                actor.reflect = slot == target && !counter;
+                actor.counter = slot == target && counter;
+                actors[slot] = Some(actor);
+            }
+            let opening = if source < 5 {
+                Opening::PartyReady
+            } else {
+                Opening::EnemiesReady
+            };
+            let commands = BattleCommands::new(BattleState::new(actors, opening, seed, 200));
+            let mut formation = [None; 11];
+            formation[source] = Some(if source == 4 {
+                4
+            } else if source == 0 {
+                3
+            } else {
+                1
+            });
+            formation[target] = Some(if target < 5 { 3 } else { 1 });
+            let (mut arena, entry) = BattleArena::load_ordinary_entry(
+                &assets,
+                &config,
+                config.select("q01", "x", 0).unwrap(),
+                &formation,
+                4. / 3.,
+            )
+            .unwrap();
+            for slot in [source, target] {
+                let (model, idle) = match slot {
+                    0 => ("101", "z04"),
+                    4 => ("102", "z04"),
+                    _ => ("B06", "z1"),
                 };
-                let mut actors = std::array::from_fn(|_| None);
-                for slot in [source, target] {
-                    let mut actor = PhysicalActor::new(
-                        20,
-                        Attributes {
-                            hp: 10000,
-                            qi: 100,
-                            mp: 100,
-                            attack: 350,
-                            defense: 30,
-                            speed: 3,
-                            luck: 2,
-                            ..Default::default()
-                        },
-                        Resources {
-                            hp: if slot == source && lethal { 1 } else { 10000 },
-                            qi: 0,
-                            mp: 100,
-                        },
-                    );
-                    actor.normal_attack = 924;
-                    actor.role_id = (slot >= 5).then_some(706);
-                    actor.weapon_subtype = if slot == 4 { 2 } else { 0 };
-                    actor.reflect = slot == target && !counter;
-                    actor.counter = slot == target && counter;
-                    actors[slot] = Some(actor);
-                }
-                let opening = if source < 5 {
-                    Opening::PartyReady
-                } else {
-                    Opening::EnemiesReady
-                };
-                let commands = BattleCommands::new(BattleState::new(actors, opening, seed, 200));
-                let mut formation = [None; 11];
-                formation[source] = Some(if source == 4 {
-                    4
-                } else if source == 0 {
-                    3
-                } else {
-                    1
-                });
-                formation[target] = Some(if target < 5 { 3 } else { 1 });
-                let (mut arena, entry) = BattleArena::load_ordinary_entry(
-                    &assets,
-                    &config,
-                    config.select("q01", "x", 0).unwrap(),
-                    &formation,
-                    4. / 3.,
-                )
-                .unwrap();
-                for slot in [source, target] {
-                    let (model, idle) = match slot {
-                        0 => ("101", "z04"),
-                        4 => ("102", "z04"),
-                        _ => ("B06", "z1"),
-                    };
-                    arena
-                        .add_actor(
-                            slot,
-                            super::create_mv3_entity(
-                                assets.clone(),
-                                model,
-                                idle,
-                                "central-handoff".into(),
-                                true,
-                            )
-                            .unwrap(),
+                arena
+                    .add_actor(
+                        slot,
+                        super::create_mv3_entity(
+                            assets.clone(),
+                            model,
+                            idle,
+                            "central-handoff".into(),
+                            true,
                         )
-                        .unwrap();
+                        .unwrap(),
+                    )
+                    .unwrap();
+            }
+            let mut host = BattlePresentationHost::new(arena, commands, entry).unwrap();
+            host.arena().scene.set_active(true);
+            host.arena().scene.load();
+            for _ in 0..120 {
+                host.advance(1. / 60.).unwrap();
+                host.arena().scene.update(1. / 60.);
+                if host.entry_finished() {
+                    break;
                 }
-                let mut host = BattlePresentationHost::new(arena, commands, entry).unwrap();
-                host.arena().scene.set_active(true);
-                host.arena().scene.load();
-                for _ in 0..120 {
-                    host.advance(1. / 60.).unwrap();
-                    host.arena().scene.update(1. / 60.);
-                    if host.entry_finished() {
-                        break;
-                    }
-                }
-                assert!(host.entry_finished());
-                let entity = host.arena().actor(source).unwrap();
-                let controller = RoleController::get_role_controller(entity.clone()).unwrap();
-                let role = controller.inner::<RoleController>();
-                let mut hits = 0;
-                let mut frozen = false;
-                let mut over = false;
-                let mut released = false;
-                let mut finished = false;
-                let mut contact = None;
-                let mut contact_yaw = None;
-                let mut coarse_attack = counter && lethal;
-                host.queue_attack(source, target).unwrap();
-                for _ in 0..1000 {
-                    let step = host.advance(1. / 60.).unwrap();
-                    assert!(host.blocked().is_none());
-                    if let Some((_, melee)) = step.melees.first() {
-                        assert!(!melee.cancelled && melee.failure.is_none());
-                        hits += melee.hits.len();
-                        for hit in &melee.hits {
-                            assert!(hit.reflected && hit.recipient == Some(source));
-                            contact = Some(entity.transform().borrow().position());
-                            let transform = entity.transform();
-                            let transform = transform.borrow();
-                            contact_yaw =
-                                Some(transform.matrix()[0][2].atan2(transform.matrix()[2][2]));
-                            assert!(
-                                host.commands()
-                                    .battle()
-                                    .timeline()
-                                    .meter(source)
-                                    .unwrap()
-                                    .held()
-                            );
-                            assert!(!melee.finished && melee.released_reaction.is_none());
-                            if counter && !lethal {
-                                let native_slot = if source < 5 { 0 } else { 5 };
-                                assert_eq!(
-                                    host.commands()
-                                        .battle()
-                                        .actor(source)
-                                        .unwrap()
-                                        .vitals
-                                        .current
-                                        .hp,
-                                    counter_case["result"]["actors"][native_slot]["hp"]
-                                        .as_i64()
-                                        .unwrap() as i32
-                                );
-                            }
-                            if stale {
-                                role.play_anim(
-                                    if source < 5 { "z04" } else { "z1" },
-                                    RoleAnimationRepeatMode::Loop,
-                                );
-                                let playback = role.playback_id();
-                                let cancelled = host.advance(0.).unwrap();
-                                assert!(
-                                    cancelled.melees.into_iter().next().unwrap().1.cancelled
-                                        && cancelled.reactions.is_empty()
-                                );
-                                assert!(
-                                    host.blocked().is_some()
-                                        && host.ending_terminal_signals().is_none()
-                                );
-                                assert_eq!(role.playback_id(), playback);
-                                finished = true;
-                                break;
-                            }
-                        }
-                        if melee.finished {
-                            released = true;
-                            assert_eq!(melee.released_reaction, lethal.then_some(source));
-                        }
-                    }
-                    if finished {
-                        break;
-                    }
-                    assert_eq!(
-                        host.commands()
-                            .battle()
-                            .actor(target)
-                            .unwrap()
-                            .vitals
-                            .current
-                            .hp,
-                        10000
-                    );
-                    for (slot, reaction) in step.reactions {
-                        assert_eq!(slot, source);
-                        assert_eq!(
+            }
+            assert!(host.entry_finished());
+            let entity = host.arena().actor(source).unwrap();
+            let controller = RoleController::get_role_controller(entity.clone()).unwrap();
+            let role = controller.inner::<RoleController>();
+            let mut hits = 0;
+            let mut released = false;
+            let mut finished = false;
+            let mut contact = None;
+            let mut contact_yaw = None;
+            let mut coarse_attack = counter && lethal;
+            host.queue_attack(source, target).unwrap();
+            for _ in 0..1000 {
+                let step = host.advance(1. / 60.).unwrap();
+                assert!(host.blocked().is_none());
+                if let Some((_, melee)) = step.melees.first() {
+                    assert!(!melee.cancelled && melee.failure.is_none());
+                    hits += melee.hits.len();
+                    for hit in &melee.hits {
+                        assert!(hit.reflected && hit.recipient == Some(source));
+                        contact = Some(entity.transform().borrow().position());
+                        let transform = entity.transform();
+                        let transform = transform.borrow();
+                        contact_yaw =
+                            Some(transform.matrix()[0][2].atan2(transform.matrix()[2][2]));
+                        assert!(
                             host.commands()
                                 .battle()
                                 .timeline()
                                 .meter(source)
                                 .unwrap()
-                                .held(),
-                            !lethal
+                                .held()
                         );
-                        over |= reaction.over;
-                        if reaction.over {
-                            assert_eq!(
-                                reaction.hidden,
-                                source >= 5
-                                    && !over_reference["after"]["visible"].as_bool().unwrap()
-                            );
-                        }
-                    }
-                    if hits > 0
-                        && role.active_animation_name() == if source < 5 { "z05" } else { "b" }
-                        && !frozen
-                    {
-                        frozen = true;
-                        assert_eq!(released, lethal);
-                        for _ in 0..50 {
-                            let held = host.advance(0.).unwrap();
-                            assert!(
-                                held.melees
-                                    .first()
-                                    .is_none_or(|(_, melee)| melee.hits.is_empty())
-                            );
-                            assert!(
-                                held.reactions
-                                    .iter()
-                                    .all(|(_, reaction)| !reaction.over && !reaction.finished)
-                            );
-                            assert!(host.has_pending_presentations());
+                        assert!(!melee.finished && melee.released_reaction.is_none());
+                        if let Some(counter_case) = counter_case.filter(|_| !lethal) {
                             assert_eq!(
                                 host.commands()
                                     .battle()
-                                    .timeline()
-                                    .meter(source)
+                                    .actor(source)
                                     .unwrap()
-                                    .held(),
-                                !lethal
+                                    .vitals
+                                    .current
+                                    .hp,
+                                counter_case["result"]["actors"][native_slot]["hp"]
+                                    .as_i64()
+                                    .unwrap() as i32
                             );
                         }
-                    }
-                    if hits > 0 && !host.has_pending_presentations() {
-                        finished = true;
-                        break;
-                    }
-                    if coarse_attack
-                        && ["z01", "z02", "g"].contains(&role.active_animation_name().as_str())
-                    {
-                        coarse_attack = false;
-                        // A real long frame may deliver both markers and over together.
-                        host.arena().scene.update(2.);
-                    } else {
-                        host.arena().scene.update(1. / 60.);
-                    }
-                }
-                assert!(finished && hits == 1);
-                if !stale {
-                    assert!(frozen && over && released);
-                    assert!(
-                        !host
-                            .commands()
-                            .battle()
-                            .timeline()
-                            .meter(source)
-                            .unwrap()
-                            .held()
-                    );
-                    let actor = host.commands().battle().actor(source).unwrap();
-                    assert_eq!(actor.vitals.enabled, !lethal);
-                    let position = entity.transform().borrow().position();
-                    let expected = if lethal {
-                        contact.unwrap()
-                    } else {
-                        host.arena().rest_positions[source].unwrap()
-                    };
-                    assert_eq!(
-                        (position.x, position.y, position.z),
-                        (expected.x, expected.y, expected.z)
-                    );
-                    assert_eq!(
-                        role.active_animation_name(),
-                        if source >= 5 {
-                            "z1"
-                        } else if lethal {
-                            "z18"
-                        } else {
-                            "z04"
+                        if stale {
+                            role.play_anim(
+                                if source < 5 { "z04" } else { "z1" },
+                                RoleAnimationRepeatMode::Loop,
+                            );
+                            let playback = role.playback_id();
+                            let cancelled = host.advance(0.).unwrap();
+                            assert!(
+                                cancelled.melees.into_iter().next().unwrap().1.cancelled
+                                    && cancelled.reactions.is_empty()
+                            );
+                            assert!(
+                                host.blocked().is_some()
+                                    && host.ending_terminal_signals().is_none()
+                            );
+                            assert_eq!(role.playback_id(), playback);
+                            finished = true;
+                            break;
                         }
-                    );
-                    assert_eq!(entity.visible(), source < 5 || !lethal);
-                    if lethal {
-                        assert_eq!(actor.death_credit.unwrap().source, target as i32);
-                        let transform = entity.transform();
-                        let transform = transform.borrow();
-                        let yaw = transform.matrix()[0][2].atan2(transform.matrix()[2][2]);
-                        assert!((yaw - contact_yaw.unwrap()).abs() < 0.001);
                     }
-                    for _ in 0..3 {
-                        assert!(host.advance(0.).unwrap().melees.is_empty());
+                    if melee.finished {
+                        released = true;
+                        assert!(melee.released_reaction.is_none());
                     }
                 }
-                host.arena().scene.unload();
+                if finished {
+                    break;
+                }
+                assert_eq!(
+                    host.commands()
+                        .battle()
+                        .actor(target)
+                        .unwrap()
+                        .vitals
+                        .current
+                        .hp,
+                    10000
+                );
+                // 0x4f2c70(source, -amount, 0, target) only enqueues
+                // the number. No new hurt owner can freeze the attack.
+                assert!(step.reactions.is_empty());
+                if hits > 0 && !host.has_pending_presentations() {
+                    finished = true;
+                    break;
+                }
+                if coarse_attack
+                    && ["z01", "z02", "g"].contains(&role.active_animation_name().as_str())
+                {
+                    coarse_attack = false;
+                    // A real long frame may deliver both markers and over together.
+                    host.arena().scene.update(2.);
+                } else {
+                    host.arena().scene.update(1. / 60.);
+                }
             }
+            assert!(finished && hits == 1);
+            if !stale {
+                assert!(released);
+                assert!(
+                    !host
+                        .commands()
+                        .battle()
+                        .timeline()
+                        .meter(source)
+                        .unwrap()
+                        .held()
+                );
+                let actor = host.commands().battle().actor(source).unwrap();
+                assert_eq!(actor.vitals.enabled, !lethal);
+                let position = entity.transform().borrow().position();
+                let expected = if lethal {
+                    contact.unwrap()
+                } else {
+                    host.arena().rest_positions[source].unwrap()
+                };
+                assert_eq!(
+                    (position.x, position.y, position.z),
+                    (expected.x, expected.y, expected.z)
+                );
+                assert_eq!(
+                    role.active_animation_name(),
+                    if source >= 5 {
+                        "z1"
+                    } else if lethal {
+                        "z18"
+                    } else {
+                        "z04"
+                    }
+                );
+                assert_eq!(entity.visible(), source < 5 || !lethal);
+                if lethal {
+                    assert_eq!(actor.death_credit.unwrap().source, target as i32);
+                    let transform = entity.transform();
+                    let transform = transform.borrow();
+                    let yaw = transform.matrix()[0][2].atan2(transform.matrix()[2][2]);
+                    assert!((yaw - contact_yaw.unwrap()).abs() < 0.001);
+                }
+                for _ in 0..3 {
+                    assert!(host.advance(0.).unwrap().melees.is_empty());
+                }
+            }
+            host.arena().scene.unload();
         }
     }
 }
