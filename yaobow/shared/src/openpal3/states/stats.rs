@@ -104,6 +104,18 @@ pub struct CharacterStats {
     equipment: [Option<u32>; 6],
     /// Native poison order: wind, thunder, water, fire, earth.
     poisons: [u8; 5],
+    // PAL3 world record +300..+305. Backups of live orders stay in combat.
+    #[serde(default = "initial_tactics", skip_serializing_if = "uses_initial_tactics")]
+    tactics: [u8; 6],
+}
+
+fn initial_tactics() -> [u8; 6] {
+    // Automatic, attack, magic, skill, items, prefer support.
+    [0, 0, 0, 0, 0, 1]
+}
+
+fn uses_initial_tactics(flags: &[u8; 6]) -> bool {
+    *flags == initial_tactics()
 }
 
 impl CharacterStats {
@@ -135,6 +147,7 @@ impl CharacterStats {
             current: base.resources(),
             equipment,
             poisons: [0; 5],
+            tactics: initial_tactics(),
         }
     }
 
@@ -602,6 +615,14 @@ impl StatsState {
         character.level = level;
         character.experience = experience;
         Some(delta)
+    }
+
+    pub(crate) fn battle_tactics(&self, role: usize) -> [u8; 6] {
+        self.characters[role].tactics
+    }
+
+    pub(crate) fn set_battle_tactics(&mut self, role: usize, flags: [u8; 6]) {
+        self.characters[role].tactics = flags;
     }
 
     pub(crate) fn set_battle_resources(&mut self, role: usize, resources: Resources) {

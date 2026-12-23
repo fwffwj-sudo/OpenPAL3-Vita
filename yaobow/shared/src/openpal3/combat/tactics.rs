@@ -31,7 +31,11 @@ impl Tactics {
         self.attack || forced
     }
 
-    #[cfg(test)]
+    pub(super) fn from_world(mut bytes: [u8; 6]) -> Self {
+        bytes.rotate_left(1);
+        Self::from_battle(bytes)
+    }
+
     pub(super) fn from_battle(bytes: [u8; 6]) -> Self {
         let [attack, magic, skill, item, support_first, automatic] = bytes.map(|v| v != 0);
         Self {
@@ -57,8 +61,7 @@ impl Tactics {
         .map(u8::from)
     }
 
-    #[cfg(test)]
-    fn to_world(self) -> [u8; 6] {
+    pub(super) fn to_world(self) -> [u8; 6] {
         [
             self.automatic,
             self.attack,
@@ -345,8 +348,7 @@ mod tests {
                 let initial: [u8; 6] = read(&row["initial"][role]);
                 let changed: [u8; 6] = read(&row["changed"][role]);
                 let present = row["mask"][role] == 1;
-                let mut incoming = initial;
-                incoming.rotate_left(1);
+                let incoming = Tactics::from_world(initial).to_battle();
                 let end = if present {
                     Tactics::from_battle(changed).to_world()
                 } else {
