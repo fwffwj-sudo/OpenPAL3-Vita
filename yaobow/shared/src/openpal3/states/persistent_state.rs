@@ -440,7 +440,9 @@ impl PersistentState {
         let Some(item) = data.item(id as u32) else {
             return false;
         };
-        item.category == [7, 8, 9, 10, 10, 11][slot as usize]
+        // 0x494d70 lists cloth before headgear. 0x494880 writes them
+        // to persistent slots 1 and 0 respectively.
+        item.category == [8, 7, 9, 10, 10, 11][slot as usize]
             && item.usable_by[role as usize]
             && self.inventory.quantity(item.id) > 0
             && current != Some(item.id)
@@ -821,12 +823,13 @@ mod gameplay_tests {
             (0, 6, 8146),
             (0, 0, 8146),
             (0, 3, -1),
-            (0, 0, 7000),
+            (0, 1, 7000),
+            (1, 0, 7000),
         ] {
             assert!(!state.equip_item(role, slot, id, &data));
         }
         assert_eq!(serde_json::to_string(&state).unwrap(), before);
-        assert!(state.equip_item(1, 0, 7000, &data));
+        assert!(state.equip_item(1, 1, 7000, &data));
         state.stats.restore_resource(0, Resource::Hp, &data);
         let max = state.stats.attributes(0, &data).unwrap().hp;
         assert!(state.equip_item(0, 3, 0, &data));

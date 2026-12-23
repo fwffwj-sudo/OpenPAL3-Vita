@@ -1559,7 +1559,7 @@ mod tests {
                     let weapon = match slot {
                         0 => 6602,
                         1 => 82220,
-                        4 => 82119,
+                        4 => 82009,
                         _ => unreachable!(),
                     };
                     assert!(save.add_item(weapon, 1, &data));

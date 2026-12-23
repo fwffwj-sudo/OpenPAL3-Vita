@@ -128,7 +128,7 @@ pub struct MagicDefinition {
     pub elements: [bool; 5],
     pub name: String,
     pub description: String,
-    /// Unlike the item block, these flags are already in gameplay role order.
+    /// Gameplay order: Jingtian, Xuejian, Longkui, Zixuan, Changqing.
     pub usable_by: [bool; 5],
     /// Cumulative uses required for the three proficiency increases.
     pub proficiency_uses: [u8; 3],
@@ -340,8 +340,9 @@ pub fn read_items(bytes: &[u8]) -> io::Result<Vec<ItemDefinition>> {
                 price: i32::from_le_bytes(record[0x260..0x264].try_into().unwrap()),
                 category: record[0x264],
                 subtype: record[0x265],
-                // Disk order puts Changqing before Longkui and Zixuan.
-                usable_by: [0x266, 0x267, 0x269, 0x26a, 0x268].map(|i| record[i] != 0),
+                // PAL3 1.04 0x494823 compares the byte at 0x266 + role
+                // as unsigned against 1. Some items (e.g. 83006) store 2.
+                usable_by: std::array::from_fn(|role| record[0x266 + role] != 0),
                 forge_points: i32::from_le_bytes(record[0x270..0x274].try_into().unwrap()),
                 use_kind: record[0x274],
                 use_scope: record[0x275],
@@ -610,6 +611,24 @@ mod tests {
     }
 
     #[test]
+    fn item_permissions_follow_the_combat_slot_for_each_character() {
+        let mut bytes = vec![0; 0xa0 + ITEM_SIZE * 5];
+        bytes[..MAGIC.len()].copy_from_slice(MAGIC);
+        bytes[0x90..0x94].copy_from_slice(&0xa0u32.to_le_bytes());
+        bytes[0x94..0x98].copy_from_slice(&5u32.to_le_bytes());
+        for (slot, flag) in [2, 1, 1, 1, 255].into_iter().enumerate() {
+            let start = 0xa0 + ITEM_SIZE * slot;
+            bytes[start..start + 4].copy_from_slice(&(slot as u32 + 1).to_le_bytes());
+            bytes[start + 0x266 + slot] = flag;
+        }
+        let items = read_items(&bytes).unwrap();
+        assert_eq!(items.len(), 5);
+        for (slot, item) in items.iter().enumerate() {
+            assert_eq!(item.usable_by, std::array::from_fn(|role| role == slot));
+        }
+    }
+
+    #[test]
     fn reads_item_stat_modes_signed_amounts_and_element_flags() {
         let mut bytes = vec![0; 0xa0 + ITEM_SIZE * 2];
         bytes[..MAGIC.len()].copy_from_slice(MAGIC);
@@ -659,7 +678,7 @@ mod tests {
         assert_eq!(items[0].use_context, 3);
         assert_eq!(items[0].conditions[2], 2);
         assert_eq!(items[0].conditions[30], -1);
-        assert_eq!(items[0].usable_by, [false, false, false, false, true]);
+        assert_eq!(items[0].usable_by, [false, false, true, false, false]);
         assert_eq!(items[0].modes[0], 1);
         assert_eq!(items[0].amounts[3], -7);
         assert_eq!(items[0].elements, [false, false, true, false, false]);
