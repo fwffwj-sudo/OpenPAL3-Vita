@@ -84,6 +84,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn all_six_slot_lineups_preserve_every_other_role_on_join_and_leave() {
+        // One base-seven digit per role: absent, or one of six active slots.
+        // Keep the initial slot of an absent role, even if someone else uses it.
+        let mut checked = 0;
+        'lineup: for mut code in 0..7_usize.pow(ROLE_COUNT as u32) {
+            let mut party = PartyState::default();
+            let mut occupied = 0u8;
+            for role in 0..ROLE_COUNT {
+                let slot = (code % 7) as u8;
+                code /= 7;
+                party.members[role] = slot != 0;
+                if slot != 0 {
+                    let bit = 1 << (slot - 1);
+                    if occupied & bit != 0 {
+                        continue 'lineup;
+                    }
+                    occupied |= bit;
+                    party.formation_slots[role] = slot;
+                }
+            }
+            let first_free = occupied.trailing_ones() as u8 + 1;
+            for role in 0..ROLE_COUNT {
+                for joined in [false, true] {
+                    let mut members = party.members;
+                    let mut slots = party.formation_slots;
+                    if joined && !members[role] {
+                        slots[role] = first_free;
+                    }
+                    members[role] = joined;
+                    let mut result = party.clone();
+                    assert!(result.set_in_team(role as i32, joined));
+                    assert_eq!(result.members, members);
+                    assert_eq!(result.formation_slots, slots);
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 40_510);
+    }
+
+    #[test]
     fn joining_allocates_first_free_slot_without_reordering_members() {
         let mut party = PartyState::default();
         assert_eq!(party.members().collect::<Vec<_>>(), vec![0]);
