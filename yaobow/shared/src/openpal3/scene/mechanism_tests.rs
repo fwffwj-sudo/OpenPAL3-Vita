@@ -7324,6 +7324,85 @@ fn shipped_pickup_container_animates_before_reward_and_restores_without_replayin
 }
 
 #[test]
+fn restore_treasure_filters_only_saved_unskipped_type_24_mode_one() {
+    let data = crate::openpal3::loaders::stats::test_data();
+    let mut state = PersistentState::new("OpenPAL3".into());
+    assert!(state.grant_world_item(6008, &data));
+    let mut treasure = node(38, 24, 0);
+    treasure.ladder_nav_coord1 = (6008, 1);
+    let mut ordinary = node(39, 24, 0);
+    ordinary.ladder_nav_coord1 = (6008, 0);
+    let mut container = node(40, 41, 0);
+    container.ladder_nav_coord1 = (6008, 1);
+    let make = || scene(vec![treasure.clone(), ordinary.clone(), container.clone()]);
+    let fresh = make();
+    fresh.restore_mechanisms(&state);
+    assert!(fresh.get_root_object(38).unwrap().visible());
+    fresh.snapshot_mechanisms(&mut state);
+
+    let restored = make();
+    restored.restore_mechanisms_except(&state, &[38]);
+    assert!(restored.get_root_object(38).unwrap().visible());
+    restored.restore_mechanisms(&state);
+    assert!(!restored.get_root_object(38).unwrap().visible());
+    for id in [39, 40] {
+        assert!(restored.get_root_object(id).unwrap().visible());
+    }
+    assert!(restored.take_pickup_rewards().is_empty());
+    restored.snapshot_mechanisms(&mut state);
+    assert_eq!(state.inventory().quantity(6008), 1);
+    assert!(!state.object_visibility("m17", "7").unwrap()[&38]);
+    let record = &state.mechanism_states("m17", "7").unwrap()[&38];
+    let pickup = record.platform.as_ref().unwrap().pickup.as_ref().unwrap();
+    assert!(!pickup.claimed);
+    // A later inventory change must not make the saved hidden object reappear.
+    assert!(state.remove_item(6008, &data));
+    assert!(!state.inventory().contains(6008));
+    let again = make();
+    again.restore_mechanisms(&state);
+    assert!(!again.get_root_object(38).unwrap().visible());
+}
+
+#[test]
+#[ignore = "requires original game assets via PAL3_ASSET_PATH"]
+fn shipped_restore_treasure_checks_bag_before_exposing_a_saved_pickup() {
+    use crate::openpal3::comdef::IScnSceneComponent;
+    let path = std::env::var("PAL3_ASSET_PATH").expect("PAL3_ASSET_PATH");
+    let assets = Rc::new(AssetManager::new(
+        Rc::new(UnusedFactory),
+        Rc::new(packfs::init_virtual_fs(std::path::Path::new(&path), None)),
+    ));
+    let data = assets.stats_data();
+    for (map, block, id, item, special) in [
+        ("M02", "1", 38, 6004, true),
+        ("M02", "2", 7, 6002, true),
+        ("M03", "1", 58, 6027, true),
+        ("M01", "1", 17, 6226, false),
+    ] {
+        let root = assets.load_scn(map, block);
+        let component = root.get_component(IScnSceneComponent::uuid()).unwrap();
+        component.on_loading();
+        let component = component.query_interface::<IScnSceneComponent>().unwrap();
+        let scene = component.inner::<ScnScene>();
+        let entity = scene.get_root_object(id).unwrap();
+        let mut saved = PersistentState::new("OpenPAL3".into());
+        scene.snapshot_mechanisms(&mut saved);
+        let records = saved.mechanism_states(map, block).unwrap();
+        assert!(records.contains_key(&(id as u16)));
+        assert!(saved.grant_world_item(6202, &data));
+        scene.restore_mechanisms(&saved);
+        assert!(entity.visible());
+        assert!(saved.grant_world_item(item, &data));
+        scene.restore_mechanisms_except(&saved, &[id as u16]);
+        assert!(entity.visible());
+        scene.restore_mechanisms(&saved);
+        assert_eq!(entity.visible(), !special, "{map}/{block} object {id}");
+        assert_eq!(saved.inventory().quantity(item as u32), 1);
+        assert!(scene.take_pickup_rewards().is_empty());
+    }
+}
+
+#[test]
 fn ground_pickup_queues_reward_once_hides_and_persists_claim() {
     let mut pickup = node(41, 41, u16::MAX);
     pickup.ladder_nav_coord1.0 = 6601;

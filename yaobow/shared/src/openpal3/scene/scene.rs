@@ -367,6 +367,22 @@ impl ScnScene {
                 }
             }
         }
+        // PAL3 0x42bb04..0x42bb43 checks the bag after copying a saved
+        // type-24 treasure. Hide it without triggering a pickup or reward.
+        if self.asset_mgr.game() == crate::GameType::PAL3
+            && let Some(saved) = saved
+        {
+            for node in &self.scn_file.nodes {
+                if node.node_type == 24
+                    && node.ladder_nav_coord1.1 == 1
+                    && saved.contains_key(&node.index)
+                    && !skip.contains(&node.index)
+                    && state.inventory().contains(node.ladder_nav_coord1.0 as u32)
+                {
+                    self.set_mechanism_active(node.index, false);
+                }
+            }
+        }
         self.sync_platform_objects();
     }
 
