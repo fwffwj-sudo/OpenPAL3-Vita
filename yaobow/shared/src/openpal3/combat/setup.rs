@@ -236,6 +236,50 @@ impl BattleSetup {
     }
 }
 
+// OpenPAL3 99ff2c94, verified against the PAL3 1.04 CRT and 0x4ed170.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormationError {
+    TooManyEnemies,
+    EmptyPalette,
+}
+
+/// Native 0x4118d0/0x569020 ordinary formation, before combat slot shuffling.
+/// The caller supplies the EXE CRT stream, not the separate combat RNG.
+pub fn generate_ordinary_enemy_slots(
+    count: u8,
+    palette: [u32; 3],
+    crt_seed: &mut u32,
+) -> Result<[Option<u32>; 6], FormationError> {
+    let mut crt = CombatRng::new(*crt_seed);
+    let result = draw_ordinary_enemies(count, palette, &mut crt);
+    *crt_seed = crt.state();
+    result
+}
+
+pub(crate) fn draw_ordinary_enemies(
+    count: u8,
+    palette: [u32; 3],
+    crt: &mut CombatRng,
+) -> Result<[Option<u32>; 6], FormationError> {
+    if count > 6 {
+        return Err(FormationError::TooManyEnemies);
+    }
+    let mut choices = [0; 3];
+    let mut choice_count = 0;
+    for id in palette.into_iter().filter(|&id| id != 0) {
+        choices[choice_count] = id;
+        choice_count += 1;
+    }
+    if count != 0 && choice_count == 0 {
+        return Err(FormationError::EmptyPalette);
+    }
+    let mut enemies = [None; 6];
+    for slot in &mut enemies[..usize::from(count)] {
+        *slot = Some(choices[crt.next_u15() as usize % choice_count]);
+    }
+    Ok(enemies)
+}
+
 /// Native 0x4ed170 ordinary-encounter permutation: 100 pairs of slot draws,
 /// including empty slots and self-swaps. Scripted/fixed formations skip it.
 pub fn shuffle_enemy_slots(enemies: &mut [Option<u32>; 6], rng: &mut CombatRng) {
