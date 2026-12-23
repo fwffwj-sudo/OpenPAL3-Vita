@@ -1,4 +1,4 @@
-//! Save on the transition tick. An extra frame would mask stale snapshots.
+//! Capture the immediate result of a transition before another tick can mask a stale save.
 use super::*;
 use crate::scripting::sce::{SceCommand, commands::SceCommandRoleSetLayer};
 
@@ -152,5 +152,135 @@ fn shipped_ladder_saves_the_landing_even_without_a_layer_change() {
             );
             check_layer(&route, slot.app(), expected_layer);
         }
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_shop_cancel_held_confirm_and_reload_apply_each_trade_once() {
+    use crate::scripting::sce::commands::SceCommandOpenShop;
+
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let mut seed = PersistentState::new(slot.app().into());
+        seed.set_scene_name("M01".into(), "3".into());
+        let data = assets.stats_data();
+        seed.stats_mut().fill_all_resources(&data);
+        seed.add_money(1000);
+        assert!(seed.grant_world_item(6306, &data));
+        assert!(seed.grant_world_item(6202, &data));
+        seed.try_save(1).unwrap();
+        let load =
+            || Route::load_with_audio(slot.app(), assets, ui, "wg005", Default::default(), NoHooks);
+        let route = load();
+        let open = || {
+            let mut shop = SceCommandOpenShop::new(r"DealScript\dragShop\q01drag.txt".into());
+            shop.initialize(
+                route.manager.clone(),
+                route.director.sce_vm_mut().state_mut(),
+            );
+            shop
+        };
+        let frame = |shop: &mut SceCommandOpenShop| {
+            let shop = std::cell::RefCell::new(shop);
+            let closed = std::cell::Cell::new(false);
+            ui.update(1. / 30., |frame| {
+                closed.set(shop.borrow_mut().update(
+                    route.manager.clone(),
+                    frame,
+                    route.director.sce_vm_mut().state_mut(),
+                    1. / 30.,
+                ));
+            });
+            route.input.borrow().end_frame();
+            closed.get()
+        };
+        let state = || {
+            route
+                .director
+                .sce_vm()
+                .global_state()
+                .persistent_state()
+                .clone()
+        };
+        let before = state().battle_fields();
+        let mut shop = open();
+        assert!(!frame(&mut shop));
+        route.input.borrow().tap(Key::GamePadEast);
+        route.input.borrow().tap(Key::GamePadSouth);
+        assert!(frame(&mut shop));
+        assert_eq!(state().battle_fields(), before);
+
+        let mut shop = open();
+        route.input.borrow().press_down(Key::GamePadEast);
+        assert!(!frame(&mut shop));
+        route.input.borrow().release(Key::GamePadEast);
+        assert!(!frame(&mut shop));
+        assert_eq!(state().battle_fields(), before);
+        route.input.borrow().tap(Key::GamePadDPadRight);
+        assert!(!frame(&mut shop));
+        route.input.borrow().press_down(Key::GamePadEast);
+        for _ in 0..3 {
+            assert!(!frame(&mut shop));
+        }
+        route.input.borrow().release(Key::GamePadEast);
+        route.input.borrow().tap(Key::Escape);
+        assert!(frame(&mut shop));
+
+        assert_eq!(data.item(6201).unwrap().price, 50);
+        let purchased = state();
+        assert_eq!(purchased.money(), 900);
+        assert_eq!(
+            purchased
+                .inventory()
+                .stacks()
+                .iter()
+                .map(|i| (i.id, i.count))
+                .collect::<Vec<_>>(),
+            [(6306, 1), (6202, 1), (6201, 2)]
+        );
+        purchased.try_save(1).unwrap();
+        assert_eq!(
+            PersistentState::try_load(slot.app(), 1)
+                .unwrap()
+                .battle_fields(),
+            purchased.battle_fields()
+        );
+
+        // Sell the whole last row and hold confirm while the selection moves
+        // back to 6202. The new row must not receive a second confirmation.
+        let mut shop = open();
+        assert!(!frame(&mut shop));
+        for key in [
+            Key::GamePadWest,
+            Key::GamePadDPadDown,
+            Key::GamePadDPadDown,
+            Key::GamePadDPadRight,
+        ] {
+            route.input.borrow().tap(key);
+            assert!(!frame(&mut shop));
+        }
+        route.input.borrow().press_down(Key::GamePadEast);
+        for _ in 0..3 {
+            assert!(!frame(&mut shop));
+        }
+        route.input.borrow().release(Key::GamePadEast);
+        route.input.borrow().tap(Key::GamePadSouth);
+        assert!(frame(&mut shop));
+        let mut expected = before;
+        expected.money = 950;
+        assert_eq!(state().battle_fields(), expected);
+        state().try_save(1).unwrap();
+        drop(route);
+        let restored = load();
+        assert_eq!(
+            restored
+                .director
+                .sce_vm()
+                .global_state()
+                .persistent_state()
+                .battle_fields(),
+            expected
+        );
     });
 }
