@@ -1,5 +1,9 @@
 //! PC manual selection, quick attack and command history. A backup is the
 //! 44-byte selection, never the allocated queue handle or the live task.
+#[cfg(test)]
+#[path = "party_command_tests.rs"]
+mod tests;
+
 use super::{
     ACTOR_SLOTS, ActionId, AttackMarkers, BattleCommands, CastKind, CommandError, CommandKind,
     PendingSpell, SpellTargets,

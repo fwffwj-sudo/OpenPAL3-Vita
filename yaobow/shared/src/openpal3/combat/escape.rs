@@ -387,3 +387,446 @@ impl BattleCommands {
         events
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{EscapeEvent::*, *};
+    use crate::openpal3::{
+        combat::{
+            battle::{BattleState, PhysicalActor},
+            timeline::Opening,
+        },
+        states::stats::{Attributes, Resources},
+    };
+
+    const IDLE: [bool; ACTOR_SLOTS] = [true; ACTOR_SLOTS];
+
+    fn fixture(seed: u32, level: i32, luck: i32, speed: i32) -> BattleCommands {
+        fixture_with_hp(seed, level, luck, speed, 300)
+    }
+
+    fn fixture_with_hp(seed: u32, level: i32, luck: i32, speed: i32, hp: i32) -> BattleCommands {
+        let make = |level, luck, speed| {
+            PhysicalActor::new(
+                level,
+                Attributes {
+                    hp: 300,
+                    speed,
+                    luck,
+                    ..Default::default()
+                },
+                Resources {
+                    hp: 300,
+                    ..Default::default()
+                },
+            )
+        };
+        let mut actors = std::array::from_fn(|_| None);
+        actors[0] = Some(make(level, luck, speed));
+        actors[0].as_mut().unwrap().vitals.current.hp = hp;
+        actors[1] = Some(make(10, 6, 8));
+        actors[10] = Some(make(10, 6, 3));
+        BattleCommands::new(BattleState::new(actors, Opening::PartyReady, seed, 0))
+    }
+
+    fn arm(cmd: &mut BattleCommands, id: ActionId) {
+        assert_eq!(cmd.advance_escapes(IDLE), [Prepare { id, source: 0 }]);
+        assert!(cmd.finish_escape_group(id, true));
+        assert!(!cmd.trigger_escape(id));
+        cmd.battle
+            .timeline_mut()
+            .set_progress(0, 0, READY_THRESHOLD, true);
+        assert_eq!(cmd.advance_escapes(IDLE), [Attempt { id, source: 0 }]);
+        assert!(cmd.trigger_escape(id));
+        assert!(!cmd.trigger_escape(id));
+    }
+
+    #[test]
+    fn manual_escape_preserves_progress_and_requires_both_readiness_and_group_completion() {
+        for (speed, rate) in [(3, 44), (8, 84), (30, 4)] {
+            let mut c = fixture(1, 10, 6, speed);
+            c.battle
+                .timeline_mut()
+                .set_progress(0, READY_THRESHOLD, 103, false);
+            let id = c.queue_escape(0).unwrap();
+            assert!(!c.is_ready(0));
+            assert_eq!(c.queue_escape(0), Err(CommandError::Busy));
+            assert_eq!(c.advance_escapes(IDLE), [Prepare { id, source: 0 }]);
+            let meter = c.battle.timeline().meter(0).unwrap();
+            assert_eq!(
+                (meter.ready, meter.action, meter.action_rate),
+                (0, 103, rate)
+            );
+            assert!(meter.preparing && !meter.held());
+            assert!(c.finish_escape_group(id, true));
+            assert!(c.advance_escapes(IDLE).is_empty());
+            c.battle.timeline_mut().set_progress(0, 0, 11500, true);
+            assert_eq!(c.advance_escapes(IDLE), [Attempt { id, source: 0 }]);
+            assert!(c.battle.timeline().meter(0).unwrap().held());
+            assert!(c.advance_escapes(IDLE).is_empty());
+            assert_eq!(c.battle.rng().draws(), 0);
+        }
+    }
+
+    #[test]
+    fn ghost_water_repeats_per_target_but_story_rejection_posts_only_notices() {
+        for blocked in [true, false] {
+            let mut c = fixture(1, 10, 6, 8);
+            c.set_escape_blocked(blocked);
+            c.battle.timeline_mut().reset_progress(0);
+            let a = c.queue_ghost_escape(0, 8).unwrap();
+            let b = c.queue_ghost_escape(0, 10).unwrap();
+            assert_ne!(a, b);
+            let first = c.advance_escapes(IDLE);
+            if blocked {
+                assert_eq!(
+                    first,
+                    [Notice {
+                        source: 0,
+                        success: false
+                    }; 2]
+                );
+                assert_eq!(c.battle.rng().draws(), 0);
+                assert!(!c.escape_busy(0));
+                assert!(!c.battle.escape_forced);
+                assert_eq!(c.battle.timeline().meter(0).unwrap().action, 0);
+                continue;
+            }
+            assert_eq!(
+                first,
+                [Prepare { id: a, source: 0 }, Prepare { id: b, source: 0 }]
+            );
+            assert_eq!(
+                c.battle.timeline().meter(0).unwrap().action,
+                READY_THRESHOLD
+            );
+            for id in [a, b] {
+                assert!(c.finish_escape_group(id, true));
+                assert_eq!(c.advance_escapes(IDLE), [Attempt { id, source: 0 }]);
+                assert!(c.trigger_escape(id));
+                let e = c.advance_escapes(IDLE);
+                assert_eq!(
+                    e[0],
+                    Notice {
+                        source: 0,
+                        success: true
+                    }
+                );
+                assert!(matches!(e[1], Depart { id: current, source: 0, .. } if current == id));
+            }
+            assert_eq!(c.battle.rng().draws(), 2);
+            for id in [a, b] {
+                assert!(c.finish_escape_group(id, true));
+                assert_eq!(
+                    c.advance_escapes(IDLE),
+                    [Finished {
+                        id,
+                        source: 0,
+                        success: true
+                    }]
+                );
+                assert!(!c.finish_escape_group(id, true));
+            }
+            assert!(!c.escape_busy(0));
+        }
+    }
+
+    #[test]
+    fn roll_precedes_force_and_final_story_veto_and_only_positive_chance_draws() {
+        for (level, luck, force, blocked, success, draws) in [
+            (10, 6, false, false, true, 1),
+            (10, 6, true, true, false, 1),
+            (8, 9, false, false, false, 0),
+            (8, 9, true, false, true, 0),
+            (8, 9, true, true, false, 0),
+        ] {
+            let mut c = fixture(1, level, luck, 8);
+            let id = if force {
+                c.queue_ghost_escape(0, 10)
+            } else {
+                c.queue_escape(0)
+            }
+            .unwrap();
+            arm(&mut c, id);
+            c.set_escape_blocked(blocked);
+            let e = c.advance_escapes(IDLE);
+            assert_eq!(e[0], Notice { source: 0, success });
+            assert_eq!(e.len(), 1 + usize::from(success));
+            assert_eq!(c.battle.rng().draws(), draws);
+            assert!(c.finish_escape_group(id, true));
+            assert_eq!(
+                c.advance_escapes(IDLE),
+                [Finished {
+                    id,
+                    source: 0,
+                    success
+                }]
+            );
+            let m = c.battle.timeline().meter(0).unwrap();
+            assert_eq!(
+                (m.ready, m.action, m.preparing, m.held()),
+                (0, 0, false, success)
+            );
+            assert!(c.advance_escapes(IDLE).is_empty());
+        }
+    }
+
+    #[test]
+    fn repeated_positive_rolls_wait_for_idle_then_clear_other_party_orders() {
+        let mut c = fixture(1, 10, 6, 8);
+        let id = c.queue_escape(0).unwrap();
+        arm(&mut c, id);
+        let other = c.queue_escape(1).unwrap();
+        let mut busy = IDLE;
+        busy[0] = false;
+        assert_eq!(
+            c.advance_escapes(busy),
+            [
+                Notice {
+                    source: 0,
+                    success: true
+                },
+                Prepare {
+                    id: other,
+                    source: 1
+                },
+            ]
+        );
+        assert_eq!(
+            c.advance_escapes(busy),
+            [Notice {
+                source: 0,
+                success: true
+            }]
+        );
+        let slots = std::array::from_fn(|i| i < 2);
+        assert_eq!(
+            c.advance_escapes(IDLE),
+            [
+                Notice {
+                    source: 0,
+                    success: true
+                },
+                Depart {
+                    id,
+                    source: 0,
+                    slots
+                },
+                Cancelled {
+                    id: other,
+                    source: 1
+                },
+            ]
+        );
+        assert_eq!(c.battle.rng().draws(), 3);
+        assert!(c.battle.timeline().paused());
+        let ally = c.battle.timeline().meter(1).unwrap();
+        assert_eq!((ally.ready, ally.action, ally.held()), (0, 0, true));
+        assert!(!c.battle.timeline().meter(10).unwrap().held());
+        assert!(!c.escape_busy(1));
+    }
+
+    #[test]
+    fn interrupted_escape_releases_after_the_prepare_group_without_a_roll() {
+        let mut c = fixture(1, 10, 6, 8);
+        let id = c.queue_escape(0).unwrap();
+        assert_eq!(c.advance_escapes(IDLE), [Prepare { id, source: 0 }]);
+        c.battle.timeline_mut().reset_progress(0);
+        assert!(c.advance_escapes(IDLE).is_empty());
+        assert!(c.finish_escape_group(id, true));
+        assert_eq!(
+            c.advance_escapes(IDLE),
+            [
+                Notice {
+                    source: 0,
+                    success: false
+                },
+                Cancelled { id, source: 0 },
+            ]
+        );
+        assert_eq!(c.battle.rng().draws(), 0);
+        assert!(!c.escape_busy(0));
+        assert!(!c.trigger_escape(id));
+    }
+
+    #[test]
+    fn only_the_active_group_polls_its_attempt_and_may_cancel_the_other_source() {
+        let mut c = fixture(1, 10, 6, 8);
+        let first = c.queue_escape(0).unwrap();
+        let second = c.queue_escape(1).unwrap();
+        assert_eq!(
+            c.advance_escape_orders(),
+            [
+                Prepare {
+                    id: first,
+                    source: 0
+                },
+                Prepare {
+                    id: second,
+                    source: 1
+                },
+            ]
+        );
+        for (source, id) in [first, second].into_iter().enumerate() {
+            assert!(c.finish_escape_group(id, true));
+            c.battle
+                .timeline_mut()
+                .set_progress(source, 0, READY_THRESHOLD, true);
+        }
+        assert_eq!(
+            c.advance_escape_orders(),
+            [
+                Attempt {
+                    id: first,
+                    source: 0
+                },
+                Attempt {
+                    id: second,
+                    source: 1
+                },
+            ]
+        );
+        assert!(c.trigger_escape(first));
+        assert!(c.poll_escape_attempt(second, true).is_empty());
+        assert!(c.trigger_escape(second));
+        assert!(c.advance_escape_orders().is_empty());
+        assert_eq!(c.battle.rng().draws(), 0);
+        assert_eq!(
+            c.poll_escape_attempt(first, false),
+            [Notice {
+                source: 0,
+                success: true
+            }]
+        );
+        assert!(c.advance_escape_orders().is_empty());
+        assert_eq!(c.battle.rng().draws(), 1);
+        let slots = std::array::from_fn(|s| s < 2);
+        assert_eq!(
+            c.poll_escape_attempt(second, true),
+            [
+                Notice {
+                    source: 1,
+                    success: true
+                },
+                Depart {
+                    id: second,
+                    source: 1,
+                    slots
+                },
+                Cancelled {
+                    id: first,
+                    source: 0
+                },
+            ]
+        );
+        assert!(c.poll_escape_attempt(first, true).is_empty());
+        assert!(c.poll_escape_attempt(second, true).is_empty());
+        assert!(c.finish_escape_group(second, true));
+        assert!(c.poll_escape_attempt(second, true).is_empty());
+        assert_eq!(
+            c.advance_escape_orders(),
+            [Finished {
+                id: second,
+                source: 1,
+                success: true
+            },]
+        );
+        assert_eq!(c.battle.rng().draws(), 2);
+    }
+
+    #[test]
+    fn fire_tick_clears_a_charged_escape_but_ghost_water_still_dispatches_living_allies() {
+        for forced in [false, true] {
+            for hp in [1, 300] {
+                let mut c = fixture_with_hp(1, 10, 6, 8, hp);
+                assert!(c.battle.set_poison(0, 3, true).unwrap());
+                let id = if forced {
+                    c.queue_ghost_escape(0, 10)
+                } else {
+                    c.queue_escape(0)
+                }
+                .unwrap();
+                assert_eq!(c.advance_escapes(IDLE), [Prepare { id, source: 0 }]);
+                c.battle
+                    .timeline_mut()
+                    .set_progress(0, 0, READY_THRESHOLD, true);
+                assert!(c.battle.escape_preparation[0]);
+                let ticks = c.battle.process_turn_effects(0).unwrap();
+                assert_eq!(ticks[0].requested_hp_change, -15);
+                assert_eq!(ticks[0].hp_change, -hp.min(15));
+                let meter = c.battle.timeline().meter(0).unwrap();
+                assert_eq!((meter.ready, meter.action, meter.preparing), (0, 0, false));
+                c.battle.normalize_resources();
+                assert!(c.advance_escapes(IDLE).is_empty());
+                assert!(c.finish_escape_group(id, true));
+                if forced {
+                    assert_eq!(c.advance_escapes(IDLE), [Attempt { id, source: 0 }]);
+                    assert!(c.trigger_escape(id));
+                    let slots = std::array::from_fn(|s| s == 1 || (s == 0 && hp > 15));
+                    assert_eq!(
+                        c.advance_escapes(IDLE),
+                        [
+                            Notice {
+                                source: 0,
+                                success: true
+                            },
+                            Depart {
+                                id,
+                                source: 0,
+                                slots
+                            },
+                        ]
+                    );
+                    assert_eq!(c.battle.rng().draws(), 1);
+                } else {
+                    assert_eq!(
+                        c.advance_escapes(IDLE),
+                        [
+                            Notice {
+                                source: 0,
+                                success: false
+                            },
+                            Cancelled { id, source: 0 },
+                        ]
+                    );
+                    assert_eq!(c.battle.rng().draws(), 0);
+                }
+                assert!(!c.battle.escape_preparation[0]);
+            }
+        }
+    }
+
+    #[test]
+    fn fire_damage_after_the_attempt_begins_no_longer_cancels_escape() {
+        let mut c = fixture(1, 10, 6, 8);
+        let id = c.queue_escape(0).unwrap();
+        arm(&mut c, id);
+        assert!(!c.battle.escape_preparation[0]);
+        assert!(c.battle.set_poison(0, 3, true).unwrap());
+        assert_eq!(c.battle.process_turn_effects(0).unwrap()[0].hp_change, -15);
+        let meter = c.battle.timeline().meter(0).unwrap();
+        assert_eq!(
+            (meter.action, meter.preparing, meter.held()),
+            (READY_THRESHOLD, true, true)
+        );
+        assert!(matches!(
+            c.advance_escapes(IDLE).last(),
+            Some(Depart { .. })
+        ));
+    }
+
+    #[test]
+    fn cancellation_does_not_convert_a_stale_escape_signal_into_a_new_order() {
+        let mut c = fixture(1, 10, 6, 8);
+        let id = c.queue_escape(0).unwrap();
+        arm(&mut c, id);
+        c.cancel_escape_for(0);
+        let new = c.queue_ghost_escape(0, 10).unwrap();
+        assert_ne!(id, new);
+        assert!(!c.finish_escape_group(id, true));
+        assert_eq!(c.advance_escapes(IDLE), [Prepare { id: new, source: 0 }]);
+        assert!(c.finish_escape_group(new, false));
+        assert_eq!(c.advance_escapes(IDLE), [Cancelled { id: new, source: 0 }]);
+        assert_eq!(c.battle.rng().draws(), 0);
+    }
+}
