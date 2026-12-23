@@ -144,6 +144,11 @@ impl AnimatedMeshComponent {
         manager.restart();
     }
 
+    /// Borrow the key table without touching renderer event latches or observers.
+    pub fn animation_events(&self) -> std::cell::Ref<'_, [AnimationEvent]> {
+        std::cell::Ref::map(self.animation_events.borrow(), |manager| manager.events())
+    }
+
     pub fn set_capture_animation_events(&self, enabled: bool) {
         self.animation_events
             .borrow_mut()
