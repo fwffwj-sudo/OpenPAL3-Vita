@@ -203,6 +203,10 @@ struct MagicSwordStats {
     element: i32,
     spell_id: u32,
     charge_per_marker: i32,
+    // The native save copies 0xc047a4 as a dword. Preserve the full float
+    // for round trips and equality checks on pending settlement snapshots.
+    charge_bits: u32,
+    cultivation: i32,
 }
 
 impl Default for MagicSwordStats {
@@ -213,6 +217,8 @@ impl Default for MagicSwordStats {
             element: 3,
             spell_id: 2224,
             charge_per_marker: 10,
+            charge_bits: 0,
+            cultivation: 0,
         }
     }
 }
@@ -238,6 +244,18 @@ impl StatsState {
             self.magic_sword.spell_id,
             self.magic_sword.charge_per_marker,
         )
+    }
+
+    pub(crate) fn magic_sword_charge(&self) -> f32 {
+        f32::from_bits(self.magic_sword.charge_bits)
+    }
+
+    pub(crate) fn set_magic_sword_charge(&mut self, charge: f32) {
+        self.magic_sword.charge_bits = charge.to_bits();
+    }
+
+    pub(crate) fn magic_sword_cultivation(&self) -> i32 {
+        self.magic_sword.cultivation
     }
 
     pub fn hazard_damage(
