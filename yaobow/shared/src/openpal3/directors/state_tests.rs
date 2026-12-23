@@ -24,6 +24,53 @@ fn check_layer(route: &Route, app: &str, expected: usize) {
 
 #[test]
 #[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_bishan_victory_publishes_the_encounter_with_the_reward() {
+    check_bishan_return(false);
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_bishan_escape_publishes_the_encounter_without_a_kill_reward() {
+    check_bishan_return(true);
+}
+
+fn check_bishan_return(escape: bool) {
+    let slot = TestSlot::new();
+    let path = slot.0.join("Save/1.json");
+    // Let the battle release its ImGui context before rebuilding the field.
+    let expected = crate::openpal3::combat::trial::save_bishan_encounter_return(escape, &path);
+    let check = |saved: &PersistentState| {
+        assert_eq!(saved.battle_fields(), expected.battle_fields());
+        assert_eq!(
+            saved.scene_encounters("M01", "1"),
+            expected.scene_encounters("M01", "1")
+        );
+        assert!(saved.encountered_enemies().eq(expected.encountered_enemies()));
+    };
+    with_scene_assets(|assets, ui| {
+        for _ in 0..2 {
+            check(&PersistentState::try_load(slot.app(), 1).unwrap());
+            let route =
+                Route::load_with_audio(slot.app(), assets, ui, "wg005", Default::default(), NoHooks);
+            let component = route.manager.scn_scene().unwrap();
+            let scene = component.inner::<ScnScene>();
+            for (id, enabled) in [(11, false), (13, true)] {
+                let entity = scene.get_role_entity(id).unwrap();
+                assert_eq!(entity.visible(), enabled);
+                let controller = RoleController::get_role_controller(entity).unwrap();
+                assert_eq!(controller.inner::<RoleController>().is_active(), enabled);
+            }
+            let state = route.director.sce_vm();
+            let saved = state.global_state().persistent_state();
+            check(&saved);
+            saved.try_save(1).unwrap();
+        }
+    });
+    check(&PersistentState::try_load(slot.app(), 1).unwrap());
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
 fn shipped_layer_transition_is_saved_before_the_next_tick() {
     with_scene_assets(|assets, ui| {
         let slot = TestSlot::new();

@@ -1374,6 +1374,9 @@ fn recovery_effect(item: &ItemDefinition) -> Option<RecoveryEffect> {
 pub(crate) static TRIAL_UI: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
+pub(crate) use tests::save_bishan_encounter_return;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::openpal3::{
@@ -2110,19 +2113,10 @@ mod tests {
         scenes.unload_all_scenes();
     }
 
-    #[test]
-    #[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
-    fn shipped_bishan_victory_publishes_the_encounter_with_the_reward() {
-        run_bishan_encounter(false);
-    }
-
-    #[test]
-    #[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
-    fn shipped_bishan_escape_publishes_the_encounter_without_a_kill_reward() {
-        run_bishan_encounter(true);
-    }
-
-    fn run_bishan_encounter(escape: bool) {
+    pub(crate) fn save_bishan_encounter_return(
+        escape: bool,
+        path: &std::path::Path,
+    ) -> PersistentState {
         let _ui = TRIAL_UI.lock().unwrap_or_else(|error| error.into_inner());
         let assets = Rc::new(AssetManager::new(
             Rc::new(UnusedFactory),
@@ -2142,6 +2136,9 @@ mod tests {
         scenes.push_scene(assets.load_scn("M01", "1"));
         let component = scenes.scn_scene().unwrap();
         let scene = component.inner::<ScnScene>();
+        let position = scene.get_role_entity(11).unwrap().transform().borrow().position();
+        save.set_position(position);
+        scene.bind_current_roles(&mut save);
         scene.snapshot_mechanisms(&mut save);
         let money = save.money();
         let active = |s: &PersistentState| s.scene_encounters("M01", "1").unwrap()[&11];
@@ -2205,12 +2202,11 @@ mod tests {
         }
         assert!(!scene.get_role_entity(11).unwrap().visible());
         assert!(!active(&settled));
-        let slot: PersistentState =
-            serde_json::from_slice(&serde_json::to_vec(&*settled).unwrap()).unwrap();
-        assert_eq!(slot.battle_fields(), settled.battle_fields());
-        assert!(!active(&slot));
-        assert!(slot.scene_encounters("M01", "1").unwrap()[&13]);
+        assert!(settled.scene_encounters("M01", "1").unwrap()[&13]);
+        settled.save_to_path(path).unwrap();
+        let expected = settled.clone();
         scenes.unload_all_scenes();
+        expected
     }
 
     #[test]
