@@ -1,4 +1,4 @@
-//! Drive Q01 door 5 and its merchant using normal field input. Only InTeam is injected.
+//! Visit two pharmacies using normal field input. Only InTeam is injected.
 use super::*;
 
 #[test]
@@ -17,7 +17,7 @@ fn shipped_q01_pharmacy_purchase_and_party_survive_store_exit_and_reentry() {
         seed.add_favor(5, 7);
         seed.set_sword_enabled(true);
         seed.set_handbook_enabled(false);
-        let restored = q01_pharmacy(assets, ui, seed);
+        let restored = visit_pharmacy(assets, ui, seed, &Q01);
         assert_eq!(restored.money(), 201);
         assert_eq!(
             restored
@@ -35,10 +35,85 @@ fn shipped_q01_pharmacy_purchase_and_party_survive_store_exit_and_reentry() {
     });
 }
 
-fn q01_pharmacy(
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_q07_pharmacy_reloads_both_paid_and_insufficient_funds_visits() {
+    with_scene_assets(|assets, ui| {
+        for (money, balance, count) in [(281, 1, 2), (272, 272, 1)] {
+            let mut seed = PersistentState::new("OpenPAL3".into());
+            let data = assets.stats_data();
+            seed.stats_mut().fill_all_resources(&data);
+            seed.add_money(money);
+            for id in [6306, 6202, 6227] {
+                assert!(seed.grant_world_item(id, &data));
+            }
+            seed.set_global(i16::MIN, 40500);
+            let restored = visit_pharmacy(assets, ui, seed, &Q07);
+            assert_eq!(restored.money(), balance);
+            assert_eq!(
+                restored
+                    .inventory()
+                    .stacks()
+                    .iter()
+                    .map(|s| (s.id, s.count))
+                    .collect::<Vec<_>>(),
+                [(6306, 1), (6202, count), (6227, 1)]
+            );
+        }
+    });
+}
+
+struct Pharmacy {
+    map: &'static str,
+    street: &'static str,
+    room: &'static str,
+    start: [f32; 3],
+    enter_x: f32,
+    counter_x: f32,
+    exit_x: f32,
+    enter: u32,
+    exit: u32,
+    row: usize,
+    item: u32,
+    price: i32,
+}
+
+// Start in the middle of the street cell used by each exit script.
+const Q01: Pharmacy = Pharmacy {
+    map: "Q01",
+    street: "b",
+    room: "bn03",
+    start: [987.5696, 102.27673, -90.6914], // NAV (278, 183)
+    enter_x: 281.,
+    counter_x: 18.5,
+    exit_x: 3.,
+    enter: 171,
+    exit: 172,
+    row: 1,
+    item: 6205,
+    price: 80,
+};
+const Q07: Pharmacy = Pharmacy {
+    map: "Q07",
+    street: "q07",
+    room: "n09",
+    start: [-866.64905, -83.97195, 275.823], // NAV (75, 138)
+    enter_x: 72.,
+    // One cell farther east the other customer (1209) is closer.
+    counter_x: 11.5,
+    exit_x: 22.,
+    enter: 675,
+    exit: 676,
+    row: 0,
+    item: 6202,
+    price: 280,
+};
+
+fn visit_pharmacy(
     assets: &Rc<AssetManager>,
     ui: &Rc<UiManager>,
     mut expected: PersistentState,
+    route_data: &Pharmacy,
 ) -> PersistentState {
     use crate::scripting::sce::{SceCommand, commands::SceCommandInTeam};
     #[derive(Clone, Default)]
@@ -46,16 +121,29 @@ fn q01_pharmacy(
     impl SceProcHooks for Stops {
         fn proc_begin(&self, _: &str, _: u32, _: &mut GlobalState) {}
         fn proc_end(&self, _: &str, id: u32, _: &mut GlobalState) {
-            if matches!(id, 171 | 172 | 1401) {
+            if matches!(id, 171 | 172 | 675 | 676 | 1401) {
                 self.0.borrow_mut().push(id);
             }
         }
     }
     let slot = TestSlot::new();
     let stops = Stops::default();
-    // Start in the middle of the exit cell (278, 183) outside door 5.
-    expected.set_scene_name("Q01".into(), "b".into());
-    expected.set_position(Vec3::new(987.5696, 102.27673, -90.6914));
+    let Pharmacy {
+        map,
+        street,
+        room,
+        start: [x, y, z],
+        enter_x,
+        counter_x,
+        exit_x,
+        enter,
+        exit,
+        row,
+        item,
+        price,
+    } = *route_data;
+    expected.set_scene_name(map.into(), street.into());
+    expected.set_position(Vec3::new(x, y, z));
     expected.set_nav_layer(0);
     expected.save_to_path(&slot.0.join("Save/1.json")).unwrap();
     let load = || {
@@ -154,15 +242,20 @@ fn q01_pharmacy(
             route.tick(1. / 30.);
             route.input.borrow().end_frame();
         };
-        walk_x(route, 18.5);
+        walk_x(route, counter_x);
         tap(Key::F);
         for _ in 0..4 {
             route.tick(1. / 30.);
         }
-        assert!(route.director.sce_vm().is_busy());
+        assert_eq!(
+            route.director.sce_vm().state().context().current_proc_id(),
+            Some(1401)
+        );
         assert!(!route.director.can_save_here());
         if buy {
-            tap(Key::GamePadDPadDown);
+            for _ in 0..row {
+                tap(Key::GamePadDPadDown);
+            }
             tap(Key::GamePadEast);
         }
         tap(Key::GamePadSouth);
@@ -170,45 +263,43 @@ fn q01_pharmacy(
     };
 
     let route = load();
-    check(&route, &expected, "b");
+    check(&route, &expected, street);
     team(&route, &mut expected, 1, true);
-    walk_x(&route, 281.);
-    check(&route, &expected, "bn03");
+    walk_x(&route, enter_x);
+    check(&route, &expected, room);
     shop(&route, false);
-    check(&route, &expected, "bn03");
+    check(&route, &expected, room);
     shop(&route, true);
-    let previous = expected.inventory().quantity(6205);
-    let money = expected.money();
-    assert_eq!(assets.stats_data().item(6205).unwrap().price, 80);
-    assert!(expected.trade_shop_item(6205, 80, 1, true));
-    assert_eq!(
-        (expected.money(), expected.inventory().quantity(6205)),
-        (money - 80, previous + 1)
-    );
-    check(&route, &expected, "bn03");
+    assert_eq!(assets.stats_data().item(item).unwrap().price, price);
+    let affordable = expected.money() >= price;
+    assert_eq!(expected.trade_shop_item(item, price, 1, true), affordable);
+    check(&route, &expected, room);
     for _ in 0..2 {
         team(&route, &mut expected, 1, false);
     }
     let route = reload(route);
-    check(&route, &expected, "bn03");
+    check(&route, &expected, room);
     team(&route, &mut expected, 2, true);
-    walk_x(&route, 3.);
-    check(&route, &expected, "b");
+    walk_x(&route, exit_x);
+    check(&route, &expected, street);
     for _ in 0..2 {
         team(&route, &mut expected, 1, true);
     }
     let route = reload(route);
-    check(&route, &expected, "b");
+    check(&route, &expected, street);
     assert_ne!(
         expected.party().formation_slot(1),
         expected.party().formation_slot(2)
     );
-    walk_x(&route, 281.);
+    walk_x(&route, enter_x);
     shop(&route, false);
-    check(&route, &expected, "bn03");
-    walk_x(&route, 3.);
+    check(&route, &expected, room);
+    walk_x(&route, exit_x);
     let route = reload(route);
-    check(&route, &expected, "b");
-    assert_eq!(*stops.0.borrow(), [171, 1401, 1401, 172, 171, 1401, 172]);
+    check(&route, &expected, street);
+    assert_eq!(
+        *stops.0.borrow(),
+        [enter, 1401, 1401, exit, enter, 1401, exit]
+    );
     PersistentState::try_load(slot.app(), 1).unwrap()
 }
