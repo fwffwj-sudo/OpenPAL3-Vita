@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 const ROLE_COUNT: usize = 5;
+// PAL3 0x485cd0 writes the five outer positions and the center (6).
+const FORMATION_SLOTS: u8 = 6;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PartyState {
@@ -35,10 +37,13 @@ impl PartyState {
     }
 
     pub fn place_member(&mut self, role_id: i32, slot: u8) -> bool {
-        if !self.contains(role_id) || !(1..=ROLE_COUNT as u8).contains(&slot) {
+        if !self.contains(role_id) || !(1..=FORMATION_SLOTS).contains(&slot) {
             return false;
         }
         let role = role_id as usize;
+        if self.formation_slots[role] == slot {
+            return true;
+        }
         let other = self.members().find(|&other| {
             other != role_id && self.formation_slots[other as usize] == slot
         });
@@ -57,7 +62,7 @@ impl PartyState {
 
         // InTeam (0x4351a0) only allocates a slot on an absent -> present edge.
         if joined && !self.members[role] {
-            for slot in 1..=6 {
+            for slot in 1..=FORMATION_SLOTS {
                 let occupied = self
                     .members
                     .iter()

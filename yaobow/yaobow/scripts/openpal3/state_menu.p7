@@ -423,8 +423,8 @@ pub struct MenuState(
             if role >= 0 { c.text(x + 9.0, 89.0, role_name(role), true); }
         }
 
-        let xs: array<float> = [405.0, 485.0, 195.0, 341.0, 244.0];
-        let ys: array<float> = [186.0, 325.0, 325.0, 445.0, 186.0];
+        let xs: array<float> = [405.0, 485.0, 195.0, 341.0, 244.0, 340.0];
+        let ys: array<float> = [186.0, 325.0, 325.0, 445.0, 186.0, 308.0];
         let perimeter: array<int> = [0, 1, 3, 2, 4];
         c.ring(340.0, 308.0, 154.0, true, 0.026, 0.092, 0.105, 0.89);
         c.ring(340.0, 308.0, 155.0, false, 0.80, 0.69, 0.37, 0.70);
@@ -435,10 +435,7 @@ pub struct MenuState(
             c.line(xs[a], ys[a], xs[b], ys[b], 2.0, 0.65);
             c.line(xs[a], ys[a], 340.0, 308.0, 1.0, 0.24);
         }
-        c.ring(340.0, 308.0, 43.0, true, 0.032, 0.128, 0.148, 1.0);
-        c.ring(340.0, 308.0, 43.0, false, 0.87, 0.73, 0.38, 0.70);
-        c.text(321.0, 295.0, "阵形", true);
-        for i in Range(0, 5) {
+        for i in Range(0, 6) {
             let slot = i + 1;
             let x = xs[i];
             let y = ys[i];
@@ -459,7 +456,7 @@ pub struct MenuState(
             } else {
                 c.text(x - 18.0, y - 12.0, "空位", true);
             }
-            c.text(x - 27.0, y + 46.0, "阵位 " + int_str(slot), true);
+            c.text(x - 27.0, y + 46.0, if slot == 6 { "阵心 6" } else { "阵位 " + int_str(slot) }, true);
             if self.button(480 + i, over, press, release) {
                 game.place_member(self.role, slot);
             }

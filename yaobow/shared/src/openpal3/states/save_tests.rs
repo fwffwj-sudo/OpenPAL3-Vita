@@ -181,3 +181,32 @@ fn purchases_and_recruitment_resume_once_from_current_and_legacy_slots() {
         }
     }
 }
+
+#[test]
+fn center_swaps_only_present_members_and_reentry_uses_the_first_free_slot() {
+    let slot = Slot::new();
+    let mut state = PersistentState::new(PAL3_APP_NAME.into());
+    state.set_scene_name("Q03".into(), "q03".into());
+    for role in 1..5 {
+        assert!(state.party.set_in_team(role, true));
+    }
+    for invalid in [0, 7, 255] {
+        assert!(!state.party.place_member(0, invalid));
+    }
+    assert!(state.party.place_member(2, 6));
+    assert!(state.party.place_member(4, 6));
+    assert_eq!(state.party.formation_slot(2), Some(5));
+    assert_eq!(state.party.formation_slot(4), Some(6));
+    state = checkpoint(&slot, &state);
+    assert!(state.party.set_in_team(4, false));
+    assert!(!state.party.place_member(4, 2));
+    assert!(state.party.place_member(0, 6));
+    assert_eq!(state.party.formation_slot(4), Some(6));
+    state = checkpoint(&slot, &state);
+    assert!(state.party.set_in_team(4, true));
+    let loaded = checkpoint(&slot, &state);
+    assert_eq!(
+        [0, 1, 2, 3, 4].map(|r| loaded.party.formation_slot(r).unwrap()),
+        [6, 1, 5, 4, 2]
+    );
+}
