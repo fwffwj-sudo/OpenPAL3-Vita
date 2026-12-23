@@ -191,7 +191,7 @@ impl PersistentState {
         // serde_json can successfully encode non-finite floats as null. Check
         // the exact bytes with the loader before rotating either good copy.
         Self::decode_save(&content)?;
-        save_file::save(path, &content, |path| Self::read_save(path).is_ok())?;
+        save_file::save(path, &content, Self::read_save)?;
         Ok(())
     }
 
