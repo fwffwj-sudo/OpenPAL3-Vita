@@ -131,7 +131,7 @@ class PartyLive(ActorOrder):
         )
         self.positions = [*pos[:5], (center["x"], 0.0, center["z"]), *pos[5:]]
 
-    def start(self, k, scale=3, rank=1, seed=1):
+    def start(self, k, scale=3, rank=1, seed=1, *, guard=None):
         combo = k in self.comb
         sword = 2201 <= k <= 2224
         self.equip = list(EQUIP)
@@ -146,6 +146,9 @@ class PartyLive(ActorOrder):
                     item = ALT.get((pos, required), EQUIP[pos])
                     assert self.items[item][0x265] == required
                     self.equip[pos] = item
+        elif guard is not None:
+            assert not k and guard in TEAM
+            src, action = guard, 0
         elif sword:
             src = 0
             action = 0
@@ -180,7 +183,12 @@ class PartyLive(ActorOrder):
         self.put(HOST + 0x2C, MEM + 0x10000)
         self.put(HOST + 0x30, MEM + 0x10000)
         self.w(MEM + 0x10000, bytes(0xB000))
-        self.call(0x515C50, 0, this=HOST)
+        if guard is None:
+            self.call(0x515C50, 0, this=HOST)
+        else:
+            # 0x513840 precedes 0x515760. Its next-turn poison still
+            # sees the protection bit until the guard callback clears it.
+            assert self.word(HOST + 0x98) == 0x513840
         for i in TEAM:
             el = slot(i)
             self.put(el + 0x228, role[i])
@@ -270,13 +278,17 @@ class PartyLive(ActorOrder):
         self.w(METER + 0x1C4, b"\1\0\1")
         for i in ROSTER:
             self.call(0x4DB750, i, 11500 if i == src else 0, 0, 0, this=METER)
-            self.call(0x4DB920, i, int(i != src), this=METER)
+            self.call(0x4DB920, i, int(i != src or guard is not None), this=METER)
             self.put(model(i) + 0x19E8, bits(45.0 if i < 5 else -135.0))
             self.put(model(i) + 0x19EC, bits(45.0 if i < 5 else -135.0))
             self.put(model(i) + 0x1A08, self.token("flyup"))
             self.put(model(i) + 0x1A0C, self.token("flydown"))
         self.call(0x513600, bits(scale), this=HOST)
         self.seed(seed)
+        if guard is not None:
+            self.w(PACKET, packet(0x109, 0, src)[:-4] + bytes(4))
+            self.call(0x515B20, CALLBACK[0x109], 0, 0, 0, PACKET, this=HOST)
+            return src, 0x109, 0
         scope = self.magic[action][0x241] if action else 3
         dst = (
             1

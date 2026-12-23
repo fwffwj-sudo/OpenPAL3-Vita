@@ -49,11 +49,12 @@ pub struct GuardPresentation {
 impl GuardPresentation {
     pub fn preflight(battle: &BattleState, source: usize, entity: &ComRc<IEntity>) -> Result<()> {
         let actor = battle.actor(source).context("Missing guard actor")?;
-        if !matches!(source, 0 | 4)
+        // 0x515760 admits all five party slots. Poison does not prevent
+        // the queued z14 task from following a pending damage reaction.
+        if source >= 5
             || actor.vitals.removed
             || actor.unsupported_equipment
             || actor.unsupported_turn_effects
-            || actor.poison.active.contains(&true)
         {
             bail!("Unsupported guard actor");
         }
