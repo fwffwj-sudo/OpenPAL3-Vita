@@ -658,3 +658,55 @@ fn shipped_load_scene_commits_the_destination_layer_before_the_first_field_tick(
         assert_eq!([p.x, p.y, p.z], [restored.x, restored.y, restored.z]);
     });
 }
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_scripted_walk_and_run_publish_only_the_players_destination() {
+    use crate::scripting::sce::commands::{
+        SceCommandRoleMoveTo, SceCommandRolePathTo, SceCommandRoleSetPos,
+    };
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let mut seed = PersistentState::new(slot.app().into());
+        seed.set_scene_name("M01".into(), "3".into());
+        seed.try_save(1).unwrap();
+        let load =
+            || Route::load_with_audio(slot.app(), assets, ui, "wg005", Default::default(), NoHooks);
+        let route = load();
+        let run = |cmd: &mut dyn SceCommand| {
+            cmd.initialize(
+                route.manager.clone(),
+                route.director.sce_vm_mut().state_mut(),
+            );
+            let cmd = RefCell::new(cmd);
+            ui.update(1. / 30., |frame| {
+                assert!(cmd.borrow_mut().update(
+                    route.manager.clone(),
+                    frame,
+                    route.director.sce_vm_mut().state_mut(),
+                    0.5
+                ));
+            });
+        };
+        run(&mut SceCommandRoleSetPos::new(-1, 39, 94));
+        run(&mut SceCommandRoleSetPos::new(1, 39, 94));
+        for run_to in [false, true] {
+            for role in [1, if run_to { 0 } else { -1 }] {
+                if run_to {
+                    run(&mut SceCommandRoleMoveTo::new(role, 40, 95, 0));
+                } else {
+                    run(&mut SceCommandRolePathTo::new(role, 39, 95, 0));
+                }
+                check_layer(&route, slot.app(), 0);
+            }
+        }
+        let pos = route.director.controlled_role_position().unwrap();
+        let before = heading(&route);
+        check_heading(&route, [1., 0.]);
+        drop(route);
+        let route = load();
+        let restored = route.director.controlled_role_position().unwrap();
+        assert_eq!(Vec3::sub(&restored, &pos).norm(), 0.);
+        check_heading(&route, before);
+    });
+}
