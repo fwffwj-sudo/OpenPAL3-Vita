@@ -241,3 +241,5 @@ mod dock_tests;
 mod m23_tests;
 #[path = "state_tests.rs"]
 mod state_tests;
+#[path = "pharmacy_tests.rs"]
+mod pharmacy_tests;
