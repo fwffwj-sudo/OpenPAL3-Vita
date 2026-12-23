@@ -70,7 +70,8 @@ impl PersistentState {
     pub fn new(app_name: String) -> Self {
         // PAL3 0x4094c3..0x4094d9 initializes all six scores together.
         // Only seed a new game. Existing slots can legitimately contain zero.
-        let initial_favor = if app_name == PAL3_APP_NAME { 20 } else { 0 };
+        let pal3 = app_name == PAL3_APP_NAME;
+        let initial_favor = if pal3 { 20 } else { 0 };
         Self {
             app_name,
             global_vars: HashMap::new(),
@@ -87,7 +88,11 @@ impl PersistentState {
             thumbnail_png: None,
             stats: StatsState::default(),
             inventory: InventoryState::default(),
-            magic: MagicState::default(),
+            magic: if pal3 {
+                MagicState::new_pal3()
+            } else {
+                MagicState::default()
+            },
             encountered_enemies: BTreeSet::new(),
             sword_enabled: Some(false),
             handbook_enabled: Some(false),

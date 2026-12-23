@@ -250,6 +250,41 @@ fn center_swaps_only_present_members_and_reentry_uses_the_first_free_slot() {
 }
 
 #[test]
+fn absent_roles_start_trained_and_rejoining_never_resets_a_saved_cast_count() {
+    let slot = Slot::new();
+    let mut state = PersistentState::new(PAL3_APP_NAME.into());
+    state.set_scene_name("M01".into(), "1".into());
+    assert_eq!(state.party.members().collect::<Vec<_>>(), [0]);
+    for (role, spell, rank, casts) in [
+        (0, 301, 0, 0),
+        (1, 321, 0, 0),
+        (2, 4302, 0, 0),
+        (2, 311, 3, 45),
+        (3, 317, 3, 15),
+        (4, 306, 3, 45),
+        (4, 308, 0, 0),
+    ] {
+        let saved = state.magic.progress(role, spell).unwrap();
+        assert_eq!((saved.level, saved.uses), (rank, casts));
+    }
+    state.party.set_in_team(3, true);
+    state.magic.record_cast(3, 317);
+    state.party.set_in_team(3, false);
+    let mut state = checkpoint(&slot, &state);
+    state.party.set_in_team(3, true);
+    let state = checkpoint(&slot, &state);
+    let spell = state.magic.progress(3, 317).unwrap();
+    assert_eq!((spell.level, spell.uses), (3, 16));
+
+    // An earlier port may explicitly have empty lists for all absent roles.
+    let mut legacy = PersistentState::new("OpenPAL3A".into());
+    assert!(legacy.magic.progress(1, 321).is_none());
+    legacy.app_name = PAL3_APP_NAME.into();
+    legacy.set_scene_name("M01".into(), "1".into());
+    assert!(checkpoint(&slot, &legacy).magic.progress(1, 321).is_none());
+}
+
+#[test]
 fn spell_book_targeting_and_learning_survive_departure_and_reload() {
     use crate::openpal3::{loaders::stats::test_data_with_combat_items, menu_state::Pal3MenuState};
     use fileformats::pal3::gdb::{ItemDefinition, MagicDefinition};
@@ -342,7 +377,8 @@ fn shipped_spell_books_use_the_magic_role_mask_and_consume_once() {
             let mut state = PersistentState::new(PAL3_APP_NAME.into());
             state.party.set_in_team(role, true);
             state.inventory.add_stack(book, 2);
-            let expected = role != excluded && !(role == 0 && spell == 301);
+            let starter = [301, 321, 311, 316, 306][role as usize];
+            let expected = role != excluded && spell != starter;
             assert_eq!(state.can_use_item(role, book as i32, &data), expected);
             assert_eq!(state.use_item(role, book as i32, &data), expected);
             assert!(!state.use_item(role, book as i32, &data));
