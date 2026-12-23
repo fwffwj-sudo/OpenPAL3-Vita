@@ -33,6 +33,9 @@ pub struct RoleDefinition {
     pub stealable_item: u32,
     pub stealable_item_count: i16,
     pub qi_gain: i32,
+    /// Enemy attack and hit sound indices. Native 0x553514 truncates these floats.
+    pub melee_sound: f32,
+    pub reaction_sound: f32,
     pub money: i16,
     pub reward_item: u32,
     pub reward_item_count: i16,
@@ -90,6 +93,8 @@ pub fn read_roles(bytes: &[u8]) -> io::Result<Vec<RoleDefinition>> {
                 stealable_item: integer(0x34c) as u32,
                 stealable_item_count: i16::from_le_bytes(record[0x350..0x352].try_into().unwrap()),
                 qi_gain: integer(0x30c),
+                melee_sound: f32::from_le_bytes(record[0x310..0x314].try_into().unwrap()),
+                reaction_sound: f32::from_le_bytes(record[0x314..0x318].try_into().unwrap()),
                 // Native settlement 0x4fb3f0 sign-extends this field.
                 money: i16::from_le_bytes(record[0x352..0x354].try_into().unwrap()),
                 reward_item: integer(0x338) as u32,
@@ -443,6 +448,8 @@ mod tests {
         record[0x2ac + 22] = 1;
         record[0x2c5] = 1;
         record[0x30c..0x310].copy_from_slice(&8i32.to_le_bytes());
+        record[0x310..0x314].copy_from_slice(&132f32.to_le_bytes());
+        record[0x314..0x318].copy_from_slice(&36f32.to_le_bytes());
         record[0x350..0x352].copy_from_slice(&123i16.to_le_bytes());
         record[0x340..0x344].copy_from_slice(&6523u32.to_le_bytes());
         record[0x344..0x348].copy_from_slice(&310u32.to_le_bytes());
@@ -460,6 +467,7 @@ mod tests {
         );
         assert_eq!(role.attributes, attributes);
         assert_eq!(role.attack_elements, [5, 4, 3, 2, 1]);
+        assert_eq!((role.melee_sound, role.reaction_sound), (132.0, 36.0));
         assert_eq!(
             (
                 role.experience,
