@@ -1360,6 +1360,10 @@ fn recovery_effect(item: &ItemDefinition) -> Option<RecoveryEffect> {
         })
 }
 
+// Only one ImGui context may be current across the scene trials.
+#[cfg(test)]
+pub(crate) static TRIAL_UI: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1475,9 +1479,6 @@ mod tests {
     impl AudioMemorySource for SilentSource {
         fn set_data(&mut self, _: Vec<u8>, _: Codec) {}
     }
-
-    // Only one imgui context may be current across the scene trials.
-    static TRIAL_UI: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     struct StoryCase {
         scene: &'static str,

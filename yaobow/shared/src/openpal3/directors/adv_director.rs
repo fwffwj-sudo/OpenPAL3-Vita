@@ -33,6 +33,10 @@ pub struct AdventureDirector {
     props: RefCell<AdventureDirectorProps>,
 }
 
+#[cfg(all(test, target_os = "windows"))]
+#[path = "m23_tests.rs"]
+mod m23_tests;
+
 fn apply_pickup_rewards(
     persistent: &mut PersistentState,
     data: &StatsData,
