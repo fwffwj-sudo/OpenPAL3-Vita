@@ -630,18 +630,93 @@ fn spell_book_targeting_and_learning_survive_departure_and_reload() {
     assert!(!migrated.can_use_item(2, 6410, &data));
 }
 
-#[test]
-#[ignore = "requires original PAL3_ASSET_PATH"]
-fn shipped_spell_books_use_the_magic_role_mask_and_consume_once() {
+fn shipped_stats_data() -> StatsData {
     use common::store_ext::StoreExt2;
     let vfs = packfs::init_virtual_fs(std::env::var("PAL3_ASSET_PATH").unwrap(), None);
-    let data = StatsData::load(
+    StatsData::load(
         &vfs.read_to_end("/basedata/basedata/cbdata/PAL3_Softstar.gdb")
             .unwrap(),
         &vfs.read_to_end_from_gbk("/basedata/basedata/datascript/combat.ini")
             .unwrap(),
     )
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+#[ignore = "requires original PAL3_ASSET_PATH"]
+fn shipped_antidotes_only_clear_the_selected_members_matching_poisons_once() {
+    let data = shipped_stats_data();
+    let slot = Slot::new();
+    let mut seed = PersistentState::new(PAL3_APP_NAME.into());
+    seed.set_scene_name("Q01".into(), "b".into());
+    seed.stats.fill_all_resources(&data);
+    for role in 0..5 {
+        for element in 0..5 {
+            assert!(
+                seed.stats
+                    .set_poison(role, element, 1 + role as u8 * 5 + element as u8)
+            );
+        }
+    }
+    let mut accepted = 0;
+    // PC menu 0x49d024. 6230 clears the entire row, the other items
+    // follow the first five conditions in wind/thunder/water/fire/earth order.
+    for (item, cures) in [
+        (6225, 8),
+        (6226, 4),
+        (6227, 1),
+        (6228, 2),
+        (6229, 16),
+        (6230, 31),
+    ] {
+        for role in 0..5 {
+            for mask in 0..32 {
+                let mut state = seed.clone();
+                state.inventory.add_stack(6306, 1);
+                state.inventory.add_stack(item, 2);
+                state.inventory.add_stack(6205, 1);
+                for element in 0..5 {
+                    if mask & (1 << element) == 0 {
+                        assert!(state.stats.set_poison(role, element, 0));
+                    }
+                }
+                if role != 0 {
+                    let absent = state.battle_fields();
+                    assert!(!state.use_item(role, item as i32, &data));
+                    assert_eq!(state.battle_fields(), absent);
+                    assert!(state.party.set_in_team(role, true));
+                }
+                let usable = mask & cures != 0;
+                let mut expected = state.battle_fields();
+                if usable {
+                    accepted += 1;
+                    for element in 0..5 {
+                        if cures & (1 << element) != 0 {
+                            assert!(expected.stats.set_poison(role, element, 0));
+                        }
+                    }
+                    expected.inventory.remove_one(item);
+                }
+                assert_eq!(state.can_use_item(role, item as i32, &data), usable);
+                assert_eq!(state.use_item(role, item as i32, &data), usable);
+                assert_eq!(
+                    state.battle_fields(),
+                    expected,
+                    "{role}, {item}, mask {mask}"
+                );
+                let mut restored = checkpoint(&slot, &state);
+                assert!(!restored.use_item(role, item as i32, &data));
+                assert_eq!(restored.battle_fields(), expected);
+            }
+        }
+    }
+    assert_eq!(accepted, 555);
+}
+
+#[test]
+#[ignore = "requires original PAL3_ASSET_PATH"]
+fn shipped_spell_books_use_the_magic_role_mask_and_consume_once() {
+    let data = shipped_stats_data();
     for (book, spell, excluded) in [
         (6409, 306, 2),
         (6410, 311, 0),
