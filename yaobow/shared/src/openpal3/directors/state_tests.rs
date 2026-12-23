@@ -844,10 +844,11 @@ fn shipped_bishan_remembers_local_encounters_across_sce_transitions_and_reload()
             let scene = component.inner::<ScnScene>();
             for id in [11, 12, 13, 15, 16] {
                 assert!(active(&route, id));
-                scene.clear_defeated_encounter(id as u8);
+                scene.finish_encounter(id as u8, false);
                 assert!(!active(&route, id));
             }
-            scene.mark_escaped_encounter(19);
+            scene.finish_encounter(19, true);
+            assert!(!active(&route, 19));
         }
         enter(&route, "2");
         assert!(active(&route, 11), "same ID on a different map");
@@ -866,7 +867,8 @@ fn shipped_bishan_remembers_local_encounters_across_sce_transitions_and_reload()
                 assert!(!active(route, id), "defeated role {id} returned");
             }
             assert!(active(route, 12), "patrol 12 must respawn");
-            assert!(active(route, 19), "escaping must not clear 19");
+            assert!(!active(route, 19), "a successful escape also clears 19");
+            assert!(active(route, 21), "an unrelated encounter must survive");
         };
         check(&route);
         route

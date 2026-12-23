@@ -63,7 +63,6 @@ pub struct ScnScene {
     encounter_contact: Cell<Option<u8>>,
     encounter_pursuits: RefCell<BTreeMap<u8, EncounterPursuit>>,
     saved_encounter_roles: RefCell<BTreeMap<u8, ComRc<IRoleController>>>,
-    escaped_encounters: RefCell<HashSet<u8>>,
     mechanism_player: RefCell<Option<(ComRc<IEntity>, usize)>>,
     party_count: Cell<usize>,
     mechanism_notices: RefCell<Vec<String>>,
@@ -161,7 +160,6 @@ impl ScnScene {
             encounter_contact: Cell::new(None),
             encounter_pursuits: RefCell::new(BTreeMap::new()),
             saved_encounter_roles: RefCell::default(),
-            escaped_encounters: RefCell::new(HashSet::new()),
             mechanism_player: RefCell::new(None),
             party_count: Cell::new(1),
             mechanism_notices: RefCell::new(vec![]),
@@ -2576,16 +2574,12 @@ impl ScnScene {
         position: &Vec3,
         player_forward: &Vec3,
     ) -> Option<(u8, [i32; 6], Opening)> {
-        let escaped = self.escaped_encounters.borrow();
         let contact = self
             .scn_file
             .roles
             .iter()
             .filter_map(|role| {
                 let enemies = role.encounter_enemies()?;
-                if escaped.contains(&role.index) {
-                    return None;
-                }
                 let entity = self.get_role_entity(i32::from(role.index))?;
                 let controller = RoleController::get_role_controller(entity.clone())?;
                 let controller = controller.inner::<RoleController>();
@@ -2625,7 +2619,7 @@ impl ScnScene {
         contact
     }
 
-    pub(crate) fn clear_defeated_encounter(&self, role: u8) {
+    pub(crate) fn finish_encounter(&self, role: u8, escaped: bool) {
         self.encounter_pursuits.borrow_mut().remove(&role);
         if let Some(controller) = self
             .get_role_entity(i32::from(role))
@@ -2633,11 +2627,9 @@ impl ScnScene {
         {
             controller.inner::<RoleController>().set_active(false);
         }
-    }
-
-    pub(crate) fn mark_escaped_encounter(&self, role: u8) {
-        self.escaped_encounters.borrow_mut().insert(role);
-        self.mechanism_notices.borrow_mut().push("逃跑成功".into());
+        if escaped {
+            self.mechanism_notices.borrow_mut().push("逃跑成功".into());
+        }
     }
 
     pub fn test_ladder(&self, layer: usize, coord: &Vec3) -> Option<LadderTestResult> {
@@ -2886,15 +2878,10 @@ impl ScnScene {
         let anchor = previous.map_or(position, |pursuit| pursuit.anchor);
         let to_player = Vec3::sub(&player, &position);
         let distance = to_player.x.hypot(to_player.z);
-        let mut escaped = self.escaped_encounters.borrow_mut();
-        if layer != player_layer || distance > SIGHT_DISTANCE {
-            escaped.remove(&role);
-        }
         if record.sce_proc_id != 0 {
             return false;
         }
         let pursue = layer == player_layer
-            && !escaped.contains(&role)
             && to_player.y.abs() <= 30.
             && distance <= SIGHT_DISTANCE
             && (previous.is_some_and(|pursuit| pursuit.chasing)

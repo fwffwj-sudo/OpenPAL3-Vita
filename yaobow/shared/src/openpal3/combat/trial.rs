@@ -558,11 +558,7 @@ impl ActiveTrial {
                         .take_battle_return(self.id)
                         .map_err(|error| anyhow::anyhow!("Cannot return from escape: {error:?}"))?
                         .context("Battle escape return already consumed")?;
-                    scenes.pop_scene();
-                    self.adventure.set_active(self.adventure_active);
-                    if let Some(scene) = scenes.scn_scene() {
-                        scene.inner::<ScnScene>().mark_escaped_encounter(role);
-                    }
+                    self.resume_adventure(state, scenes, true);
                     log::info!("PAL3 player escaped: {:?}, map role {role}", self.id);
                     return Ok(Some(action));
                 }
@@ -859,24 +855,33 @@ impl ActiveTrial {
             .map_err(|error| anyhow::anyhow!("Cannot return from battle: {error:?}"))?
             .context("Battle return already consumed")?;
         if matches!(action, BattleReturn::ContinueStory { .. }) {
-            scenes.pop_scene();
-            self.adventure.set_active(self.adventure_active);
-            if outcome == BattleOutcome::Victory
-                && let Some(role) = self.encounter_role
-                && let Some(scene) = scenes.scn_scene()
-            {
-                // Exploration starts on the next frame. Publish the cleared
-                // encounter alongside the settlement before returning.
-                let scene = scene.inner::<ScnScene>();
-                scene.clear_defeated_encounter(role);
-                scene.snapshot_encounters(&mut state.persistent_state_mut());
-            }
+            self.resume_adventure(state, scenes, false);
         }
         log::info!(
             "PAL3 combat trial settled: {:?}, {outcome:?}, return={action:?}",
             self.id
         );
         Ok(Some(action))
+    }
+
+    fn resume_adventure(
+        &self,
+        state: &mut GlobalState,
+        scenes: &ComRc<ISceneManager>,
+        escaped: bool,
+    ) {
+        scenes.pop_scene();
+        self.adventure.set_active(self.adventure_active);
+        // 0x405b06 clears the encounter on a committed map return. A
+        // successful escape also publishes result 2 (0x4f7e09..0x4f7f58).
+        if let Some(role) = self.encounter_role
+            && let Some(scene) = scenes.scn_scene()
+        {
+            let scene = scene.inner::<ScnScene>();
+            scene.finish_encounter(role, escaped);
+            // Exploration starts next frame. Publish both changes now.
+            scene.snapshot_encounters(&mut state.persistent_state_mut());
+        }
     }
 
     fn advance_ending(&mut self, state: &mut GlobalState, delta: f32, pressed: bool) -> Result<bool> {
@@ -2108,6 +2113,16 @@ mod tests {
     #[test]
     #[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
     fn shipped_bishan_victory_publishes_the_encounter_with_the_reward() {
+        run_bishan_encounter(false);
+    }
+
+    #[test]
+    #[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+    fn shipped_bishan_escape_publishes_the_encounter_without_a_kill_reward() {
+        run_bishan_encounter(true);
+    }
+
+    fn run_bishan_encounter(escape: bool) {
         let _ui = TRIAL_UI.lock().unwrap_or_else(|error| error.into_inner());
         let assets = Rc::new(AssetManager::new(
             Rc::new(UnusedFactory),
@@ -2152,14 +2167,18 @@ mod tests {
                     && !host.has_pending_presentations()
                     && host.select_source(0)
                 {
-                    let target = (5..ACTOR_SLOTS)
-                        .find(|&i| {
-                            host.commands().battle().actor(i).is_some_and(|enemy| {
-                                enemy.vitals.enabled && enemy.vitals.current.hp > 0
+                    if escape {
+                        assert!(host.queue_escape_for_test());
+                    } else {
+                        let target = (5..ACTOR_SLOTS)
+                            .find(|&i| {
+                                host.commands().battle().actor(i).is_some_and(|enemy| {
+                                    enemy.vitals.enabled && enemy.vitals.current.hp > 0
+                                })
                             })
-                        })
-                        .unwrap();
-                    assert!(host.select_attack_target(target));
+                            .unwrap();
+                        assert!(host.select_attack_target(target));
+                    }
                 }
                 confirm = trial.result_panel.interactive();
             }
@@ -2175,9 +2194,15 @@ mod tests {
         }
         assert!(driver.active.is_none() && state.adv_input_enabled());
         // The field director has not resumed yet. A save on this frame
-        // must contain both the reward and the disabled role.
+        // must contain both the correct balance and the disabled role.
         let settled = saved.borrow();
-        assert!(settled.money() > money);
+        if escape {
+            assert_eq!(settled.money(), money);
+            assert_eq!(scene.take_mechanism_notices(), ["逃跑成功"]);
+            assert!(scene.take_mechanism_notices().is_empty());
+        } else {
+            assert!(settled.money() > money);
+        }
         assert!(!scene.get_role_entity(11).unwrap().visible());
         assert!(!active(&settled));
         let slot: PersistentState =
