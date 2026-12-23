@@ -396,6 +396,29 @@ impl SceState {
             .allows_saving(layer, role.transform().borrow().position())
     }
 
+    // A script can replace the scene or the player before the next field update.
+    // Only sample an existing actor. Resolving an absent Huaying can load her model.
+    fn snapshot_controlled_role(&mut self, scenes: &ComRc<ISceneManager>) {
+        use crate::openpal3::scene::{RoleController, ScnScene};
+
+        if self.asset_mgr().game() != crate::GameType::PAL3 {
+            return;
+        }
+        let Some(role) = scenes.scn_scene().and_then(|component| {
+            component
+                .inner::<ScnScene>()
+                .get_role_entity(self.global_state.role_controlled())
+        }) else {
+            return;
+        };
+        let Some(controller) = RoleController::get_role_controller(role.clone()) else {
+            return;
+        };
+        let mut saved = self.global_state.persistent_state_mut();
+        saved.set_position(role.transform().borrow().position());
+        saved.set_nav_layer(controller.inner::<RoleController>().nav_layer());
+    }
+
     /// Compose the top-right status indicator for this frame. Called only
     /// when the player has control (no SCE proc running).
     pub fn render_status(&mut self, delta_sec: f32, scene_manager: ComRc<ISceneManager>) {

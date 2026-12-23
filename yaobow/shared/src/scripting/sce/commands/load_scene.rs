@@ -141,6 +141,7 @@ impl SceCommand for SceCommandLoadScene {
             .global_state_mut()
             .persistent_state_mut()
             .set_scene_name(self.name.clone(), self.sub_name.clone());
+        state.snapshot_controlled_role(&scene_manager);
         if self.cpk_changed {
             let sce = Rc::new(state.asset_mgr().load_sce(&self.name));
             state.context_mut().set_sce(sce, self.name.clone());

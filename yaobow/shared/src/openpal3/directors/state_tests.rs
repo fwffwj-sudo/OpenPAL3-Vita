@@ -75,6 +75,8 @@ fn shipped_layer_transition_is_saved_before_the_next_tick() {
 #[test]
 #[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
 fn shipped_script_layer_only_tracks_the_controlled_role() {
+    use crate::scripting::sce::commands::{SceCommandRoleCtrl, SceCommandRoleSetPos};
+
     with_scene_assets(|assets, ui| {
         let slot = TestSlot::new();
         let mut seed = PersistentState::new(slot.app().into());
@@ -94,6 +96,39 @@ fn shipped_script_layer_only_tracks_the_controlled_role() {
             });
         };
         set(1, 1);
+        check_layer(&route, slot.app(), 0);
+        let control = |role| {
+            ui.update(1. / 30., |frame| {
+                let mut vm = route.director.sce_vm_mut();
+                assert!(SceCommandRoleCtrl::new(role).update(
+                    route.manager.clone(),
+                    frame,
+                    vm.state_mut(),
+                    0.
+                ));
+            });
+            assert_eq!(
+                route
+                    .director
+                    .sce_vm()
+                    .global_state()
+                    .persistent_state()
+                    .role_controlled(),
+                role
+            );
+        };
+        ui.update(1. / 30., |frame| {
+            assert!(SceCommandRoleSetPos::new(1, 39, 94).update(
+                route.manager.clone(),
+                frame,
+                route.director.sce_vm_mut().state_mut(),
+                0.
+            ));
+        });
+        check_layer(&route, slot.app(), 0);
+        control(1);
+        check_layer(&route, slot.app(), 1);
+        control(0);
         check_layer(&route, slot.app(), 0);
         set(-1, 1);
         check_layer(&route, slot.app(), 1);
@@ -407,5 +442,61 @@ fn shipped_pickup_save_during_animation_and_after_claim_grants_one_reward() {
         repeated.try_save(1).unwrap();
         let saved = PersistentState::try_load(slot.app(), 1).unwrap();
         assert_eq!(saved.battle_fields(), seed.battle_fields());
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_load_scene_commits_the_destination_layer_before_the_first_field_tick() {
+    use crate::scripting::sce::commands::{SceCommandLoadScene, SceCommandRoleSetPos};
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let mut seed = PersistentState::new(slot.app().into());
+        seed.set_scene_name("M01".into(), "3".into());
+        seed.set_nav_layer(1);
+        seed.stats_mut().fill_all_resources(&assets.stats_data());
+        seed.add_money(281);
+        seed.try_save(1).unwrap();
+        let load =
+            || Route::load_with_audio(slot.app(), assets, ui, "wg005", Default::default(), NoHooks);
+        let route = load();
+        check_layer(&route, slot.app(), 1);
+
+        let command = std::cell::RefCell::new(SceCommandLoadScene::new("M01".into(), "1".into()));
+        let done = std::cell::Cell::new(false);
+        for _ in 0..1200 {
+            ui.update(1. / 30., |frame| {
+                let mut vm = route.director.sce_vm_mut();
+                done.set(command.borrow_mut().update(
+                    route.manager.clone(),
+                    frame,
+                    vm.state_mut(),
+                    1. / 30.,
+                ));
+                if done.get() {
+                    assert!(SceCommandRoleSetPos::new(-1, 40, 60).update(
+                        route.manager.clone(),
+                        frame,
+                        vm.state_mut(),
+                        0.
+                    ));
+                }
+            });
+            if done.get() {
+                break;
+            }
+        }
+        assert!(done.get());
+        check_layer(&route, slot.app(), 0);
+        let saved = PersistentState::try_load(slot.app(), 1).unwrap();
+        assert_eq!(saved.sub_scene_name().as_deref(), Some("1"));
+        assert!(saved.mechanism_states("M01", "3").is_some());
+        assert_eq!(saved.battle_fields(), seed.battle_fields());
+        drop(route);
+        let route = load();
+        check_layer(&route, slot.app(), 0);
+        let p = saved.position();
+        let restored = route.director.controlled_role_position().unwrap();
+        assert_eq!([p.x, p.y, p.z], [restored.x, restored.y, restored.z]);
     });
 }
