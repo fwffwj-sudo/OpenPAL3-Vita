@@ -2265,6 +2265,14 @@ fn elemental_adjustment(source: &[u32; 5], target: &[u32; 5]) -> i32 {
 }
 
 #[cfg(test)]
+#[path = "technique_tests.rs"]
+pub(super) mod technique_tests;
+
+#[cfg(test)]
+#[path = "slot_tests.rs"]
+mod slot_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

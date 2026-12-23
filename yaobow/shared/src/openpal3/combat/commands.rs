@@ -1,5 +1,8 @@
 #[path = "escape.rs"]
 pub(super) mod escape;
+#[cfg(test)]
+#[path = "handoff_tests.rs"]
+mod handoff_tests;
 #[path = "party_commands.rs"]
 pub(super) mod party_commands;
 #[path = "technique_commands.rs"]
