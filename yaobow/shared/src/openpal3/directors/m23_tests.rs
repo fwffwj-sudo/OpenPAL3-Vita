@@ -181,6 +181,14 @@ fn shipped_m23_continuous_plate_route() {
             assert!(seed.trade_shop_item(6202, price, 1, true));
             assert_eq!((seed.money(), seed.inventory().quantity(6202)), (1, 2));
             assert!(!seed.trade_shop_item(6202, price, 1, true));
+            // Distinguish a restored counter from a refill or an ID mix-up.
+            for (id, used) in [(6119, 1), (6121, 2), (6124, 3)] {
+                assert!(seed.grant_world_item(id, &data));
+                for _ in 0..used {
+                    assert!(seed.spend_attack_item(id as u32));
+                }
+            }
+            assert!(!seed.spend_attack_item(6124));
             seed.add_favor(1, 5);
             seed.add_favor(5, 7);
             seed.set_sword_enabled(true);

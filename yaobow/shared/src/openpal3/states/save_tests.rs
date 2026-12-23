@@ -329,6 +329,40 @@ fn purchases_and_recruitment_resume_once_from_current_and_legacy_slots() {
 }
 
 #[test]
+fn pearl_uses_survive_trades_and_recruitment_without_consuming_the_bag_stack() {
+    let slot = Slot::new();
+    let mut state = PersistentState::new(PAL3_APP_NAME.into());
+    state.set_scene_name("M23".into(), "2".into());
+    state.add_money(281);
+    for id in 6119..=6125 {
+        state.inventory.add_stack(id, 1);
+    }
+    state.inventory.add_stack(6202, 1);
+    let mut expected = [3u8; 7];
+    for round in 0..4 {
+        // PC counters have a different order from consecutive item IDs.
+        for i in [0, 5, 2, 4, 6, 1, 3] {
+            assert_eq!(state.spend_attack_item(6119 + i as u32), round < 3);
+            expected[i] = expected[i].saturating_sub(1);
+            state = checkpoint(&slot, &state);
+            for (j, &remaining) in expected.iter().enumerate() {
+                let id = 6119 + j as u32;
+                assert_eq!(state.inventory.pearl_uses.remaining(id), Some(remaining));
+                let stack = &state.inventory.stacks()[j];
+                assert_eq!((stack.id, stack.count), (id, 1));
+            }
+        }
+        if round == 0 {
+            assert!(state.trade_shop_item(6202, 280, 1, true));
+        } else {
+            assert!(state.party.set_in_team(1, round != 2));
+        }
+        state = checkpoint(&slot, &state);
+        assert_eq!((state.money(), state.inventory.quantity(6202)), (1, 2));
+    }
+}
+
+#[test]
 fn center_swaps_only_present_members_and_reentry_uses_the_first_free_slot() {
     let slot = Slot::new();
     let mut state = PersistentState::new(PAL3_APP_NAME.into());
