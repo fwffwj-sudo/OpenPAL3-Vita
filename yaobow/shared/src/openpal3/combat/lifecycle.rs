@@ -1,3 +1,6 @@
+#[path = "contact.rs"]
+pub(crate) mod contact;
+
 use super::{
     battle::BattleState,
     resources::{CombatSide, DefeatCheck, side_defeated},
@@ -289,6 +292,11 @@ impl StoryBattleLifecycle {
         if self.phase != StoryPhase::Requested {
             return Err(LifecycleError::WrongPhase);
         }
+        // 0x417802 resets pending SCE modifiers before a map battle.
+        // Keep cancellation of a rejected local request reversible.
+        if self.request.unwrap().encounter_role.is_some() {
+            self.settings = BattleSettings::default();
+        }
         self.phase = StoryPhase::Active;
         Ok(())
     }
@@ -326,6 +334,9 @@ impl StoryBattleLifecycle {
             return Err(SettlementError::Lifecycle(LifecycleError::WrongPhase));
         }
         commit().map_err(SettlementError::Commit)?;
+        // 0x4f7e09 goes through phase 5. The world loop tests result 2
+        // at 0x405a20 for both escape and a regular victory (SCE 132).
+        self.last_result = Some(true);
         self.phase = StoryPhase::Ready {
             action: BattleReturn::ContinueStory {
                 restore_input: request.restore_input,
@@ -355,9 +366,7 @@ impl StoryBattleLifecycle {
                 restore_input: request.restore_input,
             }
         };
-        if request.encounter_role.is_none() {
-            self.settings = BattleSettings::default();
-        }
+        self.settings = BattleSettings::default();
         self.phase = StoryPhase::Ready {
             action,
             taken: false,
@@ -393,6 +402,10 @@ impl StoryBattleLifecycle {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "ending_return.rs"]
+mod ending_return;
 
 #[cfg(test)]
 mod tests {
@@ -594,22 +607,64 @@ mod tests {
             Err(SettlementError::Lifecycle(LifecycleError::WrongPhase))
         );
         lifecycle.begin(id).unwrap();
+        assert_eq!(lifecycle.settings(), BattleSettings::default());
         assert_eq!(lifecycle.escape_encounter(id, || Err(())), Err(SettlementError::Commit(())));
         assert!(lifecycle.suspended());
+        assert_eq!(lifecycle.script_result(), None);
         assert_eq!(lifecycle.escape_encounter(id, || Ok::<_, ()>(())), Ok(()));
         assert_eq!(lifecycle.take_return(id).unwrap(), Some(BattleReturn::ContinueStory {
             restore_input: true,
         }));
         assert_eq!(lifecycle.take_return(id), Err(LifecycleError::UnknownBattle));
-        assert_eq!(lifecycle.settings(), settings);
-        assert_eq!(lifecycle.script_result(), None);
+        assert_eq!(lifecycle.settings(), BattleSettings::default());
+        assert_eq!(lifecycle.script_result(), Some(true));
 
         let story = lifecycle.request(formation, true).unwrap();
+        assert_eq!(
+            lifecycle.current().unwrap().settings,
+            BattleSettings::default()
+        );
+        assert_eq!(lifecycle.script_result(), Some(true));
         lifecycle.begin(story).unwrap();
         assert_eq!(
             lifecycle.escape_encounter(story, || -> Result<(), ()> { unreachable!() }),
             Err(SettlementError::Lifecycle(LifecycleError::WrongPhase))
         );
+    }
+
+    #[test]
+    fn accepted_contacts_replace_pending_story_modifiers_and_the_last_result() {
+        for outcome in [BattleOutcome::Victory, BattleOutcome::Defeat] {
+            let mut lifecycle = StoryBattleLifecycle::default();
+            lifecycle.last_result = Some(outcome == BattleOutcome::Defeat);
+            lifecycle
+                .configure(BattleSettings {
+                    max_rounds: 2,
+                    must_fail: true,
+                    game_over_enabled: false,
+                })
+                .unwrap();
+            let id = lifecycle
+                .request_encounter(12, [7301, 0, 0, 0, 0, 0], true, Opening::Normal)
+                .unwrap();
+            lifecycle.begin(id).unwrap();
+            assert_eq!(lifecycle.settings(), BattleSettings::default());
+            assert_eq!(
+                lifecycle.script_result(),
+                Some(outcome == BattleOutcome::Defeat)
+            );
+            lifecycle.finish_presentation(id, outcome).unwrap();
+            let action = lifecycle.settle(id, || Ok::<_, ()>(())).unwrap();
+            assert_eq!(
+                lifecycle.script_result(),
+                Some(outcome == BattleOutcome::Victory)
+            );
+            assert_eq!(
+                action == BattleReturn::GameOver,
+                outcome == BattleOutcome::Defeat
+            );
+            assert_eq!(lifecycle.take_return(id), Ok(Some(action)));
+        }
     }
 
     #[test]
