@@ -182,6 +182,8 @@ fn shipped_m23_continuous_plate_route() {
             seed.add_favor(1, 5);
             seed.add_favor(5, 7);
             seed.set_sword_enabled(true);
+            // Contradict the legacy unlock fallback. The explicit flag wins.
+            seed.set_global(-32716, 1);
             seed.set_handbook_enabled(false);
             seed.record_encounter([Some(7), None, None, None, None, None]);
             for (role, joined) in [(1, true), (1, false), (2, true), (1, true)] {
@@ -205,6 +207,11 @@ fn check_carried_state(route: &Route, expected: &PersistentState) {
         );
     }
     assert_eq!(state.favor(5), expected.favor(5));
+    assert_eq!(state.huaying_mode(), expected.huaying_mode());
+    assert_eq!(state.huaying_joined(), expected.huaying_joined());
+    for id in [i16::MIN, -32716] {
+        assert_eq!(state.get_global(id), expected.get_global(id));
+    }
     assert_eq!(state.sword_enabled(), expected.sword_enabled());
     assert_eq!(state.handbook_enabled(), expected.handbook_enabled());
     assert!(state.encountered_enemies().eq(expected.encountered_enemies()));
