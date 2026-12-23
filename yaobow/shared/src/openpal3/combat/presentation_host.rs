@@ -1,3 +1,7 @@
+#[cfg(test)]
+#[path = "presentation_scenarios.rs"]
+mod scenarios;
+
 #[path = "actor_clock.rs"]
 mod actor_clock;
 
