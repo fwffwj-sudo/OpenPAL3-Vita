@@ -113,6 +113,8 @@ fn purchases_and_recruitment_resume_once_from_current_and_legacy_slots() {
             let mut old = serde_json::to_value(seed).unwrap();
             old["huaying_mode"] = "Following".into();
             old["huaying_joined"] = true.into();
+            old["favor"] = serde_json::json!([0, -2, 0, 0, 0]);
+            old["huaying_favor"] = 7.into();
             old["inventory"]
                 .as_object_mut()
                 .unwrap()
@@ -172,7 +174,8 @@ fn purchases_and_recruitment_resume_once_from_current_and_legacy_slots() {
             assert_eq!(state.magic, before.magic);
             assert_eq!(state.inventory, before.inventory);
             assert_eq!(state.money(), 148);
-            assert_eq!((state.favor(1), state.favor(5)), (-2, 7));
+            let expected_favor = if legacy { (-2, 7) } else { (18, 27) };
+            assert_eq!((state.favor(1), state.favor(5)), expected_favor);
             assert_eq!(state.sword_enabled(), legacy);
             assert!(state.handbook_enabled());
         }

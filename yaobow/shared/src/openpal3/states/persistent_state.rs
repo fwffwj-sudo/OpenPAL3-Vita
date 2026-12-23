@@ -67,6 +67,9 @@ pub struct PersistentState {
 
 impl PersistentState {
     pub fn new(app_name: String) -> Self {
+        // PAL3 0x4094c3..0x4094d9 initializes all six scores together.
+        // Only seed a new game. Existing slots can legitimately contain zero.
+        let initial_favor = if app_name == PAL3_APP_NAME { 20 } else { 0 };
         Self {
             app_name,
             global_vars: HashMap::new(),
@@ -77,8 +80,8 @@ impl PersistentState {
             huaying_mode: None,
             huaying_joined: false,
             money: 0,
-            favor: [0; 5],
-            huaying_favor: 0,
+            favor: [initial_favor; 5],
+            huaying_favor: initial_favor,
             play_seconds: 0.0,
             thumbnail_png: None,
             stats: StatsState::default(),
@@ -1363,15 +1366,19 @@ mod mechanism_tests {
 
     #[test]
     fn favor_penalties_wrap_and_roundtrip_without_breaking_old_saves() {
-        let mut state = PersistentState::new("OpenPAL3".into());
+        let mut state = PersistentState::new(PAL3_APP_NAME.into());
+        assert_eq!(state.favor, [20; 5]);
+        assert_eq!(state.favor(5), 20);
         state.add_favor(1, -2);
-        state.add_favor(2, i32::MAX);
+        state.add_favor(2, i32::MAX - 20);
         state.add_favor(2, 1);
         state.add_favor(-1, 20);
-        state.add_favor(5, 20);
+        state.add_favor(5, -20);
         let json = serde_json::to_string(&state).unwrap();
         let restored: PersistentState = serde_json::from_str(&json).unwrap();
-        assert_eq!(restored.favor, [0, -2, i32::MIN, 0, 0]);
+        assert_eq!(restored.favor, [20, 18, i32::MIN, 20, 20]);
+        assert_eq!(restored.favor(5), 0);
+        assert_eq!(PersistentState::new("OpenPAL3A".into()).favor, [0; 5]);
         let mut old = serde_json::to_value(state).unwrap();
         old.as_object_mut().unwrap().remove("favor");
         let restored: PersistentState = serde_json::from_value(old).unwrap();
