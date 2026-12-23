@@ -62,6 +62,7 @@ pub struct ScnScene {
     warehouse_guard_detected: Cell<bool>,
     encounter_contact: Cell<Option<u8>>,
     encounter_pursuits: RefCell<BTreeMap<u8, EncounterPursuit>>,
+    saved_encounter_roles: RefCell<BTreeMap<u8, ComRc<IRoleController>>>,
     escaped_encounters: RefCell<HashSet<u8>>,
     mechanism_player: RefCell<Option<(ComRc<IEntity>, usize)>>,
     party_count: Cell<usize>,
@@ -100,7 +101,9 @@ impl IComponentImpl for ScnScene {
         }
     }
 
-    fn on_unloading(&self) {}
+    fn on_unloading(&self) {
+        self.saved_encounter_roles.borrow_mut().clear();
+    }
 
     fn on_updating(&self, _delta_sec: f32) {}
 }
@@ -157,6 +160,7 @@ impl ScnScene {
             warehouse_guard_detected: Cell::new(false),
             encounter_contact: Cell::new(None),
             encounter_pursuits: RefCell::new(BTreeMap::new()),
+            saved_encounter_roles: RefCell::default(),
             escaped_encounters: RefCell::new(HashSet::new()),
             mechanism_player: RefCell::new(None),
             party_count: Cell::new(1),
@@ -284,7 +288,21 @@ impl ScnScene {
         }
     }
 
+    pub(crate) fn snapshot_encounters(&self, state: &mut PersistentState) {
+        let roles = self.saved_encounter_roles.borrow();
+        if !roles.is_empty() {
+            state.record_scene_encounters(
+                self.name(),
+                self.sub_name(),
+                roles.iter().map(|(&id, controller)| {
+                    (id, controller.inner::<RoleController>().is_active())
+                }),
+            );
+        }
+    }
+
     pub fn snapshot_mechanisms(&self, state: &mut PersistentState) {
+        self.snapshot_encounters(state);
         state.set_mechanism_states(
             self.name(),
             self.sub_name(),
@@ -380,6 +398,21 @@ impl ScnScene {
                     && state.inventory().contains(node.ladder_nav_coord1.0 as u32)
                 {
                     self.set_mechanism_active(node.index, false);
+                }
+            }
+        }
+        // 0x538ee5 restores the separate role list even when SCE 158
+        // skips an object with the same numeric ID.
+        let roles = self.saved_encounter_roles.borrow();
+        if !roles.is_empty()
+            && let Some(saved) = state.scene_encounters(self.name(), self.sub_name())
+        {
+            for (&id, controller) in roles.iter() {
+                let role = controller.inner::<RoleController>();
+                if let Some(&active) = saved.get(&id)
+                    && role.is_active() != active
+                {
+                    role.set_active(active);
                 }
             }
         }
@@ -3275,6 +3308,14 @@ impl ScnScene {
                 && role.encounter_enemies().is_some()
             {
                 role_controller.inner::<RoleController>().set_active(true);
+            }
+            // 0x539207 checks SCN bytes +1 and +0x81. The low byte of
+            // path_mode counts enemies and can be nonzero on saved roles.
+            if self.asset_mgr.game() == crate::GameType::PAL3
+                && role.b1 == 2
+                && role.path_mode & 0xff00 == 0
+            {
+                self.saved_encounter_roles.borrow_mut().insert(role.index, role_controller);
             }
 
             Some(entity)

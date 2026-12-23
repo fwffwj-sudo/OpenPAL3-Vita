@@ -799,3 +799,94 @@ fn shipped_save_restores_script_pools_after_equipment_for_every_role() {
         );
     });
 }
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_bishan_remembers_local_encounters_across_sce_transitions_and_reload() {
+    use crate::scripting::sce::commands::{SceCommandLoadScene, SceCommandObjNotLoad};
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let mut seed = PersistentState::new(slot.app().into());
+        seed.set_scene_name("M01".into(), "1".into());
+        seed.stats_mut().fill_all_resources(&assets.stats_data());
+        seed.try_save(1).unwrap();
+        let load =
+            || Route::load_with_audio(slot.app(), assets, ui, "wg005", Default::default(), NoHooks);
+        let enter = |route: &Route, block: &str| {
+            let command = RefCell::new(SceCommandLoadScene::new("M01".into(), block.into()));
+            let done = std::cell::Cell::new(false);
+            for _ in 0..1200 {
+                ui.update(1. / 30., |frame| {
+                    done.set(command.borrow_mut().update(
+                        route.manager.clone(),
+                        frame,
+                        route.director.sce_vm_mut().state_mut(),
+                        1. / 30.,
+                    ));
+                });
+                if done.get() {
+                    return;
+                }
+            }
+            panic!("scene load stalled entering M01/{block}");
+        };
+        let active = |route: &Route, id| {
+            let component = route.manager.scn_scene().unwrap();
+            let role = component.inner::<ScnScene>().get_role_entity(id).unwrap();
+            let controller = RoleController::get_role_controller(role.clone()).unwrap();
+            let active = controller.inner::<RoleController>().is_active();
+            assert_eq!(role.visible(), active);
+            active
+        };
+        let route = load();
+        {
+            let component = route.manager.scn_scene().unwrap();
+            let scene = component.inner::<ScnScene>();
+            for id in [11, 12, 13, 15, 16] {
+                assert!(active(&route, id));
+                scene.clear_defeated_encounter(id as u8);
+                assert!(!active(&route, id));
+            }
+            scene.mark_escaped_encounter(19);
+        }
+        enter(&route, "2");
+        assert!(active(&route, 11), "same ID on a different map");
+        assert!(!active(&route, 14));
+        ui.update(1. / 30., |frame| {
+            assert!(SceCommandObjNotLoad::new(11).update(
+                route.manager.clone(),
+                frame,
+                route.director.sce_vm_mut().state_mut(),
+                0.
+            ));
+        });
+        enter(&route, "1");
+        let check = |route: &Route| {
+            for id in [11, 13, 15, 16] {
+                assert!(!active(route, id), "defeated role {id} returned");
+            }
+            assert!(active(route, 12), "patrol 12 must respawn");
+            assert!(active(route, 19), "escaping must not clear 19");
+        };
+        check(&route);
+        route
+            .director
+            .sce_vm()
+            .global_state()
+            .persistent_state()
+            .try_save(1)
+            .unwrap();
+        drop(route);
+        let route = load();
+        check(&route);
+        assert_eq!(
+            route
+                .director
+                .sce_vm()
+                .global_state()
+                .persistent_state()
+                .battle_fields(),
+            seed.battle_fields()
+        );
+    });
+}

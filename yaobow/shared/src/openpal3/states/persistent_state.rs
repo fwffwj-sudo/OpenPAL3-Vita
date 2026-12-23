@@ -1,6 +1,6 @@
 use radiance::math::{Transform, Vec3};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -66,6 +66,8 @@ pub struct PersistentState {
     scene_mechanisms: HashMap<String, HashMap<u16, MechanismState>>,
     #[serde(default)]
     scene_object_visibility: HashMap<String, HashMap<u16, bool>>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    scene_encounters: HashMap<String, BTreeMap<u8, bool>>,
 }
 
 impl PersistentState {
@@ -103,6 +105,7 @@ impl PersistentState {
             sub_scene: None,
             scene_mechanisms: HashMap::new(),
             scene_object_visibility: HashMap::new(),
+            scene_encounters: HashMap::new(),
         }
     }
 
@@ -725,6 +728,28 @@ impl PersistentState {
     ) {
         self.scene_mechanisms
             .insert(format!("{}/{}", scene, sub_scene).to_lowercase(), states);
+    }
+
+    pub(crate) fn scene_encounters(
+        &self,
+        scene: &str,
+        sub_scene: &str,
+    ) -> Option<&BTreeMap<u8, bool>> {
+        self.scene_encounters
+            .get(&format!("{scene}/{sub_scene}").to_lowercase())
+    }
+
+    pub(crate) fn record_scene_encounters(
+        &mut self,
+        scene: &str,
+        sub_scene: &str,
+        roles: impl IntoIterator<Item = (u8, bool)>,
+    ) {
+        // Keep entries for models unavailable in this session.
+        self.scene_encounters
+            .entry(format!("{scene}/{sub_scene}").to_lowercase())
+            .or_default()
+            .extend(roles);
     }
 
     pub fn object_visibility(&self, scene: &str, sub_scene: &str) -> Option<&HashMap<u16, bool>> {

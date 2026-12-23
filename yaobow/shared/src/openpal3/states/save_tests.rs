@@ -164,6 +164,34 @@ fn checkpoint(slot: &Slot, state: &PersistentState) -> PersistentState {
 }
 
 #[test]
+fn scene_encounters_roundtrip_by_block_without_replacing_missing_roles() {
+    let slot = Slot::new();
+    let mut state = PersistentState::new(PAL3_APP_NAME.into());
+    state.set_scene_name("M01".into(), "1".into());
+    assert!(
+        serde_json::to_value(&state)
+            .unwrap()
+            .get("scene_encounters")
+            .is_none()
+    );
+    let mut state = checkpoint(&slot, &state);
+    assert_eq!(state.scene_encounters("m01", "1"), None);
+    state.record_scene_encounters("M01", "1", [(11, true), (13, false)]);
+    state.record_scene_encounters("M01", "2", [(11, true), (14, false)]);
+    state.record_scene_encounters("m01", "1", [(11, false)]);
+    let restored = checkpoint(&slot, &state);
+    assert_eq!(
+        restored.scene_encounters("M01", "1"),
+        Some(&BTreeMap::from([(11, false), (13, false)]))
+    );
+    assert_eq!(
+        restored.scene_encounters("m01", "2"),
+        Some(&BTreeMap::from([(11, true), (14, false)]))
+    );
+    assert_eq!(restored.scene_encounters("m02", "1"), None);
+}
+
+#[test]
 fn facing_roundtrips_without_overwriting_the_legacy_default_or_position() {
     let slot = Slot::new();
     let mut state = PersistentState::new(PAL3_APP_NAME.into());
