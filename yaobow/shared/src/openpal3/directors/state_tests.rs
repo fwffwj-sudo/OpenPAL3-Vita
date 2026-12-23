@@ -600,6 +600,38 @@ fn shipped_pickup_save_during_animation_and_after_claim_grants_one_reward() {
         repeated.try_save(1).unwrap();
         let saved = PersistentState::try_load(slot.app(), 1).unwrap();
         assert_eq!(saved.battle_fields(), seed.battle_fields());
+        drop(route);
+
+        // PC M01/1 object 83 can be complete with one use still recorded,
+        // an empty bag stack and both copies worn in the accessory slots.
+        let mut equipped = saved;
+        for slot_id in [3, 4] {
+            assert!(equipped.equip_item(0, slot_id, 8101, &data));
+        }
+        assert_eq!(equipped.inventory().quantity(8101), 0);
+        equipped.try_save(1).unwrap();
+        let route = load();
+        assert!(route.director.teleport_controlled_role(pos));
+        interact(&route);
+        for _ in 0..120 {
+            route.tick(1. / 30.);
+        }
+        let restored = snapshot(&route);
+        assert_eq!(restored.battle_fields(), equipped.battle_fields());
+        let object = &restored.mechanism_states("M01", "1").unwrap()[&83];
+        assert_eq!(object.remaining, 1);
+        assert!(
+            object
+                .platform
+                .as_ref()
+                .unwrap()
+                .pickup
+                .as_ref()
+                .unwrap()
+                .claimed
+        );
+        assert!(!restored.object_visibility("M01", "1").unwrap()[&83]);
+        assert_eq!(sounds.load(Ordering::Relaxed), 1);
     });
 }
 
