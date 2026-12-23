@@ -207,6 +207,11 @@ struct MagicSwordStats {
     // for round trips and equality checks on pending settlement snapshots.
     charge_bits: u32,
     cultivation: i32,
+    // Native keeps each face and the completed pair independently. Older
+    // saves use the struct defaults for all three masks.
+    completed: u8,
+    face_one: u8,
+    face_zero: u8,
 }
 
 impl Default for MagicSwordStats {
@@ -219,6 +224,9 @@ impl Default for MagicSwordStats {
             charge_per_marker: 10,
             charge_bits: 0,
             cultivation: 0,
+            completed: 0,
+            face_one: 0,
+            face_zero: 0,
         }
     }
 }
@@ -239,6 +247,38 @@ impl Default for StatsState {
 }
 
 impl StatsState {
+    pub(crate) fn sword_state(&self) -> crate::openpal3::combat::forge::ForgeState {
+        use crate::openpal3::combat::{forge::ForgeState, sword::MagicSwordCharge};
+        let sword = &self.magic_sword;
+        ForgeState {
+            attack_bonus: sword.attack_bonus,
+            element: sword.element as u8,
+            charge: MagicSwordCharge {
+                spell_id: sword.spell_id,
+                gain_per_marker: sword.charge_per_marker,
+                charge: self.magic_sword_charge(),
+            },
+            cultivation: sword.cultivation,
+            completed: sword.completed,
+            face_one: sword.face_one,
+            face_zero: sword.face_zero,
+        }
+    }
+
+    pub(crate) fn set_sword_state(&mut self, sword: crate::openpal3::combat::forge::ForgeState) {
+        self.magic_sword = MagicSwordStats {
+            attack_bonus: sword.attack_bonus,
+            element: i32::from(sword.element),
+            spell_id: sword.charge.spell_id,
+            charge_per_marker: sword.charge.gain_per_marker,
+            charge_bits: sword.charge.charge.to_bits(),
+            cultivation: sword.cultivation,
+            completed: sword.completed,
+            face_one: sword.face_one,
+            face_zero: sword.face_zero,
+        };
+    }
+
     pub fn magic_sword_charge_config(&self) -> (u32, i32) {
         (
             self.magic_sword.spell_id,

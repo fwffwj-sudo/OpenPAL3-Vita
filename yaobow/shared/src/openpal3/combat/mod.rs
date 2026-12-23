@@ -21,6 +21,7 @@ pub mod ending_presentation;
 pub mod ending_rewards;
 pub mod ending_ui;
 pub(crate) mod field_spells;
+pub(crate) mod forge;
 pub mod guard_presentation;
 pub mod lifecycle;
 pub mod loot;
