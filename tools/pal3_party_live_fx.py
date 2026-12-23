@@ -71,13 +71,14 @@ class FxParty(PartyLive):
             for i in range(0, len(self.links), 60)
         }
 
-    def start(self, k, *args):
+    def reset_fx(self):
         self.fx.frame = 0
         self.fx.reset_world()
         self.logs.clear()
         self.spawned = []
         self.times = []
-        src, op, action = super().start(k, *args)
+
+    def link_fx(self, k):
         sword = 2201 <= k <= 2224
         self.w(EMPTY, bytes(0x10000))
         self.put(HOST + 0x2C, EMPTY if sword else WORLD)
@@ -89,7 +90,12 @@ class FxParty(PartyLive):
             root = struct.unpack_from("<i", link, offset)[0]
             if root >= 0:
                 self.fx.preload(root, idx)
-        return src, op, action
+
+    def start(self, k, *args):
+        self.reset_fx()
+        order = super().start(k, *args)
+        self.link_fx(k)
+        return order
 
     def skip(self, cpu, addr, size, pop):
         if not hasattr(self, "fx"):
