@@ -747,3 +747,104 @@ fn shipped_spell_books_use_the_magic_role_mask_and_consume_once() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires original PAL3_ASSET_PATH"]
+fn shipped_book_choices_keep_learned_spells_and_cast_counts_through_level_99() {
+    // From PAL3 0x49ca70 and 0x4fa930. Each role can add three schools.
+    // A mixed spell needs the indicated subset of that role's books, in
+    // ascending item order (bit zero is the first usable book).
+    const BOOKS: [[u32; 3]; 5] = [
+        [6409, 6412, 6413],
+        [6409, 6410, 6412],
+        [6411, 6412, 6413],
+        [6409, 6410, 6411],
+        [6410, 6411, 6413],
+    ];
+    const MIXED: [&[(u8, u32)]; 5] = [
+        &[(2, 326), (3, 327), (2, 329), (1, 332), (5, 333)],
+        &[(5, 327), (6, 328), (2, 330), (3, 331), (1, 333)],
+        &[(2, 328), (3, 329), (4, 330)],
+        &[(4, 326), (1, 327), (2, 328), (4, 329), (3, 331), (5, 332)],
+        &[(5, 330), (1, 331), (2, 332), (4, 333)],
+    ];
+    let data = shipped_stats_data();
+    let mut gains = 0;
+    for (index, books) in BOOKS.into_iter().enumerate() {
+        let role = index as i32;
+        for mask in 0u8..8 {
+            let slot = Slot::new();
+            let mut state = PersistentState::new(PAL3_APP_NAME.into());
+            state.set_scene_name("Q01".into(), "b".into());
+            state.party.set_in_team((role + 1) % 5, true);
+            state.party.set_in_team(role, true);
+            let mut schools = vec![[301, 321, 311, 316, 306][index]];
+            for id in 6409..=6413 {
+                state.inventory.add_stack(id, 2);
+            }
+            for (bit, book) in books.into_iter().enumerate() {
+                if mask & (1 << bit) != 0 {
+                    assert!(state.use_item(role, book as i32, &data));
+                    assert!(!state.use_item(role, book as i32, &data));
+                    assert_eq!(state.inventory.quantity(book), 1);
+                    schools.push([306, 311, 301, 316, 321][(book - 6409) as usize]);
+                }
+            }
+            let inventory = state.inventory.clone();
+            let start = state.stats.character(role).unwrap().level();
+            assert_eq!(start, [1, 1, 14, 10, 13][index]);
+            for level in start..=99 {
+                if level > start {
+                    // Advance to the next use threshold on already learned
+                    // spells. Let the actual learning pass resolve all gains.
+                    for id in 301..=333 {
+                        let Some(p) = state.magic.progress(role, id) else {
+                            continue;
+                        };
+                        if p.level < 3 {
+                            let target = data.magic(id).unwrap().proficiency_uses[p.level as usize];
+                            for _ in p.uses..target {
+                                state.magic.record_cast(index, id);
+                            }
+                        }
+                    }
+                    assert!(state.stats.advance_level(role, &data));
+                    assert_eq!(state.stats.character(role).unwrap().level(), level);
+                    gains += state
+                        .magic
+                        .learn_after_level_up_gains(role, level, &data)
+                        .len();
+                }
+                if level == start || matches!(level, 25 | 50 | 99) {
+                    let before = state.battle_fields();
+                    for active in [false, false, true, true] {
+                        assert!(state.party.set_in_team(role, active));
+                        state = checkpoint(&slot, &state);
+                        assert_eq!(state.party.contains(role), active);
+                        assert_eq!(state.inventory, inventory);
+                        assert_eq!(state.magic, before.magic);
+                        assert_eq!(state.stats, before.stats);
+                    }
+                    assert_eq!(state.battle_fields(), before);
+                }
+            }
+            let expected = schools
+                .into_iter()
+                .flat_map(|first| first..first + 5)
+                .chain(
+                    MIXED[index]
+                        .iter()
+                        .filter_map(|&(required, id)| (mask & required == required).then_some(id)),
+                )
+                .collect::<BTreeSet<_>>();
+            for id in 301..=333 {
+                assert_eq!(
+                    state.magic.progress(role, id).map(|p| p.level),
+                    expected.contains(&id).then_some(3),
+                    "role {role}, book mask {mask}, spell {id}"
+                );
+            }
+        }
+    }
+    assert_eq!(gains, 2164); // 1,602 rank changes and 562 new spells or skills.
+}
