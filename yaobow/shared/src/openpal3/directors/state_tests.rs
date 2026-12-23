@@ -987,3 +987,56 @@ fn shipped_checkpoint_keeps_inactive_player_and_npc_poses_without_moving_the_lea
         }
     });
 }
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_checkpoint_matches_scn_order_without_applying_misaligned_groups() {
+    with_scene_assets(|assets, _| {
+        let manager: ComRc<ISceneManager> = ComRc::from_object(DefaultSceneManager::new());
+        manager.push_scene(assets.load_scn("q03", "q03"));
+        let component = manager.scn_scene().unwrap();
+        let scene = component.inner::<ScnScene>();
+        let mut seed = PersistentState::new("OpenPAL3".into());
+        seed.set_scene_name("q03".into(), "q03".into());
+        scene.bind_current_roles(&mut seed);
+        let baseline = serde_json::to_value(seed).unwrap();
+        let actors = &baseline["current_roles"]["actors"];
+        assert_eq!(
+            [0, 1, 2].map(|i: usize| actors[i]["id"].as_u64().unwrap()),
+            [12, 13, 11]
+        );
+        // A matching prefix must not partially overwrite the scene if a
+        // later ordinal no longer matches. Players are a separate group.
+        for (change, player_proc) in [("short", 9021), ("reordered", 9024), ("hole", 9025)] {
+            let mut saved = baseline.clone();
+            saved["current_roles"]["players"][2]["procedure"] = player_proc.into();
+            let rows = saved["current_roles"]["actors"].as_array_mut().unwrap();
+            rows[0]["procedure"] = 9022.into();
+            rows[2]["procedure"] = 9023.into();
+            match change {
+                "short" => {
+                    rows.pop();
+                }
+                "reordered" => rows.swap(1, 2),
+                _ => rows[1] = serde_json::Value::Null,
+            }
+            let mut state: PersistentState = serde_json::from_value(saved).unwrap();
+            scene.bind_current_roles(&mut state);
+            let after = serde_json::to_value(state).unwrap();
+            assert_eq!(
+                after["current_roles"]["players"][2]["procedure"],
+                player_proc
+            );
+            let restored = &after["current_roles"]["actors"];
+            if change == "hole" {
+                assert_eq!(restored[0]["procedure"], 9022);
+                assert_eq!(restored[1], actors[1]);
+                assert_eq!(restored[2]["procedure"], 9023);
+            } else {
+                assert_eq!(restored, actors, "{change}");
+            }
+        }
+        drop(component);
+        manager.unload_all_scenes();
+    });
+}
