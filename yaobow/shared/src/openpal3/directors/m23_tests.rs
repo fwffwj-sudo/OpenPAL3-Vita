@@ -196,6 +196,7 @@ fn shipped_m23_continuous_plate_route() {
             seed.set_global(-32716, 1);
             seed.set_handbook_enabled(false);
             seed.record_encounter([Some(7), None, None, None, None, None]);
+            seed.record_scene_encounters("M01", "1", [(11, false), (13, true)]);
             assert!(seed.party_mut().set_formation_flags(0, [false; 6]));
             for (role, joined) in [(1, true), (1, false), (2, true), (1, true)] {
                 assert!(seed.party_mut().set_in_team(role, joined));
@@ -238,6 +239,10 @@ fn check_carried_state(route: &Route, expected: &PersistentState) {
     assert_eq!(state.sword_enabled(), expected.sword_enabled());
     assert_eq!(state.handbook_enabled(), expected.handbook_enabled());
     assert!(state.encountered_enemies().eq(expected.encountered_enemies()));
+    assert_eq!(
+        state.scene_encounters("M01", "1"),
+        expected.scene_encounters("M01", "1")
+    );
 }
 
 fn run_route(
