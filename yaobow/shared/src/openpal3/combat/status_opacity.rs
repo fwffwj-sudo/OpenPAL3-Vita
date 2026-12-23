@@ -7,7 +7,7 @@ use crate::openpal3::{comdef::IRoleController, scene::RoleController};
 use super::{blink_travel::BlinkAlpha, ending_group::EndingGroup};
 
 #[derive(Clone)]
-struct OpacityRestore {
+pub(super) struct OpacityRestore {
     start: f32,
     hidden: bool,
     captured: Option<f32>,
@@ -15,7 +15,18 @@ struct OpacityRestore {
 }
 
 impl OpacityRestore {
-    fn advance_to(&mut self, now: f32, current: f32) -> Vec<(bool, f32)> {
+    pub(super) fn new(start: f32, hidden: bool) -> Self {
+        Self {
+            start,
+            hidden,
+            captured: None,
+            finished: false,
+        }
+    }
+    pub(super) fn finished(&self) -> bool {
+        self.finished
+    }
+    pub(super) fn advance_to(&mut self, now: f32, current: f32) -> Vec<(bool, f32)> {
         if self.finished {
             return Vec::new();
         }
@@ -58,12 +69,7 @@ impl ActorOpacityRestore {
             .context("Missing opacity restore controller")?;
         Ok(Self {
             controller,
-            task: OpacityRestore {
-                start,
-                hidden,
-                captured: None,
-                finished: false,
-            },
+            task: OpacityRestore::new(start, hidden),
             group: EndingGroup::new(start, &[0.])?,
         })
     }
