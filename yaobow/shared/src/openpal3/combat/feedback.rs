@@ -434,3 +434,160 @@ impl BattleState {
         self.feedback.queue(slot, value);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value as Json, json};
+
+    fn state(seed: u32) -> BattleState {
+        let mut actors = std::array::from_fn(|_| None);
+        for (slot, hp, qi, mp) in [(0, 300, 100, 500), (5, 1400, 0, 180)] {
+            actors[slot] = Some(PhysicalActor::new(
+                20,
+                Attributes {
+                    hp,
+                    qi,
+                    mp,
+                    ..Default::default()
+                },
+                Resources { hp, qi, mp },
+            ));
+        }
+        let mut b = BattleState::new(actors, Opening::Normal, seed, 100);
+        b.rng = CombatRng::new(seed);
+        b
+    }
+
+    fn origin(slot: usize, rest: bool) -> Vec3 {
+        Vec3::new(slot as f32, 3., if rest { 10. } else { 0. })
+    }
+
+    #[test]
+    fn lower_group_hole_delays_draw_and_keeps_the_original_dispatch_time() {
+        let mut b = state(61);
+        b.feedback.begin(0., [true; ACTOR_SLOTS]);
+        b.feedback.claim(5);
+        b.feedback.claim(10);
+        b.feedback.release(5);
+        b.apply_hp_packet(0, -30, 10);
+        b.feedback.miss(5);
+        assert!(b.feedback.start(2..256, 256, &mut b.rng, origin).is_empty());
+        assert_eq!(b.rng.draws(), 1);
+        let label = b.feedback.labels().next().unwrap();
+        assert_eq!(
+            (label.position.y, label.position.z, label.offset),
+            (83., 10., [-3, 16])
+        );
+        b.feedback.begin(0.25, [true; ACTOR_SLOTS]);
+        assert_eq!(
+            b.feedback.start(0..256, 256, &mut b.rng, origin),
+            [(0, false)]
+        );
+        assert_eq!(b.rng.draws(), 2);
+        let label = b.feedback.labels().next().unwrap();
+        assert_eq!(
+            (label.position.y, label.position.z, label.offset),
+            (50., 0., [-4, 2])
+        );
+        b.feedback.hp(5, -2, 0, true);
+        assert!(b.feedback.start(0..256, 0, &mut b.rng, origin).is_empty());
+        assert_eq!(b.rng.draws(), 2);
+        assert_eq!(b.feedback.occupied(), 2);
+        b.feedback.hp(5, -4, 0, false);
+        b.feedback.hp(5, 0, 0, true);
+        assert!(b.feedback.start(0..256, 256, &mut b.rng, origin).is_empty());
+        assert_eq!(b.rng.draws(), 4);
+    }
+
+    #[test]
+    #[ignore = "requires PAL3_FEEDBACK_ORACLE from tools/pal3_feedback_probe.py"]
+    fn native_feedback_groups_numbers_fade_spacing_lifetime_and_rng() {
+        let data = std::fs::read(std::env::var("PAL3_FEEDBACK_ORACLE").unwrap()).unwrap();
+        let all: Json = serde_json::from_slice(&data).unwrap();
+        let mut checked = [0usize; 3];
+        for (case, r) in all["cases"].as_array().unwrap().iter().enumerate() {
+            checked[0] += 1;
+            let mut b = state(r["seed"].as_u64().unwrap() as u32);
+            let step = r["step"].as_f64().unwrap();
+            let mut visible = [true; ACTOR_SLOTS];
+            for (j, frame) in r["frames"].as_array().unwrap().iter().enumerate() {
+                checked[1] += 1;
+                let now = (j as f64 * step) as f32;
+                b.feedback.begin(now, visible);
+                for op in r["ops"][j.to_string()].as_array().into_iter().flatten() {
+                    let slot = op[1].as_u64().unwrap() as usize;
+                    let delta = op[2].as_i64().unwrap() as i32;
+                    match op[0].as_str().unwrap() {
+                        "hp" => {
+                            b.apply_hp_packet(slot, delta, 5);
+                        }
+                        "qi" => b.display_drain(slot, delta, false),
+                        "mp" => b.display_drain(slot, delta, true),
+                        "money" => {
+                            b.money += delta;
+                            b.feedback.money(slot, delta);
+                        }
+                        "visible" => {
+                            visible[slot] = delta != 0;
+                            b.feedback.begin(now, visible);
+                        }
+                        "shield" => b.actor_mut_for_test(slot).vitals.money_shield = delta != 0,
+                        "guard" => b.actor_mut_for_test(slot).vitals.defending = delta != 0,
+                        "condition" => {
+                            b.apply_party_condition(slot, delta as usize, true);
+                        }
+                        "gu" => b.feedback.gu(slot),
+                        "miss" => b.feedback.miss(slot),
+                        "dodge" => b.feedback.dodge(slot),
+                        "barrier" => b.feedback.barrier(slot),
+                        s => panic!("bad op {s}"),
+                    }
+                }
+                let draw0 = b.rng.draws();
+                b.feedback
+                    .start(0..GROUP_CAPACITY, GROUP_CAPACITY, &mut b.rng, origin);
+                b.feedback.end_frame(step);
+                let rows = b.feedback.rows();
+                let labels: Vec<_> = b
+                    .feedback
+                    .live
+                    .iter()
+                    .filter(|n| !matches!(n.source.value, Value::Condition | Value::Opacity(_)))
+                    .map(|n| {
+                        let label = n.label(now);
+                        let arg = match n.source.value {
+                            Value::Hp(v, _)
+                            | Value::Heal(v)
+                            | Value::Qi(v)
+                            | Value::Mp(v)
+                            | Value::Money(v) => v,
+                            Value::Gu => 1,
+                            _ => 0,
+                        };
+                        json!([
+                            n.source.index,
+                            n.source.slot,
+                            arg,
+                            label.offset[0],
+                            label.offset[1],
+                            u32::from_le_bytes(label.color)
+                        ])
+                    })
+                    .collect();
+                checked[2] += labels.len();
+                assert_eq!(frame[5], json!(labels), "case {case} frame {j}");
+                assert_eq!(frame[0], draw0);
+                assert_eq!(frame[1], b.rng.draws());
+                assert_eq!(frame[2], b.rng.state());
+                assert_eq!(frame[3], b.feedback.occupied(), "case {case} frame {j}");
+                assert_eq!(
+                    [rows[0], rows[5]],
+                    serde_json::from_value::<[f32; 2]>(frame[4].clone()).unwrap(),
+                    "case {case} frame {j}"
+                );
+            }
+        }
+        assert_eq!(checked, [56, 3862, 26138]);
+    }
+}

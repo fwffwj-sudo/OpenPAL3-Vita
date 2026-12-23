@@ -476,3 +476,614 @@ impl ProtectionGroup {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::PhysicalActor;
+    use super::*;
+    use crate::openpal3::{
+        combat::{CombatRng, commands::BattleCommands, timeline::Opening},
+        states::stats::{Attributes, Resources},
+    };
+    use serde_json::{Value, json};
+
+    fn party(hp: i32, qi: i32, mp: i32) -> PhysicalActor {
+        PhysicalActor::new(
+            20,
+            Attributes {
+                hp: 200,
+                qi: 50,
+                mp: 100,
+                attack: 500,
+                defense: 100,
+                speed: 8,
+                luck: 1,
+                ..Default::default()
+            },
+            Resources { hp, qi, mp },
+        )
+    }
+
+    fn battle() -> (BattleState, ProtectionFrame) {
+        let mut actors = std::array::from_fn(|_| None);
+        actors[0] = Some(party(100, 10, 50));
+        actors[1] = Some(party(20, 3, 7));
+        let mut enemy = PhysicalActor::new(
+            2,
+            Attributes {
+                hp: 350,
+                mp: 26,
+                attack: 250,
+                defense: 8,
+                speed: 3,
+                luck: 10,
+                ..Default::default()
+            },
+            Resources {
+                hp: 350,
+                qi: 0,
+                mp: 26,
+            },
+        );
+        enemy.normal_attack = 924;
+        enemy.qi_gain = 8;
+        actors[10] = Some(enemy);
+        let mut b = BattleState::new(actors, Opening::PartyReady, 2, 0);
+        b.formation_slots[0] = Some(6);
+        b.formation_slots[1] = Some(2);
+        assert!(b.set_protect_target(Some(1)));
+        let mut f = ProtectionFrame {
+            hero_idle: true,
+            ..Default::default()
+        };
+        f.rest[0] = Some(native_x(-100.0));
+        f.rest[1] = Some(native_x(0.0));
+        f.rest[10] = Some(native_x(100.0));
+        f.positions = f.rest;
+        f.positions[10] = Some(native_x(80.0));
+        (b, f)
+    }
+
+    fn native_x(x: f32) -> Vec3 {
+        reflected(Vec3::new(x, 0.0, 0.0))
+    }
+
+    fn advance(b: &mut BattleState, f: &mut ProtectionFrame, dt: f64) -> ProtectionStep {
+        let step = b.advance_protection(f, dt).unwrap();
+        if let Some(p) = step.position {
+            f.positions[0] = Some(p);
+        }
+        step
+    }
+
+    #[test]
+    fn selection_is_limited_to_three_allies_and_cleared_by_their_death() {
+        let (mut b, mut f) = battle();
+        assert!(b.can_open_protect(0));
+        assert!(!b.can_open_protect(1));
+        for slot in [0, 2, 3, 4, 10, usize::MAX] {
+            assert!(!b.set_protect_target(Some(slot)));
+        }
+        assert_eq!(b.protect_target(), Some(1));
+        assert!(b.try_protect_approach(10, 1, 0, &f));
+        b.clear_protect_on_death(1);
+        assert_eq!(b.protect_target(), None);
+        assert!(advance(&mut b, &mut f, 0.05).acquired);
+        assert!(b.protection_owns_actor());
+        b.actors[4] = b.actors[1].take();
+        assert!(!b.can_open_protect(0));
+        assert!(!b.set_protect_target(Some(4)));
+    }
+
+    #[test]
+    fn only_a_changed_selection_uses_the_turn() {
+        let (mut b, _) = battle();
+        b.timeline.set_progress(0, 11500, 19, false);
+        let mut commands = BattleCommands::new(b);
+        assert!(commands.queue_protect(0, Some(1)).is_err());
+        assert!(commands.queue_protect(0, Some(2)).is_err());
+        commands.queue_protect(0, None).unwrap();
+        assert_eq!(commands.battle().timeline.meter(0).unwrap().ready, 11500);
+        assert_eq!(commands.battle().protect_target(), None);
+        commands.advance_to(0.0).unwrap();
+        assert_eq!(commands.battle().timeline.meter(0).unwrap().ready, 0);
+        assert_eq!(commands.battle().timeline.meter(0).unwrap().action, 0);
+        let b = commands.battle_mut_for_test();
+        b.timeline.set_progress(0, 11500, 0, false);
+        b.actors[1].as_mut().unwrap().vitals.enabled = false;
+        assert!(b.can_open_protect(0));
+        assert!(commands.queue_protect(0, Some(1)).is_err());
+    }
+
+    #[test]
+    fn launch_and_contact_have_different_boundaries() {
+        let (mut b, mut f) = battle();
+        for x in [50.0, 120.0] {
+            f.positions[10] = Some(native_x(x));
+            assert!(!b.try_protect_approach(10, 1, 0, &f));
+        }
+        f.positions[10] = Some(native_x(51.0));
+        b.actors[0].as_mut().unwrap().vitals.current.hp = 99;
+        assert!(!b.try_protect_approach(10, 1, 0, &f));
+        b.actors[0].as_mut().unwrap().vitals.current.hp = 100;
+        b.actors[1].as_mut().unwrap().vitals.current.hp = 21;
+        assert!(!b.try_protect_approach(10, 1, 0, &f));
+        b.actors[1].as_mut().unwrap().vitals.current.hp = 20;
+        b.actors[0].as_mut().unwrap().turn_effects.status = Some((TimedStatus::Immobilized, 4));
+        assert!(b.try_protect_approach(10, 2, 1 << 1, &f));
+        f.positions[0] = Some(native_x(20.0));
+        b.refresh_protection(&f);
+        assert!(!b.protects_hit(10, 1));
+        let hero = b.actors[0].as_mut().unwrap();
+        hero.turn_effects.status = Some((TimedStatus::Asleep, 3));
+        hero.vitals.current.hp = 0;
+        b.actors[1].as_mut().unwrap().vitals.current.hp = 200;
+        assert!(b.protects_hit(10, 1));
+        f.positions[0] = Some(native_x(19.99));
+        b.refresh_protection(&f);
+        assert!(!b.protects_hit(10, 1));
+    }
+
+    #[test]
+    fn a_pending_attack_keeps_the_guard_until_a_later_marker() {
+        let (mut b, mut f) = battle();
+        assert!(b.try_protect_approach(10, 1, 0, &f));
+        for x in [-76., -52., -28., -4., 22.] {
+            let step = advance(&mut b, &mut f, 0.05);
+            assert_eq!(step.acquired, x == -76.);
+            assert_eq!(step.position.unwrap().x, -x);
+        }
+        assert!(b.protects_hit(10, 1));
+        assert_eq!(
+            advance(&mut b, &mut f, 0.05).animation,
+            Some(ProtectionAnimation::Rest)
+        );
+        assert_eq!(
+            advance(&mut b, &mut f, 0.05).animation,
+            Some(ProtectionAnimation::Guard)
+        );
+        f.hold_marker = true;
+        f.incoming_mask = 2;
+        for _ in 0..50 {
+            assert!(advance(&mut b, &mut f, 0.05).position.is_none());
+            assert!(b.protects_hit(10, 1));
+        }
+        f.incoming_mask = 4;
+        f.hold_marker = false;
+        assert!(advance(&mut b, &mut f, 0.05).position.is_none());
+        f.hold_marker = true;
+        assert!(advance(&mut b, &mut f, 0.05).position.is_none());
+        for x in [3., -16., -35., -54., -73., -92., -100.] {
+            let step = advance(&mut b, &mut f, 0.05);
+            assert_eq!(step.position.unwrap().x, -x);
+            assert_eq!(step.travel.unwrap().start_sound.is_some(), x == 3.);
+            assert!(!b.protects_hit(10, 1));
+        }
+        assert_eq!(
+            advance(&mut b, &mut f, 0.05).animation,
+            Some(ProtectionAnimation::Rest)
+        );
+        assert!(advance(&mut b, &mut f, 0.05).released);
+        assert!(!b.protection_owns_actor());
+        assert!(b.protection_active());
+        assert!(advance(&mut b, &mut f, 0.05).finished);
+        assert!(!b.protection_active());
+    }
+
+    #[test]
+    fn cancellation_waits_for_ownership_then_releases_without_teleporting() {
+        let (mut b, mut f) = battle();
+        assert!(b.try_protect_approach(10, 1, 0, &f));
+        f.hero_protected = true;
+        assert!(b.cancel_protection());
+        assert!(!b.cancel_protection());
+        assert!(!advance(&mut b, &mut f, 0.05).released);
+        f.hero_protected = false;
+        let step = advance(&mut b, &mut f, 0.05);
+        assert!(step.cancelled && step.released && step.position.is_none());
+        assert!(advance(&mut b, &mut f, 0.05).finished);
+        assert!(b.try_protect_approach(10, 1, 0, &f));
+        advance(&mut b, &mut f, 0.05);
+        b.clear_protect_on_death(0);
+        let step = advance(&mut b, &mut f, 0.05);
+        assert!(step.cancelled && step.released);
+        assert_eq!(b.protect_target(), Some(1));
+        assert_eq!(f.positions[0].unwrap().x, 76.);
+        assert!(advance(&mut b, &mut f, 0.05).finished);
+    }
+
+    fn read<T: serde::de::DeserializeOwned>(value: &Value) -> T {
+        serde_json::from_value(value.clone()).unwrap()
+    }
+
+    fn original() -> Value {
+        let path = std::env::var("PAL3_PROTECTION_TRACE").expect("PAL3_PROTECTION_TRACE");
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    fn populate(row: &Value, b: &mut BattleState, f: &mut ProtectionFrame) {
+        b.formation_slots[0] = Some(read(&row["formation"]));
+        let selection = read::<i32>(&row["selected"]);
+        if selection == 2 {
+            b.actors[2] = Some(party(20, 3, 7));
+        }
+        assert!(b.set_protect_target((selection > 0).then_some(selection as usize)));
+        for (slot, role, enabled) in [(0, "hero", "enabled"), (1, "ally", "ally_enabled")] {
+            let actor = b.actors[slot].as_mut().unwrap();
+            actor.vitals.current.hp = read(&row[role]);
+            actor.vitals.enabled = read(&row[enabled]);
+        }
+        let status: usize = read(&row["status"]);
+        if status > 0 {
+            b.apply_equipment_condition(0, status);
+        }
+        f.positions[0] = Some(native_x(read(&row["hero_x"])));
+        f.positions[1] = Some(native_x(read(&row["ally_x"])));
+        let source: usize = read(&row["source"]);
+        if source < ACTOR_SLOTS {
+            f.positions[source] = Some(native_x(read(&row["enemy_x"])));
+            f.rest[source] = Some(native_x(row["enemy_rest"].as_f64().unwrap_or(100.) as f32));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires PAL3_PROTECTION_TRACE"]
+    fn original_protection_menu_approach_and_contact_match_pc() {
+        let trace = original();
+        for row in trace["menu"].as_array().unwrap() {
+            let (mut b, _) = battle();
+            b.formation_slots[0] = Some(read(&row["formation"]));
+            let mask: u16 = read(&row["mask"]);
+            for slot in 1..5 {
+                b.actors[slot] = (mask & (1 << slot) != 0).then(|| party(0, 0, 0));
+            }
+            assert_eq!(
+                b.can_open_protect(read(&row["actor"])),
+                read::<bool>(&row["visible"]),
+                "{row}"
+            );
+        }
+        for row in trace["choice"].as_array().unwrap() {
+            let (mut b, _) = battle();
+            let mask: u16 = read(&row["mask"]);
+            assert!(b.set_protect_target(None));
+            for slot in 1..=3 {
+                if mask & (1 << slot) != 0 {
+                    b.actors[slot] = Some(party(20, 3, 7));
+                    assert!(b.set_protect_target(Some(slot)));
+                }
+            }
+            assert_eq!(
+                b.protect_target().map_or(-1, |v| v as i32),
+                read::<i32>(&row["choice"])
+            );
+        }
+        for row in trace["approaches"].as_array().unwrap() {
+            let (mut b, mut f) = battle();
+            populate(row, &mut b, &mut f);
+            b.actors[0].as_mut().unwrap().vitals.maximum.hp = read(&row["hero_max"]);
+            b.actors[1].as_mut().unwrap().vitals.maximum.hp = read(&row["ally_max"]);
+            f.hero_idle = read(&row["idle"]);
+            let target = read::<i32>(&row["target"]) as usize;
+            let launch = row["mode"] == 1
+                && b.try_protect_approach(read(&row["source"]), target, read(&row["mask"]), &f);
+            assert_eq!(launch, read::<bool>(&row["accepted"]), "{row}");
+            assert_eq!(b.protection_active(), launch);
+        }
+        for row in trace["contacts"].as_array().unwrap() {
+            let (mut b, mut f) = battle();
+            if read::<bool>(&row["active"]) {
+                assert!(b.try_protect_approach(10, 1, 0, &f));
+            }
+            populate(row, &mut b, &mut f);
+            b.refresh_protection(&f);
+            assert_eq!(
+                b.protects_hit(read(&row["source"]), read(&row["target"])),
+                read::<bool>(&row["protects"]),
+                "{row}"
+            );
+        }
+    }
+
+    fn world(v: &Value) -> Vec3 {
+        let [x, y, z] = read(v);
+        reflected(Vec3::new(x, y, z))
+    }
+
+    #[test]
+    #[ignore = "requires PAL3_PROTECTION_TRACE"]
+    fn original_protection_motion_and_cancellation_match_pc() {
+        let trace = original();
+        let motions = trace["motions"].as_array().unwrap();
+        assert_eq!(motions.len(), 31);
+        let mut total = 0;
+        for row in motions {
+            let (mut b, mut f) = battle();
+            f.rest[0] = Some(world(&row["start"]));
+            f.positions[0] = f.rest[0];
+            f.rest[10] = Some(world(&row["home"]));
+            assert!(b.try_protect_approach(10, 1, 0, &f));
+            if row["case"] == "parallel" {
+                assert!(b.try_protect_approach(10, 1, 0, &f));
+            }
+            let mut clip = 0;
+            let mut yaw = 0.;
+            for (index, frame) in row["frames"].as_array().unwrap().iter().enumerate() {
+                total += 1;
+                let info = format!("{} at {index}, dt={}, {frame}", row["case"], row["dt"]);
+                if row["cancel"] == index {
+                    b.cancel_protection();
+                }
+                f.hero_protected = read(&frame["external"]);
+                f.hold_marker = frame["marker"] == 9;
+                f.incoming_mask = read(&frame["incoming"]);
+                f.positions[1] = Some(native_x(read(&frame["ally_x"])));
+                b.actors[1].as_mut().unwrap().vitals.enabled = read(&frame["ally_enabled"]);
+                let step = advance(&mut b, &mut f, read(&row["dt"]));
+                if let Some(a) = step.animation {
+                    clip = match a {
+                        ProtectionAnimation::Run | ProtectionAnimation::Return => 31,
+                        ProtectionAnimation::Rest => 32,
+                        ProtectionAnimation::Guard => 42,
+                    };
+                }
+                yaw = step.yaw_degrees.unwrap_or(yaw);
+                let position = f.positions[0].unwrap();
+                let error = length(Vec3::sub(&position, &world(&frame["pos"])));
+                assert!(error < 0.0003, "{info}, got {position:?}, error={error}");
+                assert!(
+                    (yaw - read::<f32>(&frame["yaw"])).abs() < 0.0003,
+                    "{info}, yaw={yaw}"
+                );
+                assert_eq!(clip, read::<i32>(&frame["clip"]), "{info}");
+                assert_eq!(
+                    b.protection_active(),
+                    read::<bool>(&frame["active"]),
+                    "{info}"
+                );
+                assert_eq!(
+                    b.protection_owns_actor(),
+                    read::<bool>(&frame["owner"]),
+                    "{info}"
+                );
+                assert_eq!(
+                    b.protects_hit(10, 1),
+                    read::<bool>(&frame["protects"]),
+                    "{info}"
+                );
+            }
+        }
+        assert_eq!(total, 650);
+    }
+
+    #[test]
+    #[ignore = "requires PAL3_PROTECTION_TRACE"]
+    fn original_protection_defense_reflection_and_multiple_hits_match_pc() {
+        let trace = original();
+        let rows = trace["physical"].as_array().unwrap();
+        assert_eq!(rows.len(), 104);
+        let mut total = 0;
+        for row in rows {
+            let (mut b, mut f) = battle();
+            let seed = read(&row["seed"]);
+            b.rng = CombatRng::new(seed);
+            b.actors[0].as_mut().unwrap().vitals.current.hp = read(&row["hero"]);
+            for slot in 0..2 {
+                let actor = b.actors[slot].as_mut().unwrap();
+                actor.attributes.luck = read(&row["luck"][slot]);
+                actor.attributes.defense = read(&row["defense"][slot]);
+                actor.vitals.defending = read(&row["guard"][slot]);
+                actor.counter = read(&row["counter"][slot]);
+                let status = read(&row["status"][slot]);
+                if status != 0 {
+                    b.apply_equipment_condition(slot, status);
+                }
+            }
+            let enemy = b.actors[10].as_mut().unwrap();
+            enemy.attributes.attack = read(&row["attack"]);
+            enemy.normal_attack = read(&row["normal"]);
+            let poison: [bool; 5] = read(&row["poison"]);
+            enemy.normal_attack_poison = poison.contains(&true).then_some(poison);
+            assert!(b.try_protect_approach(10, 1, 0, &f));
+            f.positions[0] = Some(native_x(read(&row["x"])));
+            b.refresh_protection(&f);
+            b.rng = CombatRng::new(seed);
+            for sample in row["hits"].as_array().unwrap() {
+                total += 1;
+                let hit = b.resolve_physical(10, 1).unwrap();
+                assert_eq!(
+                    hit.recipient,
+                    read::<Option<usize>>(&sample["recipient"]),
+                    "{row}"
+                );
+                for (slot, label) in [(0, "hero"), (1, "ally"), (10, "enemy")] {
+                    let actor = b.actor(slot).unwrap();
+                    let Resources { hp, qi, mp } = actor.vitals.current;
+                    assert_eq!(json!([hp, qi, mp]), sample[label], "{label} {row}");
+                    if slot < 2 {
+                        let mut effects = Vec::new();
+                        for (index, &active) in actor.poison.active.iter().enumerate() {
+                            if active {
+                                effects.push([
+                                    index as i32 + 1,
+                                    i32::from(actor.poison.remaining[index]),
+                                ]);
+                            }
+                        }
+                        if let Some((kind, turns)) = actor.turn_effects.status {
+                            effects.push([kind as i32, i32::from(turns)]);
+                        }
+                        assert_eq!(json!(effects), sample["status"][slot], "{row}");
+                    }
+                }
+                let before: i32 = read(&row["favor"]);
+                assert_eq!(
+                    (before + b.protection_favor[1]).clamp(0, 999),
+                    read::<i32>(&sample["favor"]),
+                    "{row}"
+                );
+                assert_eq!(
+                    json!([b.rng.draws(), b.rng.state()]),
+                    sample["rng"],
+                    "{row}"
+                );
+            }
+        }
+        assert_eq!(total, 110);
+    }
+
+    #[test]
+    #[ignore = "requires PAL3_PROTECTION_TRACE"]
+    fn original_protection_menu_commands_and_normalization_match_pc() {
+        let trace = original();
+        let menus = trace["menu_commands"].as_array().unwrap();
+        assert_eq!(menus.len(), 32);
+        for row in menus {
+            let (mut b, _) = battle();
+            for slot in [2, 3] {
+                b.actors[slot] = Some(party(20, 3, 7));
+            }
+            let choice = |s: &str| {
+                let slot = read::<i32>(&row[s]);
+                (slot > 0).then_some(slot as usize)
+            };
+            let [ready, action, preparing, _] = read::<[i32; 4]>(&row["before"]);
+            b.timeline.set_progress(0, 11500, 0, false);
+            assert!(b.set_protect_target(choice("old")));
+            let mut commands = BattleCommands::new(b);
+            let issued = !read::<bool>(&row["cancel"])
+                && commands.queue_protect(0, choice("choice")).is_ok();
+            assert_eq!(issued, read::<bool>(&row["issued"]), "{row}");
+            assert_eq!(
+                commands.battle().protect_target(),
+                choice("selected"),
+                "{row}"
+            );
+            commands
+                .battle_mut_for_test()
+                .timeline
+                .set_progress(0, ready, action, preparing != 0);
+            commands.advance_to(0.0).unwrap();
+            let meter = commands.battle().timeline.meter(0).unwrap();
+            let [r, a, p, _] = read::<[i32; 4]>(&row["after"]);
+            assert_eq!(
+                (meter.ready, meter.action, meter.preparing),
+                (r, a, p != 0),
+                "{row}"
+            );
+        }
+        let rows = trace["normalize_only"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        for row in rows {
+            let (mut b, mut f) = battle();
+            assert!(b.try_protect_approach(10, 1, 0, &f));
+            f.positions[0] = Some(native_x(40.));
+            b.refresh_protection(&f);
+            let slot: usize = read(&row["slot"]);
+            b.actors[slot].as_mut().unwrap().vitals.current.hp = 0;
+            assert!(b.normalize_resources()[slot]);
+            assert_eq!(b.protect_target(), Some(read(&row["choice"])));
+            assert_eq!(b.protects_hit(10, 1), read::<bool>(&row["protects"]));
+            assert!(!b.protection.groups[0].cancelled);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires PAL3_PROTECTION_TRACE"]
+    fn original_protection_interrupted_tasks_reread_only_the_approach_positions() {
+        let trace = original();
+        let rows = trace["interruptions"].as_array().unwrap();
+        assert_eq!(rows.len(), 6);
+        for row in rows {
+            let (mut b, mut f) = battle();
+            assert!(b.try_protect_approach(10, 1, 0, &f));
+            for n in 0..read::<usize>(&row["stage"]) {
+                f.hold_marker = n >= 10;
+                advance(&mut b, &mut f, 0.05);
+            }
+            assert!(b.interrupt_protection());
+            if read::<bool>(&row["shift"]) {
+                f.rest[0] = Some(native_x(200.));
+                f.rest[10] = Some(native_x(-100.));
+            }
+            let mut clip = 33;
+            for (n, frame) in row["frames"].as_array().unwrap().iter().enumerate() {
+                f.hero_idle = n >= 2;
+                f.hold_marker = true;
+                let step = advance(&mut b, &mut f, 0.05);
+                if n < 2 {
+                    assert!(step.animation.is_none() && step.position.is_none());
+                }
+                if let Some(a) = step.animation {
+                    clip = match a {
+                        ProtectionAnimation::Run | ProtectionAnimation::Return => 31,
+                        ProtectionAnimation::Rest => 32,
+                        ProtectionAnimation::Guard => 42,
+                    };
+                }
+                let position = f.positions[0].unwrap();
+                assert!(
+                    length(Vec3::sub(&position, &world(&frame["pos"]))) < 0.0003,
+                    "{row}"
+                );
+                assert_eq!(clip, read::<i32>(&frame["clip"]), "{row}");
+                assert_eq!(
+                    b.protection_owns_actor(),
+                    read::<bool>(&frame["owner"]),
+                    "{row}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires PAL3_PROTECTION_TRACE"]
+    fn original_protection_lethal_cleanup_cancels_only_the_owner() {
+        let trace = original();
+        let rows = trace["deaths"].as_array().unwrap();
+        assert_eq!(rows.len(), 12);
+        for row in rows {
+            let (mut b, mut f) = battle();
+            assert!(b.try_protect_approach(10, 1, 0, &f));
+            for index in 0..read::<usize>(&row["scans"]) {
+                f.hold_marker = index >= 10;
+                advance(&mut b, &mut f, 0.05);
+            }
+            b.apply_hp(read(&row["slot"]), -999, 10);
+            assert_eq!(
+                b.protect_target().map_or(-1, |v| v as i32),
+                read::<i32>(&row["choice"]),
+                "{row}"
+            );
+            assert_eq!(
+                b.protects_hit(10, 1),
+                read::<bool>(&row["protects"]),
+                "{row}"
+            );
+            assert_eq!(
+                b.protection.groups[0].cancelled,
+                read::<bool>(&row["interrupted"][0]),
+                "{row}"
+            );
+            f.hold_marker = true;
+            for frame in row["frames"].as_array().unwrap() {
+                advance(&mut b, &mut f, 0.05);
+                assert_eq!(
+                    b.protection_active(),
+                    read::<bool>(&frame["active"]),
+                    "{row}"
+                );
+                assert_eq!(
+                    b.protection_owns_actor(),
+                    read::<bool>(&frame["owner"]),
+                    "{row}"
+                );
+                let p = f.positions[0].unwrap();
+                assert!(
+                    length(Vec3::sub(&p, &world(&frame["pos"]))) < 0.0003,
+                    "{row}"
+                );
+            }
+        }
+    }
+}
