@@ -150,6 +150,13 @@ impl Route {
         assert!(scene.name().eq_ignore_ascii_case("M23"));
         assert_eq!(scene.sub_name(), block);
         let pos = self.director.controlled_role_position().unwrap();
+        let vm = self.director.sce_vm();
+        let state = vm.global_state().persistent_state();
+        assert!(state.scene_name().unwrap().eq_ignore_ascii_case("M23"));
+        assert_eq!(state.sub_scene_name().as_deref(), Some(block));
+        assert_eq!(state.nav_layer(), 0);
+        let saved = state.position();
+        assert_eq!([saved.x, saved.y, saved.z], [pos.x, pos.y, pos.z]);
         let (nx, nz) = scene.scene_coord_to_nav_coord(0, &pos);
         eprintln!("M23/{block} at {nx}, {nz}");
         assert!((nx - x).abs() < 0.01 && (nz - z).abs() < 0.01);
@@ -159,27 +166,69 @@ impl Route {
 #[test]
 #[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
 fn shipped_m23_continuous_plate_route() {
-    with_scene_assets(|assets,ui| {
-    run_route(assets, ui, [4, 2, 1, 3], false);
-    run_route(assets, ui, [3, 1, 4, 2], true);
+    with_scene_assets(|assets, ui| {
+        for (order, reload) in [([4, 2, 1, 3], false), ([3, 1, 4, 2], true)] {
+            let slot = TestSlot::new();
+            let mut seed = PersistentState::new(slot.app().into());
+            seed.stats_mut().fill_all_resources(&assets.stats_data());
+            seed.add_money(281);
+            assert!(seed.grant_world_item(6306, &assets.stats_data()));
+            assert!(seed.grant_world_item(6202, &assets.stats_data()));
+            assert!(seed.trade_shop_item(6202, 50, 1, true));
+            seed.add_favor(1, 5);
+            seed.add_favor(5, 7);
+            seed.set_sword_enabled(true);
+            seed.set_handbook_enabled(false);
+            seed.record_encounter([Some(7), None, None, None, None, None]);
+            for (role, joined) in [(1, true), (1, false), (2, true), (1, true)] {
+                assert!(seed.party_mut().set_in_team(role, joined));
+            }
+            run_route(assets, ui, order, reload, seed);
+        }
     });
 }
 
-fn run_route(assets: &Rc<AssetManager>, ui: &Rc<UiManager>, order: [u16; 4], reload: bool) {
-    let slot = TestSlot::new();
-    let app_name = slot.app();
-    let mut seed = PersistentState::new(app_name.into());
-    seed.stats_mut().fill_all_resources(&assets.stats_data());
+fn check_carried_state(route: &Route, expected: &PersistentState) {
+    let vm = route.director.sce_vm();
+    let state = vm.global_state().persistent_state();
+    // Includes resources, equipment, spells, ordered bag, money, favor and members.
+    assert_eq!(state.battle_fields(), expected.battle_fields());
+    assert_eq!(state.role_controlled(), expected.role_controlled());
+    for role in 0..5 {
+        assert_eq!(
+            state.party().formation_slot(role),
+            expected.party().formation_slot(role)
+        );
+    }
+    assert_eq!(state.favor(5), expected.favor(5));
+    assert_eq!(state.sword_enabled(), expected.sword_enabled());
+    assert_eq!(state.handbook_enabled(), expected.handbook_enabled());
+    assert!(state.encountered_enemies().eq(expected.encountered_enemies()));
+}
+
+fn run_route(
+    assets: &Rc<AssetManager>,
+    ui: &Rc<UiManager>,
+    order: [u16; 4],
+    reload: bool,
+    mut seed: PersistentState,
+) {
     seed.set_scene_name("M23".into(), "2".into());
     // Layer 0, just outside object 2 on the second floor.
     seed.set_position(Vec3::new(981.1263, 81.066, 675.1522));
     seed.try_save(1).unwrap();
     let trace = Trace::default();
-    let load = || Route::load(app_name, assets, ui, &trace);
+    let app_name = seed.app_name();
+    let load = || {
+        let route = Route::load(app_name, assets, ui, &trace);
+        check_carried_state(&route, &seed);
+        route
+    };
     let mut route = load();
     route.check_arrival("2", 234.5, 207.5);
     route.walk((234, 211));
     route.check_arrival("3", 177., 123.);
+    check_carried_state(&route, &seed);
     route.check_progress(&trace, &[], "3");
     let plates = [(336, 222), (336, 24), (19, 226), (19, 19)];
     for (index, &id) in order.iter().enumerate() {
@@ -212,6 +261,7 @@ fn run_route(assets: &Rc<AssetManager>, ui: &Rc<UiManager>, order: [u16; 4], rel
     }
     route.walk((177, 123));
     route.check_arrival("4", 88., 287.);
+    check_carried_state(&route, &seed);
     route.check_progress(&trace, &order, "4");
     if reload {
         route.walk((88, 190));
@@ -235,6 +285,7 @@ fn run_route(assets: &Rc<AssetManager>, ui: &Rc<UiManager>, order: [u16; 4], rel
         route.walk((234, 211));
         eprintln!("revisit through 103: {:?}", trace.finished.borrow());
         route.check_arrival("3", 177., 123.);
+        check_carried_state(&route, &seed);
         assert_eq!(*trace.finished.borrow(), [103]);
         let vm = route.director.sce_vm();
         let save = vm.global_state().persistent_state();

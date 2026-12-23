@@ -81,3 +81,100 @@ fn migration_uses_the_loading_game_even_for_a_recovered_copy() {
     let other = PersistentState::load_from_path("OpenPAL3A", &slot.0).unwrap();
     assert_eq!(other.huaying_mode(), HuayingMode::WithParty);
 }
+
+fn checkpoint(slot: &Slot, state: &PersistentState) -> PersistentState {
+    state.save_to_path(&slot.0).unwrap();
+    let snapshot = serde_json::to_value(state).unwrap();
+    let loaded = slot.load();
+    assert_eq!(serde_json::to_value(&loaded).unwrap(), snapshot);
+    assert_eq!(serde_json::to_value(slot.load()).unwrap(), snapshot);
+    loaded
+}
+
+#[test]
+fn purchases_and_recruitment_resume_once_from_current_and_legacy_slots() {
+    for legacy in [false, true] {
+        let slot = Slot::new();
+        let mut seed = PersistentState::new(PAL3_APP_NAME.into());
+        seed.set_scene_name("M23".into(), "2".into());
+        seed.set_position(Vec3::new(981.1263, 81.066, 675.1522));
+        seed.set_global(i16::MIN, 40100);
+        seed.set_global(-32716, 1);
+        seed.set_sword_enabled(false);
+        seed.set_handbook_enabled(true);
+        seed.add_favor(1, -2);
+        seed.add_favor(5, 7);
+        seed.add_money(250);
+        for (id, quantity) in [(6306, 1), (6201, 97), (6202, 1)] {
+            seed.inventory.add_stack(id, quantity);
+        }
+        let mut state = if legacy {
+            // Earlier slots stored Following and inferred menu features from story markers.
+            let mut old = serde_json::to_value(seed).unwrap();
+            old["huaying_mode"] = "Following".into();
+            old["huaying_joined"] = true.into();
+            old["inventory"]
+                .as_object_mut()
+                .unwrap()
+                .remove("pearl_uses");
+            for key in ["sword_enabled", "handbook_enabled"] {
+                old.as_object_mut().unwrap().remove(key);
+            }
+            fs::write(&slot.0, serde_json::to_vec(&old).unwrap()).unwrap();
+            slot.load()
+        } else {
+            checkpoint(&slot, &seed)
+        };
+
+        // Native 0x461286: sufficient funds and two units of free stack space.
+        let before = state.battle_fields();
+        assert_eq!(state.shop_quantity_limit(6201, 101, true), 2);
+        for quantity in [0, -1, 3] {
+            assert!(!state.trade_shop_item(6201, 101, quantity, true));
+            assert_eq!(state.battle_fields(), before);
+        }
+        assert!(state.trade_shop_item(6201, 101, 2, true));
+        state = checkpoint(&slot, &state);
+        assert!(!state.trade_shop_item(6201, 101, 1, true));
+        assert_eq!(state.money(), 48);
+        let bag = |s: &PersistentState| {
+            s.inventory
+                .stacks()
+                .iter()
+                .map(|i| (i.id, i.count))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(bag(&state), [(6306, 1), (6201, 99), (6202, 1)]);
+        assert!(!state.trade_shop_item(6201, 50, 100, false));
+        assert!(state.trade_shop_item(6201, 50, 2, false));
+        state = checkpoint(&slot, &state);
+        assert_eq!(state.money(), 148);
+        assert_eq!(state.inventory, before.inventory);
+
+        // SCE 202 retains the absent member's slot. Only active slots block re-entry.
+        for (role, joined, members, slots) in [
+            (1, true, 0b011, [3, 1, 1]),
+            (1, false, 0b001, [3, 1, 1]),
+            (1, false, 0b001, [3, 1, 1]),
+            (2, true, 0b101, [3, 1, 1]),
+            (1, true, 0b111, [3, 2, 1]),
+            (1, true, 0b111, [3, 2, 1]),
+        ] {
+            assert!(state.party.set_in_team(role, joined));
+            state = checkpoint(&slot, &state);
+            assert_eq!(state.party.members().fold(0, |m, r| m | (1 << r)), members);
+            assert_eq!(
+                [0, 1, 2].map(|r| state.party.formation_slot(r).unwrap()),
+                slots
+            );
+            assert_eq!(state.role_controlled(), 0);
+            assert_eq!(state.stats, before.stats);
+            assert_eq!(state.magic, before.magic);
+            assert_eq!(state.inventory, before.inventory);
+            assert_eq!(state.money(), 148);
+            assert_eq!((state.favor(1), state.favor(5)), (-2, 7));
+            assert_eq!(state.sword_enabled(), legacy);
+            assert!(state.handbook_enabled());
+        }
+    }
+}

@@ -255,7 +255,7 @@ impl PersistentState {
         }
     }
 
-    pub fn position(&mut self) -> Vec3 {
+    pub fn position(&self) -> Vec3 {
         self.position
     }
 
