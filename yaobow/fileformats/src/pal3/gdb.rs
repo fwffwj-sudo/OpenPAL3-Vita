@@ -20,6 +20,8 @@ pub struct RoleDefinition {
     pub attack_elements: [i32; 5],
     pub experience: i32,
     pub normal_attack: u32,
+    /// Raw field encounter parameters consumed by PC 0x417040.
+    pub pursuit: [u8; 4],
     pub spells: [u32; 4],
     pub spell_levels: [u8; 4],
     /// Native conditions 1..23 installed at battle entry.
@@ -81,6 +83,7 @@ pub fn read_roles(bytes: &[u8]) -> io::Result<Vec<RoleDefinition>> {
                 attack_elements: std::array::from_fn(|i| integer(0x244 + i * 4)),
                 experience: integer(0x2e4),
                 normal_attack: integer(0x2ec) as u32,
+                pursuit: record[0x2f1..0x2f5].try_into().unwrap(),
                 spells: std::array::from_fn(|i| integer(0x2f8 + i * 4) as u32),
                 spell_levels: record[0x308..0x30c].try_into().unwrap(),
                 initial_conditions: std::array::from_fn(|i| record[0x2ac + i] != 0),
@@ -441,6 +444,7 @@ mod tests {
         }
         record[0x2e4..0x2e8].copy_from_slice(&36i32.to_le_bytes());
         record[0x2ec..0x2f0].copy_from_slice(&924u32.to_le_bytes());
+        record[0x2f1..0x2f5].copy_from_slice(&[7, 2, 1, 3]);
         for (i, value) in [210u32, 206, 0, 0].iter().enumerate() {
             record[0x2f8 + i * 4..0x2fc + i * 4].copy_from_slice(&value.to_le_bytes());
         }
@@ -478,6 +482,7 @@ mod tests {
             ),
             (36, 924, 8, -30)
         );
+        assert_eq!(role.pursuit, [7, 2, 1, 3]);
         assert_eq!(role.spells, [210, 206, 0, 0]);
         assert_eq!(role.spell_levels, [1, 3, 0, 0]);
         assert_eq!(
