@@ -4,6 +4,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::openpal3::combat::{encounter_items::EncounterItems, learning};
 use crate::openpal3::loaders::stats::StatsData;
 use crate::openpal3::scene::MechanismState;
 use crate::ydirs;
@@ -45,6 +46,8 @@ pub struct PersistentState {
     #[serde(default)]
     huaying_favor: i32,
     play_seconds: f64,
+    #[serde(default, skip_serializing_if = "EncounterItems::inactive")]
+    encounter_items: EncounterItems,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     thumbnail_png: Option<Vec<u8>>,
     stats: StatsState,
@@ -80,6 +83,7 @@ impl PersistentState {
             favor: [0; 5],
             huaying_favor: 0,
             play_seconds: 0.0,
+            encounter_items: EncounterItems::default(),
             thumbnail_png: None,
             stats: StatsState::default(),
             inventory: InventoryState::default(),
@@ -469,10 +473,24 @@ impl PersistentState {
         true
     }
 
+    pub(crate) fn encounter_items(&self) -> EncounterItems {
+        self.encounter_items
+    }
+
+    pub(crate) fn advance_encounter_items(&mut self, elapsed: f32) {
+        self.encounter_items.advance(elapsed);
+    }
+
     pub fn item_use_scope(&self, id: i32, data: &StatsData) -> i32 {
         let Some(item) = data.item(id as u32) else {
             return 0;
         };
+        if learning::book_spell(id, data).is_some() {
+            return 1;
+        }
+        if EncounterItems::accepts(item) {
+            return 2;
+        }
         if !matches!(item.category, 1 | 3)
             || item.use_context & 2 == 0
             || !matches!(item.use_scope, 1 | 2)
@@ -493,6 +511,10 @@ impl PersistentState {
             return false;
         };
         match scope {
+            2 if EncounterItems::accepts(item) => role == -1,
+            1 if learning::book_spell(id, data).is_some() => {
+                learning::can_read_book(self, role, id, data)
+            }
             1 => self.party.contains(role) && self.stats.item_applies(role, item, data),
             2 if role == -1 => self
                 .party
@@ -507,7 +529,13 @@ impl PersistentState {
             return false;
         }
         let item = data.item(id as u32).unwrap();
-        if item.use_scope == 2 {
+        if learning::book_spell(id, data).is_some() {
+            // Learning owns the single consumption after a successful append.
+            return learning::read_book(self, role, id, data).is_some();
+        }
+        if EncounterItems::accepts(item) {
+            self.encounter_items.activate(item.id);
+        } else if item.use_scope == 2 {
             for role in self.party.members() {
                 if self.stats.item_applies(role, item, data) {
                     self.stats.apply_item(role, item, data);
@@ -938,7 +966,7 @@ mod gameplay_tests {
             (0, 6201),
             (0, 6214),
             (0, 6231),
-            (-1, 6402),
+            (0, 6402),
             (0, 6410),
             (-1, 6201),
             (1, 6201),
@@ -948,6 +976,9 @@ mod gameplay_tests {
             assert!(!state.use_item(role, id, &data));
         }
         assert_eq!(serde_json::to_string(&state).unwrap(), before);
+        assert!(state.use_item(-1, 6402, &data));
+        assert!(state.encounter_items().repellent());
+        assert_eq!(state.inventory().quantity(6402), 2);
         state.party.set_in_team(1, true);
         state.stats.set_resource(0, Resource::Hp, 0, &data);
         state.stats.set_resource(1, Resource::Hp, 0, &data);

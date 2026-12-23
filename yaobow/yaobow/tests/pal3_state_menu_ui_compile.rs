@@ -1847,7 +1847,7 @@ fn native_item_panels_filter_scroll_and_select_without_changing_gameplay() {
 }
 
 #[test]
-fn magic_catalog_shows_saved_automatic_learning_without_casting_or_consuming_books() {
+fn magic_catalog_is_read_only_until_a_learned_spell_and_target_are_confirmed() {
     let mut database = vec![0u8; 0xa0 + 4 * 760 + 800];
     let header = b"__PAL(Softstar_Ltd: Cool_J)_GameDataBase_OutFile__";
     database[..header.len()].copy_from_slice(header);
@@ -1901,6 +1901,12 @@ fn magic_catalog_shows_saved_automatic_learning_without_casting_or_consuming_boo
         record[0x1c..0x1c + name.len()].copy_from_slice(name.as_bytes());
         record[0x3c..0x3c + description.len()].copy_from_slice(description.as_bytes());
         record[0x23c..0x241].copy_from_slice(&roles);
+        if id == 302 {
+            record[0x241] = 1;
+            record[0x250..0x252].copy_from_slice(&40i16.to_le_bytes());
+            record[0x2b4..0x2b8].copy_from_slice(&6i32.to_le_bytes());
+            record[0x2c6..0x2c9].copy_from_slice(&[20, 35, 45]);
+        }
     }
     let book = &mut database[0xa0 + 4 * 760..];
     book[..4].copy_from_slice(&6409u32.to_le_bytes());
@@ -1922,7 +1928,7 @@ fn magic_catalog_shows_saved_automatic_learning_without_casting_or_consuming_boo
     assert!(state.borrow().magic().progress(0, 4102).is_some());
     let before = serde_json::to_string(&*state.borrow()).unwrap();
     *state.borrow_mut() = serde_json::from_str(&before).unwrap();
-    let service = Pal3MenuState::create(state.clone(), Some(data));
+    let service = Pal3MenuState::create(state.clone(), Some(data.clone()));
     let host = ScriptHost::new();
     host.set_script_assets(install_script_assets());
     host.load_source(
@@ -1995,7 +2001,7 @@ fn magic_catalog_shows_saved_automatic_learning_without_casting_or_consuming_boo
             "dragging off must cancel selection"
         );
         click(300.0, 250.0);
-        assert!(has("Healing detail") && has("施放尚未接入（只读）"));
+        assert!(has("Healing detail") && has("尚未习得"));
         assert!(!has("last"));
         recorder.set_mouse_wheel(-1.0);
         frame(100.0, 450.0, false, false, false);
@@ -2006,7 +2012,24 @@ fn magic_catalog_shows_saved_automatic_learning_without_casting_or_consuming_boo
         click(280.0, 147.0);
         assert!(has("Water") && has("Water description") && !has("Healing detail"));
         click(545.0, 147.0);
-        assert!(has("合击数据尚未接入") && !has("Water description"));
+        assert!(has("战斗中满足条件后自动发动。") && !has("Water description"));
+        assert_eq!(serde_json::to_string(&*state.borrow()).unwrap(), before);
+        if width == 800 {
+            assert!(state.borrow_mut().magic_mut().learn(0, 302, &data));
+            assert!(state.borrow_mut().stats_mut().set_resource(1, Resource::Hp, 1, &data));
+            let mp = state.borrow().stats().character(0).unwrap().current().mp;
+            click(640.0, 100.0);
+            click(420.0, 147.0);
+            click(300.0, 250.0);
+            click(520.0, 513.0);
+            assert!(has("请选择队员"));
+            assert_eq!(state.borrow().stats().character(0).unwrap().current().mp, mp);
+            click(640.0, 220.0);
+            assert!(state.borrow().stats().character(1).unwrap().current().hp > 1);
+            assert_eq!(state.borrow().stats().character(0).unwrap().current().mp, mp - 6);
+            assert_eq!(state.borrow().magic().progress(0, 302).unwrap().uses, 1);
+            *state.borrow_mut() = serde_json::from_str(&before).unwrap();
+        }
     }
     assert!(!service.can_use_item(0, 6409));
     assert!(!service.use_item(0, 6409));

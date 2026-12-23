@@ -373,6 +373,77 @@ mod tests {
     }
 
     #[test]
+    fn field_menu_forges_two_faces_without_losing_the_charge_or_stale_items() {
+        use crate::openpal3::{menu_state::Pal3MenuState, states::persistent_state::PersistentState};
+        use std::{cell::RefCell, rc::Rc};
+        let (bag, data) = sample();
+        let data = Rc::new(data);
+        let mut state = PersistentState::new("OpenPAL3".into());
+        state.set_sword_enabled(true);
+        state.stats_mut().set_jingtian_weapon(SWORD, &data);
+        state.stats_mut().set_magic_sword_charge(73.5);
+        let before = state.battle_fields();
+        let mut next = before.clone();
+        next.inventory = bag.clone();
+        state.commit_battle_fields(&before, next).unwrap();
+        let state = Rc::new(RefCell::new(state));
+        let menu = Pal3MenuState::create(state.clone(), Some(data.clone()));
+        assert!(menu.forge_select(3, 0));
+        assert_eq!(menu.forge_row(false, -1, 0), 2);
+        assert!(menu.forge_add(82005));
+        assert_eq!(menu.forge_row(true, 0, 2), 99);
+        assert!(menu.forge_preview());
+        assert_eq!(menu.sword_value(0, true), 90);
+        assert_eq!(menu.sword_value(0, false), 35);
+        assert!(!menu.forge_remove(0));
+        assert!(menu.forge_confirm(false));
+        assert!(menu.forge_remove(0));
+        menu.forge_cancel();
+        assert_eq!(state.borrow().inventory(), &bag);
+        for side in 0..2 {
+            assert!(menu.forge_select(3, side));
+            assert!(menu.forge_add(82005));
+            assert!(menu.forge_preview());
+            if side == 1 {
+                assert_eq!(menu.sword_value(1, true), 2201);
+                assert_eq!(menu.sword_value(1, false), 2224);
+            }
+            assert!(menu.forge_confirm(true));
+            assert!(!menu.forge_confirm(true));
+            assert_eq!(menu.sword_value(16 + side, false), 1);
+        }
+        let world = state.borrow();
+        assert_eq!(world.inventory().quantity(STONE), 0);
+        assert_eq!(world.inventory().quantity(82005), 2);
+        let json = serde_json::to_value(world.stats()).unwrap();
+        let restored: StatsState = serde_json::from_value(json.clone()).unwrap();
+        let sword = restored.sword_state();
+        assert_eq!((sword.completed, sword.face_zero, sword.face_one), (8, 8, 0));
+        assert_eq!(restored.magic_sword_charge_config().0, 2201);
+        assert_eq!(restored.magic_sword_charge(), 73.5);
+        let mut old = json;
+        for name in ["completed", "face_one", "face_zero"] {
+            old["magic_sword"].as_object_mut().unwrap().remove(name);
+        }
+        let restored: StatsState = serde_json::from_value(old).unwrap();
+        assert_eq!(restored.sword_state().completed, 0);
+        assert_eq!(restored.magic_sword_charge(), 73.5);
+        drop(world);
+        let before = state.borrow().battle_fields();
+        let mut next = before.clone();
+        next.inventory.add_stack(STONE, 1);
+        state.borrow_mut().commit_battle_fields(&before, next).unwrap();
+        assert!(!menu.forge_select(3, 1));
+        assert!(menu.forge_select(4, 1));
+        assert!(menu.forge_add(82005));
+        assert!(menu.forge_preview());
+        assert!(state.borrow_mut().grant_world_item(80003, &data));
+        assert!(!menu.forge_confirm(true));
+        assert_eq!(state.borrow().inventory().quantity(80003), 11);
+        assert_eq!(state.borrow().inventory().quantity(STONE), 1);
+    }
+
+    #[test]
     fn reserved_materials_are_reversible_and_the_stone_is_not_spent_at_preview() {
         let (bag, data) = sample();
         let mut menu = ForgeSession::new(ForgeState::default(), &bag, &data);

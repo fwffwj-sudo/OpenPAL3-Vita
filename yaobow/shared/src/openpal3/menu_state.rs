@@ -11,6 +11,9 @@ use fileformats::pal3::gdb::MagicDefinition;
 use fileformats::pal3::scene_names::SceneNames;
 
 use super::audio_mix::Pal3AudioMix;
+use super::combat::{
+    CombatRng, encounter_items::EncounterItems, field_spells, forge::menu as forge, learning,
+};
 use super::{
     comdef::{IPal3MenuState, IPal3MenuStateImpl},
     loaders::stats::StatsData,
@@ -25,6 +28,8 @@ pub struct Pal3MenuState {
     scene_names: Rc<SceneNames>,
     descriptions: HashMap<u32, String>,
     magic_descriptions: HashMap<u32, String>,
+    forge: RefCell<Option<forge::ForgeDraft>>,
+    field_rng: RefCell<CombatRng>,
     pending_load: Cell<Option<i32>>,
     pending_return_to_menu: Cell<bool>,
     earth_pearl_available: Cell<bool>,
@@ -137,6 +142,8 @@ impl Pal3MenuState {
             scene_names,
             descriptions,
             magic_descriptions,
+            forge: RefCell::new(None),
+            field_rng: RefCell::new(CombatRng::new(rand::random())),
             pending_load: Cell::new(None),
             pending_return_to_menu: Cell::new(false),
             earth_pearl_available: Cell::new(false),
@@ -297,6 +304,7 @@ impl Pal3MenuState {
             self.state.borrow_mut().set_thumbnail(png);
         }
         if !open {
+            self.forge_cancel();
             self.effects.borrow_mut().clear();
         }
         if let Some(preview) = self.preview.borrow_mut().as_mut() {
@@ -513,6 +521,9 @@ impl IPal3MenuStateImpl for Pal3MenuState {
             return false;
         }
         if let Some(item) = data.item(id as u32) {
+            if learning::book_spell(id, data).is_some() || EncounterItems::accepts(item) {
+                return true;
+            }
             for role in roles {
                 if item.use_scope != 2 || state.stats().item_applies(role, item, data) {
                     self.effects.borrow_mut().spawn(role as usize, item);
@@ -550,6 +561,13 @@ impl IPal3MenuStateImpl for Pal3MenuState {
             return -1;
         };
         let state = self.state.borrow();
+        if learning::book_spell(id, data).is_some() {
+            return state
+                .party()
+                .members()
+                .find(|&role| state.can_use_item(role, id, data))
+                .unwrap_or(-1);
+        }
         let target = state.stats().item_target(state.party(), item, data);
         target
             .filter(|&role| {
@@ -573,8 +591,10 @@ impl IPal3MenuStateImpl for Pal3MenuState {
             return 0;
         }
         let applies = |role| {
-            if matches!(id, 6401 | 6407 | 6427) {
+            if matches!(id, 6401 | 6407 | 6427) || EncounterItems::accepts(item) {
                 self.can_use_item(-1, id)
+            } else if learning::book_spell(id, data).is_some() {
+                state.can_use_item(role, id, data)
             } else {
                 state.stats().item_applies(role, item, data)
             }
@@ -605,6 +625,9 @@ impl IPal3MenuStateImpl for Pal3MenuState {
             if applies(role) {
                 return bit(role);
             }
+        }
+        if learning::book_spell(id, data).is_some() {
+            return state.party().members().find(|&r| applies(r)).map_or(0, bit);
         }
         let Some(target) = state.stats().item_target(state.party(), item, data) else {
             return 0;
@@ -695,6 +718,74 @@ impl IPal3MenuStateImpl for Pal3MenuState {
             5 => self.state.borrow().sword_enabled(),
             6 => self.state.borrow().handbook_enabled(),
             _ => false,
+        }
+    }
+
+    fn field_spell_value(&self, role: i32, id: i32, field: i32) -> i32 {
+        self.data.as_ref()
+            .and_then(|data| field_spells::FieldSpell::select(&self.state.borrow(), data, role, id))
+            .map_or(0, |spell| spell.value(field))
+    }
+
+    fn cast_field_spell(&self, role: i32, id: i32, target: i32) -> i32 {
+        let Some(data) = &self.data else { return -1 };
+        field_spells::cast(
+            &mut self.state.borrow_mut(), data, role, id, target, &mut self.field_rng.borrow_mut(),
+        )
+    }
+
+    fn book_skill(&self, id: i32) -> i32 {
+        self.data.as_ref().and_then(|data| learning::book_spell(id, data)).unwrap_or(0) as i32
+    }
+
+    fn sword_value(&self, field: i32, preview: bool) -> i32 {
+        forge::sword_value(&self.state.borrow(), self.forge.borrow().as_ref(), field, preview)
+    }
+
+    fn forge_row(&self, reserved: bool, row: i32, field: i32) -> i32 {
+        self.forge.borrow().as_ref().map_or(0, |d| d.row(reserved, row, field))
+    }
+
+    fn forge_select(&self, element: i32, side: i32) -> bool {
+        let Some(data) = &self.data else { return false };
+        let mut draft = self.forge.borrow_mut();
+        if draft.is_some() {
+            return false;
+        }
+        *draft = forge::ForgeDraft::start(&mut self.state.borrow_mut(), data.clone(), element, side);
+        draft.is_some()
+    }
+
+    fn forge_add(&self, id: i32) -> bool {
+        self.forge.borrow_mut().as_mut().is_some_and(|d| {
+            u32::try_from(id).is_ok_and(|id| d.session.add_material(id))
+        })
+    }
+
+    fn forge_remove(&self, row: i32) -> bool {
+        self.forge.borrow_mut().as_mut().is_some_and(|d| {
+            usize::try_from(row).is_ok_and(|row| d.session.remove_material(row))
+        })
+    }
+
+    fn forge_preview(&self) -> bool {
+        self.forge.borrow_mut().as_mut().is_some_and(|d| d.session.preview().is_some())
+    }
+
+    fn forge_confirm(&self, accepted: bool) -> bool {
+        let mut draft = self.forge.borrow_mut();
+        if !accepted {
+            return draft.as_mut().is_some_and(|d| d.session.decline());
+        }
+        if !draft.as_ref().is_some_and(|d| d.phase() == 2) {
+            return false;
+        }
+        draft.take().unwrap().finish(&mut self.state.borrow_mut(), true)
+    }
+
+    fn forge_cancel(&self) {
+        if let Some(draft) = self.forge.take() {
+            draft.finish(&mut self.state.borrow_mut(), false);
         }
     }
 
