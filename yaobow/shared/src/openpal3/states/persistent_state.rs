@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use crate::openpal3::loaders::stats::StatsData;
 use crate::openpal3::scene::MechanismState;
 use crate::ydirs;
+use fileformats::pal3::gdb::ItemDefinition;
 
 use super::inventory::{InventoryState, linked_items};
 use super::magic::MagicState;
@@ -482,6 +483,22 @@ impl PersistentState {
         true
     }
 
+    // PAL3 0x49cacd..0x49cd43 checks the taught spell's role mask.
+    // All five book items themselves have an empty usable_by mask.
+    pub(crate) fn book_spell(&self, item: &ItemDefinition) -> Option<u32> {
+        if self.app_name != PAL3_APP_NAME || item.category != 3 || item.use_scope != 1 {
+            return None;
+        }
+        match item.use_kind {
+            7 => Some(306),
+            8 => Some(311),
+            9 => Some(301),
+            10 => Some(316),
+            11 => Some(321),
+            _ => None,
+        }
+    }
+
     pub fn item_use_scope(&self, id: i32, data: &StatsData) -> i32 {
         let Some(item) = data.item(id as u32) else {
             return 0;
@@ -489,7 +506,7 @@ impl PersistentState {
         if !matches!(item.category, 1 | 3)
             || item.use_context & 2 == 0
             || !matches!(item.use_scope, 1 | 2)
-            || !matches!(item.use_kind, 0 | 12..=15)
+            || (!matches!(item.use_kind, 0 | 12..=15) && self.book_spell(item).is_none())
             || item.conditions[27..].iter().any(|&effect| effect != 0)
         {
             return 0;
@@ -505,6 +522,14 @@ impl PersistentState {
         let Some(item) = data.item(id as u32) else {
             return false;
         };
+        if let Some(spell) = self.book_spell(item) {
+            return scope == 1
+                && self.party.contains(role)
+                && self.magic.progress(role, spell).is_none()
+                && data.magic(spell).is_some_and(|definition| {
+                    definition.kind == 2 && definition.usable_by[role as usize]
+                });
+        }
         match scope {
             1 => self.party.contains(role) && self.stats.item_applies(role, item, data),
             2 if role == -1 => self
@@ -520,7 +545,11 @@ impl PersistentState {
             return false;
         }
         let item = data.item(id as u32).unwrap();
-        if item.use_scope == 2 {
+        if let Some(spell) = self.book_spell(item) {
+            if !self.magic.learn(role, spell, data) {
+                return false;
+            }
+        } else if item.use_scope == 2 {
             for role in self.party.members() {
                 if self.stats.item_applies(role, item, data) {
                     self.stats.apply_item(role, item, data);

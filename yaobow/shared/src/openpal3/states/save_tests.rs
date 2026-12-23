@@ -210,3 +210,109 @@ fn center_swaps_only_present_members_and_reentry_uses_the_first_free_slot() {
         [6, 1, 5, 4, 2]
     );
 }
+
+#[test]
+fn spell_book_targeting_and_learning_survive_departure_and_reload() {
+    use crate::openpal3::{loaders::stats::test_data_with_combat_items, menu_state::Pal3MenuState};
+    use fileformats::pal3::gdb::{ItemDefinition, MagicDefinition};
+    use std::{cell::RefCell, rc::Rc};
+
+    let data = Rc::new(test_data_with_combat_items(
+        &[],
+        &[MagicDefinition {
+            id: 311,
+            kind: 2,
+            usable_by: [false, true, true, true, true],
+            ..Default::default()
+        }],
+        &[ItemDefinition {
+            id: 6410,
+            category: 3,
+            use_kind: 8,
+            use_context: 2,
+            use_scope: 1,
+            usable_by: [false; 5],
+            ..Default::default()
+        }],
+    ));
+    let slot = Slot::new();
+    let state = Rc::new(RefCell::new(PersistentState::new(PAL3_APP_NAME.into())));
+    {
+        let mut s = state.borrow_mut();
+        s.set_scene_name("Q03".into(), "q03".into());
+        s.party_mut().set_in_team(1, true);
+        s.inventory.add_stack(6410, 2);
+    }
+    let menu = Pal3MenuState::create(state.clone(), Some(data.clone()));
+    assert_eq!(menu.item_use_scope(6410), 1);
+    assert_eq!(menu.item_target_hint(6410), 1);
+    assert_eq!(menu.item_target_mask(6410, -1, true), 2);
+    assert_eq!(menu.item_target_mask(6410, 0, false), 0);
+    assert_eq!(menu.item_target_mask(6410, 1, false), 2);
+    for invalid in [-1, 0, 2, 5] {
+        assert!(!menu.use_item(invalid, 6410));
+    }
+    assert!(menu.use_item(1, 6410));
+    assert_eq!(menu.item_target_mask(6410, -1, true), 0);
+    assert_eq!(menu.item_target_hint(6410), -1);
+    let mut s = state.borrow_mut();
+    s.magic.record_cast(1, 311);
+    s.party.set_in_team(1, false);
+    let mut loaded = checkpoint(&slot, &s);
+    loaded.party.set_in_team(1, true);
+    assert!(!loaded.use_item(1, 6410, &data));
+    assert_eq!(loaded.inventory.quantity(6410), 1);
+    assert_eq!(loaded.magic.progress(1, 311).unwrap().uses, 1);
+    let mut old = serde_json::to_value(&loaded).unwrap();
+    old.as_object_mut().unwrap().remove("magic");
+    fs::write(&slot.0, serde_json::to_vec(&old).unwrap()).unwrap();
+    let mut migrated = slot.load();
+    assert!(migrated.magic.progress(0, 301).is_some());
+    assert!(migrated.use_item(1, 6410, &data));
+    let migrated = checkpoint(&slot, &migrated);
+    assert!(migrated.magic.progress(1, 311).is_some());
+    assert!(!migrated.inventory.contains(6410));
+    assert!(!migrated.can_use_item(2, 6410, &data));
+}
+
+#[test]
+#[ignore = "requires original PAL3_ASSET_PATH"]
+fn shipped_spell_books_use_the_magic_role_mask_and_consume_once() {
+    use common::store_ext::StoreExt2;
+    let vfs = packfs::init_virtual_fs(std::env::var("PAL3_ASSET_PATH").unwrap(), None);
+    let data = StatsData::load(
+        &vfs.read_to_end("/basedata/basedata/cbdata/PAL3_Softstar.gdb")
+            .unwrap(),
+        &vfs.read_to_end_from_gbk("/basedata/basedata/datascript/combat.ini")
+            .unwrap(),
+    )
+    .unwrap();
+    for (book, spell, excluded) in [
+        (6409, 306, 2),
+        (6410, 311, 0),
+        (6411, 301, 1),
+        (6412, 316, 4),
+        (6413, 321, 3),
+    ] {
+        let item = data.item(book).unwrap();
+        assert_eq!(
+            (item.category, item.use_scope, item.use_context & 2),
+            (3, 1, 2)
+        );
+        assert_eq!(item.usable_by, [false; 5]);
+        for role in 0..5 {
+            let mut state = PersistentState::new(PAL3_APP_NAME.into());
+            state.party.set_in_team(role, true);
+            state.inventory.add_stack(book, 2);
+            let expected = role != excluded && !(role == 0 && spell == 301);
+            assert_eq!(state.can_use_item(role, book as i32, &data), expected);
+            assert_eq!(state.use_item(role, book as i32, &data), expected);
+            assert!(!state.use_item(role, book as i32, &data));
+            assert_eq!(state.inventory.quantity(book), 2 - i32::from(expected));
+            assert_eq!(
+                state.magic.progress(role, spell).is_some(),
+                role != excluded
+            );
+        }
+    }
+}
