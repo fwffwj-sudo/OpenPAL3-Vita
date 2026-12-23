@@ -230,3 +230,274 @@ impl SkillMotion {
         Ok(step)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::openpal3::scene::blink_melee_fixture;
+
+    fn check_point(position: Vec3, expected: Vec3) {
+        for (x, y) in [
+            (position.x, expected.x),
+            (position.y, expected.y),
+            (position.z, expected.z),
+        ] {
+            assert!((x - y).abs() < 0.0002, "{x} != {y}");
+        }
+    }
+
+    #[test]
+    fn all_party_slots_return_in_place_then_face_home_on_a_second_scan() {
+        let rest = Vec3::new(0., 0., 0.);
+        for slot in 0..5 {
+            let (entity, controller) = blink_melee_fixture();
+            let role = controller.inner::<RoleController>();
+            assert!(role.try_play_anim("z01", RoleAnimationRepeatMode::Loop));
+            let mut motion = SkillMotion::to_point(
+                entity.clone(),
+                slot,
+                rest,
+                Route::home(slot).unwrap(),
+                Stage::Return,
+            )
+            .unwrap();
+            let step = motion.advance(0., true, false).unwrap();
+            assert!(step.travel.unwrap().finished);
+            assert!(!step.finished);
+            assert_eq!(role.active_animation_name(), "z01");
+            assert!(step.particle.is_none());
+            let turn = motion.advance(0., true, false).unwrap();
+            assert!(turn.finished && turn.travel.is_none());
+            assert_eq!(role.active_animation_name(), "z04");
+            let transform = entity.transform();
+            let transform = transform.borrow();
+            let yaw = transform.matrix()[0][2].atan2(transform.matrix()[2][2]);
+            assert!((yaw.to_degrees() - rest_yaw(slot)).abs() < 0.001);
+            let playback = role.playback_id();
+            assert!(motion.advance(1., true, false).unwrap().finished);
+            assert_eq!(role.playback_id(), playback);
+        }
+        assert!(Route::home(5).is_err());
+    }
+
+    #[test]
+    fn theft_approach_blinks_restores_hidden_alpha_then_walks_back() {
+        let (entity, controller) = blink_melee_fixture();
+        let role = controller.inner::<RoleController>();
+        let contact = Vec3::new(100., 0., 0.);
+        let mut approach = SkillMotion::to_point(
+            entity.clone(),
+            0,
+            contact,
+            Route::approach(4101).unwrap(),
+            Stage::Approach,
+        )
+        .unwrap();
+        let start = approach.advance(0.25, true, false).unwrap();
+        assert_eq!(start.particle.unwrap().0, 222);
+        assert_eq!(start.travel.unwrap().start_sound.unwrap().name, "we014");
+        assert!(!start.finished);
+        assert_eq!(role.model_alpha(), Some(0.375));
+        let next = approach.advance(0.25, true, true).unwrap();
+        assert!(next.particle.is_none());
+        assert!(!next.finished);
+        check_point(entity.transform().borrow().position(), contact);
+        let final_step = approach.advance(0.3, true, true).unwrap();
+        assert!(final_step.finished);
+        assert_eq!(role.model_alpha(), Some(0.44));
+        let mut home = SkillMotion::to_point(
+            entity.clone(),
+            0,
+            Vec3::new(0., 0., 0.),
+            Route::home(0).unwrap(),
+            Stage::Return,
+        )
+        .unwrap();
+        let walk = home.advance(0.1, true, true).unwrap();
+        assert_eq!(walk.travel.unwrap().start_sound.unwrap().name, "we011");
+        assert_eq!(role.active_animation_name(), "z03");
+        assert!(walk.particle.is_none());
+        assert!(!walk.finished);
+        check_point(
+            entity.transform().borrow().position(),
+            Vec3::new(62., 0., 0.),
+        );
+        assert!(
+            home.advance(0.2, true, true)
+                .unwrap()
+                .travel
+                .unwrap()
+                .finished
+        );
+        assert!(home.advance(0., true, true).unwrap().finished);
+        assert_eq!(role.active_animation_name(), "z04");
+    }
+
+    #[test]
+    fn return_turn_will_not_replace_an_intervening_animation_without_resumption() {
+        let (entity, controller) = blink_melee_fixture();
+        let role = controller.inner::<RoleController>();
+        let mut motion = SkillMotion::to_point(
+            entity,
+            3,
+            Vec3::new(0., 0., 0.),
+            Route::home(3).unwrap(),
+            Stage::Return,
+        )
+        .unwrap();
+        assert!(!motion.advance(0., true, false).unwrap().finished);
+        assert!(role.try_play_anim("z05", RoleAnimationRepeatMode::Repeat(1)));
+        assert!(motion.advance(0., true, false).is_err());
+        assert_eq!(role.active_animation_name(), "z05");
+        motion.reinitialize().unwrap();
+        assert!(motion.advance(0., true, false).unwrap().finished);
+        assert_eq!(role.active_animation_name(), "z04");
+    }
+
+    #[test]
+    #[ignore = "requires PAL3_MOTION_ORACLE from tools/pal3_party_motion.py"]
+    fn pc_party_motion_commands_match_x86() {
+        use crate::openpal3::combat::movement::{attack_contact_point, reflected};
+        use serde_json::{Value, json};
+        use std::collections::BTreeSet;
+        let oracle: Value = serde_json::from_slice(
+            &std::fs::read(std::env::var("PAL3_MOTION_ORACLE").unwrap()).unwrap(),
+        )
+        .unwrap();
+        let callback = |route| match route {
+            Route::Blink => "0x50c970",
+            Route::Walk => "0x50bcd0",
+            Route::Flight => "0x50cde0",
+        };
+        let mut ids = BTreeSet::new();
+        let mut approaches = 0;
+        let rows = oracle["skills"].as_array().unwrap();
+        for row in rows {
+            let spell = row["id"].as_u64().unwrap() as u32;
+            let source = row["slot"].as_u64().unwrap() as usize;
+            ids.insert(spell);
+            if let Some(route) = Route::approach(spell) {
+                approaches += 1;
+                assert_eq!(row["approach"]["callback"], callback(route), "{spell}");
+                let contact = attack_contact_point(
+                    Vec3::new(0., 0., 0.),
+                    reflected(Vec3::new(300., 0., 400.)),
+                    if source == 1 { 15. } else { 25. },
+                    35.,
+                    false,
+                )
+                .unwrap();
+                let point = reflected(contact);
+                assert_eq!(
+                    row["approach"]["destination"],
+                    json!([point.x, point.y, point.z])
+                );
+            } else {
+                assert!(row["approach"].is_null());
+            }
+            assert_eq!(
+                row["home"]["callback"],
+                callback(Route::home(source).unwrap())
+            );
+            assert_eq!(row["turn"]["motion"], 32);
+            assert_eq!(
+                row["turn"]["yaw"].as_f64().unwrap() as f32,
+                rest_yaw(source)
+            );
+            assert_eq!(row["cast"]["motion"], if spell == 4101 { 37 } else { 36 });
+            let hit = if spell == 4101 {
+                [0, 0, 0, 1]
+            } else if row["timing"].as_f64().unwrap() == 0. {
+                [1, 0, 0, 0]
+            } else {
+                [0, 1, 0, 0]
+            };
+            assert_eq!(row["hits"], json!(hit), "{spell}");
+        }
+        assert_eq!((rows.len(), ids.len(), approaches), (61, 26, 12));
+    }
+
+    #[test]
+    #[ignore = "requires PAL3_ASSET_PATH and the controlled CPU alpha backend"]
+    fn pc_party_skill_motion_uses_the_five_battle_models() {
+        use crate::openpal3::{
+            asset_manager::AssetManager,
+            combat::arena::party_battle_model,
+            scene::{alpha_test_factory, create_mv3_entity},
+        };
+        use std::rc::Rc;
+        let assets = Rc::new(AssetManager::new(
+            alpha_test_factory(),
+            Rc::new(packfs::init_virtual_fs(
+                std::env::var("PAL3_ASSET_PATH").unwrap(),
+                None,
+            )),
+        ));
+        for (slot, id) in [(0, 4101), (1, 4205), (2, 4304), (3, 4401), (4, 4505)] {
+            let model = party_battle_model(slot).unwrap();
+            let entity =
+                create_mv3_entity(assets.clone(), model, "z04", format!("body-{model}"), true)
+                    .unwrap();
+            let controller = RoleController::get_role_controller(entity.clone()).unwrap();
+            let role = controller.inner::<RoleController>();
+            role.set_active(true);
+            role.set_auto_play_idle(false);
+            let scene = radiance::scene::CoreScene::create();
+            scene.add_entity(entity.clone());
+            scene.load();
+            let contact = Vec3::new(264., 0., -352.);
+            let rest = Vec3::new(0., 0., 0.);
+            let mut legs = vec![];
+            if let Some(route) = Route::approach(id) {
+                legs.push((route, Stage::Approach, contact));
+            } else {
+                // Slot 3 has no native approach. Exercise a displaced return
+                // as well as the zero-distance case in the regular test.
+                assert_eq!(slot, 3);
+                entity.transform().borrow_mut().set_position(&contact);
+            }
+            legs.push((Route::home(slot).unwrap(), Stage::Return, rest));
+            for (route, stage, destination) in legs {
+                let mut motion =
+                    SkillMotion::to_point(entity.clone(), slot, destination, route, stage).unwrap();
+                let mut finished = false;
+                let mut particles = Vec::new();
+                let mut starts = Vec::new();
+                let mut stops = Vec::new();
+                let mut partial = 0;
+                for _ in 0..300 {
+                    let step = motion.advance(1. / 60., true, false).unwrap();
+                    if let Some((id, _)) = step.particle {
+                        particles.push(id);
+                    }
+                    if let Some(travel) = step.travel {
+                        starts.extend(travel.start_sound.map(|s| s.name));
+                        stops.extend(travel.stop_sound);
+                        if (0.01..263.99).contains(&travel.position.x) {
+                            partial += 1;
+                        }
+                    }
+                    scene.update(1. / 60.);
+                    if step.finished {
+                        finished = true;
+                        break;
+                    }
+                }
+                assert!(finished, "{model} {route:?}");
+                assert_eq!(starts, stops, "{model} {route:?}");
+                assert_eq!(starts.len(), 1, "{model} {route:?}");
+                if route == Route::Blink {
+                    assert_eq!(particles, [if slot == 0 { 222 } else { 221 }]);
+                    assert_eq!(partial, 0);
+                } else {
+                    assert!(particles.is_empty());
+                    assert!(partial > 0, "missing moving frames for {model} {route:?}");
+                }
+                check_point(entity.transform().borrow().position(), destination);
+                assert_eq!(role.model_alpha(), None);
+            }
+            assert_eq!(role.active_animation_name(), "z04");
+            scene.unload();
+        }
+    }
+}

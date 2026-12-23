@@ -331,6 +331,10 @@ impl BattlePresentationHost {
 }
 
 #[cfg(test)]
+#[path = "actor_clock_tests.rs"]
+mod clock_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]

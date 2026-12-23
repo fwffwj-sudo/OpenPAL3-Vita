@@ -5,6 +5,10 @@ use crate::openpal3::combat::casting_presentation::skill_motion::SkillMotion;
 use crate::openpal3::combat::reaction_presentation::idle_clip;
 use crate::openpal3::scene::RoleAnimationRepeatMode;
 
+#[cfg(test)]
+#[path = "party_revival_tests.rs"]
+mod party_revival_tests;
+
 #[derive(Default)]
 pub(super) struct Revival {
     head: RevivalStage,
