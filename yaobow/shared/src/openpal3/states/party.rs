@@ -34,6 +34,31 @@ impl PartyState {
         self.formation_slots.get(role_id as usize).copied()
     }
 
+    /// 0x4ed800 writes the final positions together. A battle shuffle can
+    /// use the sixth position and can move a fallen member.
+    pub(crate) fn apply_battle_formation(&mut self, slots: [Option<u8>; ROLE_COUNT]) -> bool {
+        let mut next = self.formation_slots;
+        for (role, slot) in slots.into_iter().enumerate() {
+            if let Some(slot) = slot {
+                if !self.members[role] || !(1..=6).contains(&slot) {
+                    return false;
+                }
+                next[role] = slot;
+            }
+        }
+        for (role, slot) in slots.into_iter().enumerate() {
+            if let Some(slot) = slot
+                && self
+                    .members()
+                    .any(|id| id as usize != role && next[id as usize] == slot)
+            {
+                return false;
+            }
+        }
+        self.formation_slots = next;
+        true
+    }
+
     pub fn place_member(&mut self, role_id: i32, slot: u8) -> bool {
         if !self.contains(role_id) || !(1..=ROLE_COUNT as u8).contains(&slot) {
             return false;
@@ -77,6 +102,28 @@ impl PartyState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn final_battle_positions_apply_as_a_set_including_the_center() {
+        let mut party = PartyState::default();
+        party.set_in_team(1, true);
+        party.set_in_team(2, true);
+        let original = party.formation_slots;
+        for invalid in [
+            [Some(6), Some(0), None, None, None],
+            [Some(6), Some(7), None, None, None],
+            [Some(6), Some(6), None, None, None],
+            [Some(6), Some(2), None, None, None],
+            [Some(6), None, None, Some(3), None],
+        ] {
+            assert!(!party.apply_battle_formation(invalid));
+            assert_eq!(party.formation_slots, original);
+        }
+        assert!(!party.place_member(0, 6));
+        assert!(party.apply_battle_formation([Some(1), Some(6), Some(3), None, None]));
+        assert_eq!(party.formation_slots, [1, 6, 3, 2, 4]);
+        assert_eq!(party.members().collect::<Vec<_>>(), vec![0, 1, 2]);
+    }
 
     #[test]
     fn joining_allocates_first_free_slot_without_reordering_members() {
