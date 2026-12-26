@@ -80,6 +80,39 @@ fn active(route: &Route, id: i32) -> bool {
 
 #[test]
 #[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
+fn shipped_tower_west_lock_refuses_from_the_far_side_without_crossing() {
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let mut seed = PersistentState::new(slot.app().into());
+        seed.stats_mut().fill_all_resources(&assets.stats_data());
+        seed.set_scene_name("M17".into(), "3".into());
+        seed.set_global(i16::MIN, 90400);
+        let manager: ComRc<ISceneManager> = ComRc::from_object(DefaultSceneManager::new());
+        manager.push_scene(assets.load_scn("M17", "3"));
+        seed.set_position(field_cell(manager.scn_scene().unwrap().inner::<ScnScene>(), 19, 13));
+        manager.pop_scene();
+        seed.try_save(1).unwrap();
+        let calls = Entrances::default();
+        let route = Route::load_with_audio(
+            slot.app(), assets, ui, "wg005", Default::default(), calls.clone(),
+        );
+        let comp = route.manager.scn_scene().unwrap();
+        let scn = comp.inner::<ScnScene>();
+        let from = route.director.controlled_role_position().unwrap();
+        let far = field_cell(scn, 27, 13);
+        assert!(scn.crosses_scripted_lock(0, 501, from, far));
+        assert!(!scn.crosses_scripted_lock(0, 500, from, far));
+        interact(&route, 4, false);
+        assert_eq!(calls.0.borrow().iter().filter(|&&id| id == 501).count(), 1);
+        assert!(active(&route, 4));
+        let p = route.director.controlled_role_position().unwrap();
+        assert!(scn.nav().cell_at(0, &p).unwrap().0 < 22, "crossed a locked gate");
+        walk_to(&route, 0, Cell(15, 13));
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
 fn shipped_tower_key_only_opens_the_matching_lock() {
     with_scene_assets(|assets, ui| {
         let slot = TestSlot::new();
@@ -90,6 +123,10 @@ fn shipped_tower_key_only_opens_the_matching_lock() {
         interact(&route, 3, false);
         assert!(active(&route, 3));
         assert!(calls.0.borrow().contains(&500));
+        let comp = route.manager.scn_scene().unwrap();
+        let scn = comp.inner::<ScnScene>();
+        let p = route.director.controlled_role_position().unwrap();
+        assert!(scn.nav().cell_at(0, &p).unwrap().0 > 151, "crossed a locked gate");
         walk_to(&route, 0, Cell(168, 162));
         interact(&route, 22, true);
         assert!(!active(&route, 22));
@@ -142,6 +179,10 @@ fn shipped_tower_key_only_opens_the_matching_lock() {
         assert!(!route.director.sce_vm().is_busy());
         assert_eq!(calls.0.borrow().iter().filter(|&&id| id == 501).count(), 1);
         assert!(!active(&route, 4));
+        let comp = route.manager.scn_scene().unwrap();
+        let scn = comp.inner::<ScnScene>();
+        assert!(!scn.crosses_scripted_lock(0, 501, field_cell(scn, 27, 13), field_cell(scn, 19, 13)));
+        walk_to(&route, 0, Cell(19, 13));
     });
 }
 

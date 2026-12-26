@@ -38,28 +38,19 @@ impl SceCommand for SceCommandRolePathTo {
         const RUN_SPEED: f32 = 175.;
 
         let speed = if self.run == 1 { RUN_SPEED } else { WALK_SPEED };
-        let role = scene_manager.get_resolved_role(state, self.role_id);
-
-        if role.is_none() {
+        let Some(role) = scene_manager.get_resolved_role(state, self.role_id) else {
             return true;
-        }
-        let role_controller = RoleController::get_role_controller(role.unwrap()).unwrap();
-
-        let to = {
-            let nav_layer = role_controller.inner::<RoleController>().nav_layer();
-            let scn = scene_manager.scn_scene().unwrap();
-            let s = scn.inner::<crate::openpal3::scene::ScnScene>();
-            if self.role_id == -1 || self.role_id == state.global_state().role_controlled() {
-                s.player_walk_target(nav_layer, self.nav_x, self.nav_z)
-            } else {
-                s.nav_coord_to_scene_coord(nav_layer, self.nav_x, self.nav_z)
-            }
         };
-
-        let role = scene_manager
-            .get_resolved_role(state, self.role_id)
-            .unwrap();
-
+        let role_controller = RoleController::get_role_controller(role.clone()).unwrap();
+        let nav_layer = role_controller.inner::<RoleController>().nav_layer();
+        let component = scene_manager.scn_scene().unwrap();
+        let scene = component.inner::<crate::openpal3::scene::ScnScene>();
+        let controlled = self.role_id == -1 || self.role_id == state.global_state().role_controlled();
+        let to = if controlled {
+            scene.player_walk_target(nav_layer, self.nav_x, self.nav_z)
+        } else {
+            scene.nav_coord_to_scene_coord(nav_layer, self.nav_x, self.nav_z)
+        };
         let position = role.transform().borrow().position();
 
         // TODO: WHY?
@@ -77,6 +68,15 @@ impl SceCommand for SceCommandRolePathTo {
                 &Vec3::scalar_mul(step, &Vec3::normalized(&remain)),
             )
         };
+
+        if controlled
+            && let Some(proc_id) = state.context().current_proc_id()
+            && scene.crosses_scripted_lock(nav_layer, proc_id, position, new_position)
+        {
+            role_controller.inner::<RoleController>().idle();
+            state.snapshot_if_controlled(&scene_manager, self.role_id);
+            return true;
+        }
 
         let mut look_at = Vec3::new(to.x, position.y, to.z);
         if self.run == 2 {

@@ -3664,6 +3664,43 @@ impl ScnScene {
         Vec3::new(origin.x + (x + 0.5) * 12., pos.y, origin.z + (z + 0.5) * 12.)
     }
 
+    // M17/500 and 501 walk to the scripted side of the lock before
+    // checking the key. From the opposite side, stop at the closed door.
+    pub(crate) fn crosses_scripted_lock(
+        &self,
+        layer: usize,
+        proc_id: u32,
+        from: Vec3,
+        to: Vec3,
+    ) -> bool {
+        if !self.nav.native || proc_id == 0 {
+            return false;
+        }
+        let cells = self.nav.box_cells.borrow();
+        if cells.is_empty() {
+            return false;
+        }
+        // Also handle fast-forward, which can finish the walk in one tick.
+        let steps = ((to.x - from.x).hypot(to.z - from.z) / 3.).ceil() as u32;
+        (1..=steps).any(|i| {
+            let p = Vec3::lerp(&from, &to, i as f32 / steps as f32);
+            let Some((x, z)) = self.nav.cell_at(layer, &p) else {
+                return false;
+            };
+            cells.get(&(layer, x, z)).is_some_and(|ids| {
+                ids.iter().any(|id| {
+                    !self.nav.hidden_boxes.borrow().contains(id)
+                        && self.scn_file.nodes.iter().any(|n| {
+                            n.index == *id
+                                && n.node_type == 23
+                                && n.ladder_nav_coord1.0 == 1
+                                && n.sce_proc_id == proc_id
+                        })
+                })
+            })
+        })
+    }
+
     // Resolve only walk commands that end on a clearance-one edge. Never
     // reinterpret a blocked RoleSetPos, door or plate as a walk target.
     pub(crate) fn player_walk_target(&self, layer: usize, x: f32, z: f32) -> Vec3 {
