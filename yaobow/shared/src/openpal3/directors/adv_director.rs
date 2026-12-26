@@ -1140,38 +1140,40 @@ impl AdventureDirectorProps {
         };
         if interact_pressed {
             self.pointer = Default::default();
-            let trigger_proc_id = {
-                let scene = scene_rc.inner::<crate::openpal3::scene::ScnScene>();
-                scene
-                    .test_aabb_trigger(&position)
-                    .map(Some)
-                    .or_else(|| scene.interact_mechanism(nav_layer, &position))
-                    .unwrap_or_else(|| {
-                        scene.test_item_trigger(&position).or_else(|| {
-                            scene.test_role_trigger(
-                                &position,
-                                self.sce_vm.global_state().role_controlled(),
-                            )
-                        })
-                    })
-            };
-            if let Some(proc_id) = trigger_proc_id {
-                debug!("New proc triggerd: {}", proc_id);
+            if let Some(proc_id) = scene.test_aabb_trigger(&position) {
                 self.sce_vm.call_proc(proc_id);
                 return None;
             }
-            if scene_rc
-                .inner::<crate::openpal3::scene::ScnScene>()
-                .mechanism_input_locked()
-            {
+            if scene.mechanism_input_locked() {
                 return None;
             }
 
-            let result = {
-                let scene = scene_rc.inner::<crate::openpal3::scene::ScnScene>();
-                scene.test_ladder(nav_layer, &position)
-            };
-            match result {
+            // M25/2: a nearby interaction can take the press and lock the
+            // actor even on the exact upper landing. Reserve just the authored
+            // cell for a valid crossing. Adjacent pickups keep their priority.
+            let ladder = scene.test_ladder(nav_layer, &position);
+            if let Some(LadderTestResult::Traverse { id, entry, landing, layer }) = ladder
+                && self.sce_vm.state().asset_mgr().game() == crate::GameType::PAL3
+                && !self.sce_vm.is_busy()
+                && scene.nav().cell_at(nav_layer, &position) == scene.nav().cell_at(nav_layer, &entry)
+            {
+                self.start_ladder(id, position, entry, landing, layer);
+                return None;
+            }
+
+            let proc_id = scene.interact_mechanism(nav_layer, &position).unwrap_or_else(|| {
+                scene.test_item_trigger(&position).or_else(|| {
+                    scene.test_role_trigger(&position, self.sce_vm.global_state().role_controlled())
+                })
+            });
+            if let Some(proc_id) = proc_id {
+                self.sce_vm.call_proc(proc_id);
+                return None;
+            }
+            if scene.mechanism_input_locked() {
+                return None;
+            }
+            match ladder {
                 Some(LadderTestResult::Traverse { id, entry, landing, layer }) => {
                     self.start_ladder(id, position, entry, landing, layer);
                 }
