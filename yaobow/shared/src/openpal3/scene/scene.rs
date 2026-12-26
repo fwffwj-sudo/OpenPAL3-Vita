@@ -3093,7 +3093,8 @@ impl ScnScene {
     // Test the whole zone, not the individual cell. Keep 1xxx events live
     // on arrival: M23/2101 and M25/2101 intentionally start inside one.
     pub(crate) fn walk_trigger(&self, layer: usize, from: &Vec3, to: &Vec3) -> Option<u32> {
-        let entered = self.test_nav_trigger(layer, to);
+        let region = self.walk_region(layer, to);
+        let entered = region.map(|r| r.sce_proc_id);
         if !self.nav.native {
             return entered;
         }
@@ -3108,6 +3109,9 @@ impl ScnScene {
         {
             return None;
         }
+        if let Some(trigger) = region.filter(|t| t.once) {
+            self.set_mechanism_active(trigger.id, false);
+        }
         Some(id)
     }
 
@@ -3119,6 +3123,10 @@ impl ScnScene {
     }
 
     pub fn test_nav_trigger(&self, layer: usize, coord: &Vec3) -> Option<u32> {
+        self.walk_region(layer, coord).map(|r| r.sce_proc_id)
+    }
+
+    fn walk_region(&self, layer: usize, coord: &Vec3) -> Option<SceNavTrigger> {
         let nav_coord = self.nav.cell_at(layer, coord)?;
 
         // Each layer has its own NAV grid. The same cell numbers can describe
@@ -3136,7 +3144,7 @@ impl ScnScene {
                         (trigger.nav_coord_min, trigger.nav_coord_max),
                     )
             })
-            .map(|trigger| trigger.sce_proc_id)
+            .copied()
     }
 
     fn test_coord_in_bound(coord: (i32, i32), boundary: ((i32, i32), (i32, i32))) -> bool {
@@ -3738,6 +3746,11 @@ impl ScnScene {
             self.nav_triggers.borrow_mut().push(SceNavTrigger {
                 id: obj.index,
                 active: !self.nav.native || obj.active != 0,
+                // One-shot walk-on mechanisms (M22/4) spend their use on
+                // entry. Story zones such as M17/1001 and Q16/1302 have
+                // script preconditions and must stay live on an early visit.
+                once: self.nav.native && obj.remaining_triggers == 1
+                    && !matches!(obj.sce_proc_id, 1000..=1999),
                 nav_coord_max: obj.nav_trigger_coord_max,
                 nav_coord_min: obj.nav_trigger_coord_min,
                 node_type: obj.node_type,
@@ -4473,9 +4486,11 @@ impl Nav {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct SceNavTrigger {
     id: u16,
     active: bool,
+    once: bool,
     nav_coord_min: (i32, i32),
     nav_coord_max: (i32, i32),
     node_type: u16,

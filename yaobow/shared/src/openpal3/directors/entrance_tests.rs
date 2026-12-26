@@ -269,3 +269,109 @@ fn shipped_rare_exits_ice_runout_hides_the_blocking_snowball() {
         assert!(!route.director.sce_vm().is_busy());
     });
 }
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
+fn shipped_ice_party_snowball_routes_and_boss() {
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let (route, calls) = walk_into(assets, ui, &slot, "M22", "1", (52, 26), 1001, 130200);
+        // Stay in one live playthrough. Place the player at each approach
+        // to isolate the route from roaming enemies, then cross on foot.
+        let step = |pid: u32, edge: (i32, i32)| {
+            let comp = route.manager.scn_scene().unwrap();
+            let scene = comp.inner::<ScnScene>();
+            let (at, dx, dz) = approach(scene, pid, edge);
+            assert!(route.director.teleport_controlled_role(at));
+            route.step_toward(dx as f32, dz as f32, 12.);
+            (at, dx, dz)
+        };
+        let play = |pid, story, room: &str| {
+            for tick in 0..6000 {
+                if tick % 4 == 1 && !route.director.is_loading() {
+                    route.input.borrow().tap(Key::GamePadEast);
+                }
+                route.tick(1. / 30.);
+                route.input.borrow().end_frame();
+                let vm = route.director.sce_vm();
+                if vm.global_state().story_battle().current().is_some()
+                    || (!vm.is_busy() && !route.manager.scn_scene().unwrap()
+                        .inner::<ScnScene>().mechanism_input_locked())
+                {
+                    break;
+                }
+            }
+            let vm = route.director.sce_vm();
+            let state = vm.global_state().persistent_state();
+            assert_eq!(state.get_global(i16::MIN), Some(story), "{pid} {:?}", vm.script_progress());
+            assert_eq!(state.sub_scene_name().as_deref(), Some(room));
+            assert_eq!(calls.0.borrow().iter().filter(|&&n| n == pid).count(), 1, "{pid}");
+            if pid == 1008 {
+                let req = vm.global_state().story_battle().current().unwrap();
+                assert_eq!(req.enemies.map(|id| id.unwrap_or_default()), [0, 0, 0, 0, 0, 721]);
+                assert!(req.encounter_role.is_none());
+            } else {
+                assert!(vm.global_state().adv_input_enabled() && !vm.is_busy(), "{pid}");
+                assert!(!route.manager.scn_scene().unwrap().inner::<ScnScene>().mechanism_input_locked(), "{pid}");
+            }
+        };
+        play(1001, 130600, "3");
+        step(1006, (202, 47));
+        play(1006, 130700, "3");
+        step(1007, (264, 74));
+        play(1007, 130900, "3");
+        step(103, (55, 18));
+        play(103, 130900, "4");
+        for (pid, edge) in [(500, (93, 40)), (501, (65, 43))] {
+            let (at, dx, dz) = step(pid, edge);
+            play(pid, 130900, "4");
+            let comp = route.manager.scn_scene().unwrap();
+            let scene = comp.inner::<ScnScene>();
+            let landing = route.director.controlled_role_position().unwrap();
+            assert!(scene.test_nav_trigger(0, &landing).is_none());
+            let mut save = PersistentState::new(slot.app().into());
+            scene.snapshot_mechanisms(&mut save);
+            // Reactivate before restoring, so this proves a real reload of
+            // the spent trigger even when using the same scene instance.
+            scene.set_mechanism_active(if pid == 500 { 27 } else { 22 }, true);
+            assert_eq!(scene.test_nav_trigger(0, &landing), Some(pid));
+            scene.restore_mechanisms(&save);
+            assert!(scene.test_nav_trigger(0, &landing).is_none());
+            assert!(route.director.teleport_controlled_role(at));
+            route.step_toward(dx as f32, dz as f32, 12.);
+            route.tick(1. / 30.);
+            let pos = route.director.controlled_role_position().unwrap();
+            assert_eq!(scene.nav().cell_at(0, &pos), scene.nav().cell_at(0, &landing));
+            assert_eq!(calls.0.borrow().iter().filter(|&&n| n == pid).count(), 1);
+            assert!(!scene.mechanism_input_locked() && !route.director.sce_vm().is_busy());
+        }
+        step(105, (9, 204));
+        play(105, 130900, "5");
+        if !calls.0.borrow().contains(&1008) {
+            step(1008, (37, 54));
+        }
+        play(1008, 130900, "5");
+    });
+}
+
+#[test]
+#[ignore = "requires original PAL3_ASSET_PATH"]
+fn shipped_ice_party_once_flags_do_not_consume_conditional_story_zones() {
+    let assets = crate::openpal3::ui_art::fixture::shipped();
+    for (map, block, pid, edge) in [
+        ("M17", "10", 1001, (47, 27)),
+        ("Q16", "q16", 1302, (33, 131)),
+    ] {
+        let manager: ComRc<ISceneManager> = ComRc::from_object(DefaultSceneManager::new());
+        manager.push_scene(assets.load_scn(map, block));
+        let comp = manager.scn_scene().unwrap();
+        let scene = comp.inner::<ScnScene>();
+        let (at, dx, dz) = approach(scene, pid, edge);
+        let to = scene.walk_player(0, at, Vec3::new(at.x + dx as f32 * 12., at.y, at.z + dz as f32 * 12.));
+        assert_eq!(scene.walk_trigger(0, &at, &to), Some(pid));
+        assert_eq!(scene.walk_trigger(0, &to, &to), None);
+        assert_eq!(scene.walk_trigger(0, &to, &at), None);
+        assert_eq!(scene.walk_trigger(0, &at, &to), Some(pid));
+        manager.pop_scene();
+    }
+}
