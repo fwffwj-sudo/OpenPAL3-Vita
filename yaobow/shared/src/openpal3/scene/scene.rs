@@ -365,12 +365,21 @@ impl ScnScene {
                 .map(|m| (m.id, m.saved_state()))
                 .collect(),
         );
-        let root_visibility: BTreeMap<_, _> = self.scene.root_entities().into_iter()
+        let mut root_visibility: BTreeMap<_, _> = self.scene.root_entities().into_iter()
             .filter_map(|entity| {
                 let id = entity.name().strip_prefix("OBJECT_")?.parse::<u16>().ok()?;
                 Some((id, entity.visible()))
             })
             .collect();
+        if self.nav.native {
+            // ObjectActive also controls invisible NAV regions. They have no
+            // render entity to snapshot, e.g. the exit after the M20 boss.
+            for gate in self.nav_triggers.borrow().iter() {
+                if matches!(gate.node_type, 0 | 14) && gate.sce_proc_id != 0 {
+                    root_visibility.insert(gate.id, gate.active);
+                }
+            }
+        }
         state.set_object_visibility(
             self.name(),
             self.sub_name(),
@@ -759,6 +768,15 @@ impl ScnScene {
     }
 
     pub fn set_mechanism_active(&self, id: u16, active: bool) {
+        if self.nav.native
+            && let Some(gate) = self.nav_triggers.borrow_mut().iter_mut()
+                .find(|g| g.id == id && matches!(g.node_type, 0 | 14) && g.sce_proc_id != 0)
+        {
+            gate.active = active;
+            if let Some(entity) = self.get_root_object(i32::from(id)) {
+                entity.set_visible(active);
+            }
+        }
         if self.nav.native && let Some(ladder) = self.ladder_triggers.borrow_mut().iter_mut().find(|l| l.id == id) {
             ladder.active = active;
             // Object visibility is also the persisted switch for a ladder.
@@ -3059,7 +3077,8 @@ impl ScnScene {
             .borrow()
             .iter()
             .find(|trigger| {
-                matches!(trigger.node_type, 0 | 14)
+                trigger.active
+                    && matches!(trigger.node_type, 0 | 14)
                     && trigger.layer as usize == layer
                     && trigger.sce_proc_id != 0
                     && Self::test_coord_in_bound(
@@ -3635,6 +3654,8 @@ impl ScnScene {
             || obj.nav_trigger_coord_max.1 != 0
         {
             self.nav_triggers.borrow_mut().push(SceNavTrigger {
+                id: obj.index,
+                active: !self.nav.native || obj.active != 0,
                 nav_coord_max: obj.nav_trigger_coord_max,
                 nav_coord_min: obj.nav_trigger_coord_min,
                 node_type: obj.node_type,
@@ -3791,11 +3812,11 @@ impl ScnScene {
                 &self.cpk_name,
                 self.scn_file.is_night,
             );
-            if self.asset_mgr.game() == crate::GameType::PAL3
-                && matches!(
+            if self.nav.native
+                && (matches!(
                     obj.node_type,
                     5 | 7 | 8 | 11 | 15 | 16 | 19 | 22 | 23 | 24 | 26 | 28 | 29 | 31 | 33 | 34 | 40 | 41
-                )
+                ) || (matches!(obj.node_type, 0 | 14) && obj.sce_proc_id != 0))
             {
                 p.set_visible(obj.active != 0);
             }
@@ -4367,6 +4388,8 @@ impl Nav {
 }
 
 pub struct SceNavTrigger {
+    id: u16,
+    active: bool,
     nav_coord_min: (i32, i32),
     nav_coord_max: (i32, i32),
     node_type: u16,

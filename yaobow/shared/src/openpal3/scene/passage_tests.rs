@@ -140,3 +140,47 @@ fn shipped_progress_layer_routes() {
             &unsafe_landings[..unsafe_landings.len().min(5)]);
     assert!(missing.is_empty(), "no safe entry: {missing:?}");
 }
+
+#[test]
+#[ignore = "requires original PAL3_ASSET_PATH"]
+fn shipped_progress_scripted_exit_locks_survive_restore() {
+    let assets = crate::openpal3::ui_art::fixture::shipped();
+    for (map, block, id, pid) in [
+        ("M15", "a", 1, 2036),
+        ("M17", "1", 8, 2099),
+        ("M17", "10", 2, 196),
+        ("M20", "5", 3, 2048),
+        ("M23", "5", 12, 2051),
+        ("Q09", "f", 21, 1006),
+    ] {
+        let core = assets.load_scn_deferred(map, block);
+        let comp = core.get_component(IScnSceneComponent::uuid()).unwrap()
+            .query_interface::<IScnSceneComponent>().unwrap();
+        let scene = comp.inner::<ScnScene>();
+        scene.load_objects_for_test();
+        let mut state = PersistentState::new("exit".into());
+        scene.restore_mechanisms(&state);
+        let node = scene.scn_file.nodes.iter().find(|n| n.index == id).unwrap();
+        assert_eq!(node.active, 0);
+        let layer = usize::from(node.nav_layer);
+        let (x, z) = node.nav_trigger_coord_min;
+        let origin = scene.nav_min_coord(layer);
+        let p = Vec3::new(origin.x + 12. * x as f32 + 6., 0., origin.z + 12. * z as f32 + 6.);
+        let check = |enabled: bool| {
+            assert_eq!(
+                scene.test_nav_trigger(layer, &p), enabled.then_some(pid),
+                "{map}/{block} gate {id}"
+            );
+        };
+        check(false);
+        for active in [true, false, true] {
+            scene.set_mechanism_active(id, active);
+            check(active);
+            scene.snapshot_mechanisms(&mut state);
+            scene.set_mechanism_active(id, !active);
+            check(!active);
+            scene.restore_mechanisms(&state);
+            check(active);
+        }
+    }
+}
