@@ -1,4 +1,4 @@
-# OpenPAL3 Vita 私有 Beta 项目规划
+# OpenPAL3 Vita Beta 项目规划
 
 2026-12-04 制定。目标是在 PS Vita 上用正常安装的 VPK 从新档玩到片尾，玩家能使用各项系统，发布时已知的基础性缺陷清零。Alpha 对照基线为 `v0.1.0-alpha.1`（内部构建 23）。
 
