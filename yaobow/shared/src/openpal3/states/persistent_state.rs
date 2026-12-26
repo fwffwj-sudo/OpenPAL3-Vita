@@ -20,6 +20,17 @@ use crate::openpal3::combat::settlement::{BattleFields, SettlementFailure};
 
 pub const PAL3_APP_NAME: &str = "OpenPAL3";
 
+fn is_pal3_app(name: &str) -> bool {
+    // Field tests use absolute save roots so they never touch player saves.
+    // A temporary .../OpenPAL3 slot must still use the game's defaults and
+    // migrations. A bare temporary path retains the generic state.
+    #[cfg(test)]
+    if Path::new(name).is_absolute() && Path::new(name).ends_with(PAL3_APP_NAME) {
+        return true;
+    }
+    name == PAL3_APP_NAME
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum HuayingMode {
     Hidden,
@@ -92,7 +103,7 @@ impl PersistentState {
     pub fn new(app_name: String) -> Self {
         // PAL3 0x4094c3..0x4094d9 initializes all six scores together.
         // Only seed a new game. Existing slots can legitimately contain zero.
-        let pal3 = app_name == PAL3_APP_NAME;
+        let pal3 = is_pal3_app(&app_name);
         let initial_favor = if pal3 { 20 } else { 0 };
         Self {
             app_name,
@@ -215,7 +226,7 @@ impl PersistentState {
         let mut state = save_file::load(path, Self::read_save)?;
         state.app_name = app_name.to_owned();
         // The requested game owns migration, even for a renamed or recovered slot.
-        if app_name == PAL3_APP_NAME {
+        if is_pal3_app(app_name) {
             state.restore_huaying_mode();
         }
         Ok(state)
@@ -617,7 +628,7 @@ impl PersistentState {
             return 0;
         };
         if learning::book_spell(id, data).is_some() {
-            return i32::from(self.app_name == PAL3_APP_NAME);
+            return i32::from(is_pal3_app(&self.app_name));
         }
         if EncounterItems::accepts(item) {
             return 2;
@@ -878,6 +889,17 @@ mod gameplay_tests {
         states::stats::{Attributes, Resources},
     };
     use fileformats::pal3::gdb::ItemDefinition;
+
+    #[test]
+    fn isolated_pal3_slots_match_the_complete_new_game_state() {
+        let dir = std::env::temp_dir().join("pal3-test-slot");
+        let state = PersistentState::new(dir.join(PAL3_APP_NAME).to_str().unwrap().into());
+        let mut expected = PersistentState::new(PAL3_APP_NAME.into());
+        assert_eq!(state.favor(1), 20);
+        assert_eq!(PersistentState::new(dir.to_str().unwrap().into()).favor(1), 0);
+        expected.app_name = state.app_name.clone();
+        assert_eq!(serde_json::to_value(state).unwrap(), serde_json::to_value(expected).unwrap());
+    }
 
     #[test]
     fn huaying_save_migration_preserves_the_first_meeting_and_clears_premature_following() {
