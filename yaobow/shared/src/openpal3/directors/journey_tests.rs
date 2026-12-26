@@ -235,6 +235,15 @@ impl Journey {
             eprintln!("search timer at {at} {elapsed} -> {resumed}");
         }
         assert!(self.route.director.can_save_here());
+        if at.starts_with("10600 M01/1 ") {
+            let comp = self.route.manager.scn_scene().unwrap();
+            let scene = comp.inner::<ScnScene>();
+            assert_eq!((scene.switch_state(8), scene.switch_state(9)), (1, 1));
+            let water = &saved["scene_mechanisms"]["m01/1"]["22"];
+            assert_eq!(water["height"], 119.);
+            assert_eq!(water["native"]["completed"], true);
+            assert_eq!(water["native"]["active"], false);
+        }
         eprintln!("resumed {at}");
     }
 
@@ -940,7 +949,7 @@ impl Journey {
                 151100
             }
         );
-        assert_eq!(self.barriers, 51);
+        assert_eq!(self.barriers, if reload { 52 } else { 51 });
         assert_eq!(
             self.fights.len(),
             if ending.ends_at_shushan() { 38 } else { 39 }
@@ -977,6 +986,21 @@ impl Journey {
         assert_eq!(count("Q01", 2003), if ending.snow_first() { 2 } else { 1 });
         assert_eq!(count("Q01", 1420), 1);
         assert_eq!(count("Q13", 1413), 1);
+        for id in [500, 111, 108, 107, 112] {
+            assert_eq!(count("M01", id), usize::from(reload), "M01/{id}");
+        }
+        let locks: Vec<_> = calls
+            .iter()
+            .filter_map(|(map, pid)| (map == "M17" && matches!(*pid, 500..=502)).then_some(*pid))
+            .collect();
+        assert_eq!(
+            locks,
+            if reload {
+                vec![500, 502, 501]
+            } else {
+                vec![500, 502]
+            }
+        );
         assert_eq!(count("M06", 500), usize::from(reload));
         assert_eq!(count("M06", 118), if reload { 2 } else { 0 });
         assert_eq!(count("M06", 501), 1);
@@ -1045,7 +1069,7 @@ impl Journey {
         let expected_loads = match ending {
             Ending::Zixuan | Ending::ZixuanMagic => 319,
             Ending::Huaying => 320,
-            _ if reload => 326,
+            _ if reload => 330,
             _ => 322,
         };
         assert_eq!(loads.len(), expected_loads);
@@ -1149,7 +1173,7 @@ fn play(ending: Ending, reload: bool, stride: f32) {
                 );
             }
         }
-        assert_eq!(resumes, if reload { 16 } else { 0 });
+        assert_eq!(resumes, if reload { 18 } else { 0 });
         j.verify_end(ending, reload);
     });
 }
