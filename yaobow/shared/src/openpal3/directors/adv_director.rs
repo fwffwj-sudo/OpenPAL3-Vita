@@ -621,10 +621,19 @@ impl AdventureDirectorProps {
         role.transform().borrow_mut().set_position(&position);
         self.track_field_camera(&ground);
         if landed {
-            if let Some(controller) = RoleController::get_role_controller(role) {
-                controller.inner::<RoleController>().idle();
+            if let Some(controller) = RoleController::get_role_controller(role.clone()) {
+                let controller = controller.inner::<RoleController>();
+                controller.idle();
+                if let Some(scene) = self.scene_manager.scn_scene() {
+                    let scene = scene.inner::<ScnScene>();
+                    scene.set_mechanism_player(Some((role, controller.nav_layer())));
+                    scene.enter_flower(controller.nav_layer(), position, 0., true);
+                }
             }
-            self.sce_vm.global_state_mut().persistent_state_mut().set_position(ground);
+            self.sce_vm
+                .global_state_mut()
+                .persistent_state_mut()
+                .set_position(ground);
             log::info!("PAL3 field jump landed at {ground:?}");
         } else {
             self.field_jump = Some(jump);
@@ -668,7 +677,11 @@ impl AdventureDirectorProps {
         let Some(controller) = RoleController::get_role_controller(role.clone()) else {
             return false;
         };
-        role.transform().borrow_mut().look_at(&Vec3::new(landing.x, from.y, landing.z));
+        if (landing.x, landing.z) != (from.x, from.z) {
+            role.transform()
+                .borrow_mut()
+                .look_at(&Vec3::new(landing.x, from.y, landing.z));
+        }
         let controller = controller.inner::<RoleController>();
         let animation_length = controller
             .try_play_anim("c04", RoleAnimationRepeatMode::Repeat(1))
@@ -746,7 +759,16 @@ impl AdventureDirectorProps {
                     .members()
                     .count(),
             );
+            let locked_at_input = scene.mechanism_input_locked();
+            let focused = scene.platform_camera_target().is_some();
             let procs = scene.update_mechanisms(delta_sec);
+            if adv_enabled && !scene.treasure_mouse_active() {
+                if let Some(target) = scene.platform_camera_target() {
+                    self.track_field_camera(&target);
+                } else if focused && let Some((role, _)) = &player {
+                    self.track_field_camera(&role.transform().borrow().position());
+                }
+            }
             scene.update_treasure_mouse(delta_sec);
             let hazard = scene.update_hazard_damage(delta_sec, &mut self.hazard_cooldown);
             let native_pal3 = self.sce_vm.state().asset_mgr().game() == crate::GameType::PAL3;
@@ -814,10 +836,13 @@ impl AdventureDirectorProps {
             for _ in 0..reward_sound_count {
                 self.play_mechanism_sound("wa006");
             }
+            let scheduled = !procs.is_empty();
             for proc_id in procs {
                 self.sce_vm.call_proc(proc_id);
             }
-            if scene.mechanism_input_locked() {
+            // PC tests ordinary movement before updating object queues.
+            // Releasing a wait here permits input on the following tick.
+            if locked_at_input || scheduled || scene.mechanism_input_locked() {
                 return None;
             }
         }
@@ -859,9 +884,18 @@ impl AdventureDirectorProps {
         let scene_rc = self.scene_manager.scn_scene().unwrap();
         if !self.sce_vm.is_busy() {
             let scene = scene_rc.inner::<crate::openpal3::scene::ScnScene>();
-            let heading = if moving_direction.norm() > 0.5 { moving_direction } else { player_forward };
-            if let Some(proc_id) = scene.enter_pressure_plate(nav_layer, &position) {
-                self.sce_vm.call_proc(proc_id);
+            let heading = if moving_direction.norm() > 0.5 {
+                moving_direction
+            } else {
+                player_forward
+            };
+            if scene.enter_flower(nav_layer, position, delta_sec, false) {
+                return None;
+            }
+            if scene.enter_pressure_plate(nav_layer, &position) {
+                for pid in scene.take_mechanism_procs() {
+                    self.sce_vm.call_proc(pid);
+                }
                 return None;
             }
             if self.offer_field_jump(scene, nav_layer, position, heading) {
