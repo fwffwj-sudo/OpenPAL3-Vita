@@ -5,6 +5,8 @@ mod field_click;
 pub(crate) use field_click::ClickTarget;
 #[path = "flowers.rs"]
 mod flowers;
+#[path = "flytrap.rs"]
+mod flytrap;
 #[path = "interaction_grid.rs"]
 mod interaction_grid;
 
@@ -70,6 +72,7 @@ pub struct ScnScene {
     last_pressure_plate: Cell<Option<u16>>,
     platform_camera: Cell<Option<(u16, Vec3)>>,
     flowers: flowers::FlowerState,
+    flytraps: flytrap::Flytraps,
     pointer_pickup_layers: BTreeMap<u16, usize>,
     save_points: Vec<(u16, usize, Vec3)>,
     save_markers: RefCell<Vec<crate::openpal3::save_marker::SaveMarker>>,
@@ -209,6 +212,7 @@ impl ScnScene {
             last_pressure_plate: Cell::new(None),
             platform_camera: Cell::new(None),
             flowers: flowers::FlowerState::default(),
+            flytraps: flytrap::Flytraps::default(),
             pointer_pickup_layers,
             save_points,
             save_markers: RefCell::default(),
@@ -435,6 +439,7 @@ impl ScnScene {
         self.last_pressure_plate.set(None);
         self.last_nav_event.set(None);
         self.platform_camera.set(None);
+        self.flytraps.reset();
         self.restore_flowers(state, skip);
         self.mechanism_procs.borrow_mut().clear();
         self.pickup_rewards.borrow_mut().clear();
@@ -810,7 +815,8 @@ impl ScnScene {
         }
         if self.nav.native
             && let Some(gate) = self.nav_triggers.borrow_mut().iter_mut()
-                .find(|g| g.id == id && Self::walk_event_kind(self.nav.native, g.node_type) && g.sce_proc_id != 0)
+                .find(|g| g.id == id && (g.node_type == ScnNodeTypes::FLYTRAP
+                    || (Self::walk_event_kind(self.nav.native, g.node_type) && g.sce_proc_id != 0)))
         {
             if !active && self.last_nav_event.get() == Some((usize::from(gate.layer), gate.sce_proc_id)) {
                 self.last_nav_event.set(None);
@@ -943,14 +949,14 @@ impl ScnScene {
     }
 
     pub(crate) fn carrying_player(&self) -> bool {
-        self.flower_ride_active()
+        self.flytraps.active() || self.flower_ride_active()
             || self.mechanisms.borrow().iter().any(|m| {
                 m.active && m.transport().is_some_and(|t| t.rider.is_some() || t.approach.is_some())
             })
     }
 
     pub fn mechanism_input_locked(&self) -> bool {
-        self.flower_ride_active()
+        self.flytraps.active() || self.flower_ride_active()
             || self.mechanisms.borrow().iter().any(|m| {
                 // 42c1c0 immediately releases waits on inactive objects.
                 if !m.active {
@@ -1463,6 +1469,7 @@ impl ScnScene {
             bee.borrow_mut().update(delta_sec);
         }
         let mut procs = self.take_mechanism_procs();
+        self.advance_flytrap(delta_sec);
         if let Some(pid) = self.advance_flower(delta_sec.max(0.)) {
             procs.push(pid);
         }
@@ -2739,7 +2746,8 @@ impl ScnScene {
     }
 
     pub(crate) fn allows_saving(&self, layer: usize, position: Vec3) -> bool {
-        self.scene_type() != 2 || self.save_points(layer).any(|point| Self::within_save_point(position, point))
+        !self.flytraps.active() && (self.scene_type() != 2
+            || self.save_points(layer).any(|point| Self::within_save_point(position, point)))
     }
 
     pub(crate) fn within_save_point(position: Vec3, point: Vec3) -> bool {
@@ -4002,6 +4010,10 @@ impl ScnScene {
                 obj.rendered_pitch().to_radians(),
             );
             cvd_entity::configure_scene_playback(p, obj.node_type, obj.ladder_nav_coord1.1);
+            if self.nav.native && obj.node_type == ScnNodeTypes::FLYTRAP {
+                self.flytraps.present.set(true);
+                p.set_visible(obj.active != 0);
+            }
             if self.nav.native && matches!(obj.node_type, 37 | 38) {
                 self.register_flower(obj, p);
             }
@@ -4214,6 +4226,7 @@ impl ScnNodeTypes {
     pub const AABB_TRIGGER: u16 = 20;
     pub const TRIGGER_TARGET: u16 = 22;
     pub const TRIGGER_SOURCE: u16 = 23;
+    pub const FLYTRAP: u16 = 32;
     pub const ITEM_TRIGGER3: u16 = 33;
 
     // Elevators
