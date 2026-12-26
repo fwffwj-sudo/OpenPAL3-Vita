@@ -4,7 +4,9 @@
 [![最新发布版本](https://img.shields.io/github/v/release/fwffwj-sudo/OpenPAL3-Vita?include_prereleases&label=VPK)](https://github.com/fwffwj-sudo/OpenPAL3-Vita/releases)
 [![发布附件累计下载量](https://img.shields.io/github/downloads/fwffwj-sudo/OpenPAL3-Vita/total?label=downloads)](https://github.com/fwffwj-sudo/OpenPAL3-Vita/releases)
 
-《仙剑奇侠传三》开源版的 **PlayStation Vita 移植分支**。当前公开预发布版为 **Beta 68**（`PAL3V0002`，`00.68`）。可测试开场、探索、存读档和普通遇敌，剧情战默认关闭，尚未验证完整通关。
+《仙剑奇侠传三》开源版的 **PlayStation Vita 移植分支**。当前公开预发布版为 **Beta 68**（`PAL3V0002`，`00.68`）。可测试开场、探索、存读档和普通遇敌，尚未验证完整通关。
+
+**剧情战已接入开发分支。** [`reverse/main`](https://github.com/fwffwj-sudo/OpenPAL3-Vita/tree/reverse/main) 已移除测试开关，新档和读档都会随剧情直接进战，结算后按战果继续。此项改动尚未包含在下方的 Beta 68 安装包中。[剧情战与机关回归](https://github.com/fwffwj-sudo/OpenPAL3-Vita/blob/reverse/main/docs/VITA_BETA_B0.md#beta-68-后续剧情战与机关排查)。
 
 **[从零安装到 PSV](docs/VITA_INSTALL.md)** · [原版资源清单](docs/VITA_INSTALL.md#原版资源清单) · [手柄和触屏](docs/reverse/INPUT.md#当前实体键操作) · [升级和存档](docs/VITA_INSTALL.md#升级和存档) · [常见问题](docs/VITA_INSTALL.md#常见问题)
 
@@ -28,7 +30,7 @@
 
 - **探索**　左摇杆移动，右摇杆转镜头，○ 互动或推进对话，× 返回，靠近梯口按 ○ 上下梯，△ 跳跃，存档点附近按 □，START 开关菜单。
 - **点选**　轻点前触屏，或按 SELECT 切换光标。右摇杆移动，方向键微调，○ 点击或按住拖动，L/R 滚动。再按 SELECT 恢复快捷键。
-- **战斗**　普通遇敌可直接测试。要试剧情战，先另存一槽，再到系统页打开「剧情战斗测试」，读档后复查。详见[操作表](docs/reverse/INPUT.md#当前实体键操作)。
+- **战斗**　普通遇敌直接触发。开发分支无需设置剧情战。使用 Beta 68 安装包时，请查看[旧版剧情战操作](docs/VITA_INSTALL.md#剧情战与版本区别)。详见[操作表](docs/reverse/INPUT.md#当前实体键操作)。
 - **反馈**　重启前保存 `ux0:/data/pal3-vita-beta.log`，附版本、资源来源、地图和操作步骤。[提交问题](https://github.com/fwffwj-sudo/OpenPAL3-Vita/issues) · [已知问题与进度](docs/PROGRESS.md) · [Beta 68 复测路线](docs/VITA_BETA_B0.md#beta-68)
 
 ## 与上游的关系
