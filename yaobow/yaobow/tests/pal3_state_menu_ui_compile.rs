@@ -1600,6 +1600,27 @@ fn menu_renders_live_party_and_release_latched_inventory_equipment_navigation() 
         has_text("217/217"),
         "a fifth party member must remain accessible"
     );
+    // The 800-wide menu is centered in this 1600-wide viewport. Both the
+    // visible center and the hit target must include the same 400px offset.
+    let click = |x, y| {
+        frame(x, y, true, false, true);
+        frame(x, y, false, true, false);
+    };
+    click(840., 570.);
+    click(540., 60.);
+    assert!(has_text("阵心 6"));
+    assert!(has_text("当前阵位 3"));
+    frame(740., 308., true, false, true);
+    assert_eq!(state.borrow().party().formation_slot(0), Some(3));
+    frame(960., 308., false, true, false);
+    assert_eq!(state.borrow().party().formation_slot(0), Some(3));
+    click(740., 308.);
+    assert!(has_text("当前阵位 6"));
+    assert_eq!(state.borrow().party().formation_slot(0), Some(6));
+    click(620., 60.);
+    click(740., 308.);
+    assert_eq!(state.borrow().party().formation_slot(1), Some(6));
+    assert_eq!(state.borrow().party().formation_slot(0), Some(1));
     frame(1100.0, 570.0, true, false, true);
     frame(1100.0, 570.0, false, true, false);
     frame(0.0, 0.0, false, false, false);

@@ -21,9 +21,13 @@ impl SceCommand for SceCommandRoleSetLayer {
         state: &mut SceState,
         _delta_sec: f32,
     ) -> bool {
-        scene_manager.resolve_role_mut_do(state, self.role_id, |_e, r| {
-            r.set_nav_layer(self.layer as usize)
+        let layer = self.layer as usize;
+        let applied = scene_manager.resolve_role_mut_do(state, self.role_id, |_, role| {
+            role.set_nav_layer(layer);
         });
+        if applied.is_some() {
+            state.snapshot_if_controlled(&scene_manager, self.role_id);
+        }
         true
     }
 }

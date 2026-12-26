@@ -1,11 +1,27 @@
 use serde::{Deserialize, Serialize};
 
 const ROLE_COUNT: usize = 5;
+// PAL3 0x485cd0 writes the five outer positions and the center (6).
+const FORMATION_SLOTS: u8 = 6;
+
+// New game 0x40bdbf..0x40bde4. Six per-role switches precede the slot
+// number in the PC record. They move with the role, independently of its slot.
+type FormationFlags = [[bool; 6]; ROLE_COUNT];
+
+fn initial_flags() -> FormationFlags {
+    [[false, false, false, false, false, true]; ROLE_COUNT]
+}
+
+fn has_initial_flags(flags: &FormationFlags) -> bool {
+    *flags == initial_flags()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PartyState {
     members: [bool; ROLE_COUNT],
     formation_slots: [u8; ROLE_COUNT],
+    #[serde(default = "initial_flags", skip_serializing_if = "has_initial_flags")]
+    formation_flags: FormationFlags,
 }
 
 impl Default for PartyState {
@@ -14,6 +30,7 @@ impl Default for PartyState {
         Self {
             members: [true, false, false, false, false],
             formation_slots: [3, 5, 1, 2, 4],
+            formation_flags: initial_flags(),
         }
     }
 }
@@ -34,11 +51,29 @@ impl PartyState {
         self.formation_slots.get(role_id as usize).copied()
     }
 
+    /// PC character record order (+0x578..+0x57d), including absent roles.
+    pub fn formation_flags(&self, role_id: i32) -> Option<[bool; 6]> {
+        self.formation_flags.get(role_id as usize).copied()
+    }
+
+    /// 0x485cd0 skips absent roles. The six menu indices correspond to
+    /// record offsets [1, 3, 2, 4, 5, 0]. This method takes record order.
+    pub fn set_formation_flags(&mut self, role_id: i32, flags: [bool; 6]) -> bool {
+        if !self.contains(role_id) {
+            return false;
+        }
+        self.formation_flags[role_id as usize] = flags;
+        true
+    }
+
     pub fn place_member(&mut self, role_id: i32, slot: u8) -> bool {
-        if !self.contains(role_id) || !(1..=ROLE_COUNT as u8).contains(&slot) {
+        if !self.contains(role_id) || !(1..=FORMATION_SLOTS).contains(&slot) {
             return false;
         }
         let role = role_id as usize;
+        if self.formation_slots[role] == slot {
+            return true;
+        }
         let other = self.members().find(|&other| {
             other != role_id && self.formation_slots[other as usize] == slot
         });
@@ -57,7 +92,7 @@ impl PartyState {
 
         // InTeam (0x4351a0) only allocates a slot on an absent -> present edge.
         if joined && !self.members[role] {
-            for slot in 1..=6 {
+            for slot in 1..=FORMATION_SLOTS {
                 let occupied = self
                     .members
                     .iter()
@@ -77,6 +112,69 @@ impl PartyState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formation_switches_only_update_active_roles_and_do_not_move_them() {
+        for mask in 0..32 {
+            for bits in 0..64 {
+                let mut party = PartyState::default();
+                for role in 0..5 {
+                    assert!(party.set_in_team(role, mask & (1 << role) != 0));
+                }
+                let before = party.clone();
+                for role in 0..5 {
+                    let row = std::array::from_fn(|bit| (bits + role) & (1 << bit) != 0);
+                    let present = before.contains(role);
+                    assert_eq!(party.set_formation_flags(role, row), present);
+                    let expected = if present { row } else { initial_flags()[role as usize] };
+                    assert_eq!(party.formation_flags(role), Some(expected));
+                }
+                assert_eq!(party.members, before.members);
+                assert_eq!(party.formation_slots, before.formation_slots);
+            }
+        }
+    }
+
+    #[test]
+    fn all_six_slot_lineups_preserve_every_other_role_on_join_and_leave() {
+        // One base-seven digit per role: absent, or one of six active slots.
+        // Keep the initial slot of an absent role, even if someone else uses it.
+        let mut checked = 0;
+        'lineup: for mut code in 0..7_usize.pow(ROLE_COUNT as u32) {
+            let mut party = PartyState::default();
+            let mut occupied = 0u8;
+            for role in 0..ROLE_COUNT {
+                let slot = (code % 7) as u8;
+                code /= 7;
+                party.members[role] = slot != 0;
+                if slot != 0 {
+                    let bit = 1 << (slot - 1);
+                    if occupied & bit != 0 {
+                        continue 'lineup;
+                    }
+                    occupied |= bit;
+                    party.formation_slots[role] = slot;
+                }
+            }
+            let first_free = occupied.trailing_ones() as u8 + 1;
+            for role in 0..ROLE_COUNT {
+                for joined in [false, true] {
+                    let mut members = party.members;
+                    let mut slots = party.formation_slots;
+                    if joined && !members[role] {
+                        slots[role] = first_free;
+                    }
+                    members[role] = joined;
+                    let mut result = party.clone();
+                    assert!(result.set_in_team(role as i32, joined));
+                    assert_eq!(result.members, members);
+                    assert_eq!(result.formation_slots, slots);
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 40_510);
+    }
 
     #[test]
     fn joining_allocates_first_free_slot_without_reordering_members() {
@@ -118,6 +216,8 @@ mod tests {
             assert!(!party.set_in_team(role, true));
             assert!(!party.contains(role));
             assert_eq!(party.formation_slot(role), None);
+            assert_eq!(party.formation_flags(role), None);
+            assert!(!party.set_formation_flags(role, [true; 6]));
         }
         assert_eq!(party.members().collect::<Vec<_>>(), vec![0]);
         assert_eq!(party.formation_slots, [3, 5, 1, 2, 4]);

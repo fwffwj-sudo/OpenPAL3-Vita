@@ -1,0 +1,1099 @@
+//! Capture the immediate result of a transition before another tick can mask a stale save.
+use super::*;
+use crate::scripting::sce::{SceCommand, commands::SceCommandRoleSetLayer};
+
+struct NoHooks;
+impl SceProcHooks for NoHooks {
+    fn proc_begin(&self, _: &str, _: u32, _: &mut GlobalState) {}
+    fn proc_end(&self, _: &str, _: u32, _: &mut GlobalState) {}
+}
+
+fn check_layer(route: &Route, app: &str, expected: usize) {
+    let vm = route.director.sce_vm();
+    let entity = route.manager.get_resolved_role(vm.state(), -1).unwrap();
+    let controller = RoleController::get_role_controller(entity.clone()).unwrap();
+    let position = entity.transform().borrow().position();
+    let layer = controller.inner::<RoleController>().nav_layer();
+    assert_eq!(layer, expected, "live layer");
+    vm.global_state().persistent_state().try_save(1).unwrap();
+    let saved = PersistentState::try_load(app, 1).unwrap();
+    assert_eq!(saved.nav_layer(), layer, "save lagged the live layer");
+    let p = saved.position();
+    assert_eq!([p.x, p.y, p.z], [position.x, position.y, position.z]);
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_bishan_victory_publishes_the_encounter_with_the_reward() {
+    check_bishan_return(false);
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_bishan_escape_publishes_the_encounter_without_a_kill_reward() {
+    check_bishan_return(true);
+}
+
+fn check_bishan_return(escape: bool) {
+    let slot = TestSlot::new();
+    let path = slot.0.join("Save/1.json");
+    // Let the battle release its ImGui context before rebuilding the field.
+    let expected = crate::openpal3::combat::trial::save_bishan_encounter_return(escape, &path);
+    let check = |saved: &PersistentState| {
+        assert_eq!(saved.battle_fields(), expected.battle_fields());
+        assert_eq!(
+            saved.scene_encounters("M01", "1"),
+            expected.scene_encounters("M01", "1")
+        );
+        assert!(
+            saved
+                .encountered_enemies()
+                .eq(expected.encountered_enemies())
+        );
+    };
+    with_scene_assets(|assets, ui| {
+        for _ in 0..2 {
+            check(&PersistentState::try_load(slot.app(), 1).unwrap());
+            let route = Route::load_with_audio(
+                slot.app(),
+                assets,
+                ui,
+                "wg005",
+                Default::default(),
+                NoHooks,
+            );
+            let component = route.manager.scn_scene().unwrap();
+            let scene = component.inner::<ScnScene>();
+            for (id, enabled) in [(11, false), (13, true)] {
+                let entity = scene.get_role_entity(id).unwrap();
+                assert_eq!(entity.visible(), enabled);
+                let controller = RoleController::get_role_controller(entity).unwrap();
+                assert_eq!(controller.inner::<RoleController>().is_active(), enabled);
+            }
+            let state = route.director.sce_vm();
+            let saved = state.global_state().persistent_state();
+            check(&saved);
+            saved.try_save(1).unwrap();
+        }
+    });
+    check(&PersistentState::try_load(slot.app(), 1).unwrap());
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_layer_transition_is_saved_before_the_next_tick() {
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let mut seed = PersistentState::new(slot.app().into());
+        seed.set_scene_name("M01".into(), "3".into());
+        seed.stats_mut().fill_all_resources(&assets.stats_data());
+        seed.try_save(1).unwrap();
+        let load =
+            || Route::load_with_audio(slot.app(), assets, ui, "wg005", Default::default(), NoHooks);
+        let route = load();
+        check_layer(&route, slot.app(), 0);
+        let component = route.manager.scn_scene().unwrap();
+        let scene = component.inner::<ScnScene>();
+        // Walk into the strip at z=95. The first valid cell on the other
+        // layer lies beyond the strip, so both the position and layer change.
+        let from = scene.nav_coord_to_scene_coord(0, 39.5, 96.5);
+        let to = scene.nav_coord_to_scene_coord(0, 39.5, 95.5);
+        assert!(scene.test_nav_layer_trigger(0, &to));
+        assert!(route.director.teleport_controlled_role(from));
+        let m = route
+            .manager
+            .scene()
+            .unwrap()
+            .camera()
+            .transform()
+            .matrix()
+            .clone();
+        route.input.borrow().set_axis(Axis::LeftStickX, m[0][2]);
+        route.input.borrow().set_axis(Axis::LeftStickY, m[0][0]);
+        route.tick((from.z - to.z) / 175.);
+        route.input.borrow().clear_axis(Axis::LeftStickX);
+        route.input.borrow().clear_axis(Axis::LeftStickY);
+        let landing = route.director.controlled_role_position().unwrap();
+        assert!(landing.z < to.z);
+        assert!(scene.get_distance_to_border_by_scene_coord(1, &landing) > 0.);
+        check_layer(&route, slot.app(), 1);
+        let before = heading(&route);
+        drop(component);
+        drop(route);
+        let route = load();
+        check_layer(&route, slot.app(), 1);
+        check_heading(&route, before);
+        let restored = route.director.controlled_role_position().unwrap();
+        assert_eq!(
+            [restored.x, restored.y, restored.z],
+            [landing.x, landing.y, landing.z]
+        );
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_script_layer_only_tracks_the_controlled_role() {
+    use crate::scripting::sce::commands::{SceCommandRoleCtrl, SceCommandRoleSetPos};
+
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let mut seed = PersistentState::new(slot.app().into());
+        seed.set_scene_name("M01".into(), "3".into());
+        seed.try_save(1).unwrap();
+        let route =
+            Route::load_with_audio(slot.app(), assets, ui, "wg005", Default::default(), NoHooks);
+        let set = |role, layer| {
+            ui.update(1. / 30., |frame| {
+                let mut vm = route.director.sce_vm_mut();
+                assert!(SceCommandRoleSetLayer::new(role, layer).update(
+                    route.manager.clone(),
+                    frame,
+                    vm.state_mut(),
+                    0.
+                ));
+            });
+        };
+        set(1, 1);
+        check_layer(&route, slot.app(), 0);
+        let control = |role| {
+            ui.update(1. / 30., |frame| {
+                let mut vm = route.director.sce_vm_mut();
+                assert!(SceCommandRoleCtrl::new(role).update(
+                    route.manager.clone(),
+                    frame,
+                    vm.state_mut(),
+                    0.
+                ));
+            });
+            assert_eq!(
+                route
+                    .director
+                    .sce_vm()
+                    .global_state()
+                    .persistent_state()
+                    .role_controlled(),
+                role
+            );
+        };
+        ui.update(1. / 30., |frame| {
+            assert!(SceCommandRoleSetPos::new(1, 39, 94).update(
+                route.manager.clone(),
+                frame,
+                route.director.sce_vm_mut().state_mut(),
+                0.
+            ));
+        });
+        check_layer(&route, slot.app(), 0);
+        control(1);
+        // SCE 204 copies the outgoing player's pose and layer over role 1's.
+        check_layer(&route, slot.app(), 0);
+        set(-1, 1);
+        check_layer(&route, slot.app(), 1);
+        control(0);
+        check_layer(&route, slot.app(), 1);
+        set(0, 0);
+        check_layer(&route, slot.app(), 0);
+        // An older file may refer to a layer the current block lacks.
+        {
+            let mut props = route.director.props_mut();
+            props
+                .sce_vm
+                .global_state_mut()
+                .persistent_state_mut()
+                .set_nav_layer(99);
+            props.restore_scene();
+        }
+        check_layer(&route, slot.app(), 1);
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_script_control_hands_off_pose_but_loading_keeps_the_saved_player() {
+    use crate::scripting::sce::commands::SceCommandRoleCtrl;
+
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let mut seed = PersistentState::new(slot.app().into());
+        seed.set_scene_name("M01".into(), "3".into());
+        seed.party_mut().set_in_team(2, true);
+        seed.try_save(1).unwrap();
+        let load =
+            || Route::load_with_audio(slot.app(), assets, ui, "wg005", Default::default(), NoHooks);
+        let route = load();
+        let component = route.manager.scn_scene().unwrap();
+        let scene = component.inner::<ScnScene>();
+        let control = |id| {
+            ui.update(1. / 30., |frame| {
+                assert!(SceCommandRoleCtrl::new(id).update(
+                    route.manager.clone(),
+                    frame,
+                    route.director.sce_vm_mut().state_mut(),
+                    0.
+                ));
+            });
+        };
+        let landing = scene.nav_coord_to_scene_coord(1, 39., 94.);
+        for from in 0..5 {
+            for to in 0..5 {
+                for layer in 0..=1 {
+                    control(from);
+                    let source = scene.get_role_entity(from).unwrap();
+                    let target = scene.get_role_entity(to).unwrap();
+                    let source_ctrl = RoleController::get_role_controller(source.clone()).unwrap();
+                    let target_ctrl = RoleController::get_role_controller(target.clone()).unwrap();
+                    target_ctrl
+                        .inner::<RoleController>()
+                        .set_nav_layer(1 - layer);
+                    target
+                        .transform()
+                        .borrow_mut()
+                        .set_position(&Vec3::new(7., 8., 9.));
+                    source_ctrl.inner::<RoleController>().set_nav_layer(layer);
+                    source
+                        .transform()
+                        .borrow_mut()
+                        .set_position(&landing)
+                        .look_at(&Vec3::new(landing.x + 1., landing.y, landing.z + 1.));
+                    let pose = *source.transform().borrow().matrix();
+                    control(to);
+                    assert_eq!(
+                        source_ctrl.inner::<RoleController>().is_active(),
+                        from == to
+                    );
+                    assert!(target_ctrl.inner::<RoleController>().is_active());
+                    assert_eq!(target_ctrl.inner::<RoleController>().nav_layer(), layer);
+                    for row in 0..4 {
+                        assert_eq!(target.transform().borrow().matrix()[row], pose[row]);
+                    }
+                    let vm = route.director.sce_vm();
+                    let s = vm.global_state().persistent_state();
+                    assert_eq!(s.role_controlled(), to);
+                    assert_eq!(s.nav_layer(), layer);
+                    assert_eq!(Vec3::sub(&s.position(), &landing).norm(), 0.);
+                    assert_eq!(s.battle_fields(), seed.battle_fields());
+                }
+            }
+        }
+        control(2);
+        check_layer(&route, slot.app(), 1);
+        let before = heading(&route);
+        drop(component);
+        drop(route);
+        let route = load();
+        check_heading(&route, before);
+        let vm = route.director.sce_vm();
+        assert_eq!(vm.global_state().role_controlled(), 2);
+        let restored = route.director.controlled_role_position().unwrap();
+        assert_eq!(Vec3::sub(&restored, &landing).norm(), 0.);
+        check_layer(&route, slot.app(), 1);
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_script_turn_adds_degrees_to_each_absolute_direction() {
+    use crate::scripting::sce::commands::{SceCommandRoleSetFace, SceCommandRoleTurnFace};
+
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let mut seed = PersistentState::new(slot.app().into());
+        seed.set_scene_name("M01".into(), "3".into());
+        seed.try_save(1).unwrap();
+        let route =
+            Route::load_with_audio(slot.app(), assets, ui, "wg005", Default::default(), NoHooks);
+        ui.update(1. / 30., |frame| {
+            let mut vm = route.director.sce_vm_mut();
+            for role in -1..5 {
+                let actor = route.manager.get_resolved_role(vm.state(), role).unwrap();
+                for direction in 0..8 {
+                    for turn in [-450, -90, -45, -17, 0, 45, 90, 450] {
+                        SceCommandRoleSetFace::new(role, direction).update(
+                            route.manager.clone(),
+                            frame,
+                            vm.state_mut(),
+                            0.,
+                        );
+                        SceCommandRoleTurnFace::new(role, turn).update(
+                            route.manager.clone(),
+                            frame,
+                            vm.state_mut(),
+                            0.,
+                        );
+                        let pose = *actor.transform().borrow().matrix();
+                        let heading = ((direction * 45 + turn) as f32).to_radians();
+                        assert!(
+                            (-pose[0][2] - heading.sin()).abs() < 0.00001,
+                            "role {role} direction {direction} turn {turn}"
+                        );
+                        assert!((-pose[2][2] - heading.cos()).abs() < 0.00001);
+                    }
+                }
+            }
+        });
+        // A final turn by a different actor must not change the player's save.
+        ui.update(1. / 30., |frame| {
+            let mut vm = route.director.sce_vm_mut();
+            SceCommandRoleSetFace::new(-1, 0).update(
+                route.manager.clone(),
+                frame,
+                vm.state_mut(),
+                0.,
+            );
+            SceCommandRoleTurnFace::new(0, 17).update(
+                route.manager.clone(),
+                frame,
+                vm.state_mut(),
+                0.,
+            );
+            SceCommandRoleSetFace::new(1, 5).update(
+                route.manager.clone(),
+                frame,
+                vm.state_mut(),
+                0.,
+            );
+        });
+        check_layer(&route, slot.app(), 0);
+        drop(route);
+        let route =
+            Route::load_with_audio(slot.app(), assets, ui, "wg005", Default::default(), NoHooks);
+        let angle = 17_f32.to_radians();
+        check_heading(&route, [angle.sin(), angle.cos()]);
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_ladder_saves_the_landing_even_without_a_layer_change() {
+    with_scene_assets(|assets, ui| {
+        for (map, block, x, z, expected_layer) in
+            [("M02", "1", 230., 50., 0), ("M15", "a", 47., 46., 1)]
+        {
+            let slot = TestSlot::new();
+            let mut seed = PersistentState::new(slot.app().into());
+            seed.set_scene_name(map.into(), block.into());
+            seed.stats_mut().fill_all_resources(&assets.stats_data());
+            seed.try_save(1).unwrap();
+            let route = Route::load_with_audio(
+                slot.app(),
+                assets,
+                ui,
+                "wg005",
+                Default::default(),
+                NoHooks,
+            );
+            let component = route.manager.scn_scene().unwrap();
+            let scene = component.inner::<ScnScene>();
+            let from = scene.nav_coord_to_scene_coord(0, x + 0.5, z + 0.5);
+            let Some(LadderTestResult::NewPosition((_, landing))) = scene.test_ladder(0, &from)
+            else {
+                panic!("missing ladder in {map}/{block}");
+            };
+            assert!(route.director.teleport_controlled_role(from));
+            route.input.borrow().tap(Key::F);
+            route.tick(1. / 30.);
+            route.input.borrow().end_frame();
+            let pos = route.director.controlled_role_position().unwrap();
+            assert_eq!(
+                [pos.x, pos.y, pos.z],
+                [landing.x, landing.y, landing.z],
+                "{map}/{block}"
+            );
+            check_layer(&route, slot.app(), expected_layer);
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_shop_cancel_held_confirm_and_reload_apply_each_trade_once() {
+    use crate::scripting::sce::commands::SceCommandOpenShop;
+
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let mut seed = PersistentState::new(slot.app().into());
+        seed.set_scene_name("M01".into(), "3".into());
+        let data = assets.stats_data();
+        seed.stats_mut().fill_all_resources(&data);
+        seed.add_money(1000);
+        assert!(seed.grant_world_item(6306, &data));
+        assert!(seed.grant_world_item(6202, &data));
+        seed.try_save(1).unwrap();
+        let load =
+            || Route::load_with_audio(slot.app(), assets, ui, "wg005", Default::default(), NoHooks);
+        let route = load();
+        let open = || {
+            let mut shop = SceCommandOpenShop::new(r"DealScript\dragShop\q01drag.txt".into());
+            shop.initialize(
+                route.manager.clone(),
+                route.director.sce_vm_mut().state_mut(),
+            );
+            shop
+        };
+        let frame = |shop: &mut SceCommandOpenShop| {
+            let shop = std::cell::RefCell::new(shop);
+            let closed = std::cell::Cell::new(false);
+            ui.update(1. / 30., |frame| {
+                closed.set(shop.borrow_mut().update(
+                    route.manager.clone(),
+                    frame,
+                    route.director.sce_vm_mut().state_mut(),
+                    1. / 30.,
+                ));
+            });
+            route.input.borrow().end_frame();
+            closed.get()
+        };
+        let state = || {
+            route
+                .director
+                .sce_vm()
+                .global_state()
+                .persistent_state()
+                .clone()
+        };
+        let before = state().battle_fields();
+        let mut shop = open();
+        assert!(!frame(&mut shop));
+        route.input.borrow().tap(Key::GamePadEast);
+        route.input.borrow().tap(Key::GamePadSouth);
+        assert!(frame(&mut shop));
+        assert_eq!(state().battle_fields(), before);
+
+        let mut shop = open();
+        route.input.borrow().press_down(Key::GamePadEast);
+        assert!(!frame(&mut shop));
+        route.input.borrow().release(Key::GamePadEast);
+        assert!(!frame(&mut shop));
+        assert_eq!(state().battle_fields(), before);
+        route.input.borrow().tap(Key::GamePadDPadRight);
+        assert!(!frame(&mut shop));
+        route.input.borrow().press_down(Key::GamePadEast);
+        for _ in 0..3 {
+            assert!(!frame(&mut shop));
+        }
+        route.input.borrow().release(Key::GamePadEast);
+        route.input.borrow().tap(Key::Escape);
+        assert!(frame(&mut shop));
+
+        assert_eq!(data.item(6201).unwrap().price, 50);
+        let purchased = state();
+        assert_eq!(purchased.money(), 900);
+        assert_eq!(
+            purchased
+                .inventory()
+                .stacks()
+                .iter()
+                .map(|i| (i.id, i.count))
+                .collect::<Vec<_>>(),
+            [(6306, 1), (6202, 1), (6201, 2)]
+        );
+        purchased.try_save(1).unwrap();
+        assert_eq!(
+            PersistentState::try_load(slot.app(), 1)
+                .unwrap()
+                .battle_fields(),
+            purchased.battle_fields()
+        );
+
+        // Sell the whole last row and hold confirm while the selection moves
+        // back to 6202. The new row must not receive a second confirmation.
+        let mut shop = open();
+        assert!(!frame(&mut shop));
+        for key in [
+            Key::GamePadWest,
+            Key::GamePadDPadDown,
+            Key::GamePadDPadDown,
+            Key::GamePadDPadRight,
+        ] {
+            route.input.borrow().tap(key);
+            assert!(!frame(&mut shop));
+        }
+        route.input.borrow().press_down(Key::GamePadEast);
+        for _ in 0..3 {
+            assert!(!frame(&mut shop));
+        }
+        route.input.borrow().release(Key::GamePadEast);
+        route.input.borrow().tap(Key::GamePadSouth);
+        assert!(frame(&mut shop));
+        let mut expected = before;
+        expected.money = 950;
+        assert_eq!(state().battle_fields(), expected);
+
+        // Native sale panel 3 truncates a one-coin tag to zero proceeds.
+        let item = data.item(6509).unwrap();
+        assert_eq!((item.category, item.price), (12, 1));
+        assert!(
+            route
+                .director
+                .sce_vm_mut()
+                .global_state_mut()
+                .persistent_state_mut()
+                .grant_world_item(6509, &data)
+        );
+        let mut shop = open();
+        assert!(!frame(&mut shop));
+        for key in [Key::GamePadWest, Key::GamePadDPadDown, Key::GamePadEast] {
+            route.input.borrow().tap(key);
+            assert!(!frame(&mut shop));
+        }
+        route.input.borrow().tap(Key::GamePadSouth);
+        assert!(frame(&mut shop));
+        assert_eq!(state().money(), 950);
+        assert_eq!(state().battle_fields(), expected);
+        state().try_save(1).unwrap();
+        drop(route);
+        let restored = load();
+        assert_eq!(
+            restored
+                .director
+                .sce_vm()
+                .global_state()
+                .persistent_state()
+                .battle_fields(),
+            expected
+        );
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_pickup_save_during_animation_and_after_claim_grants_one_reward() {
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let data = assets.stats_data();
+        let mut seed = PersistentState::new(slot.app().into());
+        seed.set_scene_name("M01".into(), "1".into());
+        seed.stats_mut().fill_all_resources(&data);
+        seed.add_money(281);
+        assert!(seed.grant_world_item(8101, &data));
+        assert!(seed.trade_shop_item(6202, data.item(6202).unwrap().price, 1, true));
+        seed.try_save(1).unwrap();
+
+        let sounds = Arc::new(AtomicUsize::new(0));
+        let load =
+            || Route::load_with_audio(slot.app(), assets, ui, "wg011", sounds.clone(), NoHooks);
+        let snapshot = |route: &Route| {
+            route
+                .director
+                .sce_vm()
+                .global_state()
+                .persistent_state()
+                .clone()
+        };
+        let interact = |route: &Route| {
+            route.input.borrow().tap(Key::F);
+            route.tick(1. / 30.);
+            route.input.borrow().end_frame();
+        };
+        let route = load();
+        let component = route.manager.scn_scene().unwrap();
+        let scene = component.inner::<ScnScene>();
+        // Approach the path beside the blocked mesh origin.
+        let mut pos = scene
+            .get_root_object(83)
+            .unwrap()
+            .transform()
+            .borrow()
+            .position();
+        pos.z -= 40.;
+        pos.y = scene.get_height(0, scene.scene_coord_to_nav_coord(0, &pos));
+        assert!(route.director.teleport_controlled_role(pos));
+        interact(&route);
+        for _ in 0..120 {
+            route.tick(1. / 30.);
+            if sounds.load(Ordering::Relaxed) > 0 {
+                break;
+            }
+        }
+        assert_eq!(sounds.load(Ordering::Relaxed), 1);
+        assert!(scene.mechanism_input_locked());
+        route.tick(1. / 15.);
+        let pending = snapshot(&route);
+        assert_eq!(pending.battle_fields(), seed.battle_fields());
+        assert!(
+            pending.mechanism_states("M01", "1").unwrap()[&83]
+                .animation_time
+                .is_some_and(|t| t > 0.)
+        );
+        // Exercise the file path directly even while the menu is locked.
+        pending.try_save(1).unwrap();
+        drop(component);
+        drop(route);
+
+        let route = load();
+        for _ in 0..120 {
+            route.tick(1. / 30.);
+            let vm = route.director.sce_vm();
+            if vm
+                .global_state()
+                .persistent_state()
+                .inventory()
+                .quantity(8101)
+                == 2
+            {
+                break;
+            }
+        }
+        assert!(seed.grant_world_item(8101, &data));
+        let claimed = snapshot(&route);
+        assert_eq!(claimed.battle_fields(), seed.battle_fields());
+        assert!(!claimed.object_visibility("M01", "1").unwrap()[&83]);
+        assert_eq!(sounds.load(Ordering::Relaxed), 1);
+        claimed.try_save(1).unwrap();
+        drop(route);
+
+        let route = load();
+        assert!(route.director.teleport_controlled_role(pos));
+        interact(&route);
+        for _ in 0..120 {
+            route.tick(1. / 30.);
+        }
+        let repeated = snapshot(&route);
+        assert_eq!(repeated.battle_fields(), seed.battle_fields());
+        assert!(!repeated.object_visibility("M01", "1").unwrap()[&83]);
+        assert_eq!(sounds.load(Ordering::Relaxed), 1);
+        repeated.try_save(1).unwrap();
+        let saved = PersistentState::try_load(slot.app(), 1).unwrap();
+        assert_eq!(saved.battle_fields(), seed.battle_fields());
+        drop(route);
+
+        // PC M01/1 object 83 can be complete with one use still recorded,
+        // an empty bag stack and both copies worn in the accessory slots.
+        let mut equipped = saved;
+        for slot_id in [3, 4] {
+            assert!(equipped.equip_item(0, slot_id, 8101, &data));
+        }
+        assert_eq!(equipped.inventory().quantity(8101), 0);
+        equipped.try_save(1).unwrap();
+        let route = load();
+        assert!(route.director.teleport_controlled_role(pos));
+        interact(&route);
+        for _ in 0..120 {
+            route.tick(1. / 30.);
+        }
+        let restored = snapshot(&route);
+        assert_eq!(restored.battle_fields(), equipped.battle_fields());
+        let object = &restored.mechanism_states("M01", "1").unwrap()[&83];
+        assert_eq!(object.remaining, 1);
+        assert!(
+            object
+                .platform
+                .as_ref()
+                .unwrap()
+                .pickup
+                .as_ref()
+                .unwrap()
+                .claimed
+        );
+        assert!(!restored.object_visibility("M01", "1").unwrap()[&83]);
+        assert_eq!(sounds.load(Ordering::Relaxed), 1);
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_load_scene_commits_the_destination_layer_before_the_first_field_tick() {
+    use crate::scripting::sce::commands::{SceCommandLoadScene, SceCommandRoleSetPos};
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let mut seed = PersistentState::new(slot.app().into());
+        seed.set_scene_name("M01".into(), "3".into());
+        seed.set_nav_layer(1);
+        seed.stats_mut().fill_all_resources(&assets.stats_data());
+        seed.add_money(281);
+        seed.try_save(1).unwrap();
+        let load =
+            || Route::load_with_audio(slot.app(), assets, ui, "wg005", Default::default(), NoHooks);
+        let route = load();
+        check_layer(&route, slot.app(), 1);
+
+        let command = std::cell::RefCell::new(SceCommandLoadScene::new("M01".into(), "1".into()));
+        let done = std::cell::Cell::new(false);
+        for _ in 0..1200 {
+            ui.update(1. / 30., |frame| {
+                let mut vm = route.director.sce_vm_mut();
+                done.set(command.borrow_mut().update(
+                    route.manager.clone(),
+                    frame,
+                    vm.state_mut(),
+                    1. / 30.,
+                ));
+                if done.get() {
+                    assert!(SceCommandRoleSetPos::new(-1, 40, 60).update(
+                        route.manager.clone(),
+                        frame,
+                        vm.state_mut(),
+                        0.
+                    ));
+                }
+            });
+            if done.get() {
+                break;
+            }
+        }
+        assert!(done.get());
+        check_layer(&route, slot.app(), 0);
+        let saved = PersistentState::try_load(slot.app(), 1).unwrap();
+        assert_eq!(saved.sub_scene_name().as_deref(), Some("1"));
+        assert!(saved.mechanism_states("M01", "3").is_some());
+        assert_eq!(saved.battle_fields(), seed.battle_fields());
+        drop(route);
+        let route = load();
+        check_layer(&route, slot.app(), 0);
+        let p = saved.position();
+        let restored = route.director.controlled_role_position().unwrap();
+        assert_eq!([p.x, p.y, p.z], [restored.x, restored.y, restored.z]);
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_scripted_walk_and_run_publish_only_the_players_destination() {
+    use crate::scripting::sce::commands::{
+        SceCommandRoleMoveTo, SceCommandRolePathTo, SceCommandRoleSetPos,
+    };
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let mut seed = PersistentState::new(slot.app().into());
+        seed.set_scene_name("M01".into(), "3".into());
+        seed.try_save(1).unwrap();
+        let load =
+            || Route::load_with_audio(slot.app(), assets, ui, "wg005", Default::default(), NoHooks);
+        let route = load();
+        let run = |cmd: &mut dyn SceCommand| {
+            cmd.initialize(
+                route.manager.clone(),
+                route.director.sce_vm_mut().state_mut(),
+            );
+            let cmd = RefCell::new(cmd);
+            ui.update(1. / 30., |frame| {
+                assert!(cmd.borrow_mut().update(
+                    route.manager.clone(),
+                    frame,
+                    route.director.sce_vm_mut().state_mut(),
+                    0.5
+                ));
+            });
+        };
+        run(&mut SceCommandRoleSetPos::new(-1, 39, 94));
+        run(&mut SceCommandRoleSetPos::new(1, 39, 94));
+        for run_to in [false, true] {
+            for role in [1, if run_to { 0 } else { -1 }] {
+                if run_to {
+                    run(&mut SceCommandRoleMoveTo::new(role, 40, 95, 0));
+                } else {
+                    run(&mut SceCommandRolePathTo::new(role, 39, 95, 0));
+                }
+                check_layer(&route, slot.app(), 0);
+            }
+        }
+        let pos = route.director.controlled_role_position().unwrap();
+        let before = heading(&route);
+        check_heading(&route, [1., 0.]);
+        drop(route);
+        let route = load();
+        let restored = route.director.controlled_role_position().unwrap();
+        assert_eq!(Vec3::sub(&restored, &pos).norm(), 0.);
+        check_heading(&route, before);
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_save_restores_script_pools_after_equipment_for_every_role() {
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let data = assets.stats_data();
+        let mut seed = PersistentState::new(slot.app().into());
+        seed.set_scene_name("M01".into(), "3".into());
+        seed.stats_mut().fill_all_resources(&data);
+        seed.add_money(281);
+        assert!(seed.trade_shop_item(6202, 280, 1, true));
+        assert!(seed.party_mut().set_in_team(1, true));
+        assert!(seed.party_mut().set_in_team(1, false));
+        let mut expected = seed.battle_fields();
+        for id in 0..5 {
+            let raw = seed.stats_mut();
+            assert!(raw.set_script_resource(id, 0, i32::MAX));
+            assert!(raw.set_script_resource(id, 1, i32::MIN));
+            assert!(raw.set_script_resource(id, 2, id + 1));
+            assert!(expected.stats.set_script_resource(id, 1, 0));
+            assert!(expected.stats.set_script_resource(id, 2, id + 1));
+        }
+        seed.try_save(1).unwrap();
+        // The slot reader and the live SCE command both preserve the raw values.
+        let raw = PersistentState::try_load(slot.app(), 1).unwrap();
+        assert_eq!(raw.battle_fields(), seed.battle_fields());
+
+        for _ in 0..2 {
+            let route = Route::load_with_audio(
+                slot.app(),
+                assets,
+                ui,
+                "wg005",
+                Default::default(),
+                NoHooks,
+            );
+            let vm = route.director.sce_vm();
+            let live = vm.global_state().persistent_state();
+            for id in 0..5 {
+                assert_eq!(
+                    live.stats().character(id).unwrap().current(),
+                    expected.stats.character(id).unwrap().current(),
+                    "role {id}"
+                );
+            }
+            assert_eq!(live.battle_fields(), expected);
+            live.try_save(1).unwrap();
+        }
+        assert_eq!(
+            PersistentState::try_load(slot.app(), 1)
+                .unwrap()
+                .battle_fields(),
+            expected
+        );
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_bishan_remembers_local_encounters_across_sce_transitions_and_reload() {
+    use crate::scripting::sce::commands::{SceCommandLoadScene, SceCommandObjNotLoad};
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let mut seed = PersistentState::new(slot.app().into());
+        seed.set_scene_name("M01".into(), "1".into());
+        seed.stats_mut().fill_all_resources(&assets.stats_data());
+        seed.try_save(1).unwrap();
+        let load =
+            || Route::load_with_audio(slot.app(), assets, ui, "wg005", Default::default(), NoHooks);
+        let enter = |route: &Route, block: &str| {
+            let command = RefCell::new(SceCommandLoadScene::new("M01".into(), block.into()));
+            let done = std::cell::Cell::new(false);
+            for _ in 0..1200 {
+                ui.update(1. / 30., |frame| {
+                    done.set(command.borrow_mut().update(
+                        route.manager.clone(),
+                        frame,
+                        route.director.sce_vm_mut().state_mut(),
+                        1. / 30.,
+                    ));
+                });
+                if done.get() {
+                    return;
+                }
+            }
+            panic!("scene load stalled entering M01/{block}");
+        };
+        let active = |route: &Route, id| {
+            let component = route.manager.scn_scene().unwrap();
+            let role = component.inner::<ScnScene>().get_role_entity(id).unwrap();
+            let controller = RoleController::get_role_controller(role.clone()).unwrap();
+            let active = controller.inner::<RoleController>().is_active();
+            assert_eq!(role.visible(), active);
+            active
+        };
+        let route = load();
+        {
+            let component = route.manager.scn_scene().unwrap();
+            let scene = component.inner::<ScnScene>();
+            for id in [11, 12, 13, 15, 16] {
+                assert!(active(&route, id));
+                scene.finish_encounter(id as u8, false);
+                assert!(!active(&route, id));
+            }
+            scene.finish_encounter(19, true);
+            assert!(!active(&route, 19));
+        }
+        // The file checkpoint also includes the patrol. Only a new
+        // visit, via SCE LoadScene, should restore its authored state.
+        route
+            .director
+            .sce_vm()
+            .global_state()
+            .persistent_state()
+            .try_save(1)
+            .unwrap();
+        drop(route);
+        let route = load();
+        assert!(!active(&route, 12), "file load revived the patrol");
+        assert!(!active(&route, 11));
+        assert!(!active(&route, 19));
+        enter(&route, "2");
+        assert!(active(&route, 11), "same ID on a different map");
+        assert!(!active(&route, 14));
+        ui.update(1. / 30., |frame| {
+            assert!(SceCommandObjNotLoad::new(11).update(
+                route.manager.clone(),
+                frame,
+                route.director.sce_vm_mut().state_mut(),
+                0.
+            ));
+        });
+        enter(&route, "1");
+        let check = |route: &Route| {
+            for id in [11, 13, 15, 16] {
+                assert!(!active(route, id), "defeated role {id} returned");
+            }
+            assert!(active(route, 12), "patrol 12 must respawn");
+            assert!(!active(route, 19), "a successful escape also clears 19");
+            assert!(active(route, 21), "an unrelated encounter must survive");
+        };
+        check(&route);
+        // The new map must also have live bindings before its first tick.
+        route
+            .manager
+            .scn_scene()
+            .unwrap()
+            .inner::<ScnScene>()
+            .finish_encounter(14, true);
+        route
+            .director
+            .sce_vm()
+            .global_state()
+            .persistent_state()
+            .try_save(1)
+            .unwrap();
+        drop(route);
+        let route = load();
+        check(&route);
+        assert!(!active(&route, 14));
+        assert_eq!(
+            route
+                .director
+                .sce_vm()
+                .global_state()
+                .persistent_state()
+                .battle_fields(),
+            seed.battle_fields()
+        );
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_checkpoint_keeps_inactive_player_and_npc_poses_without_moving_the_leader() {
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let mut seed = PersistentState::new(slot.app().into());
+        seed.set_scene_name("M01".into(), "3".into());
+        seed.stats_mut().fill_all_resources(&assets.stats_data());
+        seed.try_save(1).unwrap();
+        let load =
+            || Route::load_with_audio(slot.app(), assets, ui, "wg005", Default::default(), NoHooks);
+        let route = load();
+        let leader = route.director.controlled_role_position().unwrap();
+        let snapshots = |route: &Route, write: bool| {
+            let component = route.manager.scn_scene().unwrap();
+            let scene = component.inner::<ScnScene>();
+            for (id, x, z, proc_id) in [(2, 39., 94., 1121), (11, 40., 95., 1204)] {
+                let entity = scene.get_role_entity(id).unwrap();
+                let c = RoleController::get_role_controller(entity.clone()).unwrap();
+                let role = c.inner::<RoleController>();
+                let point = scene.nav_coord_to_scene_coord(1, x, z);
+                let transform = entity.transform();
+                if write {
+                    role.set_active(false);
+                    role.set_nav_layer(1);
+                    role.set_proc_id(proc_id);
+                    transform
+                        .borrow_mut()
+                        .set_position(&point)
+                        .look_at(&Vec3::new(point.x + 1., point.y, point.z));
+                } else {
+                    assert!(!role.is_active() && !entity.visible());
+                    assert_eq!(role.nav_layer(), 1, "layer of role {id}");
+                    assert_eq!(role.proc_id(), proc_id);
+                    let pose = transform.borrow();
+                    assert!(Vec3::sub(&pose.position(), &point).norm() < 0.001);
+                    assert!((pose.matrix()[0][2] + 1.).abs() < 0.00001);
+                }
+            }
+        };
+        snapshots(&route, true);
+        let state = route
+            .director
+            .sce_vm()
+            .global_state()
+            .persistent_state()
+            .clone();
+        // The clone is a checkpoint. Later changes to live actors cannot alter it.
+        let component = route.manager.scn_scene().unwrap();
+        let other = component.inner::<ScnScene>().get_role_entity(2).unwrap();
+        RoleController::get_role_controller(other)
+            .unwrap()
+            .inner::<RoleController>()
+            .set_proc_id(9876);
+        state.try_save(1).unwrap();
+        drop(component);
+        drop(route);
+        for _ in 0..2 {
+            let route = load();
+            snapshots(&route, false);
+            assert!(
+                Vec3::sub(&route.director.controlled_role_position().unwrap(), &leader).norm()
+                    < 0.001
+            );
+            let vm = route.director.sce_vm();
+            let restored = vm.global_state().persistent_state();
+            assert_eq!(restored.role_controlled(), 0);
+            assert_eq!(restored.battle_fields(), seed.battle_fields());
+            restored.try_save(1).unwrap();
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_checkpoint_matches_scn_order_without_applying_misaligned_groups() {
+    with_scene_assets(|assets, _| {
+        let manager: ComRc<ISceneManager> = ComRc::from_object(DefaultSceneManager::new());
+        manager.push_scene(assets.load_scn("q03", "q03"));
+        let component = manager.scn_scene().unwrap();
+        let scene = component.inner::<ScnScene>();
+        let mut seed = PersistentState::new("OpenPAL3".into());
+        seed.set_scene_name("q03".into(), "q03".into());
+        scene.bind_current_roles(&mut seed);
+        let baseline = serde_json::to_value(seed).unwrap();
+        let actors = &baseline["current_roles"]["actors"];
+        assert_eq!(
+            [0, 1, 2].map(|i: usize| actors[i]["id"].as_u64().unwrap()),
+            [12, 13, 11]
+        );
+        // A matching prefix must not partially overwrite the scene if a
+        // later ordinal no longer matches. Players are a separate group.
+        for (change, player_proc) in [("short", 9021), ("reordered", 9024), ("hole", 9025)] {
+            let mut saved = baseline.clone();
+            saved["current_roles"]["players"][2]["procedure"] = player_proc.into();
+            let rows = saved["current_roles"]["actors"].as_array_mut().unwrap();
+            rows[0]["procedure"] = 9022.into();
+            rows[2]["procedure"] = 9023.into();
+            match change {
+                "short" => {
+                    rows.pop();
+                }
+                "reordered" => rows.swap(1, 2),
+                _ => rows[1] = serde_json::Value::Null,
+            }
+            let mut state: PersistentState = serde_json::from_value(saved).unwrap();
+            scene.bind_current_roles(&mut state);
+            let after = serde_json::to_value(state).unwrap();
+            assert_eq!(
+                after["current_roles"]["players"][2]["procedure"],
+                player_proc
+            );
+            let restored = &after["current_roles"]["actors"];
+            if change == "hole" {
+                assert_eq!(restored[0]["procedure"], 9022);
+                assert_eq!(restored[1], actors[1]);
+                assert_eq!(restored[2]["procedure"], 9023);
+            } else {
+                assert_eq!(restored, actors, "{change}");
+            }
+        }
+        drop(component);
+        manager.unload_all_scenes();
+    });
+}

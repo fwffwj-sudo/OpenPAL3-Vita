@@ -1,17 +1,19 @@
-use radiance::math::Vec3;
+use radiance::math::{Transform, Vec3};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::openpal3::loaders::stats::StatsData;
 use crate::openpal3::scene::MechanismState;
 use crate::ydirs;
+use fileformats::pal3::gdb::ItemDefinition;
 
 use super::inventory::{InventoryState, linked_items};
 use super::magic::MagicState;
 use super::party::PartyState;
 use super::save_file;
+use super::scene_roles::{self, SceneRoles};
 use super::stats::{Resource, StatsState};
 use crate::openpal3::combat::settlement::{BattleFields, SettlementFailure};
 
@@ -30,6 +32,8 @@ pub struct PersistentState {
     app_name: String,
     global_vars: HashMap<i16, i32>,
     position: Vec3,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    facing_degrees: Option<f32>,
     #[serde(default)]
     nav_layer: usize,
     #[serde(default)]
@@ -63,27 +67,40 @@ pub struct PersistentState {
     scene_mechanisms: HashMap<String, HashMap<u16, MechanismState>>,
     #[serde(default)]
     scene_object_visibility: HashMap<String, HashMap<u16, bool>>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    scene_encounters: HashMap<String, BTreeMap<u8, bool>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    current_roles: Option<SceneRoles>,
 }
 
 impl PersistentState {
     pub fn new(app_name: String) -> Self {
+        // PAL3 0x4094c3..0x4094d9 initializes all six scores together.
+        // Only seed a new game. Existing slots can legitimately contain zero.
+        let pal3 = app_name == PAL3_APP_NAME;
+        let initial_favor = if pal3 { 20 } else { 0 };
         Self {
             app_name,
             global_vars: HashMap::new(),
             position: Vec3::new(0., 0., 0.),
+            facing_degrees: None,
             nav_layer: 0,
             role_controlled: 0,
             party: PartyState::default(),
             huaying_mode: None,
             huaying_joined: false,
             money: 0,
-            favor: [0; 5],
-            huaying_favor: 0,
+            favor: [initial_favor; 5],
+            huaying_favor: initial_favor,
             play_seconds: 0.0,
             thumbnail_png: None,
             stats: StatsState::default(),
             inventory: InventoryState::default(),
-            magic: MagicState::default(),
+            magic: if pal3 {
+                MagicState::new_pal3()
+            } else {
+                MagicState::default()
+            },
             encountered_enemies: BTreeSet::new(),
             sword_enabled: Some(false),
             handbook_enabled: Some(false),
@@ -91,6 +108,8 @@ impl PersistentState {
             sub_scene: None,
             scene_mechanisms: HashMap::new(),
             scene_object_visibility: HashMap::new(),
+            scene_encounters: HashMap::new(),
+            current_roles: None,
         }
     }
 
@@ -136,25 +155,41 @@ impl PersistentState {
     pub(crate) fn load_from_path(app_name: &str, path: &Path) -> io::Result<Self> {
         let mut state = save_file::load(path, Self::read_save)?;
         state.app_name = app_name.to_owned();
+        // The requested game owns migration, even for a renamed or recovered slot.
+        if app_name == PAL3_APP_NAME {
+            state.restore_huaying_mode();
+        }
         Ok(state)
     }
 
     fn read_save(path: &Path) -> io::Result<Self> {
-        let content = std::fs::read_to_string(path)?;
-        let mut state: Self = serde_json::from_str(&content)
+        Self::decode_save(&std::fs::read(path)?)
+    }
+
+    fn decode_save(content: &[u8]) -> io::Result<Self> {
+        let state: Self = serde_json::from_slice(content)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        if state.scene.as_deref().is_none_or(str::is_empty)
-            || state.sub_scene.as_deref().is_none_or(str::is_empty)
+        if state.scene.as_deref().is_none_or(|name| name.trim().is_empty())
+            || state.sub_scene.as_deref().is_none_or(|name| name.trim().is_empty())
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Save has no scene",
             ));
         }
-        if state.app_name == PAL3_APP_NAME {
-            state.restore_huaying_mode();
-        }
+        state.validate_player_pose()?;
         Ok(state)
+    }
+
+    fn validate_player_pose(&self) -> io::Result<()> {
+        let Vec3 { x, y, z } = self.position;
+        if ![x, y, z].into_iter().chain(self.facing_degrees).all(f32::is_finite) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid saved player pose",
+            ));
+        }
+        Ok(())
     }
 
     pub fn try_save(&self, slot: i32) -> anyhow::Result<()> {
@@ -172,10 +207,13 @@ impl PersistentState {
     }
 
     pub(crate) fn save_to_path(&self, path: &Path) -> anyhow::Result<()> {
-        let content = serde_json::to_string_pretty(self)?;
-        save_file::save(path, content.as_bytes(), |path| {
-            Self::read_save(path).is_ok()
-        })?;
+        // An infinite optional heading would otherwise serialize as a missing one.
+        self.validate_player_pose()?;
+        let content = serde_json::to_vec_pretty(self)?;
+        // serde_json can successfully encode non-finite floats as null. Check
+        // the exact bytes with the loader before rotating either good copy.
+        Self::decode_save(&content)?;
+        save_file::save(path, &content, Self::read_save)?;
         Ok(())
     }
 
@@ -243,12 +281,26 @@ impl PersistentState {
         }
     }
 
-    pub fn position(&mut self) -> Vec3 {
+    pub fn position(&self) -> Vec3 {
         self.position
     }
 
     pub fn set_position(&mut self, position: Vec3) {
         self.position = position;
+    }
+
+    // PAL3 0x41bc30 records a heading in degrees. South is zero, east
+    // is +90. The engine looks along the negative third matrix column.
+    pub(crate) fn capture_facing(&mut self, transform: &Transform) {
+        if let Some(degrees) = scene_roles::facing(transform) {
+            self.facing_degrees = Some(degrees);
+        }
+    }
+
+    pub(crate) fn restore_facing(&self, transform: &mut Transform) {
+        if let Some(degrees) = self.facing_degrees {
+            scene_roles::face(transform, degrees);
+        }
     }
 
     pub fn nav_layer(&self) -> usize {
@@ -399,8 +451,13 @@ impl PersistentState {
         use super::inventory::STACK_LIMIT;
 
         let owned = self.inventory.quantity(id);
-        if price <= 0 || owned < 0 {
+        if price < 0 || owned < 0 {
             return 0;
+        }
+        // PAL3 0x476b7c / 0x475556: selling a one-coin item removes it
+        // even when the half-price proceeds round down to zero.
+        if price == 0 {
+            return if buying { 0 } else { owned.min(STACK_LIMIT) };
         }
         if buying {
             (STACK_LIMIT - owned).max(0).min(self.money / price).max(0)
@@ -467,6 +524,22 @@ impl PersistentState {
         true
     }
 
+    // PAL3 0x49cacd..0x49cd43 checks the taught spell's role mask.
+    // All five book items themselves have an empty usable_by mask.
+    pub(crate) fn book_spell(&self, item: &ItemDefinition) -> Option<u32> {
+        if self.app_name != PAL3_APP_NAME || item.category != 3 || item.use_scope != 1 {
+            return None;
+        }
+        match item.use_kind {
+            7 => Some(306),
+            8 => Some(311),
+            9 => Some(301),
+            10 => Some(316),
+            11 => Some(321),
+            _ => None,
+        }
+    }
+
     pub fn item_use_scope(&self, id: i32, data: &StatsData) -> i32 {
         let Some(item) = data.item(id as u32) else {
             return 0;
@@ -474,7 +547,7 @@ impl PersistentState {
         if !matches!(item.category, 1 | 3)
             || item.use_context & 2 == 0
             || !matches!(item.use_scope, 1 | 2)
-            || !matches!(item.use_kind, 0 | 12..=15)
+            || (!matches!(item.use_kind, 0 | 12..=15) && self.book_spell(item).is_none())
             || item.conditions[27..].iter().any(|&effect| effect != 0)
         {
             return 0;
@@ -490,6 +563,14 @@ impl PersistentState {
         let Some(item) = data.item(id as u32) else {
             return false;
         };
+        if let Some(spell) = self.book_spell(item) {
+            return scope == 1
+                && self.party.contains(role)
+                && self.magic.progress(role, spell).is_none()
+                && data.magic(spell).is_some_and(|definition| {
+                    definition.kind == 2 && definition.usable_by[role as usize]
+                });
+        }
         match scope {
             1 => self.party.contains(role) && self.stats.item_applies(role, item, data),
             2 if role == -1 => self
@@ -505,7 +586,11 @@ impl PersistentState {
             return false;
         }
         let item = data.item(id as u32).unwrap();
-        if item.use_scope == 2 {
+        if let Some(spell) = self.book_spell(item) {
+            if !self.magic.learn(role, spell, data) {
+                return false;
+            }
+        } else if item.use_scope == 2 {
             for role in self.party.members() {
                 if self.stats.item_applies(role, item, data) {
                     self.stats.apply_item(role, item, data);
@@ -621,8 +706,21 @@ impl PersistentState {
     }
 
     pub fn set_scene_name(&mut self, scene: String, sub_scene: String) {
+        // SCE LoadScene starts a fresh visit even when the names are equal.
+        self.release_current_roles();
         self.scene = Some(scene);
         self.sub_scene = Some(sub_scene);
+    }
+
+    pub(crate) fn release_current_roles(&mut self) {
+        self.current_roles = None;
+    }
+
+    pub(crate) fn bind_current_roles(&mut self, roles: SceneRoles, layers: usize) {
+        if let Some(saved) = self.current_roles.as_ref() {
+            roles.restore_from(saved, layers);
+        }
+        self.current_roles = Some(roles);
     }
 
     pub fn scene_name(&self) -> Option<String> {
@@ -652,6 +750,28 @@ impl PersistentState {
             .insert(format!("{}/{}", scene, sub_scene).to_lowercase(), states);
     }
 
+    pub(crate) fn scene_encounters(
+        &self,
+        scene: &str,
+        sub_scene: &str,
+    ) -> Option<&BTreeMap<u8, bool>> {
+        self.scene_encounters
+            .get(&format!("{scene}/{sub_scene}").to_lowercase())
+    }
+
+    pub(crate) fn record_scene_encounters(
+        &mut self,
+        scene: &str,
+        sub_scene: &str,
+        roles: impl IntoIterator<Item = (u8, bool)>,
+    ) {
+        // Keep entries for models unavailable in this session.
+        self.scene_encounters
+            .entry(format!("{scene}/{sub_scene}").to_lowercase())
+            .or_default()
+            .extend(roles);
+    }
+
     pub fn object_visibility(&self, scene: &str, sub_scene: &str) -> Option<&HashMap<u16, bool>> {
         self.scene_object_visibility
             .get(&format!("{}/{}", scene, sub_scene).to_lowercase())
@@ -669,6 +789,10 @@ impl PersistentState {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "save_tests.rs"]
+mod save_tests;
 
 #[cfg(test)]
 mod gameplay_tests {
@@ -1347,15 +1471,19 @@ mod mechanism_tests {
 
     #[test]
     fn favor_penalties_wrap_and_roundtrip_without_breaking_old_saves() {
-        let mut state = PersistentState::new("OpenPAL3".into());
+        let mut state = PersistentState::new(PAL3_APP_NAME.into());
+        assert_eq!(state.favor, [20; 5]);
+        assert_eq!(state.favor(5), 20);
         state.add_favor(1, -2);
-        state.add_favor(2, i32::MAX);
+        state.add_favor(2, i32::MAX - 20);
         state.add_favor(2, 1);
         state.add_favor(-1, 20);
-        state.add_favor(5, 20);
+        state.add_favor(5, -20);
         let json = serde_json::to_string(&state).unwrap();
         let restored: PersistentState = serde_json::from_str(&json).unwrap();
-        assert_eq!(restored.favor, [0, -2, i32::MIN, 0, 0]);
+        assert_eq!(restored.favor, [20, 18, i32::MIN, 20, 20]);
+        assert_eq!(restored.favor(5), 0);
+        assert_eq!(PersistentState::new("OpenPAL3A".into()).favor, [0; 5]);
         let mut old = serde_json::to_value(state).unwrap();
         old.as_object_mut().unwrap().remove("favor");
         let restored: PersistentState = serde_json::from_value(old).unwrap();

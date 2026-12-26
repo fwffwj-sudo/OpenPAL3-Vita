@@ -86,6 +86,7 @@ impl SceCommand for SceCommandRolePathTo {
 
         if completed {
             role_controller.inner::<RoleController>().idle();
+            state.snapshot_if_controlled(&scene_manager, self.role_id);
         }
         completed
     }

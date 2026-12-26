@@ -550,6 +550,13 @@ impl IPal3MenuStateImpl for Pal3MenuState {
             return -1;
         };
         let state = self.state.borrow();
+        if state.book_spell(item).is_some() {
+            return state
+                .party()
+                .members()
+                .find(|&role| state.can_use_item(role, id, data))
+                .unwrap_or(-1);
+        }
         let target = state.stats().item_target(state.party(), item, data);
         target
             .filter(|&role| {
@@ -572,9 +579,12 @@ impl IPal3MenuStateImpl for Pal3MenuState {
         if scope == 0 || !state.inventory().contains(id as u32) {
             return 0;
         }
+        let is_book = state.book_spell(item).is_some();
         let applies = |role| {
             if matches!(id, 6401 | 6407 | 6427) {
                 self.can_use_item(-1, id)
+            } else if is_book {
+                state.can_use_item(role, id, data)
             } else {
                 state.stats().item_applies(role, item, data)
             }
@@ -588,7 +598,7 @@ impl IPal3MenuStateImpl for Pal3MenuState {
         };
         // Native tool activation (0x4a1112) bypasses recommendation scoring,
         // including its no-potential gate for permanent/level-up items.
-        if activating && item.category == 3 {
+        if (activating && item.category == 3) || (role == -1 && is_book) {
             return state.party().members().find(|&r| applies(r)).map_or(0, bit);
         }
         if state.party().contains(role) {

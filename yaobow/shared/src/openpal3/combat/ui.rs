@@ -113,6 +113,15 @@ impl BattleUi {
         true
     }
 
+    pub(super) fn choose_escape(&mut self) -> bool {
+        let Some(source) = self.source else { return false };
+        if self.selection != Selection::Command || self.pending.is_some() {
+            return false;
+        }
+        self.pending = Some(BattleUiCommand::Escape { source });
+        true
+    }
+
     /// UI paints before director updates. Revalidate the deferred click on the
     /// game thread; neither drawing nor selecting a target applies an effect.
     pub fn apply_pending(
@@ -357,7 +366,7 @@ impl BattleUi {
                         ui.same_line();
                         let _disabled = ui.begin_disabled(self.pending.is_some());
                         if ui.button("逃跑") {
-                            self.pending = Some(BattleUiCommand::Escape { source });
+                            self.choose_escape();
                         }
                     }
                     if recovery_supported {

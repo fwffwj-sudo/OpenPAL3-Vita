@@ -1987,6 +1987,11 @@ impl BattlePresentationHost {
     }
 
     #[cfg(test)]
+    pub(super) fn queue_escape_for_test(&mut self) -> bool {
+        self.ui.choose_escape()
+    }
+
+    #[cfg(test)]
     pub(super) fn commands_mut_for_test(&mut self) -> &mut BattleCommands {
         &mut self.commands
     }

@@ -30,6 +30,11 @@ impl Route {
         let pos = self.director.controlled_role_position().unwrap();
         let (x, z) = scene.scene_coord_to_nav_coord(0, &pos);
         let start = (x.floor() as i32, z.floor() as i32);
+        // Once 5 opens, the shortest path between either southern plate and
+        // the save point cuts across its 72 trigger cells (native 0x421d10).
+        let avoid_exit = scene.sub_name() == "3"
+            && goal != (177, 123)
+            && scene.get_root_object(5).unwrap().visible();
         let mut via = HashMap::from([(start, start)]);
         let mut queue = VecDeque::from([start]);
         while let Some((x, z)) = queue.pop_front() {
@@ -37,6 +42,9 @@ impl Route {
                 break;
             }
             for cell in [(x + 1, z), (x - 1, z), (x, z + 1), (x, z - 1)] {
+                if avoid_exit && matches!(cell, (173..=180, 118..=126)) {
+                    continue;
+                }
                 if !via.contains_key(&cell)
                     && scene
                         .nav()
@@ -134,22 +142,19 @@ impl Route {
         assert_eq!(trace.finished.borrow().as_slice(), expected);
     }
 
-    fn save(&self) {
-        assert!(self.director.can_save_here());
-        self.director
-            .sce_vm()
-            .global_state()
-            .persistent_state()
-            .try_save(1)
-            .unwrap();
-    }
-
     fn check_arrival(&self, block: &str, x: f32, z: f32) {
         let component = self.manager.scn_scene().unwrap();
         let scene = component.inner::<ScnScene>();
         assert!(scene.name().eq_ignore_ascii_case("M23"));
         assert_eq!(scene.sub_name(), block);
         let pos = self.director.controlled_role_position().unwrap();
+        let vm = self.director.sce_vm();
+        let state = vm.global_state().persistent_state();
+        assert!(state.scene_name().unwrap().eq_ignore_ascii_case("M23"));
+        assert_eq!(state.sub_scene_name().as_deref(), Some(block));
+        assert_eq!(state.nav_layer(), 0);
+        let saved = state.position();
+        assert_eq!([saved.x, saved.y, saved.z], [pos.x, pos.y, pos.z]);
         let (nx, nz) = scene.scene_coord_to_nav_coord(0, &pos);
         eprintln!("M23/{block} at {nx}, {nz}");
         assert!((nx - x).abs() < 0.01 && (nz - z).abs() < 0.01);
@@ -159,27 +164,108 @@ impl Route {
 #[test]
 #[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
 fn shipped_m23_continuous_plate_route() {
-    with_scene_assets(|assets,ui| {
-    run_route(assets, ui, [4, 2, 1, 3], false);
-    run_route(assets, ui, [3, 1, 4, 2], true);
+    use crate::openpal3::states::persistent_state::PAL3_APP_NAME;
+
+    with_scene_assets(|assets, ui| {
+        for (order, reload) in [([4, 2, 1, 3], false), ([3, 1, 4, 2], true)] {
+            let slot = TestSlot::new();
+            let mut seed = PersistentState::new(PAL3_APP_NAME.into());
+            let data = assets.stats_data();
+            seed.stats_mut().fill_all_resources(&data);
+            seed.add_money(281);
+            assert!(seed.grant_world_item(6306, &data));
+            assert!(seed.grant_world_item(6202, &data));
+            let price = data.item(6202).unwrap().price;
+            assert!(seed.trade_shop_item(6202, price, 1, true));
+            assert_eq!((seed.money(), seed.inventory().quantity(6202)), (1, 2));
+            assert!(!seed.trade_shop_item(6202, price, 1, true));
+            // Distinguish a restored counter from a refill or an ID mix-up.
+            for (id, used) in [(6119, 1), (6121, 2), (6124, 3)] {
+                assert!(seed.grant_world_item(id, &data));
+                for _ in 0..used {
+                    assert!(seed.spend_attack_item(id as u32));
+                }
+            }
+            assert!(!seed.spend_attack_item(6124));
+            seed.add_favor(1, 5);
+            seed.add_favor(5, 7);
+            seed.set_sword_enabled(true);
+            // Contradict the legacy unlock fallback. The explicit flag wins.
+            seed.set_global(-32716, 1);
+            seed.set_handbook_enabled(false);
+            seed.record_encounter([Some(7), None, None, None, None, None]);
+            seed.record_scene_encounters("M01", "1", [(11, false), (13, true)]);
+            assert!(seed.party_mut().set_formation_flags(0, [false; 6]));
+            for (role, joined) in [(1, true), (1, false), (2, true), (1, true)] {
+                assert!(seed.party_mut().set_in_team(role, joined));
+            }
+            // Use PAL3's actual starting stats, but open the route in a temporary slot.
+            seed.set_scene_name("M23".into(), "2".into());
+            seed.save_to_path(&slot.0.join("seed.json")).unwrap();
+            let seed = PersistentState::load_from_path(slot.app(), &slot.0.join("seed.json")).unwrap();
+            assert_eq!((seed.favor(1), seed.favor(5)), (25, 27));
+            run_route(assets, ui, order, reload, seed);
+        }
     });
 }
 
-fn run_route(assets: &Rc<AssetManager>, ui: &Rc<UiManager>, order: [u16; 4], reload: bool) {
-    let slot = TestSlot::new();
-    let app_name = slot.app();
-    let mut seed = PersistentState::new(app_name.into());
-    seed.stats_mut().fill_all_resources(&assets.stats_data());
+fn check_carried_state(route: &Route, expected: &PersistentState) {
+    let vm = route.director.sce_vm();
+    let state = vm.global_state().persistent_state();
+    // Includes resources, equipment, spells, ordered bag, money, favor and members.
+    assert_eq!(state.battle_fields(), expected.battle_fields());
+    assert_eq!(state.role_controlled(), expected.role_controlled());
+    for role in 0..5 {
+        assert_eq!(
+            state.party().formation_flags(role),
+            expected.party().formation_flags(role)
+        );
+        assert_eq!(
+            state.party().formation_slot(role),
+            expected.party().formation_slot(role)
+        );
+    }
+    assert_eq!(state.favor(5), expected.favor(5));
+    assert_eq!(state.huaying_mode(), expected.huaying_mode());
+    assert_eq!(state.huaying_joined(), expected.huaying_joined());
+    // Of the 53 globals in the PC samples, only the plate counter changes.
+    for id in i16::MIN..=-32716 {
+        if id != -32720 {
+            assert_eq!(state.get_global(id), expected.get_global(id), "global {id}");
+        }
+    }
+    assert_eq!(state.sword_enabled(), expected.sword_enabled());
+    assert_eq!(state.handbook_enabled(), expected.handbook_enabled());
+    assert!(state.encountered_enemies().eq(expected.encountered_enemies()));
+    assert_eq!(
+        state.scene_encounters("M01", "1"),
+        expected.scene_encounters("M01", "1")
+    );
+}
+
+pub(super) fn run_route(
+    assets: &Rc<AssetManager>,
+    ui: &Rc<UiManager>,
+    order: [u16; 4],
+    reload: bool,
+    mut seed: PersistentState,
+) {
     seed.set_scene_name("M23".into(), "2".into());
     // Layer 0, just outside object 2 on the second floor.
     seed.set_position(Vec3::new(981.1263, 81.066, 675.1522));
     seed.try_save(1).unwrap();
     let trace = Trace::default();
-    let load = || Route::load(app_name, assets, ui, &trace);
+    let app_name = seed.app_name();
+    let load = || {
+        let route = Route::load(app_name, assets, ui, &trace);
+        check_carried_state(&route, &seed);
+        route
+    };
     let mut route = load();
     route.check_arrival("2", 234.5, 207.5);
     route.walk((234, 211));
     route.check_arrival("3", 177., 123.);
+    check_carried_state(&route, &seed);
     route.check_progress(&trace, &[], "3");
     let plates = [(336, 222), (336, 24), (19, 226), (19, 19)];
     for (index, &id) in order.iter().enumerate() {
@@ -189,16 +275,18 @@ fn run_route(assets: &Rc<AssetManager>, ui: &Rc<UiManager>, order: [u16; 4], rel
         route.check_progress(&trace, used, "3");
         if reload && matches!(used.len(), 2 | 4) {
             assert!(!route.director.can_save_here());
-            // Both checkpoints in the second run are on the eastern plates.
-            route.walk((329, cell.1));
+            // Step seven cells toward the center before retriggering.
+            route.walk((if cell.0 == 19 { 26 } else { 329 }, cell.1));
             route.walk(cell);
             route.check_progress(&trace, used, "3");
             // The only authored save point is type 42, object 14.
             route.walk((289, 56));
             route.check_progress(&trace, used, "3");
+            let facing = heading(&route);
             route.save();
             drop(route);
             route = load();
+            check_heading(&route, facing);
             assert!(route.director.can_save_here());
             route.check_arrival("3", 289.5, 56.5);
             route.check_progress(&trace, used, "3");
@@ -212,12 +300,15 @@ fn run_route(assets: &Rc<AssetManager>, ui: &Rc<UiManager>, order: [u16; 4], rel
     }
     route.walk((177, 123));
     route.check_arrival("4", 88., 287.);
+    check_carried_state(&route, &seed);
     route.check_progress(&trace, &order, "4");
     if reload {
         route.walk((88, 190));
+        let facing = heading(&route);
         route.save();
         drop(route);
         route = load();
+        check_heading(&route, facing);
         route.check_arrival("4", 88.5, 190.5);
         route.check_progress(&trace, &order, "4");
     }
@@ -235,6 +326,7 @@ fn run_route(assets: &Rc<AssetManager>, ui: &Rc<UiManager>, order: [u16; 4], rel
         route.walk((234, 211));
         eprintln!("revisit through 103: {:?}", trace.finished.borrow());
         route.check_arrival("3", 177., 123.);
+        check_carried_state(&route, &seed);
         assert_eq!(*trace.finished.borrow(), [103]);
         let vm = route.director.sce_vm();
         let save = vm.global_state().persistent_state();

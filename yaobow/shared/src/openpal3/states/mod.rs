@@ -4,4 +4,5 @@ pub mod magic;
 pub mod party;
 pub mod persistent_state;
 mod save_file;
+pub(crate) mod scene_roles;
 pub mod stats;

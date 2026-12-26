@@ -558,11 +558,7 @@ impl ActiveTrial {
                         .take_battle_return(self.id)
                         .map_err(|error| anyhow::anyhow!("Cannot return from escape: {error:?}"))?
                         .context("Battle escape return already consumed")?;
-                    scenes.pop_scene();
-                    self.adventure.set_active(self.adventure_active);
-                    if let Some(scene) = scenes.scn_scene() {
-                        scene.inner::<ScnScene>().mark_escaped_encounter(role);
-                    }
+                    self.resume_adventure(state, scenes, true);
                     log::info!("PAL3 player escaped: {:?}, map role {role}", self.id);
                     return Ok(Some(action));
                 }
@@ -859,20 +855,33 @@ impl ActiveTrial {
             .map_err(|error| anyhow::anyhow!("Cannot return from battle: {error:?}"))?
             .context("Battle return already consumed")?;
         if matches!(action, BattleReturn::ContinueStory { .. }) {
-            scenes.pop_scene();
-            self.adventure.set_active(self.adventure_active);
-            if outcome == BattleOutcome::Victory
-                && let Some(role) = self.encounter_role
-                && let Some(scene) = scenes.scn_scene()
-            {
-                scene.inner::<ScnScene>().clear_defeated_encounter(role);
-            }
+            self.resume_adventure(state, scenes, false);
         }
         log::info!(
             "PAL3 combat trial settled: {:?}, {outcome:?}, return={action:?}",
             self.id
         );
         Ok(Some(action))
+    }
+
+    fn resume_adventure(
+        &self,
+        state: &mut GlobalState,
+        scenes: &ComRc<ISceneManager>,
+        escaped: bool,
+    ) {
+        scenes.pop_scene();
+        self.adventure.set_active(self.adventure_active);
+        // 0x405b06 clears the encounter on a committed map return. A
+        // successful escape also publishes result 2 (0x4f7e09..0x4f7f58).
+        if let Some(role) = self.encounter_role
+            && let Some(scene) = scenes.scn_scene()
+        {
+            let scene = scene.inner::<ScnScene>();
+            scene.finish_encounter(role, escaped);
+            // Exploration starts next frame. Publish both changes now.
+            scene.snapshot_encounters(&mut state.persistent_state_mut());
+        }
     }
 
     fn advance_ending(&mut self, state: &mut GlobalState, delta: f32, pressed: bool) -> Result<bool> {
@@ -1363,6 +1372,9 @@ fn recovery_effect(item: &ItemDefinition) -> Option<RecoveryEffect> {
 // Only one ImGui context may be current across the scene trials.
 #[cfg(test)]
 pub(crate) static TRIAL_UI: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) use tests::save_bishan_encounter_return;
 
 #[cfg(test)]
 mod tests {
@@ -2099,6 +2111,102 @@ mod tests {
         assert_eq!(persistent.borrow().inventory().quantity(6001), 0);
         assert!(std::ptr::eq(&*scenes.scene().unwrap(), &*adventure));
         scenes.unload_all_scenes();
+    }
+
+    pub(crate) fn save_bishan_encounter_return(
+        escape: bool,
+        path: &std::path::Path,
+    ) -> PersistentState {
+        let _ui = TRIAL_UI.lock().unwrap_or_else(|error| error.into_inner());
+        let assets = Rc::new(AssetManager::new(
+            Rc::new(UnusedFactory),
+            Rc::new(packfs::init_virtual_fs(
+                std::env::var("PAL3_ASSET_PATH").unwrap(),
+                None,
+            )),
+        ));
+        let mut save = PersistentState::new("OpenPAL3".into());
+        save.set_scene_name("M01".into(), "1".into());
+        let data = assets.stats_data();
+        for _ in 0..39 {
+            assert!(save.advance_level(0, &data));
+        }
+        save.stats_mut().fill_all_resources(&data);
+        let scenes: ComRc<ISceneManager> = ComRc::from_object(DefaultSceneManager::new());
+        scenes.push_scene(assets.load_scn("M01", "1"));
+        let component = scenes.scn_scene().unwrap();
+        let scene = component.inner::<ScnScene>();
+        let position = scene.get_role_entity(11).unwrap().transform().borrow().position();
+        save.set_position(position);
+        scene.bind_current_roles(&mut save);
+        scene.snapshot_mechanisms(&mut save);
+        let money = save.money();
+        let active = |s: &PersistentState| s.scene_encounters("M01", "1").unwrap()[&11];
+        assert!(active(&save));
+        let saved = Rc::new(RefCell::new(save));
+        let mut state = GlobalState::new(assets.clone(), Rc::new(SilentAudio), saved.clone());
+        state.set_adv_input_enabled(true);
+        state
+            .request_encounter(11, [7301, 0, 0, 0, 0, 0], Opening::PartyReady)
+            .unwrap();
+        let mut context = imgui::Context::create();
+        context.set_ini_filename(None);
+        context.io_mut().display_size = [800., 600.];
+        context.fonts().build_rgba32_texture();
+        let mut driver = StoryBattleTrial::default();
+        for _ in 0..12000 {
+            let mut confirm = false;
+            if let Some(trial) = &mut driver.active {
+                let host = &mut trial.host;
+                host.arena().scene.set_active(true);
+                if trial.result.is_none()
+                    && host.commands().ready_actors().any(|slot| slot == 0)
+                    && !host.has_pending_presentations()
+                    && host.select_source(0)
+                {
+                    if escape {
+                        assert!(host.queue_escape_for_test());
+                    } else {
+                        let target = (5..ACTOR_SLOTS)
+                            .find(|&i| {
+                                host.commands().battle().actor(i).is_some_and(|enemy| {
+                                    enemy.vitals.enabled && enemy.vitals.current.hp > 0
+                                })
+                            })
+                            .unwrap();
+                        assert!(host.select_attack_target(target));
+                    }
+                }
+                confirm = trial.result_panel.interactive();
+            }
+            assert!(active(&saved.borrow()));
+            assert_eq!(saved.borrow().money(), money);
+            assert!(driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, confirm));
+            context.render();
+            assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
+            if driver.active.is_none() {
+                break;
+            }
+            scenes.scene().unwrap().update(1. / 60.);
+        }
+        assert!(driver.active.is_none() && state.adv_input_enabled());
+        // The field director has not resumed yet. A save on this frame
+        // must contain both the correct balance and the disabled role.
+        let settled = saved.borrow();
+        if escape {
+            assert_eq!(settled.money(), money);
+            assert_eq!(scene.take_mechanism_notices(), ["逃跑成功"]);
+            assert!(scene.take_mechanism_notices().is_empty());
+        } else {
+            assert!(settled.money() > money);
+        }
+        assert!(!scene.get_role_entity(11).unwrap().visible());
+        assert!(!active(&settled));
+        assert!(settled.scene_encounters("M01", "1").unwrap()[&13]);
+        settled.save_to_path(path).unwrap();
+        let expected = settled.clone();
+        scenes.unload_all_scenes();
+        expected
     }
 
     #[test]

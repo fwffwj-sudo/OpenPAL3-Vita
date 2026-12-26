@@ -62,7 +62,7 @@ pub struct ScnScene {
     warehouse_guard_detected: Cell<bool>,
     encounter_contact: Cell<Option<u8>>,
     encounter_pursuits: RefCell<BTreeMap<u8, EncounterPursuit>>,
-    escaped_encounters: RefCell<HashSet<u8>>,
+    saved_encounter_roles: RefCell<BTreeMap<u8, ComRc<IRoleController>>>,
     mechanism_player: RefCell<Option<(ComRc<IEntity>, usize)>>,
     party_count: Cell<usize>,
     mechanism_notices: RefCell<Vec<String>>,
@@ -100,7 +100,9 @@ impl IComponentImpl for ScnScene {
         }
     }
 
-    fn on_unloading(&self) {}
+    fn on_unloading(&self) {
+        self.saved_encounter_roles.borrow_mut().clear();
+    }
 
     fn on_updating(&self, _delta_sec: f32) {}
 }
@@ -157,7 +159,7 @@ impl ScnScene {
             warehouse_guard_detected: Cell::new(false),
             encounter_contact: Cell::new(None),
             encounter_pursuits: RefCell::new(BTreeMap::new()),
-            escaped_encounters: RefCell::new(HashSet::new()),
+            saved_encounter_roles: RefCell::default(),
             mechanism_player: RefCell::new(None),
             party_count: Cell::new(1),
             mechanism_notices: RefCell::new(vec![]),
@@ -284,7 +286,31 @@ impl ScnScene {
         }
     }
 
+    pub(crate) fn bind_current_roles(&self, state: &mut PersistentState) {
+        use crate::openpal3::states::scene_roles::SceneRoles;
+        if self.asset_mgr.game() == crate::GameType::PAL3 {
+            state.bind_current_roles(
+                SceneRoles::bind(self.scene.root_entities(), &self.scn_file.roles),
+                self.nav.layer_count(),
+            );
+        }
+    }
+
+    pub(crate) fn snapshot_encounters(&self, state: &mut PersistentState) {
+        let roles = self.saved_encounter_roles.borrow();
+        if !roles.is_empty() {
+            state.record_scene_encounters(
+                self.name(),
+                self.sub_name(),
+                roles.iter().map(|(&id, controller)| {
+                    (id, controller.inner::<RoleController>().is_active())
+                }),
+            );
+        }
+    }
+
     pub fn snapshot_mechanisms(&self, state: &mut PersistentState) {
+        self.snapshot_encounters(state);
         state.set_mechanism_states(
             self.name(),
             self.sub_name(),
@@ -364,6 +390,37 @@ impl ScnScene {
                 self.set_mechanism_active(id, visible);
                 if let Some(entity) = self.get_root_object(id as i32) {
                     entity.set_visible(visible);
+                }
+            }
+        }
+        // PAL3 0x42bb04..0x42bb43 checks the bag after copying a saved
+        // type-24 treasure. Hide it without triggering a pickup or reward.
+        if self.asset_mgr.game() == crate::GameType::PAL3
+            && let Some(saved) = saved
+        {
+            for node in &self.scn_file.nodes {
+                if node.node_type == 24
+                    && node.ladder_nav_coord1.1 == 1
+                    && saved.contains_key(&node.index)
+                    && !skip.contains(&node.index)
+                    && state.inventory().contains(node.ladder_nav_coord1.0 as u32)
+                {
+                    self.set_mechanism_active(node.index, false);
+                }
+            }
+        }
+        // 0x538ee5 restores the separate role list even when SCE 158
+        // skips an object with the same numeric ID.
+        let roles = self.saved_encounter_roles.borrow();
+        if !roles.is_empty()
+            && let Some(saved) = state.scene_encounters(self.name(), self.sub_name())
+        {
+            for (&id, controller) in roles.iter() {
+                let role = controller.inner::<RoleController>();
+                if let Some(&active) = saved.get(&id)
+                    && role.is_active() != active
+                {
+                    role.set_active(active);
                 }
             }
         }
@@ -2527,16 +2584,12 @@ impl ScnScene {
         position: &Vec3,
         player_forward: &Vec3,
     ) -> Option<(u8, [i32; 6], Opening)> {
-        let escaped = self.escaped_encounters.borrow();
         let contact = self
             .scn_file
             .roles
             .iter()
             .filter_map(|role| {
                 let enemies = role.encounter_enemies()?;
-                if escaped.contains(&role.index) {
-                    return None;
-                }
                 let entity = self.get_role_entity(i32::from(role.index))?;
                 let controller = RoleController::get_role_controller(entity.clone())?;
                 let controller = controller.inner::<RoleController>();
@@ -2576,7 +2629,7 @@ impl ScnScene {
         contact
     }
 
-    pub(crate) fn clear_defeated_encounter(&self, role: u8) {
+    pub(crate) fn finish_encounter(&self, role: u8, escaped: bool) {
         self.encounter_pursuits.borrow_mut().remove(&role);
         if let Some(controller) = self
             .get_role_entity(i32::from(role))
@@ -2584,11 +2637,9 @@ impl ScnScene {
         {
             controller.inner::<RoleController>().set_active(false);
         }
-    }
-
-    pub(crate) fn mark_escaped_encounter(&self, role: u8) {
-        self.escaped_encounters.borrow_mut().insert(role);
-        self.mechanism_notices.borrow_mut().push("逃跑成功".into());
+        if escaped {
+            self.mechanism_notices.borrow_mut().push("逃跑成功".into());
+        }
     }
 
     pub fn test_ladder(&self, layer: usize, coord: &Vec3) -> Option<LadderTestResult> {
@@ -2837,15 +2888,10 @@ impl ScnScene {
         let anchor = previous.map_or(position, |pursuit| pursuit.anchor);
         let to_player = Vec3::sub(&player, &position);
         let distance = to_player.x.hypot(to_player.z);
-        let mut escaped = self.escaped_encounters.borrow_mut();
-        if layer != player_layer || distance > SIGHT_DISTANCE {
-            escaped.remove(&role);
-        }
         if record.sce_proc_id != 0 {
             return false;
         }
         let pursue = layer == player_layer
-            && !escaped.contains(&role)
             && to_player.y.abs() <= 30.
             && distance <= SIGHT_DISTANCE
             && (previous.is_some_and(|pursuit| pursuit.chasing)
@@ -3259,6 +3305,14 @@ impl ScnScene {
                 && role.encounter_enemies().is_some()
             {
                 role_controller.inner::<RoleController>().set_active(true);
+            }
+            // 0x539207 checks SCN bytes +1 and +0x81. The low byte of
+            // path_mode counts enemies and can be nonzero on saved roles.
+            if self.asset_mgr.game() == crate::GameType::PAL3
+                && role.b1 == 2
+                && role.path_mode & 0xff00 == 0
+            {
+                self.saved_encounter_roles.borrow_mut().insert(role.index, role_controller);
             }
 
             Some(entity)

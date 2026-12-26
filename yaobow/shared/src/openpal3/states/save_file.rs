@@ -30,7 +30,11 @@ pub(super) fn load<T>(path: &Path, read: impl Fn(&Path) -> io::Result<T>) -> io:
     }
 }
 
-pub(super) fn save(path: &Path, bytes: &[u8], valid: impl FnOnce(&Path) -> bool) -> io::Result<()> {
+pub(super) fn save<T>(
+    path: &Path,
+    bytes: &[u8],
+    read: impl FnOnce(&Path) -> io::Result<T>,
+) -> io::Result<()> {
     let _access = SAVE_ACCESS.lock().unwrap();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -51,8 +55,14 @@ pub(super) fn save(path: &Path, bytes: &[u8], valid: impl FnOnce(&Path) -> bool)
     let published = written.and_then(|()| {
         // VitaSDK's rename unlinks an existing destination before moving the source.
         // Retain a readable version throughout that sequence, even after a retry.
-        if cfg!(any(target_os = "vita", test)) && valid(path) {
-            fs::rename(path, backup_path(path))?;
+        if cfg!(any(target_os = "vita", test)) {
+            match read(path) {
+                Ok(_) => fs::rename(path, backup_path(path))?,
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::InvalidData) => {}
+                // An I/O error does not imply the primary is expendable.
+                Err(error) => return Err(error),
+            }
         }
         fs::rename(&temporary, path)
     });
@@ -80,7 +90,7 @@ mod tests {
     }
 
     fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-        save(path, bytes, |path| read(path).is_ok())
+        save(path, bytes, read)
     }
 
     #[test]
@@ -117,6 +127,26 @@ mod tests {
         write(&path, b"9").unwrap();
         assert_eq!(load(&path, read).unwrap(), 9);
         assert_eq!(read(&backup).unwrap(), 8);
+        fs::remove_dir_all(scratch).unwrap();
+    }
+
+    #[test]
+    fn failed_primary_read_preserves_both_versions_and_allows_retry() {
+        let scratch = scratch();
+        let path = scratch.join("1.json");
+        write(&path, b"1").unwrap();
+        write(&path, b"2").unwrap();
+        let failed = save(&path, b"3", |_| {
+            Err::<u32, _>(io::Error::from(ErrorKind::PermissionDenied))
+        });
+        assert_eq!(failed.unwrap_err().kind(), ErrorKind::PermissionDenied);
+        assert_eq!(read(&path).unwrap(), 2);
+        assert_eq!(read(&backup_path(&path)).unwrap(), 1);
+        assert_eq!(fs::read_dir(&scratch).unwrap().count(), 2);
+
+        write(&path, b"4").unwrap();
+        assert_eq!(read(&path).unwrap(), 4);
+        assert_eq!(read(&backup_path(&path)).unwrap(), 2);
         fs::remove_dir_all(scratch).unwrap();
     }
 

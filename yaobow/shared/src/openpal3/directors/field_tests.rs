@@ -157,6 +157,37 @@ impl Route {
         });
     }
 
+    // Existing temporary slots only. Exercise backup selection and retry on
+    // a disposable copy without corrupting the slot used for the next leg.
+    fn save(&self) {
+        use std::fs;
+
+        assert!(self.director.can_save_here());
+        let vm = self.director.sce_vm();
+        let state = vm.global_state().persistent_state();
+        let app = state.app_name();
+        let primary = std::path::Path::new(app).join("Save/1.json");
+        assert!(primary.is_absolute());
+        let before = fs::read(&primary).unwrap();
+        let previous = PersistentState::try_load(app, 1).unwrap();
+        state.try_save(1).unwrap();
+        let backup = primary.with_extension("json.bak");
+        assert_eq!(fs::read(&backup).unwrap(), before);
+
+        let scratch = TestSlot::new();
+        let copy = scratch.0.join("1.json");
+        fs::copy(backup, copy.with_extension("json.bak")).unwrap();
+        fs::write(&copy, b"{").unwrap();
+        let read = || {
+            let saved = PersistentState::load_from_path(app, &copy).unwrap();
+            serde_json::to_value(saved).unwrap()
+        };
+        assert_eq!(read(), serde_json::to_value(previous).unwrap());
+        state.save_to_path(&copy).unwrap();
+        assert_eq!(read(), serde_json::to_value(&*state).unwrap());
+        assert_eq!(fs::read(copy.with_extension("json.bak")).unwrap(), before);
+    }
+
     fn settle(&self) {
         for _ in 0..1200 {
             self.tick(1. / 30.);
@@ -176,6 +207,23 @@ impl Route {
         );
     }
 }
+
+fn heading(route: &Route) -> [f32; 2] {
+    let vm = route.director.sce_vm();
+    let player = route.manager.get_resolved_role(vm.state(), -1).unwrap();
+    let pose = *player.transform().borrow().matrix();
+    [-pose[0][2], -pose[2][2]]
+}
+
+fn check_heading(route: &Route, expected: [f32; 2]) {
+    for (actual, want) in heading(route).into_iter().zip(expected) {
+        assert!(
+            (actual - want).abs() < 0.00001,
+            "heading {actual} vs {want}"
+        );
+    }
+}
+
 fn with_scene_assets(run: impl FnOnce(&Rc<AssetManager>, &Rc<UiManager>)) {
     let _lock = TRIAL_UI.lock().unwrap_or_else(|err| err.into_inner());
     let mut platform = Platform::new();
@@ -222,3 +270,7 @@ impl Drop for TestSlot {
 mod dock_tests;
 #[path = "m23_tests.rs"]
 mod m23_tests;
+#[path = "state_tests.rs"]
+mod state_tests;
+#[path = "pharmacy_tests.rs"]
+mod pharmacy_tests;

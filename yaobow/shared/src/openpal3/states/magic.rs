@@ -33,13 +33,38 @@ pub struct MagicState {
 impl Default for MagicState {
     fn default() -> Self {
         let mut learned: [BTreeMap<u32, SpellProgress>; 5] = Default::default();
-        // Native new-game initialization grants only Jingtian's wind spell.
+        // Preserve the fallback used by older saves with no magic field.
         learned[0].insert(301, SpellProgress::default());
         Self { learned }
     }
 }
 
 impl MagicState {
+    pub(super) fn new_pal3() -> Self {
+        // PAL3 0x40957e..0x40bd98 initializes even the absent characters.
+        // 0x40f620 unpacks the zero-based rank and the cast count separately.
+        let mut learned: [BTreeMap<u32, SpellProgress>; 5] = Default::default();
+        for (role, id, level, uses) in [
+            (0, 301, 0, 0),
+            (1, 321, 0, 0),
+            (2, 4301, 0, 0),
+            (2, 4302, 0, 0),
+            (2, 311, 3, 45),
+            (2, 312, 0, 0),
+            (3, 4401, 0, 0),
+            (3, 316, 3, 45),
+            (3, 317, 3, 15),
+            (3, 318, 0, 0),
+            (4, 4501, 0, 0),
+            (4, 306, 3, 45),
+            (4, 307, 3, 15),
+            (4, 308, 0, 0),
+        ] {
+            learned[role].insert(id, SpellProgress { level, uses });
+        }
+        Self { learned }
+    }
+
     pub fn progress(&self, role: i32, id: u32) -> Option<&SpellProgress> {
         usize::try_from(role)
             .ok()

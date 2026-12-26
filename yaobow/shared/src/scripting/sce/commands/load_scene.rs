@@ -1,5 +1,8 @@
 use crate::{
-    openpal3::{directors::SceneManagerExtensions, scene::RoleController},
+    openpal3::{
+        directors::SceneManagerExtensions,
+        scene::{RoleController, ScnScene},
+    },
     scripting::sce::{SceCommand, SceState},
 };
 use crosscom::ComRc;
@@ -79,9 +82,10 @@ impl SceCommand for SceCommandLoadScene {
             log::info!("vita: entering PAL3 scene {}/{}", self.name, self.sub_name);
             let last_scene = scene_manager.scn_scene();
             if let Some(scene) = &last_scene {
-                scene
-                    .inner::<crate::openpal3::scene::ScnScene>()
-                    .snapshot_mechanisms(&mut state.global_state_mut().persistent_state_mut());
+                let mut saved = state.global_state_mut().persistent_state_mut();
+                scene.inner::<ScnScene>().snapshot_mechanisms(&mut saved);
+                // Release the old map's models before staging its replacement.
+                saved.release_current_roles();
             }
             self.cpk_changed = last_scene
                 .and_then(|s| {
@@ -116,7 +120,7 @@ impl SceCommand for SceCommandLoadScene {
             let progress = scene_manager
                 .scn_scene()
                 .unwrap()
-                .inner::<crate::openpal3::scene::ScnScene>()
+                .inner::<ScnScene>()
                 .advance_loading();
             state.render_loading(progress, delta_sec);
             if progress < 1. {
@@ -126,10 +130,10 @@ impl SceCommand for SceCommandLoadScene {
         // Consume once after the staged load, even on a first visit with no
         // saved objects (0x538e07 and 0x538f20). Never edit the source snapshot.
         let skip = std::mem::take(&mut state.skip_object_restore);
-        if let Some(scene) = scene_manager.scn_scene() {
-            scene
-                .inner::<crate::openpal3::scene::ScnScene>()
-                .restore_mechanisms_except(&state.global_state().persistent_state(), &skip);
+        let component = scene_manager.scn_scene();
+        let scene = component.as_ref().map(|s| s.inner::<ScnScene>());
+        if let Some(scene) = scene {
+            scene.restore_mechanisms_except(&state.global_state().persistent_state(), &skip);
         }
         #[cfg(target_os = "vita")]
         log::info!("vita: restored PAL3 scene mechanisms {}/{}", self.name, self.sub_name);
@@ -137,10 +141,14 @@ impl SceCommand for SceCommandLoadScene {
         let r = RoleController::get_role_controller(e.clone()).unwrap();
         r.inner::<RoleController>().set_active(true);
 
-        state
-            .global_state_mut()
-            .persistent_state_mut()
-            .set_scene_name(self.name.clone(), self.sub_name.clone());
+        {
+            let mut saved = state.global_state_mut().persistent_state_mut();
+            saved.set_scene_name(self.name.clone(), self.sub_name.clone());
+            if let Some(scene) = scene {
+                scene.bind_current_roles(&mut saved);
+            }
+        }
+        state.snapshot_controlled_role(&scene_manager);
         if self.cpk_changed {
             let sce = Rc::new(state.asset_mgr().load_sce(&self.name));
             state.context_mut().set_sce(sce, self.name.clone());
