@@ -643,6 +643,8 @@ fn shipped_pit_routes_m06_use_the_incense_burner_instead_of_walking_through_it()
         let world = assets.load_scn_deferred("M06", "2");
         let comp = world.get_component(crate::openpal3::comdef::IScnSceneComponent::uuid())
             .unwrap().query_interface::<crate::openpal3::comdef::IScnSceneComponent>().unwrap();
+        // Old builds let the player save inside the footprint, with
+        // every adjacent cell occupied once the real model was loaded.
         let from = field_cell(comp.inner::<ScnScene>(), 184, 169);
         for pointer in [false, true] {
             let slot = TestSlot::new();
@@ -653,11 +655,20 @@ fn shipped_pit_routes_m06_use_the_incense_burner_instead_of_walking_through_it()
             let comp = route.manager.scn_scene().unwrap();
             let scene = comp.inner::<ScnScene>();
             let p = route.director.controlled_role_position().unwrap();
-            let goal = field_cell(scene, 184, 170);
+            // The censer's live collision box occupies the target itself.
+            let cell = scene.nav().get(0, 184, 170).unwrap();
+            assert_eq!(cell.distance_to_border, 0);
+            let origin = scene.nav_min_coord(0);
+            let goal = Vec3::new(origin.x + 184.5 * 12., cell.height, origin.z + 170.5 * 12.);
             assert!(p.y - goal.y > 70.);
             // The visible censer covers the lower cell at the unused 117
             // exit. Both input modes need to use its authored 500 action.
-            assert_eq!(scene.walk_player(0, p, goal).z, p.z);
+            assert_eq!(scene.nav().cell_at(0, &p), Some((180, 169)));
+            assert!(scene.restore_occupied_stand(0, p).is_none());
+            assert!(scene.restore_occupied_stand(0, goal).is_none());
+            assert_eq!(scene.nav().cell_at(0, &scene.walk_player(0, p, goal)).unwrap().0, 180);
+            assert!(!scene.mechanism_input_locked() && calls.0.borrow().is_empty());
+            entrance_tests::walk_to(&route, 0, entrance_tests::WalkTarget::Cell(179, 171));
             if pointer {
                 click(&route, project(&route, Vec3::new(goal.x, p.y, goal.z)));
             } else {
@@ -665,7 +676,7 @@ fn shipped_pit_routes_m06_use_the_incense_burner_instead_of_walking_through_it()
                 route.tick(DT);
                 route.input.borrow().end_frame();
             }
-            for _ in 0..48 {
+            for _ in 0..150 {
                 if calls.0.borrow().contains(&500) { break; }
                 route.tick(DT);
             }
