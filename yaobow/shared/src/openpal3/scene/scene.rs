@@ -3853,7 +3853,7 @@ impl ScnScene {
             | ScnNodeTypes::ITEM_TRIGGER3 => {
                 self.item_triggers.borrow_mut().push(SceItemTrigger {
                     id: obj.index,
-                    layer: obj.nav_layer as usize,
+                    layer: self.nav.interaction_layer(obj.nav_layer as usize, &obj.position),
                     sce_proc_id: obj.sce_proc_id,
                 });
             }
@@ -4181,6 +4181,20 @@ impl Nav {
     fn point_at(&self, layer: usize, position: &Vec3) -> Option<NavMapPoint> {
         let (x, z) = self.cell_at(layer, position)?;
         self.get(layer, x, z)
+    }
+
+    fn interaction_layer(&self, layer: usize, anchor: &Vec3) -> usize {
+        // The west campsite in all three Shushan variants is outside
+        // layer 0's entire grid. Keep any in-bounds placement, including
+        // a blocked cell: furniture may be directly above another floor.
+        if !self.native || self.point_at(layer, anchor).is_some() {
+            return layer;
+        }
+        (0..self.layer_count()).find(|&other| {
+            self.point_at(other, anchor).is_some_and(|cell| {
+                cell.distance_to_border != 0 && (cell.height - anchor.y).abs() <= 45.
+            })
+        }).unwrap_or(layer)
     }
 
     fn warehouse_guard_can_see(&self, layer: usize, from: &Vec3, to: &Vec3) -> bool {

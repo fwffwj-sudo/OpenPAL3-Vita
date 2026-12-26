@@ -465,3 +465,61 @@ fn shipped_platform_ocean_reaches_both_ends_and_all_ten_islands() {
     let end = actor.transform().borrow().position();
     assert!(scene.click_route(0, end, ClickTarget::Ground(start), start).is_some());
 }
+
+#[test]
+#[ignore = "requires original PAL3_ASSET_PATH"]
+fn shipped_quest_objects_have_interaction_routes() {
+    let assets = crate::openpal3::ui_art::fixture::shipped();
+    let actor = radiance::scene::CoreEntity::create("ROLE_0".into(), true);
+    let mut count = 0;
+    let mut failed = Vec::new();
+    for (map, block) in [
+        ("M06", "1"), ("M06", "2"), ("M10", "5"), ("M15", "2"), ("M17", "10"),
+        ("Q01", "x"), ("Q01", "xa"), ("Q01", "yn07"), ("Q01", "yn09"),
+        ("Q06", "q06"), ("Q08", "q08"), ("Q08", "q08p"), ("Q08", "q08f"),
+        ("Q13", "q13"), ("Q14", "q14"), ("Q16", "n08a"),
+    ] {
+        let core = assets.load_scn_deferred(map, block);
+        let comp = core.get_component(IScnSceneComponent::uuid()).unwrap()
+            .query_interface::<IScnSceneComponent>().unwrap();
+        let scene = comp.inner::<ScnScene>();
+        scene.load_objects_for_test();
+        scene.restore_mechanisms(&PersistentState::new("access".into()));
+        for t in scene.item_triggers.borrow().iter().filter(|t| t.sce_proc_id != 0) {
+            count += 1;
+            let target = ClickTarget::Item(t.id, t.sce_proc_id);
+            let layer = t.layer;
+            let label = format!("{map}/{block} #{} ({}) L{layer}", t.id, t.sce_proc_id);
+            let entity = scene.get_root_object(t.id.into()).unwrap_or_else(|| panic!("{label}"));
+            entity.set_visible(false);
+            assert!(scene.click_position(layer, target).is_none(), "{label}");
+            entity.set_visible(true);
+            let anchor = scene.click_position(layer, target).unwrap();
+            let (x, z) = scene.nav.cell_at(layer, &anchor).unwrap();
+            scene.set_mechanism_player(Some((actor.clone(), layer)));
+            let mut reachable = false;
+            'search: for u in x - 9..=x + 9 {
+                for v in z - 9..=z + 9 {
+                    let Some(at) = scene.walk_cell_center(layer, (u, v)) else { continue };
+                    if scene.test_item_trigger(&at) == Some(t.sce_proc_id)
+                        && scene.click_route(layer, at, target, anchor).is_some_and(|r| r.is_empty())
+                    {
+                        reachable = true;
+                        break 'search;
+                    }
+                }
+            }
+            if map == "Q08" {
+                assert_eq!(layer, 1);
+                assert!(scene.click_position(0, target).is_none());
+                scene.set_mechanism_player(Some((actor.clone(), 0)));
+                assert!(scene.test_item_trigger(&anchor).is_none());
+            }
+            if !reachable {
+                failed.push(label);
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+    assert_eq!(count, 18);
+}

@@ -894,10 +894,7 @@ impl SceProcContext {
                 Some(Box::new(SceCommandAppraisal::default()))
             }
             105 => Some(Box::new(SceCommandUnavailableActivity::Flies)),
-            106 => {
-                // ENCAMP_Entry
-                nop_command!(self, ENCAMP_Entry, i32)
-            }
+            106 => command!(self, SceCommandUnavailableActivity::Encamp(direction: i32)),
             107 => command!(self, SceCommandSkiEntry, return_proc: i32),
             108 => {
                 // Get Appr
@@ -1327,6 +1324,10 @@ mod gameplay_tests {
             ("T02", 681, 220, 224, Flies),
             ("M18", 1001, 828, 832, Cave),
             ("Q13", 1409, 0, 8, Forge(1410)),
+            ("M06", 119, 8, 16, Encamp(0)),
+            ("Q08", 185, 8, 16, Encamp(1)),
+            ("M15", 122, 8, 16, Encamp(2)),
+            ("Q14", 107, 8, 16, Encamp(3)),
         ] {
             let path = format!("/scene/{scene}/{scene}.sce");
             let sce = crate::openpal3::loaders::sce_loader::sce_load_from_file(&vfs, &path);
@@ -1344,6 +1345,12 @@ mod gameplay_tests {
                 }
                 Forge(_) => {
                     assert_eq!(ctx.program_counter, 8);
+                    assert!(ctx.get_next_cmd().is_none());
+                    continue;
+                }
+                Encamp(_) => {
+                    assert_eq!(ctx.program_counter, next);
+                    assert!(ctx.get_next_cmd().is_some()); // End the command group.
                     assert!(ctx.get_next_cmd().is_none());
                     continue;
                 }
