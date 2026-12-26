@@ -358,11 +358,23 @@ fn walk_through(
     let vm = route.director.sce_vm();
     assert_eq!(vm.global_state().persistent_state().nav_layer(), layer);
     let pos = route.director.controlled_role_position().unwrap();
-    let (x, z) = scene.scene_coord_to_nav_coord(layer, &pos);
-    assert!(
-        (x - landing.0).abs() < 0.01 && (z - landing.1).abs() < 0.01,
-        "{x} {z}"
-    );
+    if (map, pid) == ("M17", 171) {
+        // The script scale puts (72,92) in a wall. The player must land
+        // at the centre of the exact requested cell on the 12-unit grid.
+        assert_eq!(landing, (72., 92.));
+        let scripted = scene.nav_coord_to_scene_coord(layer, landing.0, landing.1);
+        assert_eq!(scene.get_distance_to_border_by_scene_coord(layer, &scripted), 0.);
+        assert_eq!(scene.get_distance_to_border_by_scene_coord(layer, &pos), 2.);
+        let origin = scene.nav_min_coord(layer);
+        assert!((pos.x - origin.x - 72.5 * 12.).abs() < 0.01);
+        assert!((pos.z - origin.z - 92.5 * 12.).abs() < 0.01);
+    } else {
+        let (x, z) = scene.scene_coord_to_nav_coord(layer, &pos);
+        assert!(
+            (x - landing.0).abs() < 0.01 && (z - landing.1).abs() < 0.01,
+            "{x} {z}"
+        );
+    }
     if let Some((case, fresh)) = fresh {
         verify_live(scene, case, &fresh, true);
     }

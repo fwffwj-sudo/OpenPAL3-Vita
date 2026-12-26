@@ -106,7 +106,8 @@ impl Route {
         let start = (x.floor() as i32, z.floor() as i32);
         // Once 5 opens, the shortest path between either southern plate and
         // the save point cuts across its 72 trigger cells (native 0x421d10).
-        let avoid_exit = scene.sub_name() == "3"
+        let avoid_exit = scene.name().eq_ignore_ascii_case("M23")
+            && scene.sub_name() == "3"
             && goal != (177, 123)
             && scene.get_root_object(5).unwrap().visible();
         let mut via = HashMap::from([(start, start)]);
