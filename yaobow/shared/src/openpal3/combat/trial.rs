@@ -707,6 +707,27 @@ impl ActiveTrial {
             }
             progress.step(0.46, "commands").await;
             number_duplicate_enemies(&mut names);
+            // The synchronous host still validates the whole lineup. Warm the
+            // same clips one at a time so its checks are cache hits. The entry
+            // driver continues polling cheap hits within the frame budget.
+            for slot in 0..ACTOR_SLOTS {
+                let Some(actor) = setup.battle.actor(slot) else { continue };
+                let entity = arena.actor(slot).context("Missing arena actor")?;
+                let controller = crate::openpal3::scene::RoleController::get_role_controller(entity)
+                    .context("Missing entry controller")?;
+                let role = controller.inner::<crate::openpal3::scene::RoleController>();
+                let melee = super::melee_presentation::MeleePresentation::entry_clips(slot, actor)?;
+                let reaction = super::reaction_presentation::HitReaction::entry_clips(
+                    slot, actor, &role.active_animation_name(),
+                );
+                for clip in melee.into_iter().chain(reaction) {
+                    progress.step(0.46 + 0.04 * slot as f32 / ACTOR_SLOTS as f32, "action_clip").await;
+                    if !role.prepare_anim(clip) {
+                        bail!("Missing entry animation {clip} in slot {slot}");
+                    }
+                }
+            }
+            progress.step(0.50, "commands").await;
             let mut host = Box::new(BattlePresentationHost::new(
                 arena,
                 BattleCommands::new(setup.battle),

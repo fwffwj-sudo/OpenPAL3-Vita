@@ -323,7 +323,7 @@ impl RoleController {
         let rendering = self.entity.get_rendering_component();
         let animation =
             self.asset_mgr
-                .load_role_anim(self.entity.clone(), &self.model_name(), &name);
+                .role_animation(self.entity.clone(), &self.model_name(), &name, false);
         self.entity.set_rendering_component(rendering);
         let Some(animation) = animation else {
             return false;
@@ -704,7 +704,8 @@ pub(crate) fn load_mv3_clip<P: AsRef<Path>>(
             vfs.open(name).ok()
         });
         for mesh_index in 0..model.mesh_count as usize {
-            frames.push(create_geometry_frames(model, mesh_index, &material))
+            // VitaGL's actor vertex program consumes only position and UV.
+            frames.push(create_geometry_frames(model, mesh_index, &material, !cfg!(target_os = "vita")))
         }
     }
 
@@ -2065,6 +2066,45 @@ pub(crate) mod actor_animation_tests {
 
     #[test]
     #[ignore = "requires original game assets via PAL3_ASSET_PATH"]
+    fn shipped_vita_actor_stream_preserves_positions_uv_and_indices() {
+        let path = std::env::var("PAL3_ASSET_PATH").expect("PAL3_ASSET_PATH");
+        let assets = AssetManager::new(
+            Rc::new(super::super::mechanism_tests::UnusedFactory),
+            Rc::new(packfs::init_virtual_fs(Path::new(&path), None)),
+        );
+        let material = MaterialDef::builder(radiance::rendering::ShaderProgram::Pal3Actor).build();
+        let mut total = 0;
+        for (name, clip) in [
+            ("101", "c05"), ("101", "c052"), ("101", "z01"), ("102", "z02"),
+            ("305", "z1"), ("306", "z1"), ("307", "z1"),
+        ] {
+            let bytes = assets.vfs().read_to_end(assets.mv3_path(name, clip)).unwrap();
+            let file = read_mv3(&mut Cursor::new(bytes)).unwrap();
+            for model in &file.models {
+                for mesh in 0..model.meshes.len() {
+                    let full = create_geometry_frames(model, mesh, &material, true);
+                    let vita = create_geometry_frames(model, mesh, &material, false);
+                    assert_eq!(full.len(), vita.len());
+                    for (a, b) in full.iter().zip(&vita) {
+                        assert_eq!(a.indices, b.indices);
+                        assert_eq!(a.vertices.count(), b.vertices.count());
+                        assert_eq!(a.vertices.layout().size(), 32);
+                        assert_eq!(b.vertices.layout().size(), 20);
+                        for (lit, flat) in a.vertices.data().chunks_exact(32).zip(b.vertices.data().chunks_exact(20)) {
+                            assert_eq!(&lit[..12], &flat[..12]);
+                            assert_eq!(&lit[24..], &flat[12..]);
+                            total += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(total > 0);
+        eprintln!("Vita actor vertices checked {total}");
+    }
+
+    #[test]
+    #[ignore = "requires original game assets via PAL3_ASSET_PATH"]
     fn shipped_battle_clips_deliver_authored_markers_through_real_mesh_playback() {
         let path = std::env::var("PAL3_ASSET_PATH").expect("PAL3_ASSET_PATH");
         let assets = Rc::new(AssetManager::new(
@@ -2138,6 +2178,7 @@ fn create_geometry_frames(
     model: &Mv3Model,
     mesh_index: usize,
     material: &MaterialDef,
+    lit: bool,
 ) -> Vec<Geometry> {
     let mesh = &model.meshes[mesh_index];
     let hash = |index, texcoord_index| index as u32 * model.texcoord_count + texcoord_index as u32;
@@ -2150,14 +2191,14 @@ fn create_geometry_frames(
     // animation. MV3 winding is consistent (verified), so geometric smooth
     // normals are reliable. (The MV3's own packed `normal_phi`/`normal_theta`
     // are an alternative, but recomputing avoids that encoding entirely.)
-    let frame_normals: Vec<Vec<Vec3>> = (0..model.frame_count as usize)
-        .map(|k| compute_mv3_frame_normals(&model.frames[k].vertices, mesh))
-        .collect();
+    let frame_normals = lit.then(|| {
+        model.frames.iter().map(|frame| compute_mv3_frame_normals(&frame.vertices, mesh)).collect::<Vec<_>>()
+    });
 
     let mut indices: Vec<u32> = Vec::<u32>::with_capacity(model.vertex_per_frame as usize);
     let mut vertices = vec![vec![]; model.frame_count as usize];
     let mut normals = vec![vec![]; model.frame_count as usize];
-    let mut texcoord = vec![vec![]; model.frame_count as usize];
+    let mut texcoord = vec![];
     let mut index_map = HashMap::new();
 
     for t in &mesh.triangles {
@@ -2176,17 +2217,16 @@ fn create_geometry_frames(
 
                         // Share the original vertex's smooth normal across every
                         // texcoord-split copy so UV seams stay seamless.
-                        normals[k].push(frame_normals[k][i as usize]);
-
-                        if (j as u32) < model.texcoord_count {
-                            texcoord[k].push(TexCoord::new(
-                                model.texcoords[j as usize].u,
-                                -model.texcoords[j as usize].v,
-                            ));
-                        } else {
-                            texcoord[k].push(TexCoord::new(0., 0.));
+                        if let Some(frames) = &frame_normals {
+                            normals[k].push(frames[k][i as usize]);
                         }
                     }
+                    // UVs and vertex splits are shared across the whole MV3 clip.
+                    texcoord.push(if (j as u32) < model.texcoord_count {
+                        TexCoord::new(model.texcoords[j as usize].u, -model.texcoords[j as usize].v)
+                    } else {
+                        TexCoord::new(0., 0.)
+                    });
                     index_map.insert(h, index as u32);
                     index as u32
                 }
@@ -2201,8 +2241,8 @@ fn create_geometry_frames(
     for i in 0..model.frame_count as usize {
         geometries.push(Geometry::new(
             &vertices[i],
-            Some(&normals[i]),
-            std::slice::from_ref(&texcoord[i]),
+            lit.then_some(normals[i].as_slice()),
+            std::slice::from_ref(&texcoord),
             indices.clone(),
             material.clone(),
         ))

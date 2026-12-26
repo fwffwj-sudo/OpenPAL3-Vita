@@ -271,9 +271,17 @@ impl AnimatedMeshComponent {
             hold_time,
             ..Default::default()
         }));
+        self.load_initial_geometries();
     }
 
     pub fn set_shared_clip(&self, clip: Rc<MorphClip>) {
+        self.prepare_shared_clip(clip);
+        self.load_initial_geometries();
+    }
+
+    /// For a newly created, detached animation only. Its entity keeps its
+    /// current mesh until on_loading binds this clip for actual playback.
+    pub fn prepare_shared_clip(&self, clip: Rc<MorphClip>) {
         self.props_mut().model_bounds = clip.model_bounds;
         self.props_mut().attachment_sampler = clip.attachments.clone();
         self.set_animation_events(clip.events.clone());
@@ -288,7 +296,9 @@ impl AnimatedMeshComponent {
         self.reset_morph_last_time();
         self.animation_events.borrow_mut().restart();
         self.playback_id.set(self.playback_id.get().wrapping_add(1));
+    }
 
+    fn load_initial_geometries(&self) {
         if self.props().morph_targets.is_empty() {
             return;
         }
@@ -531,7 +541,7 @@ impl AnimatedMeshComponent {
 
 impl IComponentImpl for AnimatedMeshComponent {
     fn on_loading(&self) -> crosscom::Void {
-        self.load_geometries(&self.props().morph_targets[0].geometries);
+        self.load_initial_geometries();
     }
 
     fn on_unloading(&self) {}

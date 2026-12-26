@@ -234,20 +234,25 @@ impl MeleePresentation {
         })
     }
 
+    pub(super) fn entry_clips(source: usize, actor: &PhysicalActor) -> Result<[&'static str; 4]> {
+        let (attack, approach, retreat) = Self::clips(source, actor)?;
+        Ok([attack, approach, retreat, idle_clip(source, actor)])
+    }
+
     pub(super) fn preflight_actor(
         battle: &BattleState,
         source: usize,
         entity: &ComRc<IEntity>,
     ) -> Result<()> {
         let actor = battle.actor(source).context("Missing melee actor")?;
-        let clips = Self::clips(source, actor)?;
+        let clips = Self::entry_clips(source, actor)?;
         let controller = RoleController::get_role_controller(entity.clone())
             .context("Missing melee role controller")?;
         let role = controller.inner::<RoleController>();
         if !role.is_active() || role.auto_play_idle() {
             bail!("Melee requires a battle-owned active role");
         }
-        for clip in [clips.0, clips.1, clips.2, idle_clip(source, actor)] {
+        for clip in clips {
             if !role.prepare_anim(clip) {
                 bail!("Missing melee animation {clip}");
             }

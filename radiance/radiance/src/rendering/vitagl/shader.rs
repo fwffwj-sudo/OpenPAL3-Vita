@@ -242,7 +242,7 @@ fn shader_program_data(shader: ShaderProgram) -> ShaderProgramData {
             "Pal3Actor",
             include_bytes!("shaders/simple_triangle.vert"),
             include_bytes!("shaders/actor_texture.frag"),
-            VertexComponents::POSITION | VertexComponents::NORMAL | VertexComponents::TEXCOORD,
+            VertexComponents::POSITION | VertexComponents::TEXCOORD,
         ),
         ShaderProgram::Pal3Geom => ShaderProgramData::new(
             "Pal3Geom",

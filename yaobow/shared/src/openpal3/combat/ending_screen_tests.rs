@@ -10,11 +10,20 @@ use crate::openpal3::{
 fn shipped_animated_victory_on_m02() {
     let _ui = TRIAL_UI.lock().unwrap_or_else(|err| err.into_inner());
     for (w, h, skip) in [(1280, 768, false), (960, 544, true), (960, 544, false)] {
-        run_m02(w, h, skip);
+        run_m02(w, h, skip, 17);
     }
 }
 
-fn run_m02(w: u32, h: u32, skip: bool) {
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_m02_four_and_three_enemy_device_lineups() {
+    let _ui = TRIAL_UI.lock().unwrap_or_else(|err| err.into_inner());
+    for role in [25, 24] {
+        run_m02(960, 544, false, role);
+    }
+}
+
+fn run_m02(w: u32, h: u32, skip: bool, role: u8) {
     use mini_fs::{Entries, MiniFs, Store};
     use std::{io, path::Path};
 
@@ -80,8 +89,13 @@ fn run_m02(w: u32, h: u32, skip: bool) {
     let saved = Rc::new(RefCell::new(save));
     let mut state = GlobalState::new(assets.clone(), Rc::new(SilentAudio), saved.clone());
     state.set_adv_input_enabled(true);
+    let (enemies, opening) = match role {
+        25 => ([7305, 7305, 7306, 7306, 0, 0], Opening::PartyReady),
+        24 => ([7307, 7305, 7305, 0, 0, 0], Opening::Normal),
+        _ => ([7305, 7305, 7305, 0, 0, 0], Opening::Normal),
+    };
     state
-        .request_encounter(17, [7305, 7305, 7305, 0, 0, 0], Opening::Normal)
+        .request_encounter(role, enemies, opening)
         .unwrap();
     let (mut ctx, font) = hud_context(w as f32);
     ctx.io_mut().display_size = [w as f32, h as f32];
@@ -207,7 +221,8 @@ fn run_m02(w: u32, h: u32, skip: bool) {
         }
         assert!(active.animated_ending && active.cards.is_some() && active.rewards.is_some());
         let report = plan.report();
-        assert_eq!(report.money_gained, 36);
+        if role == 17 { assert_eq!(report.money_gained, 36); }
+        assert!(report.money_gained > 0);
         amount = Some(report.money_gained);
         let victory = active
             .host

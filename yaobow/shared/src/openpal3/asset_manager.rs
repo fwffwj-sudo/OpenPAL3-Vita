@@ -510,17 +510,25 @@ impl AssetManager {
         role_name: &str,
         action_name: &str,
     ) -> Option<ComRc<IAnimatedMeshComponent>> {
-        let path = self
-            .basedata_path
-            .join("ROLE")
-            .join(role_name)
-            .join(action_name)
-            .with_extension("mv3");
+        self.role_animation(entity, role_name, action_name, true)
+    }
 
+    pub(super) fn role_animation(
+        &self,
+        entity: ComRc<IEntity>,
+        role_name: &str,
+        action_name: &str,
+        bind_now: bool,
+    ) -> Option<ComRc<IAnimatedMeshComponent>> {
+        let path = self.mv3_path(role_name, action_name);
         let animation = self.actor_clip(&path)
             .map(|clip| {
                 let mesh = AnimatedMeshComponent::new(entity.clone(), self.factory.clone());
-                mesh.set_shared_clip(clip);
+                if bind_now {
+                    mesh.set_shared_clip(clip);
+                } else {
+                    mesh.prepare_shared_clip(clip);
+                }
                 ComRc::from_object(mesh)
             })
             .or_else(|_| {

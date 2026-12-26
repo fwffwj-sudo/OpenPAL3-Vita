@@ -244,6 +244,15 @@ mod tests {
     }
 }
 impl HitReaction {
+    pub(super) fn entry_clips(
+        slot: usize, actor: &PhysicalActor, current: &str,
+    ) -> impl Iterator<Item = &'static str> + use<> {
+        let idle = if slot < 5 { &["z04", "z17", "z18", "z141"][..] } else { &["z1"][..] };
+        std::iter::once(reaction_clip(slot, actor, current))
+            .chain(idle.iter().copied())
+            .chain((slot < 5 && actor.cannot_act()).then_some("z16"))
+    }
+
     pub fn preflight(battle: &BattleState, slot: usize, entity: &ComRc<IEntity>) -> Result<()> {
         let actor = battle.actor(slot).context("Missing reaction actor")?;
         if slot >= 11
@@ -259,16 +268,7 @@ impl HitReaction {
         if !role.is_active() || role.auto_play_idle() {
             bail!("Reaction requires a battle-owned active role");
         }
-        let clip = reaction_clip(slot, actor, &role.active_animation_name());
-        let idle = if slot < 5 {
-            &["z04", "z17", "z18", "z141"][..]
-        } else {
-            &["z1"][..]
-        };
-        for name in std::iter::once(clip)
-            .chain(idle.iter().copied())
-            .chain((slot < 5 && actor.cannot_act()).then_some("z16"))
-        {
+        for name in Self::entry_clips(slot, actor, &role.active_animation_name()) {
             if !role.prepare_anim(name) {
                 bail!("Missing reaction/idle animation {name}");
             }
