@@ -6370,6 +6370,62 @@ fn scene_with_nav(nodes: Vec<ScnNode>, cpk: &str, nav: NavFile, game: crate::Gam
 }
 
 #[test]
+fn pal3_walk_limits_the_whole_step_and_checks_gates_and_new_triggers_in_order() {
+    // Cell 4 is crossed on the way to cell 5. The SCE scale of this synthetic
+    // map is deliberately different from the 12-unit walking grid.
+    let make_scene = |nodes, middle, end| {
+        let mut row = vec![NavMapPoint { height: 50., distance_to_border: 2 }; 8];
+        row[4].height = middle;
+        row[5].height = end;
+        let nav = NavFile {
+            version: 1,
+            maps: vec![NavMap {
+                layer_triggers: None,
+                min_coord: Vec3::new_zeros(),
+                max_coord: Vec3::new(90., 0., 40.),
+                width: 8,
+                height: 3,
+                map: vec![row; 3],
+            }],
+            unknown2: vec![],
+        };
+        let scene = scene_with_nav(nodes, "M01", nav, crate::GameType::PAL3);
+        scene.load_objects_for_test();
+        scene
+    };
+    let start = Vec3::new(42., 50., 18.);
+    let request = Vec3::new(77., 50., 18.);
+    let walk = |scene: &ScnScene| {
+        let p = scene.walk_player(0, start, request);
+        (p.x, p.y, p.z)
+    };
+    assert_eq!(walk(&make_scene(vec![], 96., 50.)), (60., 50., 18.));
+    assert_eq!(walk(&make_scene(vec![], 75., 100.)), (42., 50., 18.));
+
+    let mut gate = node(7, 31, u16::MAX);
+    gate.position = Vec3::new(52., 74., 18.);
+    let mut trigger = node(8, 14, u16::MAX);
+    trigger.nav_trigger_coord_min = (4, 1);
+    trigger.nav_trigger_coord_max = (4, 1);
+    trigger.sce_proc_id = 200;
+    let scene = make_scene(vec![gate, trigger.clone()], 50., 50.);
+    attach_bounds(
+        &scene.get_root_object(7).unwrap(),
+        Vec3::new(-1., -24., -2.),
+        Vec3::new(1., 24., 2.),
+    );
+    assert_eq!(walk(&scene), (45., 50., 18.));
+    scene.set_mechanism_active(7, false);
+    assert_eq!(walk(&scene), (48., 50., 18.));
+    assert_eq!(scene.test_nav_trigger(0, &scene.walk_player(0, start, request)), Some(200));
+    assert_eq!(walk(&make_scene(vec![trigger.clone()], 95., 100.)), (48., 95., 18.));
+    let blocked = make_scene(vec![trigger], 96., 50.);
+    let rolled_back = blocked.walk_player(0, start, request);
+    assert_eq!((rolled_back.x, rolled_back.y, rolled_back.z), (42., 50., 18.));
+    assert_eq!(blocked.test_nav_trigger(0, &rolled_back), None);
+}
+
+#[test]
 fn rooftop_door_uses_only_its_own_navigation_layer() {
     let mut rooftop_door = node(37, 14, u16::MAX);
     rooftop_door.nav_layer = 1;
@@ -6385,7 +6441,7 @@ fn rooftop_door_uses_only_its_own_navigation_layer() {
     let layer = |height: f32, x: f32| NavMap {
         layer_triggers: None,
         min_coord: Vec3::new(x, height, 0.),
-        max_coord: Vec3::new(x + 90., height, 90.),
+        max_coord: Vec3::new(x + 108., height, 108.),
         width: 8,
         height: 8,
         map: vec![vec![NavMapPoint { height, distance_to_border: 2 }; 8]; 8],
@@ -6402,10 +6458,10 @@ fn rooftop_door_uses_only_its_own_navigation_layer() {
     );
     scene.load_objects_for_test();
 
-    assert_eq!(scene.test_nav_trigger(0, &Vec3::new(25., 0., 25.)), None);
-    assert_eq!(scene.test_nav_trigger(1, &Vec3::new(125., 150., 25.)), Some(158));
-    assert_eq!(scene.test_nav_trigger(0, &Vec3::new(55., 0., 25.)), Some(109));
-    assert_eq!(scene.test_nav_trigger(1, &Vec3::new(155., 150., 25.)), None);
+    assert_eq!(scene.test_nav_trigger(0, &Vec3::new(30., 0., 30.)), None);
+    assert_eq!(scene.test_nav_trigger(1, &Vec3::new(130., 150., 30.)), Some(158));
+    assert_eq!(scene.test_nav_trigger(0, &Vec3::new(66., 0., 30.)), Some(109));
+    assert_eq!(scene.test_nav_trigger(1, &Vec3::new(166., 150., 30.)), None);
 }
 
 #[test]
@@ -6725,13 +6781,67 @@ fn plate_floor_has_inset_native_height_and_lowers_the_grounded_player() {
 }
 
 #[test]
-fn platform_and_mover_floors_never_lower_authored_nav_ground() {
+fn platform_and_mover_use_clearance_for_height_and_an_independent_pass_flag() {
     for kind in [22, 34] {
         for ground in [0., 42.] {
-            let scene = floor_scene_with_height(kind, ground);
-            scene.update_mechanisms(0.);
-            assert_eq!(scene.nav().get(0, 7, 7).unwrap().height, ground.max(10.));
+            for flags in [0, 1, 2, 3, 0x101, 0x201, 0xff01] {
+                let clearance = flags as u8;
+                let scene = floor_scene_on(kind, ground, flags);
+                scene.update_mechanisms(0.);
+                let at = || scene.nav().get(0, 7, 7).unwrap();
+                let expected = if clearance < 2 { 10. } else { ground.max(10.) };
+                assert_eq!(at().height, expected);
+                assert_eq!(at().distance_to_border > 0, clearance >= 2 || kind == 34);
+                scene.set_mechanism_active(2, false);
+                assert_eq!(at().height, ground);
+                assert_eq!(at().distance_to_border > 0, clearance >= 2 || flags == 0x101);
+                scene.set_mechanism_active(2, true);
+                assert_eq!(at().height, expected);
+
+                let mut save = PersistentState::new("OpenPAL3".into());
+                scene.snapshot_mechanisms(&mut save);
+                let mut states = save.mechanism_states("m19", "7").unwrap().clone();
+                let platform = states.get_mut(&2).unwrap();
+                assert_eq!(platform.floor_passable, Some(kind == 34));
+                platform.floor_passable = Some(kind == 22);
+                save.set_mechanism_states("m19", "7", states);
+                let save = serde_json::from_str(&serde_json::to_string(&save).unwrap()).unwrap();
+                scene.restore_mechanisms(&save);
+                scene.update_mechanisms(0.);
+                assert_eq!(at().height, expected);
+                assert_eq!(at().distance_to_border > 0, clearance >= 2 || kind == 22);
+            }
         }
+    }
+}
+
+#[test]
+fn lift_pass_flag_uses_the_authored_low_byte_and_stays_set_after_descent() {
+    for (value, passable) in [(0, false), (1, true), (256, false)] {
+        let mut scn = node(2, 22, u16::MAX);
+        scn.ladder_nav_coord2.1 = value;
+        scn.w24 = if passable { 0 } else { 0x100 };
+        let mut lift = Mechanism::from_node(&scn).unwrap();
+        assert_eq!(lift.state.floor_passable, Some(passable));
+        for initial in [passable, true] {
+            lift.activate(true);
+            assert!(!lift.update(0.5, 0.));
+            assert_eq!(lift.state.floor_passable, Some(initial));
+            assert!(lift.update(0.5, 0.));
+            assert_eq!(lift.state.floor_passable, Some(true));
+        }
+        assert!(!lift.state.raised);
+        let mut restored = Mechanism::from_node(&scn).unwrap();
+        restored.restore(&lift.saved_state());
+        assert_eq!(restored.state.floor_passable, Some(true));
+
+        let mut legacy = lift.saved_state();
+        legacy.floor_passable = None;
+        restored.restore(&legacy);
+        assert_eq!(restored.state.floor_passable, Some(passable));
+        legacy.raised = true;
+        restored.restore(&legacy);
+        assert_eq!(restored.state.floor_passable, Some(true));
     }
 }
 
@@ -6753,10 +6863,10 @@ fn plate_approach_cancels_when_controlled_player_is_replaced() {
 }
 
 fn floor_scene(kind: u16) -> ScnScene {
-    floor_scene_with_height(kind, 0.)
+    floor_scene_on(kind, 0., 0)
 }
 
-fn floor_scene_with_height(kind: u16, height: f32) -> ScnScene {
+fn floor_scene_on(kind: u16, height: f32, flags: u32) -> ScnScene {
     let mut bridge = node(2, kind, u16::MAX);
     bridge.position = Vec3::new(150., 10., 150.);
     let mut nodes = vec![];
@@ -6771,15 +6881,16 @@ fn floor_scene_with_height(kind: u16, height: f32) -> ScnScene {
         maps: (0..2)
             .map(|_| NavMap {
                 layer_triggers: None,
-                min_coord: Vec3::new(0., 0., 0.),
-                max_coord: Vec3::new(320., 0., 320.),
+                // Place the bridge at the center of cell (7, 7) on the 12-unit grid.
+                min_coord: Vec3::new(60., 0., 60.),
+                max_coord: Vec3::new(252., 0., 252.),
                 width: 15,
                 height: 15,
                 map: vec![
                     vec![
                         NavMapPoint {
                             height,
-                            distance_to_border: 0,
+                            distance_to_border: flags,
                         };
                         15
                     ];
@@ -6793,8 +6904,8 @@ fn floor_scene_with_height(kind: u16, height: f32) -> ScnScene {
     let entity = scene.get_root_object(2).unwrap();
     attach_bounds(
         &entity,
-        Vec3::new(if kind == 19 { -80. } else { -40. }, 0., -100.),
-        Vec3::new(if kind == 19 { 80. } else { 40. }, 1., 100.),
+        Vec3::new(if kind == 19 { -48. } else { -24. }, 0., -60.),
+        Vec3::new(if kind == 19 { 48. } else { 24. }, 1., 60.),
     );
     scene
 }
@@ -6837,7 +6948,7 @@ fn mechanism_bridge_floor_tracks_rotation_activity_and_save_restore_without_chan
     assert_eq!(scene.nav().get(0, 12, 9).unwrap().distance_to_border, 0);
     assert_eq!(scene.get_height(0, (12., 7.)), 10.);
     assert_eq!(
-        scene.get_distance_to_border_by_scene_coord(0, &Vec3::new(250., 0., 150.)),
+        scene.get_distance_to_border_by_scene_coord(0, &Vec3::new(210., 0., 150.)),
         2.
     );
     assert!(scene.nav().check_connectivity(0, (10, 7), (13, 7)));
@@ -7140,9 +7251,10 @@ fn transport_scene(path: ScnNode, passable: bool) -> ScnScene {
                 layer_triggers: None,
                 min_coord: Vec3::new(-200., 0., -200.),
                 max_coord: Vec3::new(400., 0., 400.),
-                width: 29,
-                height: 29,
-                map: vec![vec![point; 29]; 29],
+                // Include the exit 96 units past the final (100, 100) waypoint.
+                width: 49,
+                height: 49,
+                map: vec![vec![point; 49]; 49],
             }],
             unknown2: vec![],
         },
