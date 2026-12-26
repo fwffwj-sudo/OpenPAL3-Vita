@@ -3420,6 +3420,46 @@ impl ScnScene {
         Some(ends)
     }
 
+    // A legacy approach could put the actor just past the edge on the
+    // model's interaction circle. Repair only this fingerprint on a spent
+    // switch. Follow the radius inward, never choose a nearby island.
+    pub(crate) fn restore_switch_stand(&self, layer: usize, pos: Vec3) -> Option<Vec3> {
+        if !self.nav.native { return None; }
+        let point = self.nav.point_at(layer, &pos)?;
+        if point.distance_to_border != 0 || (point.height - pos.y).abs() > 1. {
+            return None;
+        }
+        let gates = self.walk_gates(layer);
+        for m in self.mechanisms.borrow().iter().filter(|m| {
+            m.kind == 23 && m.active && m.mode() == 0 && !m.flower_switch
+                && usize::from(m.layer) == layer && m.state.switched != 0
+        }) {
+            let Some(e) = self.get_root_object(m.id.into()) else { continue };
+            let to = e.transform().borrow().position();
+            let distance = (to.x - pos.x).hypot(to.z - pos.z);
+            if distance < 24. || (Self::interaction_radius(&e) - distance).abs() > 0.5 {
+                continue;
+            }
+            let torso = Vec3::new(0., 24., 0.);
+            for step in 1..=16 {
+                let probe = Vec3::lerp(&pos, &to, (step as f32 * 3. / distance).min(1.));
+                let cell = self.nav.cell_at(layer, &probe)?;
+                if self.nav.in_jump_area(layer, cell, 1) { break; }
+                let Some(stand) = self.walk_cell_center(layer, cell) else { continue };
+                if (stand.y - pos.y).abs() > 45. || self.test_nav_trigger(layer, &stand).is_some()
+                    || self.test_nav_layer_trigger(layer, &stand)
+                    || gates.iter().any(|g| g.blocks_walk(
+                        &Vec3::add(&pos, &torso), &Vec3::add(&stand, &torso),
+                    ))
+                {
+                    break;
+                }
+                return Some(stand);
+            }
+        }
+        None
+    }
+
     // Old saves may retain the previous layer's height, or zero. Once the
     // step limit is enforced even a flat first step then rolls back forever.
     // Resolve the restored floor only under the player, after moving objects

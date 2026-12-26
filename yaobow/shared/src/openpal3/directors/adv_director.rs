@@ -549,6 +549,11 @@ impl AdventureDirectorProps {
             position = bank;
             global_state.persistent_state_mut().set_position(position);
         }
+        if let Some(stand) = scn.restore_switch_stand(layer, position) {
+            log::info!("PAL3 restored legacy switch position {position:?} to {stand:?}");
+            position = stand;
+            global_state.persistent_state_mut().set_position(position);
+        }
         if let Some(ground) = scn.restore_field_height(layer, position) {
             log::info!("PAL3 restored saved height {} to {}", position.y, ground.y);
             position = ground;
