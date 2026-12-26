@@ -630,14 +630,23 @@ impl EncounterPursuit {
             }
             Action::Chase => {
                 if let Some(leader) = frame.leader {
+                    // 0x417850 forces a route on acquisition and calls
+                    // 0x412710 even if 0x412e60 just rewrote a visible
+                    // two-point path. A returning enemy can still be using
+                    // its old action with a zero speed limit at this point.
+                    let acquired = self.phase != Phase::Tracking;
                     self.route(
                         here,
                         leader.position,
                         true,
                         profile.chase_speed,
                         routes,
-                        false,
+                        acquired,
                     );
+                    if acquired && self.moving {
+                        self.speed = profile.chase_speed;
+                        self.force = 800.;
+                    }
                 }
             }
             Action::Return => {
