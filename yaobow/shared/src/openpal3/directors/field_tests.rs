@@ -297,3 +297,6 @@ mod script_plate_tests;
 
 #[path = "opening_tests.rs"]
 mod opening_tests;
+
+#[path = "wake_tests.rs"]
+mod wake_tests;
