@@ -198,6 +198,26 @@ pub fn build_effect(
     Some(root)
 }
 
+// +0 is Snow's field obstacle, not a type 17 fire. The billboard is a
+// visual stand-in for the particle system. Use the actual 4bd9c0 box
+// for navigation, targeting and encounters independently of the sprite.
+pub(crate) fn build_snow_barrier(
+    factory: &Rc<dyn ComponentFactory>,
+    vfs: &MiniFs,
+    root: &Path,
+    index: u16,
+) -> Option<ComRc<IEntity>> {
+    let texture = load_texture(vfs, &root.join("104s.dds"))?;
+    let entity = build_billboard(
+        factory, texture, "effect_barrier", 60., 16., 64., format!("OBJECT_{index}"),
+    );
+    entity.get_component(IStaticMeshComponent::uuid())?
+        .query_interface::<IStaticMeshComponent>()?
+        .inner::<StaticMeshComponent>()
+        .set_model_bounds((Vec3::new(-30., 16., -24.), Vec3::new(30., 64., 24.)));
+    Some(entity)
+}
+
 /// Build an additive, double-sided "crossed quads" billboard (two
 /// perpendicular quads) carrying `atlas` as an additive texture. The
 /// quads span `y0..y1` vertically and `width` horizontally, centred on

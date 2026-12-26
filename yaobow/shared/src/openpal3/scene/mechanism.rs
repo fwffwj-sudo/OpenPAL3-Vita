@@ -309,7 +309,7 @@ impl Mechanism {
         // They need a saved height but have no interactable trigger.
         match node.node_type {
             17 if node.ladder_nav_coord2.0 == 2 => {}
-            5 | 7 | 8 | 11 | 19 | 22 | 23 | 24 | 26 | 28 | 29 | 30 | 31 | 33 | 34 | 41 => {}
+            5 | 7 | 8 | 11 | 12 | 19 | 22 | 23 | 24 | 26 | 28 | 29 | 30 | 31 | 33 | 34 | 41 => {}
             _ => return None,
         }
         if node.node_type == 26 && node.nav_layer >> 8 >= 5 {
@@ -417,7 +417,7 @@ impl Mechanism {
             proc_id: node.sce_proc_id,
             accepts_f: node.w24 & 2 != 0,
             flower_switch: node.node_type == 23 && node.ladder_nav_coord2.0 == 1,
-            mode: if matches!(node.node_type, 5 | 11 | 28) {
+            mode: if matches!(node.node_type, 5 | 11 | 12 | 28) {
                 node.ladder_nav_coord1.0
             } else {
                 node.ladder_nav_coord1.1
@@ -577,7 +577,7 @@ impl Mechanism {
         if self.state.remaining == 0 || (!scripted && !self.active) {
             return Activation::Ignored;
         }
-        if matches!(self.kind, 5 | 11 | 17 | 24 | 26 | 30 | 33 | 41) {
+        if matches!(self.kind, 5 | 11 | 12 | 17 | 24 | 26 | 30 | 33 | 41) {
             return Activation::Ignored;
         }
         if self.kind == 28 {
@@ -765,6 +765,9 @@ impl Mechanism {
     pub fn action_locked(&self) -> bool {
         if !self.active {
             return false;
+        }
+        if self.kind == 12 {
+            return self.state.interaction.is_some();
         }
         if self.kind == 23 {
             // 425bfe waits on the switch even when activated by a linked

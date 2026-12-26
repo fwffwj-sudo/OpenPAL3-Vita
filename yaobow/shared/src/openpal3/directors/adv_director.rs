@@ -795,6 +795,33 @@ impl AdventureDirectorProps {
         true
     }
 
+    // Field obstacles check the controlled role. Use the same pose and
+    // layer transfer as RoleCtrl once the script releases field input.
+    fn cycle_dungeon_leader(&mut self) -> bool {
+        let Some(component) = self.scene_manager.scn_scene() else { return false };
+        let scene = component.inner::<ScnScene>();
+        if scene.scene_type() != 2 || scene.treasure_mouse_active() {
+            return false;
+        }
+        let current = self.sce_vm.global_state().role_controlled();
+        let next = {
+            let state = self.sce_vm.global_state().persistent_state();
+            if !state.party().contains(current) {
+                return false;
+            }
+            // PC 0x41dbd6 cycles the five party flags. A role can still
+            // be active after a cutscene (M20/1001), including the only
+            // member able to remove the next barrier.
+            (1..5).map(|i| (current + i) % 5).find(|&id| {
+                state.party().contains(id) && scene.get_role_entity(id).is_some()
+            })
+        };
+        let Some(next) = next else { return false };
+        crate::scripting::sce::commands::SceCommandRoleCtrl::new(next)
+            .apply(&self.scene_manager, self.sce_vm.state_mut());
+        true
+    }
+
     fn do_update(&mut self, delta_sec: f32) -> Option<ComRc<IDirector>> {
         // A click beyond the opposite bank can carry a final walking leg.
         // Don't consume it while C04 is still playing. The pointer checks the
@@ -996,6 +1023,17 @@ impl AdventureDirectorProps {
         }
 
         if self.scene_manager.scene().is_none() {
+            return None;
+        }
+
+        // R remains the city flight shortcut outside dungeons. A switch
+        // cancels the old leader's pointer path and consumes the frame.
+        if free_before && self.field_pointer_enabled()
+            && [Key::GamePadR, Key::R].into_iter().any(|key| {
+                self.input_engine.borrow().get_key_state(key).pressed()
+            })
+            && self.cycle_dungeon_leader()
+        {
             return None;
         }
 

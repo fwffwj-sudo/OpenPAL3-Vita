@@ -172,7 +172,7 @@ impl ScnScene {
             .filter(|n| {
                 n.index != id
                     && usize::from(n.nav_layer & 0xff) == layer
-                    && (matches!(n.node_type, 11 | 26 | 30 | 41)
+                    && (matches!(n.node_type, 11 | 12 | 26 | 30 | 41)
                         || (n.node_type == 23 && n.ladder_nav_coord1.0 == 1))
             })
             .all(|node| {

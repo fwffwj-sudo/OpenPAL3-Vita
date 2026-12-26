@@ -150,6 +150,25 @@ fn operate(route: &Route, id: u16, x: i32, z: i32) {
     interact(route, id, false);
 }
 
+fn lead(route: &Route, wanted: i32) {
+    for _ in 0..5 {
+        if route.director.sce_vm().global_state().role_controlled() == wanted {
+            return;
+        }
+        route.input.borrow().tap(Key::GamePadR);
+        route.tick(DT);
+        route.input.borrow().end_frame();
+        route.tick(DT);
+    }
+    panic!("cannot select party member {wanted}");
+}
+
+fn clear_barrier(route: &Route, id: u16, x: i32, z: i32) {
+    assert!(active(route, id.into()));
+    operate(route, id, x, z);
+    assert!(!active(route, id.into()), "barrier {id} remained");
+}
+
 fn cross_bridges_and_collect_key(route: &Route, calls: &Entrances) {
     route.manager.scene().unwrap().camera_mut().set_aspect(960. / 544.);
     walk_to(route, 0, Cell(54, 8));
@@ -167,8 +186,14 @@ fn cross_bridges_and_collect_key(route: &Route, calls: &Entrances) {
     interact(route, 4, false);
     enter(route, 0, 173, "3");
     assert!(active(route, 23) && active(route, 24));
+    lead(route, 3);
+    clear_barrier(route, 16, 41, 100);
+    clear_barrier(route, 17, 24, 140);
+    lead(route, 0);
     walk_to(route, 0, Strip(24, 49));
     enter(route, 1, 176, "4");
+    clear_barrier(route, 13, 127, 210);
+    clear_barrier(route, 10, 197, 57);
     // The two locks downstairs have distinct prerequisites.
     walk_to(route, 0, Cell(214, 80));
     {
@@ -189,8 +214,11 @@ fn cross_bridges_and_collect_key(route: &Route, calls: &Entrances) {
     assert!(calls.0.borrow().contains(&1201));
     route.play_story_battles(90500, &[]);
     assert_eq!(route.director.sce_vm().global_state().persistent_state().get_global(-32724), Some(1));
+    clear_barrier(route, 12, 74, 113);
+    clear_barrier(route, 11, 46, 71);
     walk_to(route, 0, Cell(122, 40));
     interact(route, 1, false);
+    clear_barrier(route, 8, 142, 24);
     walk_to(route, 0, Cell(205, 21));
     interact(route, 2, false);
     enter(route, 0, 178, "5");
@@ -238,6 +266,9 @@ fn cross_switch_islands(route: &Route) {
     }
     for _ in 0..240 { route.tick(DT); }
     enter(route, 1, 184, "8");
+    lead(route, 1);
+    clear_barrier(route, 11, 175, 66);
+    lead(route, 0);
     enter(route, 0, 186, "9");
     for (id, x, z) in [(3, 10, 8), (6, 151, 8), (5, 98, 49), (4, 46, 53)] {
         operate(route, id, x, z);
@@ -366,6 +397,11 @@ fn shipped_lava_ghost_town_to_fire_king_and_back() {
         }
         walk_to(&route, 0, Event(1001));
         route.play_story_battles(120900, &[]);
+        lead(&route, 2);
+        clear_barrier(&route, 23, 123, 48);
+        lead(&route, 3);
+        clear_barrier(&route, 6, 223, 41);
+        lead(&route, 0);
         operate(&route, 3, 225, 81);
         for (from, to) in [
             ((173, 163), (162, 163)), ((85, 180), (85, 172)),
@@ -378,8 +414,12 @@ fn shipped_lava_ghost_town_to_fire_king_and_back() {
             enter(&route, 0, event, "2");
             assert_eq!(calls.0.borrow().iter().filter(|&&pid| pid == event).count(), 1);
         }
+        lead(&route, 3);
+        clear_barrier(&route, 12, 182, 77);
         enter(&route, 0, 107, "3");
         enter(&route, 0, 111, "4");
+        clear_barrier(&route, 6, 148, 19);
+        lead(&route, 0);
         operate(&route, 7, 112, 40);
         enter(&route, 0, 119, "5");
         walk_to(&route, 0, Cell(45, 14));
@@ -443,6 +483,10 @@ fn shipped_creek_from_yuzhou_through_jiulong_to_binhua() {
             climb(&route, a, b);
             climb(&route, b, a);
         }
+        // Changqing is not in the party yet. Go around the timber
+        // barriers by crossing the stream on both sides of the bend.
+        jump(&route, (26, 232), (26, 241));
+        jump(&route, (115, 262), (115, 252));
         jump(&route, (178, 202), (191, 202));
         enter(&route, 0, 103, "4");
         enter(&route, 0, 106, "3");

@@ -13,6 +13,8 @@ mod flying_rocks;
 mod interaction_grid;
 #[path = "crates.rs"]
 mod crates;
+#[path = "barriers.rs"]
+mod barriers;
 
 use super::{
     collision::OrientedBox,
@@ -549,6 +551,10 @@ impl ScnScene {
     }
 
     fn apply_mechanism_pose(&self, mechanism: &Mechanism, end: bool) {
+        if mechanism.kind == 12 {
+            self.apply_barrier_pose(mechanism);
+            return;
+        }
         if mechanism.kind == 11 {
             if let Some(entity) = self.get_root_object(mechanism.id.into()) {
                 self.apply_crate_pose(mechanism, &entity);
@@ -1081,7 +1087,7 @@ impl ScnScene {
         for obj in mechanisms.iter().filter(|m| {
             // Opened chests still win selection. 425f40 rejects their
             // interaction without falling through to the next object.
-            matches!(m.kind, 11 | 23 | 24 | 26 | 41)
+            matches!(m.kind, 11 | 12 | 23 | 24 | 26 | 41)
                 && m.accepts_f
                 && m.active
                 && !m.pickup_claimed()
@@ -1182,7 +1188,7 @@ impl ScnScene {
                     usize::from(mechanism.layer)
                 };
                 if selected.is_some_and(|id| id != mechanism.id)
-                    || !(matches!(mechanism.kind, 5 | 11 | 23 | 24 | 26 | 29 | 41)
+                    || !(matches!(mechanism.kind, 5 | 11 | 12 | 23 | 24 | 26 | 29 | 41)
                         || mechanism.can_interact_with_gate())
                     || target_layer != layer
                 {
@@ -1196,7 +1202,7 @@ impl ScnScene {
                     entity.transform().borrow().position()
                 });
                 let distance = Vec3::sub(position, &anchor).norm2();
-                if native_f && (matches!(mechanism.kind, 11 | 23 | 24 | 26 | 41)
+                if native_f && (matches!(mechanism.kind, 11 | 12 | 23 | 24 | 26 | 41)
                     || (selected.is_none() && choice.is_some()))
                 {
                     return (choice == Some(mechanism.id)).then_some((mechanism, distance));
@@ -1218,6 +1224,10 @@ impl ScnScene {
         }).collect();
         for index in order {
             let mechanism = &mut *candidates[index].0;
+            if mechanism.kind == 12 {
+                self.begin_barrier(mechanism, *position);
+                return Some(None);
+            }
             if mechanism.kind == 11 {
                 self.begin_crate_push(mechanism, *position);
                 return Some(None);
@@ -1510,6 +1520,12 @@ impl ScnScene {
         for index in 0..count {
             let mut objects = self.mechanisms.borrow_mut();
             let mechanism = &mut objects[index];
+            if mechanism.kind == 12 {
+                if mechanism.action_locked() {
+                    self.advance_barrier(mechanism, delta_sec.max(0.));
+                }
+                continue;
+            }
             if mechanism.kind == 11 {
                 if mechanism.active && mechanism.action_locked()
                     && self.advance_crate(mechanism, delta_sec.max(0.))
@@ -2800,7 +2816,7 @@ impl ScnScene {
 
     pub(crate) fn allows_saving(&self, layer: usize, position: Vec3) -> bool {
         !self.flying_rocks.active() && !self.flytraps.active()
-            && !self.mechanisms.borrow().iter().any(|m| m.kind == 11 && m.action_locked())
+            && !self.mechanisms.borrow().iter().any(|m| matches!(m.kind, 11 | 12) && m.action_locked())
             && (self.scene_type() != 2
             || self.save_points(layer).any(|point| Self::within_save_point(position, point)))
     }
@@ -4097,7 +4113,7 @@ impl ScnScene {
                 self.register_flower(obj, p);
             }
             if self.nav.native
-                && (matches!(obj.node_type, 13 | 26 | 30 | 41)
+                && (matches!(obj.node_type, 12 | 13 | 26 | 30 | 41)
                     || (matches!(obj.node_type, 23 | 28) && obj.ladder_nav_coord1.0 == 1))
                 && let Some(bounds) = Self::object_bounds(p)
             {
@@ -4124,7 +4140,7 @@ impl ScnScene {
             if self.nav.native
                 && (matches!(
                     obj.node_type,
-                    5 | 7 | 8 | 11 | 13 | 15 | 16 | 19 | 22 | 23 | 24 | 26 | 28 | 29 | 30 | 31 | 33 | 34 | 40 | 41
+                    5 | 7 | 8 | 11 | 12 | 13 | 15 | 16 | 19 | 22 | 23 | 24 | 26 | 28 | 29 | 30 | 31 | 33 | 34 | 40 | 41
                 ) || (Self::walk_event_kind(self.nav.native, obj.node_type) && obj.sce_proc_id != 0))
             {
                 p.set_visible(obj.active != 0);
@@ -4144,6 +4160,9 @@ impl ScnScene {
         &self,
         obj: &crate::openpal3::loaders::scn_loader::ScnNode,
     ) -> Option<ComRc<IEntity>> {
+        if self.nav.native && obj.node_type == 12 && obj.name == "+0" {
+            return self.asset_mgr.load_snow_barrier(obj.index);
+        }
         if obj.node_type != 17 {
             return None;
         }

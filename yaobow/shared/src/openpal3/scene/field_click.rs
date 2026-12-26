@@ -16,7 +16,7 @@ pub(crate) enum ClickTarget {
 
 impl ScnScene {
     fn click_object(m: &Mechanism) -> bool {
-        (matches!(m.kind, 11 | 24 | 26 | 41) || m.can_interact_with_gate()
+        (matches!(m.kind, 11 | 12 | 24 | 26 | 41) || m.can_interact_with_gate()
             || m.can_use_switch() || m.can_board())
             && m.active && m.state.remaining != 0 && !m.pickup_claimed()
             && m.state.chest.as_ref().is_none_or(|c| matches!(c.phase, ChestPhase::Closed))
@@ -237,6 +237,14 @@ impl ScnScene {
         let kind = if let ClickTarget::Object(id) = target {
             let objects = self.mechanisms.borrow();
             let Some(m) = objects.iter().find(|m| m.id == id) else { return false };
+            if m.kind == 12 {
+                // Some of Longkui's targets extend past the usual stop
+                // radius (M24/5 #35). Test the same model envelope as F.
+                return horizontal <= 435. && self.get_root_object(id.into()).is_some_and(|e| {
+                    Self::in_interaction_range(&e, horizontal * horizontal)
+                        && self.barrier_reachable(m, from)
+                });
+            }
             // The M16 flower spans an otherwise unwalkable centre. Stay
             // within the native switch envelope and immediate-use range.
             if m.flower_switch {

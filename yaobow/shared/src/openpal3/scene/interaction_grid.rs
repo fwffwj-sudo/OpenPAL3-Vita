@@ -120,8 +120,8 @@ impl MechanismFloor {
 }
 
 impl Nav {
-    // 42ad40 -> 42a010. Type 26 uses the model as-is. Types 13, 28, 30 and 41 add
-    // 1.5 cells to both full dimensions. Type 23 doors add 2.5 cells.
+    // 42ad40 -> 42a010. Type 26 uses the model as-is. Doors add 2.5
+    // cells to each full dimension, other blockers add 1.5.
     pub(super) fn register_box(
         &self,
         node: &ScnNode,
@@ -133,7 +133,7 @@ impl Nav {
             return;
         };
         let extra = match node.node_type {
-            13 | 28 | 30 | 41 => 9.,
+            12 | 13 | 28 | 30 | 41 => 9.,
             23 => 15.,
             _ => 0.,
         };

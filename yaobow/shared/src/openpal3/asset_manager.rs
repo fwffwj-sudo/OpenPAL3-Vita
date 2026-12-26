@@ -721,6 +721,12 @@ impl AssetManager {
         self.basedata_path.join("EffectScn")
     }
 
+    pub(crate) fn load_snow_barrier(&self, index: u16) -> Option<ComRc<IEntity>> {
+        crate::openpal3::scene::build_snow_barrier(
+            &self.factory, &self.vfs, &self.effect_scn_root(), index,
+        )
+    }
+
     /// Build a PAL3 scene effect (candle / lamp / torch / fire) for the
     /// given effect id (`ScnNode::dw184[3]`). Returns the holder entity
     /// (flame attached) or the bare flame, or `None` for unknown ids.
