@@ -98,6 +98,9 @@ impl Case {
         let mut world = serde_json::to_value(PersistentState::new("OpenPAL3".into())).unwrap();
         world["money"] = 660.into();
         world["party"]["members"] = serde_json::to_value([false; 5]).unwrap();
+        // These traces start with explicit spell books, including empty ones.
+        // New-game spells and cast counts must not leak into the replay.
+        world["magic"]["learned"] = serde_json::json!([{}, {}, {}, {}, {}]);
         let mut actors = std::array::from_fn(|_| None);
         let mut slots = [None; ACTOR_SLOTS];
         let mut favor = [0; 5];
@@ -160,6 +163,9 @@ impl Case {
         }
         let mut state: PersistentState = serde_json::from_value(world).unwrap();
         for player in &self.actors {
+            for &id in &player.skills {
+                assert!(state.magic_mut().learn(player.role as i32, id, data));
+            }
             for &(id, uses, rank) in &player.spells {
                 assert_eq!(rank, 0);
                 assert!(state.magic_mut().learn(player.role as i32, id, data));
