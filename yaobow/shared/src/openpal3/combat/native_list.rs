@@ -203,7 +203,7 @@ impl ActiveTrial {
         };
         let mut c = native::hud_canvas(ui);
         let col = (0..source).filter(|&s| battle.actor(s).is_some()).count();
-        c.origin = c.pos(6. + native::STRIDE * col as f32, -panel.size[1] - 17.);
+        c.origin = c.pos(6. + native::column(col), -panel.size[1] - 17.);
         c.origin[0] = c.origin[0].min(ui.io().display_size[0] - panel.size[0] * c.scale);
         // The skill grid has six rows and no separate scrollbar gutter.
         let capacity = if skill { 6 } else { 5 };

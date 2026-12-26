@@ -102,6 +102,10 @@ impl BattleUi {
         }
     }
 
+    pub(super) fn in_formation(&self) -> bool {
+        matches!(self.selection, Selection::Formation { .. })
+    }
+
     pub(super) fn selected_source(&self) -> Option<usize> {
         self.source
     }
@@ -385,6 +389,7 @@ impl BattleUi {
                 formation_supported,
                 pad,
             )
+            && !self.in_formation()
         {
             return None;
         }
@@ -394,14 +399,13 @@ impl BattleUi {
                 self.selection,
                 Selection::AttackTarget | Selection::Recovery | Selection::PartyAction { .. }
             ) {
-                let c = native::hud_canvas(ui);
                 let col = (0..source)
                     .filter(|&s| commands.battle().actor(s).is_some())
                     .count();
                 if ui.is_mouse_clicked(imgui::MouseButton::Right)
                     || (ui.is_mouse_clicked(imgui::MouseButton::Left)
                         && !ui.io().want_capture_mouse
-                        && c.hit(ui, col as f32 * native::STRIDE, 0., 207., 99.))
+                        && native::portrait_hit(ui, col))
                 {
                     self.back(commands);
                     return None;
@@ -420,9 +424,19 @@ impl BattleUi {
                 return None;
             }
         }
+        let col = (0..self.source.unwrap_or(0))
+            .filter(|&s| commands.battle().actor(s).is_some())
+            .count();
+        if self.in_formation() && (ui.is_mouse_clicked(imgui::MouseButton::Right)
+            || (native && ui.is_mouse_clicked(imgui::MouseButton::Left)
+                && !ui.io().want_capture_mouse && native::portrait_hit(ui, col)))
+        {
+            self.close_formation(commands);
+            return None;
+        }
         let page = art
             .as_deref()
-            .and_then(|a| native::Page::new(a, ui, self.selection));
+            .and_then(|a| native::Page::new(a, ui, self.selection, col));
         let _border = page.map(|_| ui.push_style_var(imgui::StyleVar::WindowBorderSize(0.)));
         let window = ui
             .window("PAL3 battle commands")
@@ -535,7 +549,7 @@ impl BattleUi {
                     } else {
                         "确定换阵##formation"
                     };
-                    if page.map_or_else(|| ui.button(label), |p| p.footer(ui, label))
+                    if page.map_or_else(|| ui.button(label), |p| p.lineup_exit(ui))
                         || self.submenu.item(ui, 6, self.pending.is_none())
                     {
                         self.close_formation(commands);
@@ -1340,7 +1354,7 @@ mod tests {
             panel.selection,
             Selection::Formation { held: None, .. }
         ));
-        click([665., 315.], &mut panel);
+        click([161.25, 467.], &mut panel);
         assert!(matches!(
             panel.selection,
             Selection::Formation { held: Some(0), .. }
@@ -1348,21 +1362,21 @@ mod tests {
         // The center is occupied. Each elemental medallion must point
         // at its stored slot, even if the arena uses a rotated grid.
         for (i, pos) in [
-            [669., 378.],
-            [616., 341.],
-            [698., 282.],
-            [636., 282.],
-            [719., 341.],
+            [162., 503.],
+            [129., 478.],
+            [182., 440.],
+            [141., 441.],
+            [195., 478.],
         ]
         .into_iter()
         .enumerate()
         {
             if i != 0 {
-                click([665., 315.], &mut panel);
+                click([161.25, 467.], &mut panel);
             }
             assert_eq!(click(pos, &mut panel), Some((0, 0, i as u8 + 1)));
         }
-        click([561., 436.], &mut panel);
+        click([97., 390.], &mut panel);
         assert!(panel.selection == Selection::Command);
         click([155., 456.], &mut panel);
         assert!(matches!(panel.selection, Selection::Protection { .. }));

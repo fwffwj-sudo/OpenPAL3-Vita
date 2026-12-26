@@ -21,7 +21,19 @@ pub(in crate::openpal3::combat) fn hud_canvas(ui: &Ui) -> Canvas {
     }
 }
 
-pub(in crate::openpal3::combat) const STRIDE: f32 = 212.;
+// The sword meter extends the first frame only. Use the same boundaries
+// for the portraits, their click targets and every attached subpage.
+pub(in crate::openpal3::combat) fn column(col: usize) -> f32 {
+    if col == 0 {
+        0.
+    } else {
+        207. + 196. * (col - 1) as f32
+    }
+}
+
+pub(super) fn portrait_hit(ui: &Ui, col: usize) -> bool {
+    hud_canvas(ui).hit(ui, column(col), 0., column(col + 1) - column(col), 99.)
+}
 const BUTTONS: [(&str, &str, f32, f32); 10] = [
     ("attack", "击", 76., 76.),
     ("magic", "术", 21., 76.),
@@ -79,7 +91,7 @@ impl BattleUi {
             let Some(actor) = battle.actor(slot) else {
                 continue;
             };
-            let x = col as f32 * STRIDE;
+            let x = column(col);
             col += 1;
             let first = slot == 0;
             let Some(panel) = tile(
@@ -155,7 +167,7 @@ impl BattleUi {
                 && !resolving
                 && idle[slot]
                 && next == Some(slot)
-                && c.hit(ui, x, 0., 207., 99.)
+                && portrait_hit(ui, col - 1)
                 && ui.is_mouse_clicked(imgui::MouseButton::Left)
                 && !ui.io().want_capture_mouse
             {
@@ -242,7 +254,7 @@ impl BattleUi {
         let col = (0..source)
             .filter(|&s| commands.battle().actor(s).is_some())
             .count();
-        let (x, y) = (9. + STRIDE * col as f32, -173.);
+        let (x, y) = (9. + column(col), -173.);
         // Resolve both input paths before painting. A newly opened list
         // takes the wheel's place in this very frame.
         let mut images = [None; BUTTONS.len()];
@@ -383,11 +395,14 @@ impl BattleUi {
 pub(super) struct Page<'a> {
     assets: &'a AssetManager,
     panel: Tile,
+    lineup: bool,
     canvas: Canvas,
 }
 
 impl<'a> Page<'a> {
-    pub(super) fn new(assets: &'a AssetManager, ui: &Ui, selection: Selection) -> Option<Self> {
+    pub(super) fn new(
+        assets: &'a AssetManager, ui: &Ui, selection: Selection, col: usize,
+    ) -> Option<Self> {
         let key = match selection {
             Selection::Tactics(_) => "ai",
             Selection::Formation { .. } => "lineup",
@@ -396,10 +411,16 @@ impl<'a> Page<'a> {
         };
         let panel = tile(assets, &format!("control/{key}/back"))?;
         let mut canvas = Canvas::new(ui);
-        canvas.origin = canvas.pos(782. - panel.size[0], 424. - panel.size[1]);
+        if key == "lineup" {
+            canvas = hud_canvas(ui);
+            canvas.origin = canvas.pos(column(col) + 9., -254.);
+        } else {
+            canvas.origin = canvas.pos(782. - panel.size[0], 424. - panel.size[1]);
+        }
         Some(Self {
             assets,
             panel,
+            lineup: key == "lineup",
             canvas,
         })
     }
@@ -409,7 +430,7 @@ impl<'a> Page<'a> {
             c.pos(-4., -4.),
             [
                 (self.panel.size[0] + 8.) * c.scale,
-                (self.panel.size[1] + 61.) * c.scale,
+                (self.panel.size[1] + if self.lineup { 8. } else { 61. }) * c.scale,
             ],
         )
     }
@@ -516,12 +537,12 @@ impl<'a> Page<'a> {
         // Stored slots are water, fire, wind, thunder, earth, center.
         // These are the medallions printed on lineup/back, not arena cells.
         let [x, y] = [
-            [120., 196.],
-            [67., 159.],
-            [149., 100.],
-            [87., 100.],
-            [170., 159.],
-            [117., 133.],
+            [123., 198.5],
+            [69., 158.5],
+            [155., 97.5],
+            [88., 99.5],
+            [175., 158.5],
+            [121., 140.5],
         ][i];
         let key = occupant.map_or_else(String::new, |s| {
             format!("lineup/{}{}", ROLES[s], if enabled { "" } else { "_d" })
@@ -560,6 +581,13 @@ impl<'a> Page<'a> {
         }
         clicked
     }
+    // The blue and gold tabs are both baked into Lineup/back.
+    pub(super) fn lineup_exit(self, ui: &Ui) -> bool {
+        let c = self.canvas;
+        ui.set_cursor_screen_pos(c.origin);
+        ui.invisible_button("##lineup-back", [60. * c.scale, 52. * c.scale])
+    }
+
     pub(super) fn footer(self, ui: &Ui, label: &str) -> bool {
         let c = self.canvas;
         let pos = c.pos(8., self.panel.size[1] + 4.);
