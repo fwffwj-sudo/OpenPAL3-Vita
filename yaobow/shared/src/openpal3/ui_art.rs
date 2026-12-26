@@ -107,6 +107,17 @@ impl Tile {
             .build();
     }
 
+    pub fn crop(self, x: f32, y: f32, w: f32, h: f32) -> Self {
+        let [u, v, s, t] = self.uv;
+        let dx = (s - u) / self.size[0];
+        let dy = (t - v) / self.size[1];
+        Self {
+            id: self.id,
+            size: [w, h],
+            uv: [u + x * dx, v + y * dy, u + (x + w) * dx, v + (y + h) * dy],
+        }
+    }
+
     pub fn fraction(mut self, value: f32) -> Self {
         let f = value.clamp(0., 1.);
         self.uv[2] = self.uv[0] + (self.uv[2] - self.uv[0]) * f;
