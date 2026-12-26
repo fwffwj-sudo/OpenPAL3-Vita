@@ -1,0 +1,548 @@
+//! The three combat panels already contain the headers, grid and status strip.
+//! Positions below are relative to the alpha-trimmed panel, in original pixels.
+use super::super::ui::{aim, native};
+use super::*;
+use imgui::MouseButton::Left;
+
+const PITCH: f32 = 19.;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct Choice {
+    page: usize,
+    pub(super) id: u32,
+    pub(super) target: Option<usize>,
+}
+
+struct Row<'a> {
+    id: u32,
+    page: usize,
+    name: &'a str,
+    description: &'a str,
+    amount: i32,
+    rank: u8,
+    uses: u8,
+    mask: [bool; ACTOR_SLOTS],
+    group: bool,
+    enabled: bool,
+}
+
+impl Row<'_> {
+    fn choices(&self) -> impl Iterator<Item = Choice> + '_ {
+        let single = (0..ACTOR_SLOTS)
+            .filter(|&s| !self.group && self.mask[s])
+            .map(Some);
+        self.group
+            .then_some(None)
+            .into_iter()
+            .chain(single)
+            .filter(|_| self.enabled)
+            .map(|target| Choice {
+                page: self.page,
+                id: self.id,
+                target,
+            })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Hit {
+    Tab(usize),
+    Scroll(i32),
+    Thumb,
+    Row(u32),
+    Actor(Choice),
+}
+
+#[derive(Default)]
+pub(super) struct List {
+    pub(super) tab: Option<usize>,
+    pub(super) offset: usize,
+    pub(super) focus: Option<Choice>,
+    pressed: Option<(Hit, f32)>,
+}
+
+// Use a bounded single line, including at 960 x 544 where the normal game
+// font would be taller than a cell. Keep the same face as the rest of PAL3.
+fn text(ui: &Ui, c: Canvas, x: f32, y: f32, width: f32, label: &str, enabled: bool) {
+    let size = 17. * c.scale;
+    let [l, t] = c.pos(x, y);
+    let clip = imgui::sys::ImVec4 {
+        x: l,
+        y: t,
+        z: l + width * c.scale,
+        w: t + PITCH * c.scale,
+    };
+    let size = size
+        .min(width * c.scale * ui.current_font_size() / ui.calc_text_size(label)[0].max(1.))
+        .max(11. * c.scale);
+    // Both pointers delimit this live UTF-8 slice; ImGui copies glyph vertices
+    // into the current frame, as for the ending cards.
+    unsafe {
+        imgui::sys::ImDrawList_AddText_FontPtr(
+            imgui::sys::igGetBackgroundDrawList_Nil(),
+            imgui::sys::igGetFont(),
+            size,
+            imgui::sys::ImVec2 {
+                x: l,
+                y: t + (PITCH * c.scale - size) * 0.5,
+            },
+            if enabled { 0xff060403 } else { 0xff706763 },
+            label.as_ptr().cast(),
+            label.as_ptr().add(label.len()).cast(),
+            0.,
+            &clip,
+        );
+    }
+}
+
+fn short_hint(description: &str) -> &str {
+    description
+        .rsplit('$')
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .and_then(|s| s.lines().next())
+        .unwrap_or_default()
+}
+
+struct Panel<'a> {
+    group: &'a str,
+    tabs: &'a [&'a str],
+    panel: crate::openpal3::ui_art::Tile,
+    c: Canvas,
+    rows: Vec<Row<'a>>,
+    capacity: usize,
+    bar_x: f32,
+    bottom: f32,
+}
+
+const TOP: f32 = 80.;
+fn tab_x(i: usize) -> f32 {
+    40. + 32. * i as f32
+}
+
+impl ActiveTrial {
+    pub(super) fn draw_native_list(
+        &mut self,
+        state: &GlobalState,
+        ui: &Ui,
+        pad: &TrialInput,
+        first: bool,
+    ) -> bool {
+        let (source, group, tabs): (_, _, &[&str]) = if let Some(s) = self.host.trial_item_source()
+        {
+            (s, "item", &["recover", "attack", "treasure"])
+        } else if let Some((s, skill)) = self.host.trial_party_action_source() {
+            if skill {
+                (s, "skill", &["skill"])
+            } else {
+                (
+                    s,
+                    "magic",
+                    &["water", "fire", "thunder", "wind", "earth", "double"],
+                )
+            }
+        } else {
+            return false;
+        };
+        let assets = state.asset_mgr();
+        let Some(panel) = tile(&assets, &format!("control/{group}list/{group}panel")) else {
+            return false;
+        };
+        let item = group == "item";
+        let skill = group == "skill";
+        let data = assets.stats_data();
+        let battle = self.host.commands().battle();
+        let rows: Vec<_> = if item {
+            battle
+                .party_item_rows(&data)
+                .into_iter()
+                .map(|r| {
+                    let def = r.item;
+                    let mask = battle.party_item_targets(source, def).unwrap_or_default();
+                    Row {
+                        id: def.id,
+                        page: r.page,
+                        name: &def.name,
+                        description: &def.description,
+                        amount: r.remaining.map(i32::from).unwrap_or(r.count),
+                        rank: 0,
+                        uses: 0,
+                        group: matches!(def.use_scope, 2 | 4),
+                        mask,
+                        enabled: r.enabled
+                            && r.count > 0
+                            && mask.contains(&true)
+                            && battle.item_bag.usable_item(def.id)
+                            && self.host.has_party_spell_timing(def.id),
+                    }
+                })
+                .collect()
+        } else {
+            battle
+                .party_spell_rows(&data, state.persistent_state().magic(), source, skill)
+                .into_iter()
+                .map(|r| {
+                    let def = r.spell;
+                    let mask = battle.manual_spell_targets(def);
+                    Row {
+                        id: def.id,
+                        page: r.page,
+                        name: &def.name,
+                        description: &def.description,
+                        amount: if skill { def.qi_cost } else { def.mp_cost },
+                        rank: r.rank,
+                        uses: r.uses,
+                        group: matches!(def.target_mode, 2 | 4),
+                        mask,
+                        enabled: r.enabled
+                            && mask.contains(&true)
+                            && self.host.has_party_spell_timing(def.id),
+                    }
+                })
+                .collect()
+        };
+        let mut c = native::hud_canvas(ui);
+        let col = (0..source).filter(|&s| battle.actor(s).is_some()).count();
+        c.origin = c.pos(6. + native::STRIDE * col as f32, -panel.size[1] - 17.);
+        c.origin[0] = c.origin[0].min(ui.io().display_size[0] - panel.size[0] * c.scale);
+        // The skill grid has six rows and no separate scrollbar gutter.
+        let capacity = if skill { 6 } else { 5 };
+        let view = Panel {
+            group,
+            tabs,
+            panel,
+            c,
+            rows,
+            capacity,
+            bar_x: if skill { 224. } else { 225. },
+            bottom: TOP + PITCH * capacity as f32,
+        };
+        let list = &mut self.native_list;
+        let tab = *list
+            .tab
+            .get_or_insert_with(|| view.rows.first().map_or(0, |r| r.page));
+        let hit = if first || ui.io().want_capture_mouse {
+            None
+        } else {
+            view.hit(ui, self.host.arena(), list, tab)
+        };
+        if let Some(focus) = view.input(ui, list, tab, hit, pad, first)
+            && let Some(row) = view
+                .rows
+                .iter()
+                .find(|r| r.id == focus.id && r.page == focus.page)
+        {
+            let result = if item {
+                self.host
+                    .use_trial_item(data.item(row.id).unwrap(), focus.target)
+            } else {
+                let targets = focus
+                    .target
+                    .map_or(SpellTargets::Group(row.mask), SpellTargets::Single);
+                self.host
+                    .use_trial_party_spell(data.magic(row.id).unwrap(), row.rank, targets)
+            };
+            match result {
+                Ok(()) => {
+                    list.focus = None;
+                    return true;
+                }
+                Err(e) => log::warn!("PAL3 {group} {} rejected: {e:?}", row.id),
+            }
+        }
+        if let Some(slot) = list.focus.and_then(|f| f.target).filter(|&s| s != source) {
+            self.host
+                .command_ui()
+                .actor_marker(ui, self.host.commands(), self.host.arena(), slot);
+        }
+        view.paint(ui, &assets, list, hit);
+        true
+    }
+}
+
+impl Panel<'_> {
+    fn visible(&self, tab: usize, offset: usize) -> impl Iterator<Item = &Row<'_>> {
+        self.rows
+            .iter()
+            .filter(move |r| r.page == tab)
+            .skip(offset)
+            .take(self.capacity)
+    }
+
+    fn limit(&self, tab: usize) -> usize {
+        self.rows
+            .iter()
+            .filter(|r| r.page == tab)
+            .count()
+            .saturating_sub(self.capacity)
+    }
+
+    fn inside(&self, ui: &Ui) -> bool {
+        self.c
+            .hit(ui, 0., 0., self.panel.size[0], self.panel.size[1])
+    }
+
+    fn thumb_y(&self, tab: usize, offset: usize) -> f32 {
+        let fraction = offset as f32 / self.limit(tab).max(1) as f32;
+        TOP + 15. + fraction * (self.bottom - TOP - 58.)
+    }
+
+    fn hit(&self, ui: &Ui, arena: &BattleArena, list: &List, tab: usize) -> Option<Hit> {
+        let c = self.c;
+        let bar_x = self.bar_x;
+        let bottom = self.bottom;
+        let y = (ui.io().mouse_pos[1] - c.origin[1]) / c.scale;
+        // Include the two ends of the 26px thumb that extend out of the
+        // 16px gutter. A drag starting there must not select the row below.
+        if self.group != "skill" && c.hit(ui, bar_x - 5., self.thumb_y(tab, list.offset), 26., 28.)
+        {
+            return Some(Hit::Thumb);
+        }
+        let mut hit = None;
+        for i in 0..self.tabs.len() {
+            if c.hit(ui, tab_x(i), 29., 30., 30.) {
+                hit = Some(Hit::Tab(i));
+            }
+        }
+        if self.group != "skill" && c.hit(ui, bar_x, TOP, 16., bottom - TOP) {
+            hit = Some(if y < TOP + 15. {
+                Hit::Scroll(-1)
+            } else if y >= bottom - 15. {
+                Hit::Scroll(1)
+            } else {
+                Hit::Thumb
+            });
+        }
+        for (i, row) in self.visible(tab, list.offset).enumerate() {
+            if c.hit(ui, 30., TOP + i as f32 * PITCH, bar_x - 30., PITCH) {
+                hit = Some(Hit::Row(row.id));
+            }
+        }
+        if !self.inside(ui)
+            && let Some(choice) = list.focus
+            && let Some(row) = self
+                .rows
+                .iter()
+                .find(|r| r.page == choice.page && r.id == choice.id && r.enabled && !r.group)
+            && let Some(slot) = aim::hovered(ui, arena, (0..ACTOR_SLOTS).filter(|&s| row.mask[s]))
+        {
+            hit = Some(Hit::Actor(Choice {
+                target: Some(slot),
+                ..choice
+            }));
+        }
+        hit
+    }
+
+    fn input(
+        &self,
+        ui: &Ui,
+        list: &mut List,
+        tab: usize,
+        hit: Option<Hit>,
+        pad: &TrialInput,
+        first: bool,
+    ) -> Option<Choice> {
+        let prev = list.focus;
+        let old_offset = list.offset;
+        let limit = self.limit(tab);
+        let inside = self.inside(ui);
+        let y = (ui.io().mouse_pos[1] - self.c.origin[1]) / self.c.scale;
+        let mut step =
+            if !first && inside && !ui.io().want_capture_mouse && ui.io().mouse_wheel != 0. {
+                -(ui.io().mouse_wheel.signum() as i32)
+            } else {
+                0
+            };
+        let mut click = None;
+        if ui.is_mouse_clicked(Left) {
+            list.pressed = hit.map(|h| (h, y));
+        }
+        let drag = matches!(list.pressed, Some((Hit::Thumb, _)));
+        if ui.is_mouse_released(Left)
+            && let Some((start, from)) = list.pressed.take()
+        {
+            if matches!(start, Hit::Row(_)) && (from - y).abs() >= PITCH {
+                step += (from - y).signum() as i32;
+            } else if hit == Some(start) {
+                click = Some(start);
+            }
+        }
+        let mut next = tab;
+        if let Some(Hit::Tab(i)) = click {
+            next = i;
+            list.offset = 0;
+        }
+        if let Some(Hit::Scroll(delta)) = click {
+            step += delta;
+        }
+        if drag {
+            let frac = ((y - TOP - 28.) / (self.bottom - TOP - 56.)).clamp(0., 1.);
+            list.offset = (frac * limit as f32).round() as usize;
+        } else {
+            list.offset = list.offset.saturating_add_signed(step as isize).min(limit);
+        }
+        // Up/down traverse pages and then the next populated category.
+        // Left/right cycle usable (row, target) pairs on the visible page.
+        if !first && pad.page != 0 {
+            if pad.page > 0 && list.offset < limit {
+                list.offset = (list.offset + self.capacity).min(limit);
+            } else if pad.page < 0 && list.offset > 0 {
+                list.offset = list.offset.saturating_sub(self.capacity);
+            } else {
+                for n in 1..self.tabs.len() {
+                    let i = (tab as i32 + n as i32 * pad.page).rem_euclid(self.tabs.len() as i32)
+                        as usize;
+                    if self.rows.iter().any(|r| r.page == i) {
+                        next = i;
+                        list.offset = 0;
+                        break;
+                    }
+                }
+            }
+        }
+        list.tab = Some(next);
+        let changed = first
+            || next != tab
+            || list.offset != old_offset
+            || pad.page != 0
+            || step != 0
+            || drag
+            || matches!(click, Some(Hit::Tab(_)));
+        let choices: Vec<_> = self
+            .visible(next, list.offset)
+            .flat_map(|r| r.choices())
+            .collect();
+        let old = prev.and_then(|v| choices.iter().position(|&c| c == v));
+        list.focus = if changed || choices.is_empty() {
+            choices.first().copied()
+        } else {
+            let index =
+                (old.unwrap_or(0) as i32 + pad.target_step).rem_euclid(choices.len() as i32);
+            Some(choices[index as usize])
+        };
+        if !changed
+            && pad.target_step == 0
+            && (ui.io().mouse_delta != [0., 0.] || ui.is_mouse_clicked(Left) || click.is_some())
+        {
+            match hit {
+                Some(Hit::Row(id)) if list.focus.is_none_or(|f| f.id != id) => {
+                    list.focus = choices.iter().find(|v| v.id == id).copied()
+                }
+                Some(Hit::Actor(v)) if choices.contains(&v) => list.focus = Some(v),
+                _ => {}
+            }
+        }
+        if (changed && !drag) || pad.target_step != 0 {
+            list.pressed = None;
+        }
+        let confirm = old.is_some() && prev == list.focus && pad.confirm;
+        list.focus.filter(|&focus| {
+            !changed
+                && pad.target_step == 0
+                && (confirm
+                    || click == Some(Hit::Actor(focus))
+                    || (focus.target.is_none() && click == Some(Hit::Row(focus.id))))
+        })
+    }
+
+    fn paint(
+        &self,
+        ui: &Ui,
+        assets: &crate::openpal3::asset_manager::AssetManager,
+        list: &List,
+        hit: Option<Hit>,
+    ) {
+        let Some(next) = list.tab else { return };
+        let (group, tabs, panel, c, bar_x, bottom) = (
+            self.group,
+            self.tabs,
+            self.panel,
+            self.c,
+            self.bar_x,
+            self.bottom,
+        );
+        let skill = group == "skill";
+        let item = group == "item";
+        let _font = radiance::imgui::game_font(radiance::imgui::GameFontSize::SMALL)
+            .map(|font| ui.push_font(font));
+        c.paint(ui, panel, 0., 0.);
+        for (i, key) in tabs.iter().enumerate() {
+            let selected = next == i || hit == Some(Hit::Tab(i));
+            let frame = usize::from(selected);
+            if let Some(icon) = tile(assets, &format!("control/{group}list/{key}{frame}")) {
+                c.paint(ui, icon, tab_x(i), if selected { 29. } else { 30. });
+            }
+        }
+        if !skill {
+            let thumb_y = self.thumb_y(next, list.offset);
+            for (base, x, y, hit_id) in [
+                // The dark track is baked into the panel. Sprite 3 is solid orange.
+                (4, bar_x, TOP, Some(Hit::Scroll(-1))),
+                (7, bar_x, bottom - 15., Some(Hit::Scroll(1))),
+                (0, bar_x - 5., thumb_y, Some(Hit::Thumb)),
+            ] {
+                let frame = if hit_id.is_some() && hit == hit_id {
+                    1 + usize::from(ui.is_mouse_down(Left))
+                } else {
+                    0
+                };
+                if let Some(pic) = tile(
+                    assets,
+                    &format!("control/scrollbar/scrollbar{}", base + frame),
+                ) {
+                    pic.paint(
+                        &ui.get_background_draw_list(),
+                        c.pos(x, y),
+                        pic.size.map(|v| v * c.scale),
+                    );
+                }
+            }
+        }
+        for (i, row) in self.visible(next, list.offset).enumerate() {
+            let y = TOP + PITCH * i as f32;
+            let selected = list.focus.is_some_and(|f| f.id == row.id);
+            if selected && let Some(pic) = tile(assets, "control/itemlist/selpic") {
+                pic.paint(
+                    &ui.get_background_draw_list(),
+                    c.pos(31., y),
+                    [(bar_x - 31.) * c.scale, PITCH * c.scale],
+                );
+            }
+            let (name_end, cost_x, cost_end) = if item || skill {
+                (178., 197., 223.)
+            } else {
+                (124., 133., 161.)
+            };
+            text(ui, c, 48., y, name_end - 48., row.name, row.enabled);
+            text(
+                ui,
+                c,
+                cost_x,
+                y,
+                cost_end - cost_x,
+                &row.amount.to_string(),
+                row.enabled,
+            );
+            if group == "magic" {
+                text(
+                    ui,
+                    c,
+                    171.,
+                    y,
+                    52.,
+                    &format!("{} / {}", row.rank, row.uses),
+                    row.enabled,
+                );
+            }
+            if selected
+                || (list.focus.is_none()
+                    && (hit == Some(Hit::Row(row.id))
+                        || (i == 0 && !matches!(hit, Some(Hit::Row(_))))))
+            {
+                let hint = short_hint(row.description);
+                text(ui, c, 44., bottom + 1., bar_x - 36., hint, true);
+            }
+        }
+    }
+}

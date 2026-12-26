@@ -112,8 +112,13 @@ fn glow(assets: &AssetManager, name: &str) -> Option<image::RgbaImage> {
     let mut image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Dds)
         .ok()?
         .to_rgba8();
+    additive_alpha(&mut image, name == "save");
+    Some(image)
+}
+
+fn additive_alpha(image: &mut image::RgbaImage, save: bool) {
     for pixel in image.pixels_mut() {
-        if name == "save" {
+        if save {
             pixel[1] = (pixel[1] as u16 * 5 / 4).min(255) as u8;
             pixel[0] = (pixel[0] as u16 * 3 / 2).min(255) as u8;
         }
@@ -128,7 +133,6 @@ fn glow(assets: &AssetManager, name: &str) -> Option<image::RgbaImage> {
         }
         pixel[3] = (light * a as u16 / 255) as u8;
     }
-    Some(image)
 }
 
 fn load_visible(assets: &AssetManager, name: &str) -> Option<image::RgbaImage> {
@@ -136,9 +140,13 @@ fn load_visible(assets: &AssetManager, name: &str) -> Option<image::RgbaImage> {
         .vfs()
         .read_to_end(format!("/basedata/basedata/ui/{name}.tga"))
         .ok()?;
-    let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Tga)
+    let mut image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Tga)
         .ok()?
         .to_rgba8();
+    // RGB-only highlight. Black is the additive identity, not a row fill.
+    if name == "combat/control/itemlist/selpic" {
+        additive_alpha(&mut image, false);
+    }
     let (mut left, mut top) = image.dimensions();
     let (mut right, mut bottom) = (0, 0);
     for (x, y, p) in image.enumerate_pixels() {
