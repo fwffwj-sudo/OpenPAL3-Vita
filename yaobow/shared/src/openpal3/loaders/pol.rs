@@ -10,10 +10,10 @@ use radiance::rendering::{
     Pal3GeomMaterialDef, SimpleMaterialDef,
 };
 use radiance::scene::CoreEntity;
-#[cfg(target_os = "vita")]
 use radiance::rendering::{ShaderProgram, TextureDef};
+use std::{collections::HashMap, sync::Arc};
 #[cfg(target_os = "vita")]
-use std::{collections::{HashMap, HashSet}, sync::Arc, time::{Duration, Instant}};
+use std::{collections::HashSet, time::{Duration, Instant}};
 use std::io::BufReader;
 use std::{
     path::{Path, PathBuf},
@@ -111,6 +111,7 @@ fn load_pol_model<P: AsRef<Path>>(
     let pol = read_pol(&mut reader)?;
     let bounds = model_bounds(&pol);
     let mut geometries = vec![];
+    let mut lightmaps = HashMap::new();
     for mesh in &pol.meshes {
         for material in &mesh.material_info {
             // Single-texture POL surfaces carry no baked lightmap, so — like
@@ -123,7 +124,7 @@ fn load_pol_model<P: AsRef<Path>>(
             let geometry = create_geometry(
                 &mesh.vertices,
                 &material.triangles,
-                load_material(&material, vfs, path.as_ref()),
+                load_material(&material, vfs, path.as_ref(), &mut lightmaps),
                 lit,
             );
 
@@ -213,7 +214,7 @@ impl DeferredGroundPol {
         let budget = Duration::from_millis(if self.total >= 600 { 65 } else { 40 });
         while let Some((vertices, material)) = self.pending.pop_front() {
             let definition = if material.texture_count == 1 {
-                load_material(&material, vfs, &self.path)
+                load_material(&material, vfs, &self.path, &mut self.lightmap_textures)
             } else {
                 let directory = self.path.parent().unwrap_or_else(|| Path::new(""));
                 let textures = material
@@ -309,14 +310,7 @@ pub(crate) fn load_battle_weapon(
     texture: &str,
 ) -> anyhow::Result<Vec<Geometry>> {
     let pol = read_pol(&mut BufReader::new(vfs.open(model)?))?;
-    let texture = Path::new(texture);
-    let dds = texture.with_extension("dds");
-    let texture = if vfs.open(&dds).is_ok() {
-        &dds
-    } else {
-        texture
-    };
-    let reader = vfs.open(texture)?;
+    let (texture, reader) = open_texture(vfs, Path::new(texture))?;
     let material = Pal3ActorMaterialDef::create(texture.to_str().unwrap(), |_| Some(reader));
     let mut geometries = Vec::new();
     for mesh in &pol.meshes {
@@ -342,45 +336,51 @@ pub(crate) fn load_battle_weapon(
     Ok(geometries)
 }
 
-fn load_material<P: AsRef<Path>>(material: &PolMaterialInfo, vfs: &MiniFs, path: P) -> MaterialDef {
-    let texture_paths: Vec<PathBuf> = material
-        .texture_names
-        .iter()
-        .map(|name| {
-            let name = &name.as_str().unwrap();
-            let mut model_dir = path.as_ref().to_owned();
-            model_dir.pop();
-            let dds_name = PathBuf::from(name).with_extension("dds");
-            let dds_path = model_dir.join(dds_name);
-            if vfs.open(&dds_path).is_ok() {
-                dds_path
-            } else {
-                model_dir.join(name)
-            }
-        })
-        .collect();
-
-    let blend = pol_blend(material);
-
-    if texture_paths.len() == 1 {
-        // No baked lightmap: shade dynamically from the scene `.lgt` lights
-        // (matches the original engine, which lit these placed props/surfaces
-        // with the D3D scene lights). `create_geometry` supplies normals.
-        Pal3GeomMaterialDef::create(texture_paths[0].to_str().unwrap(), |name| {
-            vfs.open(name).ok()
-        })
-        .with_blend(blend)
-    } else {
-        let textures: Vec<_> = texture_paths.iter().map(|p| p.to_str().unwrap()).collect();
-        pol_lightmap_material(
-            LightMapMaterialDef::create(textures, |name| {
-                PathBuf::from(name)
-                    .file_stem()
-                    .and_then(|_| vfs.open(name).ok())
-            }),
-            blend,
-        )
+// A VFS open on a compressed CPK already reads and decompresses the file.
+// Keep the reader used for DDS selection instead of probing then reopening.
+fn open_texture(vfs: &MiniFs, path: &Path) -> std::io::Result<(PathBuf, mini_fs::File)> {
+    let dds = path.with_extension("dds");
+    match vfs.open(&dds) {
+        Ok(file) => Ok((dds, file)),
+        Err(_) if dds != path => Ok((path.to_owned(), vfs.open(path)?)),
+        Err(e) => Err(e),
     }
+}
+
+fn load_material(
+    material: &PolMaterialInfo,
+    vfs: &MiniFs,
+    path: &Path,
+    lightmaps: &mut HashMap<PathBuf, Arc<TextureDef>>,
+) -> MaterialDef {
+    let dir = path.parent().unwrap_or_else(|| Path::new(""));
+    let blend = pol_blend(material);
+    if material.texture_names.len() == 1 {
+        let original = dir.join(material.texture_names[0].as_str().unwrap());
+        let (key, reader) = open_texture(vfs, &original)
+            .map(|(key, file)| (key, Some(file)))
+            .unwrap_or((original, None));
+        return Pal3GeomMaterialDef::create(key.to_str().unwrap(), |_| reader).with_blend(blend);
+    }
+
+    // Material order, channel order, UVs and alpha policy are unchanged.
+    // The table lives only while building this model.
+    let textures = material.texture_names.iter().map(|name| {
+        let path = dir.join(name.as_str().unwrap());
+        lightmaps.entry(path.clone()).or_insert_with(|| {
+            let (key, reader) = open_texture(vfs, &path)
+                .map(|(key, file)| (key, Some(file)))
+                .unwrap_or((path, None));
+            LightMapMaterialDef::load_texture(key.to_str().unwrap(), || reader)
+        }).clone()
+    }).collect();
+    pol_lightmap_material(
+        MaterialDef::builder(ShaderProgram::TexturedLightmap)
+            .debug_name("lightmap_material")
+            .textures(textures)
+            .build(),
+        blend,
+    )
 }
 
 fn pol_blend(material: &PolMaterialInfo) -> BlendMode {

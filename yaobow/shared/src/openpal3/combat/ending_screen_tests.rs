@@ -150,12 +150,15 @@ fn run_m02(w: u32, h: u32, skip: bool) {
             assert_eq!(frame > 0, w == 960);
             assert!(adventure.visible());
             entered = true;
+            let arena_reads = files.iter().filter(|p| p.replace('\\', "/").contains("/cbscene/z08/")).count();
+            eprintln!("M02 entry VFS calls={} arena={arena_reads} frames={frame}", files.len());
             for key in ["305/z1.mv3", "305/z3.mv3", "305/b.mv3", "305/g.mv3"] {
                 let opens = files.iter()
                     .filter(|p| p.replace('\\', "/").ends_with(key)).count();
                 assert!(opens <= 1, "reopened shared clip {key} {opens} times");
             }
             for key in [
+                "m02_1_08.dds",
                 "flexcam.dat",
                 "lang.txt",
                 "wd020.wav",
