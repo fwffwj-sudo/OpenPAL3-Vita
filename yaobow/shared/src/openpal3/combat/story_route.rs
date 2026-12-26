@@ -252,6 +252,16 @@ fn sword_route(assets: &Rc<AssetManager>, ui: &Rc<UiManager>, pick: Key, win: bo
 #[test]
 #[ignore = "requires original PAL3_ASSET_PATH and desktop ImGui"]
 fn shipped_story_default_dispatches_all_43_calls_and_waits() {
+    check_shipped_story_calls(false);
+}
+
+#[test]
+#[ignore = "requires original PAL3_ASSET_PATH and desktop ImGui"]
+fn shipped_story_rooms_finish_all_43_battles_and_resume() {
+    check_shipped_story_calls(true);
+}
+
+fn check_shipped_story_calls(complete: bool) {
     with_scene_assets(|assets, ui| {
         #[rustfmt::skip]
         let cases = [
@@ -300,19 +310,62 @@ fn shipped_story_default_dispatches_all_43_calls_and_waits() {
             ("Q09", 1003, 1870, [0, 7370, 0, 7370, 7370, 0]),
         ];
         assert_eq!(cases.len(), 43);
-        // Hold terrain constant to exercise every enemy setup independently
-        // of route staging. The ending test above changes scenes as well.
+        // Keep the dispatch test on fixed terrain. The longer check loads
+        // the field associated with the instruction and runs to settlement.
+        // Neither reproduces the party makeup or walking route for each fight.
         for (name, pid, offset, enemies) in cases {
-            eprintln!("Checking {name}/{pid}+{offset}");
+            let (map, room) = if complete {
+                let room = match (name, pid) {
+                    ("m02" | "m03", _) | ("m15", 1001) => "1",
+                    ("m08", _) => "1b",
+                    ("m09" | "m25", _) => "3",
+                    ("m10", 1002) => "2",
+                    ("m10", 1003) | ("m19" | "m24", _) => "4",
+                    ("m10" | "m20" | "m22" | "m23", _) => "5",
+                    ("m15", 1004) => "a",
+                    ("m16", _) => "6",
+                    ("m17", _) => "10",
+                    ("m21", 1001) => "7",
+                    ("m21", 1002) => "9",
+                    ("Q01", _) => "x",
+                    ("Q02", 1005) => "n14",
+                    ("Q02", 1004) => "q02",
+                    ("Q05", _) => "n06",
+                    ("Q07", _) => "q07a",
+                    ("Q08", _) => "q08p",
+                    ("Q09", 1001) => "ca",
+                    ("Q09", 1003) => "fa",
+                    _ => panic!("missing field for {name}/{pid}"),
+                };
+                (name, room)
+            } else {
+                ("q01", "x")
+            };
+            eprintln!("Checking {name}/{pid}+{offset} in {map}/{room}");
             let audio = Rc::new(MatchingAudio {
                 wav: Arc::default(),
                 plays: Arc::default(),
             });
-            let save = Rc::new(RefCell::new(PersistentState::new("story-dispatch".into())));
+            let mut save = PersistentState::new("story-dispatch".into());
+            if complete {
+                save.set_scene_name(map.into(), room.into());
+                let level = if (name, pid) == ("m10", 1005) { 18 } else { 99 };
+                prepare_story_party(&mut save, assets, level);
+                if level == 99 {
+                    let data = assets.stats_data();
+                    for slot in 0..4 {
+                        assert!(save.stats_mut().add_base_attributes(
+                            slot, Attributes { hp: 18000, ..Default::default() }, &data,
+                        ));
+                    }
+                    save.stats_mut().fill_all_resources(&data);
+                }
+            }
+            let save = Rc::new(RefCell::new(save));
             let mut global = GlobalState::new(assets.clone(), audio.clone(), save);
             global.set_adv_input_enabled(true);
             let scenes: ComRc<ISceneManager> = ComRc::from_object(DefaultSceneManager::new());
-            let field = assets.load_scn("q01", "x");
+            let field = assets.load_scn(map, room);
             scenes.push_scene(field.clone());
             field.set_active(true);
             let mut vm = SceVm::new(
@@ -346,6 +399,7 @@ fn shipped_story_default_dispatches_all_43_calls_and_waits() {
                 matches!(op, 80 | 82 | 83 | 131)
             }));
             let vm = RefCell::new(vm);
+            let driver = RefCell::new(StoryBattleTrial::default());
             ui.update(1. / 30., |_| {
                 let mut vm = vm.borrow_mut();
                 for _ in 0..8 {
@@ -368,8 +422,7 @@ fn shipped_story_default_dispatches_all_43_calls_and_waits() {
                 assert!(lifecycle.suspended());
                 assert_eq!(lifecycle.current().unwrap().id, id);
 
-                let mut driver = StoryBattleTrial::default();
-                assert!(driver.update(
+                assert!(driver.borrow_mut().update(
                     vm.global_state_mut(),
                     &scenes,
                     ui.ui(),
@@ -380,6 +433,45 @@ fn shipped_story_default_dispatches_all_43_calls_and_waits() {
                 assert!(!std::ptr::eq(&*scenes.scene().unwrap(), &*field));
                 assert!(vm.global_state().story_battle().suspended());
             });
+            if !complete { continue; }
+            let pad = SyntheticInputBridge::new(Rc::new(RefCell::new(IdleInput)));
+            let mut swapped = false;
+            let dt = 1. / 30.;
+            let frozen = vm.borrow().script_progress();
+            for frame in 0..16000 {
+                if driver.borrow_mut().play_story_frame(false, &mut swapped) {
+                    pad.tap(Key::GamePadEast);
+                }
+                ui.update(dt, |_| {
+                    let mut vm = vm.borrow_mut();
+                    assert_eq!(vm.script_progress(), frozen);
+                    assert!(driver.borrow_mut().update(
+                        vm.global_state_mut(), &scenes, ui.ui(), dt, trial::TrialInput::read(&pad),
+                    ));
+                    scenes.update(dt);
+                });
+                pad.end_frame();
+                if !vm.borrow().global_state().story_battle().suspended() {
+                    eprintln!("Settled {name}/{pid}+{offset} at {frame}");
+                    break;
+                }
+            }
+            let mut finished = vm.into_inner();
+            let lifecycle = finished.global_state().story_battle();
+            assert!(!lifecycle.suspended(), "blocked {name}/{pid}+{offset}");
+            assert_eq!(lifecycle.script_result(), Some(!must_fail));
+            assert!(field.is_active());
+            assert!(std::ptr::eq(&*scenes.scene().unwrap(), &*field));
+            // Observe release of the actual CombatBoss wait. The rest of
+            // the cutscene lacks its staging, so skip its commands here.
+            assert!(frozen.1 > 0);
+            finished.state_mut().context_mut().command_filter = Some(Box::new(|_, _| false));
+            let finished = RefCell::new(finished);
+            for _ in 0..3 {
+                ui.update(dt, |_| { finished.borrow_mut().update(dt); });
+                if finished.borrow().script_progress().0 != frozen.0 { break; }
+            }
+            assert_ne!(finished.borrow().script_progress().0, frozen.0);
         }
     });
 }
