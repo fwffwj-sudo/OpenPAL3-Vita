@@ -70,6 +70,10 @@ pub struct PersistentState {
     sword_enabled: Option<bool>,
     #[serde(default)]
     handbook_enabled: Option<bool>,
+    // Bits are the selectable destinations supplied by SCE 125. None is an
+    // older save in which the command was ignored, distinct from a new game.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    world_destinations: Option<u64>,
     scene: Option<String>,
     sub_scene: Option<String>,
     #[serde(default)]
@@ -117,6 +121,7 @@ impl PersistentState {
             encountered_enemies: BTreeSet::new(),
             sword_enabled: Some(false),
             handbook_enabled: Some(false),
+            world_destinations: pal3.then_some(0),
             scene: None,
             sub_scene: None,
             scene_mechanisms: HashMap::new(),
@@ -132,6 +137,44 @@ impl PersistentState {
 
     pub fn encountered_enemies(&self) -> impl Iterator<Item = u32> + '_ {
         self.encountered_enemies.iter().copied()
+    }
+
+    pub(crate) fn world_destinations(&self) -> u64 {
+        self.world_destinations.unwrap_or_else(|| {
+            // Recover only selectable (option 2) writes from the main story.
+            // Q11/1001 opens travel. Later chapters add one destination each.
+            let stage = self.get_global(i16::MIN).unwrap_or_default();
+            if stage < 111000 {
+                return 0;
+            }
+            let mut bits = 0u64;
+            for id in [
+                0, 2, 3, 5, 8, 9, 11, 12, 17, 18, 19, 20, 22, 23, 24, 28, 29, 30, 31, 32, 36, 37,
+            ] {
+                bits |= 1u64 << id;
+            }
+            for (at, id) in [
+                (120100, 10), (130200, 35), (130400, 4), (131100, 1),
+                (140200, 14), (140600, 16), (150900, 33),
+            ] {
+                if stage >= at {
+                    bits |= 1u64 << id;
+                }
+            }
+            bits
+        })
+    }
+
+    pub(crate) fn set_world_destination(&mut self, id: i32, option: i32) {
+        if !(0..38).contains(&id) || !(0..=2).contains(&option) {
+            return;
+        }
+        let bit = 1u64 << id;
+        let mut bits = self.world_destinations() & !bit;
+        if option == 2 {
+            bits |= bit;
+        }
+        self.world_destinations = Some(bits);
     }
 
     pub fn set_sword_enabled(&mut self, enabled: bool) {

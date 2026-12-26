@@ -52,6 +52,10 @@ pub trait SceCommand: dyn_clone::DynClone + SceCommandDebug {
         false
     }
 
+    fn world_map_open(&self) -> bool {
+        false
+    }
+
     fn initialize(&mut self, _scene_manager: ComRc<ISceneManager>, _state: &mut SceState) {}
 
     fn update(

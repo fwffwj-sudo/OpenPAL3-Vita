@@ -21,6 +21,8 @@ fn shipped_progress_story_arrivals() {
     let path = std::env::var("PAL3_ASSET_PATH").unwrap();
     let mut cases = BTreeMap::<_, Vec<Arrival>>::new();
     let (mut packs, mut loads) = (0, 0);
+    let (mut forms, mut world_exits) = (0, 0);
+    let mut unlocks = BTreeMap::<i32, u64>::new();
     for item in std::fs::read_dir(Path::new(&path).join("scene")).unwrap() {
         let path = item.unwrap().path();
         if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("cpk")) {
@@ -37,6 +39,38 @@ fn shipped_progress_story_arrivals() {
                 let pc = ctx.program_counter;
                 let opcode = u16::from_le_bytes(proc.inst[pc..pc + 2].try_into().unwrap());
                 match opcode {
+                    42 => {
+                        forms += 1;
+                        let _ = ctx.get_next_cmd();
+                    }
+                    102 => {
+                        ctx.program_counter += 4;
+                        match data_read::i32(&mut ctx) {
+                            13 => world_exits += 1,
+                            0 => {}
+                            mode => panic!("{name}/{pid}+{pc}: unknown SwitchRS {mode}"),
+                        }
+                    }
+                    125 => {
+                        ctx.program_counter += 4;
+                        let option = data_read::i32(&mut ctx);
+                        let id = data_read::i32(&mut ctx);
+                        assert!((0..38).contains(&id) && (0..=2).contains(&option));
+                        if option == 2 {
+                            let stage = match (name.to_ascii_lowercase().as_str(), pid) {
+                                ("q11", 1001) => 111000,
+                                ("q08", 1023) => 120100,
+                                ("q08", 123) => 130200,
+                                ("m22", 1001) => 130400,
+                                ("q08", 1045) => 131100,
+                                ("q16", 1001) => 140200,
+                                ("q16", 1003) => 140600,
+                                ("q08", 1029) => 150900,
+                                _ => panic!("unmapped unlock at {name}/{pid}+{pc}"),
+                            };
+                            *unlocks.entry(stage).or_default() |= 1u64 << id;
+                        }
+                    }
                     63 => {
                         ctx.program_counter += 4;
                         let block = data_read::string(&mut ctx).to_ascii_lowercase();
@@ -72,6 +106,18 @@ fn shipped_progress_story_arrivals() {
         }
     }
     assert_eq!((packs, loads, cases.len()), (41, 1352, 464));
+    assert_eq!((forms, world_exits, unlocks.len()), (107, 11, 8));
+    let mut legacy = PersistentState::new("old-slot".into());
+    let mut active = 0;
+    for (stage, ids) in unlocks {
+        legacy.set_global(i16::MIN, stage - 1);
+        assert_eq!(legacy.world_destinations(), active, "before {stage}");
+        active |= ids;
+        legacy.set_global(i16::MIN, stage);
+        assert_eq!(legacy.world_destinations(), active, "at {stage}");
+    }
+    assert_eq!(active.count_ones(), 29);
+
     let mut checked = 0;
     let mut overlap = 0;
     let mut events = 0;

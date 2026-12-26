@@ -1,7 +1,7 @@
 //! Field input across a pair of doors must not send the player straight back.
 use super::*;
 
-const STEPS: [(i32, i32); 4] = [(0, 1), (0, -1), (1, 0), (-1, 0)];
+pub(super) const STEPS: [(i32, i32); 4] = [(0, 1), (0, -1), (1, 0), (-1, 0)];
 
 fn approach(scene: &ScnScene, proc_id: u32, edge: (i32, i32)) -> (Vec3, i32, i32) {
     let (x, z) = edge;
@@ -100,7 +100,7 @@ fn shipped_doors_wait_until_the_player_walks_back() {
     });
 }
 
-fn walk_into(
+pub(super) fn walk_into(
     assets: &Rc<AssetManager>,
     ui: &Rc<UiManager>,
     slot: &TestSlot,

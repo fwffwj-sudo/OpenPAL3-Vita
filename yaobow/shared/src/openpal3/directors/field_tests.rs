@@ -306,6 +306,8 @@ fn field_cell(scene: &ScnScene, x: i32, z: i32) -> Vec3 {
 
 #[path = "entrance_tests.rs"]
 mod entrance_tests;
+#[path = "world_tests.rs"]
+mod world_tests;
 #[path = "state_tests.rs"]
 mod state_tests;
 #[path = "pharmacy_tests.rs"]

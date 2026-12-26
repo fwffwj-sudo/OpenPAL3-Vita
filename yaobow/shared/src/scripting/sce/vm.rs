@@ -46,6 +46,16 @@ impl SceVm {
         waits.push(Box::new(SceCommandRoleSetPos::new(-1, 51, 48)));
     }
 
+    pub(crate) fn world_map_open(&self) -> bool {
+        self.state.context.waits().any(|cmd| cmd.world_map_open())
+    }
+
+    pub(crate) fn open_world_map(&mut self) {
+        if !self.is_busy() && self.state.asset_mgr().game() == crate::GameType::PAL3 {
+            self.state.context.task_mut().waits.push(Box::new(SceCommandSwitchRs::new(13)));
+        }
+    }
+
     pub fn is_busy(&self) -> bool {
         self.state.global_state().story_battle().suspended()
             || !self.state.global_state().adv_input_enabled()
@@ -877,10 +887,7 @@ impl SceProcContext {
                 command!(self, SceCommandOpenShop, config_path: string)
             }
             101 => command!(self, SceCommandPawnshopQuery::Rank(var: i16)),
-            102 => {
-                // SwitchRS
-                nop_command!(self, SwitchRS, i32)
-            }
+            102 => command!(self, SceCommandSwitchRs, mode: i32),
             103 => command!(self, SceCommandOpenPawnshop, help_proc: i32),
             104 => {
                 // APPR Entry
@@ -1767,6 +1774,21 @@ impl SceExecutionContext {
         context.source_name.clone_from(&self.sce_name);
         self.task_mut().stack.push(context);
         self.proc_begin(proc_id, global_state);
+    }
+
+    // BigMap.sce is a caller, not the current area's module. Keep the
+    // latter intact for entry procedures, same-pack travel, and cancel.
+    pub(super) fn start_world_route(
+        &mut self, script: Rc<SceFile>, id: u32, global: &mut GlobalState,
+    ) {
+        let mut ctx = SceProcContext::new_from_id(script, id);
+        ctx.source_name = "BigMap".into();
+        self.task_mut().stack.push(ctx);
+        if let Some(options) = &self.options {
+            for hook in &options.proc_hooks {
+                hook.proc_begin("BigMap", id, global);
+            }
+        }
     }
 
     pub fn try_call_proc_by_name(&mut self, proc_name: &str, global_state: &mut GlobalState) {

@@ -801,7 +801,14 @@ impl AdventureDirectorProps {
             return None;
         }
         let was_loading = self.sce_vm.is_loading();
+        let choosing_route = self.sce_vm.world_map_open();
         self.sce_vm.update(delta_sec);
+        if choosing_route || self.sce_vm.world_map_open() {
+            if let Some(scene) = self.scene_manager.scene() {
+                scene.set_active(false);
+            }
+            return None;
+        }
         if self.update_combat_trial(0.) {
             return None;
         }

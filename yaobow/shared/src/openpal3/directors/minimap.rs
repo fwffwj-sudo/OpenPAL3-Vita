@@ -16,6 +16,7 @@ pub(super) struct Map {
 
 #[derive(PartialEq, Clone, Copy)]
 enum Hit {
+    Flight,
     Compass,
     Close,
     Outside,
@@ -33,21 +34,57 @@ impl AdventureDirectorProps {
             self.map = Map::default();
             return false;
         }
-        let Some(art) = state.asset_mgr().ui_art() else {
-            return false;
-        };
         let Some(scn) = self.scene_manager.scn_scene() else {
             self.map = Map::default();
             return false;
         };
         let scene = scn.inner::<ScnScene>();
-        if scene.scene_type() != 2
-            || scene.mechanism_input_locked()
-            || scene.treasure_mouse_active()
-        {
+        if scene.mechanism_input_locked() || scene.treasure_mouse_active() {
             self.map = Map::default();
             return false;
         }
+        if scene.scene_type() == 0 && state.asset_mgr().game() == crate::GameType::PAL3
+            && crate::scripting::sce::commands::city_flight(
+                scene.name(), scene.sub_name(),
+                state.global_state().persistent_state().world_destinations(),
+            )
+        {
+            let ui = self.ui.ui();
+            let size = ui.io().display_size[1] * 0.1;
+            let [x, y] = [size * 0.2, ui.io().display_size[1] - size * 1.2];
+            let [mx, my] = ui.io().mouse_pos;
+            let over = mx >= x && mx < x + size && my >= y && my < y + size;
+            if let Some(art) = state.asset_mgr().ui_art()
+                && let Some(icon) = art.loose(state.asset_mgr(), "BigMap/Spirit")
+            {
+                icon.paint(&ui.get_foreground_draw_list(), [x, y], [size, size]);
+            } else {
+                ui.get_foreground_draw_list().add_text([x, y], [1., 0.95, 0.6, 1.], "御剑");
+            }
+            if ui.is_mouse_clicked(MouseButton::Left) && over {
+                self.map.held = Some(Hit::Flight);
+            }
+            let held = self.map.held == Some(Hit::Flight);
+            let released = held && ui.is_mouse_released(MouseButton::Left);
+            if self.input_engine.borrow().get_key_state(Key::GamePadR).pressed()
+                || (released && over)
+            {
+                self.map = Map::default();
+                self.sce_vm.open_world_map();
+                return true;
+            }
+            if held && !ui.is_mouse_down(MouseButton::Left) {
+                self.map.held = None;
+            }
+            return held;
+        }
+        if scene.scene_type() != 2 {
+            self.map = Map::default();
+            return false;
+        }
+        let Some(art) = state.asset_mgr().ui_art() else {
+            return false;
+        };
         let Some(role) = self.scene_manager.get_resolved_role(state, -1) else {
             self.map = Map::default();
             return false;
