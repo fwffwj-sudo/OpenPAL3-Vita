@@ -52,7 +52,7 @@ pub(super) fn rest_yaw(slot: usize) -> f32 {
 }
 
 /// Native 0x509540 chooses fixed battle bodies, independently of adventure models.
-pub(super) fn party_battle_model(slot: usize) -> Option<&'static str> {
+pub(crate) fn party_battle_model(slot: usize) -> Option<&'static str> {
     ["101", "104", "106", "107", "102"].get(slot).copied()
 }
 

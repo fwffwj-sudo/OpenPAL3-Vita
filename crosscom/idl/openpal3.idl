@@ -312,6 +312,9 @@ interface IPal3MenuState: IUnknown {
     int field_spell_value(int role, int id, int field);
     // -1 rejected, 0 successful, positive ID for a new spell.
     int cast_field_spell(int role, int id, int target);
+    // Lineup order: attack, item, skill, magic, support-first, automatic.
+    bool lineup_tactic(int role, int option);
+    bool toggle_lineup_tactic(int role, int option);
 }
 
 [uuid(367cc58a-61c5-447e-bd05-d855e637bfeb)]

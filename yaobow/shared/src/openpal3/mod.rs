@@ -11,6 +11,7 @@ pub mod loaders;
 #[cfg(target_os = "vita")]
 pub(crate) mod menu_equipment_preview;
 mod menu_effects;
+mod menu_lineup;
 pub(crate) mod menu_preview;
 pub mod menu_state;
 pub mod movie_gallery;

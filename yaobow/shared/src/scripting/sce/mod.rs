@@ -705,6 +705,7 @@ impl SceState {
         let menu = self.menu_state.inner::<crate::openpal3::menu_state::Pal3MenuState>();
         let uploader = radiance_scripting::services::sprite::SpriteUploader::new(&cache.borrow());
         let _ = self.emotes.uploader.set(uploader.clone());
+        menu.install_lineup_preview(self.asset_mgr.vfs_rc(), uploader.clone());
         menu.install_thumbnail_uploader(uploader.clone());
         #[cfg(not(target_os = "vita"))]
         menu.install_preview(crate::openpal3::menu_preview::MenuPreview::new(
