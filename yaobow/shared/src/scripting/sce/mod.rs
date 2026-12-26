@@ -500,25 +500,21 @@ impl SceState {
             let scene = scene.inner::<crate::openpal3::scene::ScnScene>();
             let layer = controller.inner::<crate::openpal3::scene::RoleController>().nav_layer();
             let ui = self.ui.ui();
-            let draw = ui.get_background_draw_list();
             let pointer = ui.io().mouse_pos;
             let mut over_save_point = false;
             let mut near_save_point = false;
-            let _font = radiance::imgui::game_font(radiance::imgui::GameFontSize::LARGE)
-                .map(|font| ui.push_font(font));
-            for mut point in scene.save_points(layer) {
+            let mut seen = Vec::new();
+            for point in scene.save_points(layer) {
+                if seen.iter().any(|p| Vec3::sub(p, &point).norm() < 0.1) {
+                    continue;
+                }
+                seen.push(point);
                 let near = crate::openpal3::scene::ScnScene::within_save_point(position, point);
                 near_save_point |= near;
-                point.y += 34.;
-                if let Some([x, y]) = project_world_point(matrix, point, ui.io().display_size) {
-                    let tint = if near { [1., 0.86, 0.45, 1.] } else { [0.42, 1., 0.85, 0.9] };
-                    draw.add_circle([x, y + 22.], 12., tint).thickness(3.).build();
-                    draw.add_rect([x - 38., y - 12.], [x + 38., y + 15.], [0.04, 0.14, 0.15, 0.93])
-                        .rounding(5.).filled(true).build();
-                    draw.add_text([x - 30., y - 11.], tint, "存档点");
-                    over_save_point |= near && (pointer[0] - x).abs() <= 40.
-                        && pointer[1] >= y - 15. && pointer[1] <= y + 36.;
-                }
+                let hit = crate::openpal3::save_marker::draw(
+                    ui, &self.asset_mgr, scene, layer, point, matrix,
+                );
+                over_save_point |= near && hit;
             }
             if ui.is_mouse_clicked(imgui::MouseButton::Left) {
                 self.save_marker_press = (over_save_point && !ui.io().want_capture_mouse).then_some(pointer);

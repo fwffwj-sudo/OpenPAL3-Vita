@@ -6,6 +6,9 @@ use radiance::rendering::{
 };
 use radiance_scripting::services::sprite::SpriteService;
 
+mod preview;
+pub(crate) use preview::capture;
+
 struct Images(std::cell::Cell<usize>);
 struct CpuTexture(u32, u32);
 impl Texture for CpuTexture {
@@ -27,6 +30,7 @@ impl ComponentFactory for Images {
     ) -> (Box<dyn Texture>, TextureId) {
         assert_eq!(pixels.len(), w as usize * h as usize * 4);
         self.0.set(self.0.get() + 1);
+        preview::remember(self.0.get(), w, h, pixels);
         (Box::new(CpuTexture(w, h)), TextureId::from(self.0.get()))
     }
     fn remove_imgui_texture(&self, _: Option<TextureId>) {}

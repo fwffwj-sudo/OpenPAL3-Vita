@@ -58,7 +58,12 @@ impl Art {
     pub fn loose(&self, assets: &AssetManager, name: &str) -> Option<Tile> {
         if !self.loose.borrow().contains_key(name) {
             let uploader = SpriteUploader::new(&*self.cache.try_borrow().ok()?);
-            let sprite = load_visible(assets, name).and_then(|image| {
+            let image = if let Some(effect) = name.strip_prefix("effect/") {
+                glow(assets, effect)
+            } else {
+                load_visible(assets, name)
+            };
+            let sprite = image.and_then(|image| {
                 let (w, h) = image.dimensions();
                 uploader.upload(image.into_raw(), w, h)
             });
@@ -66,6 +71,35 @@ impl Art {
         }
         self.tile(self.loose.borrow().get(name)?.as_ref()?)
     }
+}
+
+// Effect DDS pages use black for zero emission. The UI renderer blends
+// straight alpha, so normalize the hue and use peak intensity as opacity.
+fn glow(assets: &AssetManager, name: &str) -> Option<image::RgbaImage> {
+    let bytes = assets
+        .vfs()
+        .read_to_end(format!("/basedata/basedata/effect/{name}.dds"))
+        .ok()?;
+    let mut image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Dds)
+        .ok()?
+        .to_rgba8();
+    for pixel in image.pixels_mut() {
+        if name == "save" {
+            pixel[1] = (pixel[1] as u16 * 5 / 4).min(255) as u8;
+            pixel[0] = (pixel[0] as u16 * 3 / 2).min(255) as u8;
+        }
+        let [r, g, b, a] = pixel.0;
+        let light = r.max(g).max(b) as u16;
+        if light == 0 {
+            pixel[3] = 0;
+            continue;
+        }
+        for c in 0..3 {
+            pixel[c] = (pixel[c] as u16 * 255 / light) as u8;
+        }
+        pixel[3] = (light * a as u16 / 255) as u8;
+    }
+    Some(image)
 }
 
 fn load_visible(assets: &AssetManager, name: &str) -> Option<image::RgbaImage> {
