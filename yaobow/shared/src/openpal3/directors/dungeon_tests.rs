@@ -1,4 +1,4 @@
-//! Check progression between the moving bridges, the key and the tower exits.
+//! Continuous journeys through jumps, moving platforms, story locks and boss exits.
 use super::{
     entrance_tests::{walk_into, walk_to, WalkTarget::*},
     pointer_tests::{click, project},
@@ -346,5 +346,64 @@ fn shipped_tower_start_at_shushan_through_ten_rooms_and_return() {
         assert!(scene.name().eq_ignore_ascii_case("Q08"));
         assert_eq!(calls.0.borrow().iter().filter(|&&pid| pid == 196).count(), 1);
         assert!(scene.sub_name().eq_ignore_ascii_case("q08p"));
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
+fn shipped_lava_ghost_town_to_fire_king_and_back() {
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let (route, calls) = walk_into(
+            assets, ui, &slot, "Q14", "Q14", (13, 66), 2047, 120700,
+        );
+        route.play_story_battles(120700, &[]);
+        assert!(calls.0.borrow().contains(&1501));
+        {
+            let mut vm = route.director.sce_vm_mut();
+            let mut state = vm.global_state_mut().persistent_state_mut();
+            prepare_story_party(&mut state, assets, 52);
+        }
+        walk_to(&route, 0, Event(1001));
+        route.play_story_battles(120900, &[]);
+        operate(&route, 3, 225, 81);
+        for (from, to) in [
+            ((173, 163), (162, 163)), ((85, 180), (85, 172)),
+            ((119, 267), (133, 267)), ((178, 248), (187, 248)),
+        ] {
+            jump(&route, from, to);
+        }
+        enter(&route, 0, 101, "2");
+        for event in [123,125] {
+            enter(&route, 0, event, "2");
+            assert_eq!(calls.0.borrow().iter().filter(|&&pid| pid == event).count(), 1);
+        }
+        enter(&route, 0, 107, "3");
+        enter(&route, 0, 111, "4");
+        operate(&route, 7, 112, 40);
+        enter(&route, 0, 119, "5");
+        walk_to(&route, 0, Cell(45, 14));
+        {
+            let comp = route.manager.scn_scene().unwrap();
+            let scene = comp.inner::<ScnScene>();
+            let npc = scene.get_role_entity(11).unwrap();
+            let rc = RoleController::get_role_controller(npc.clone()).unwrap();
+            assert!(rc.inner::<RoleController>().is_active());
+            assert_eq!(rc.inner::<RoleController>().proc_id(), 1002);
+            let tap = project(&route, npc.transform().borrow().position());
+            click(&route, tap);
+        }
+        for _ in 0..200 {
+            if calls.0.borrow().contains(&1002) { break; }
+            route.tick(DT);
+        }
+        assert!(calls.0.borrow().contains(&1002));
+        route.play_story_battles(121100, &[[0,0,0,0,0,725]]);
+        walk_to(&route, 0, Event(2048));
+        route.play_story_battles(121100, &[]);
+        let comp = route.manager.scn_scene().unwrap();
+        let scene = comp.inner::<ScnScene>();
+        assert!(scene.name().eq_ignore_ascii_case("Q14"));
+        assert_eq!(calls.0.borrow().iter().filter(|&&pid| pid == 2048).count(), 1);
     });
 }

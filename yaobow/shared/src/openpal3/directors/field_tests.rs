@@ -310,8 +310,8 @@ fn layer_cell(scene: &ScnScene, layer: usize, x: i32, z: i32) -> Vec3 {
 
 #[path = "jump_input_tests.rs"]
 mod jump_input_tests;
-#[path = "tower_tests.rs"]
-mod tower_tests;
+#[path = "dungeon_tests.rs"]
+mod dungeon_tests;
 #[path = "entrance_tests.rs"]
 mod entrance_tests;
 #[path = "world_tests.rs"]
