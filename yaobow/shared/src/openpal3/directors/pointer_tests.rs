@@ -549,8 +549,13 @@ fn shipped_pointer_pays_once_across_inn_scripts_and_short_records() {
             assert_eq!(&*calls.0.borrow(), &[entry]);
             click(&route, [w / 2., y + 0.5 * step]);
             route.tick(DT);
-            assert_eq!(wallet(), 100, "{area}");
+            // Confirming starts the welcome and fade. Settle the bill
+            // at the end of the fade, even with repeated pointer taps.
+            assert_eq!(wallet(), 150, "{area}");
+            let mut charged = false;
             for i in 0..360 {
+                if wallet() == 100 { charged = true; }
+                assert_eq!(wallet(), if charged { 100 } else { 150 }, "{area} frame {i}");
                 if !route.director.sce_vm().is_busy() { break; }
                 if i % 10 == 0 {
                     click(&route, [w / 2., y + 0.5 * step]);
