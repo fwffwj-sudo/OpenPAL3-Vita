@@ -10,16 +10,25 @@ use crate::openpal3::{
 fn shipped_animated_victory_on_m02() {
     let _ui = TRIAL_UI.lock().unwrap_or_else(|err| err.into_inner());
     for (w, h) in [(1280, 768), (960, 544)] {
-        run_m02(w, h);
+        run_m02(w, h, false);
     }
 }
 
-fn run_m02(w: u32, h: u32) {
+#[test]
+#[ignore = "uses original PAL3_ASSET_PATH and CPU battle scenes"]
+fn shipped_victory_gain_and_item_chain() {
+    let _ui = TRIAL_UI.lock().unwrap_or_else(|err| err.into_inner());
+    for (w, h) in [(1280, 768), (960, 544)] {
+        run_m02(w, h, true);
+    }
+}
+
+fn run_m02(w: u32, h: u32, chain: bool) {
     let assets = fixture::shipped();
     let mut save = PersistentState::new("OpenPAL3".into());
     save.set_scene_name("M02".into(), "1".into());
     let data = assets.stats_data();
-    for (slot, level) in [(0, 4), (1, 5)] {
+    for (slot, level) in [(0, if chain { 43 } else { 4 }), (1, 5)] {
         save.party_mut().set_in_team(slot, true);
         for _ in save.stats().character(slot).unwrap().level()..level {
             assert!(save.advance_level(slot, &data));
@@ -33,6 +42,17 @@ fn run_m02(w: u32, h: u32) {
             },
             &data
         ));
+    }
+    if chain {
+        // Put the temporary caster one point short of the next skill and
+        // prepare actual wind proficiency. Settlement generates the notices.
+        let missing =
+            data.experience_threshold(44) - 1 - save.stats().character(0).unwrap().experience();
+        assert!(save.stats_mut().add_experience(0, missing));
+        assert!(save.magic().progress(0, 4105).is_none());
+        for _ in 0..45 {
+            save.magic_mut().record_cast(0, 301);
+        }
     }
     save.stats_mut().fill_all_resources(&data);
     let scenes: ComRc<ISceneManager> = ComRc::from_object(DefaultSceneManager::new());
@@ -60,8 +80,10 @@ fn run_m02(w: u32, h: u32) {
     let mut notice_frames = 0;
     let mut retained_frames = 0;
     let mut party_slid = false;
-    let skip = w == 960;
-    for _ in 0..3000 {
+    let mut seen = Vec::new();
+
+    let skip = w == 960 && !chain;
+    for tick in 0..3000 {
         let mut pad = TrialInput::default();
         // Simulate separate press edges. Cancel cannot undo a victory. A tap
         // dismisses only the banner; holding it must not skip the admission.
@@ -73,6 +95,19 @@ fn run_m02(w: u32, h: u32) {
         }
         if let Some(active) = &mut driver.active {
             let host = &mut active.host;
+            if chain && tick == 1 {
+                // Control the otherwise random corpse drop in the test only.
+                let battle = host.commands_mut_for_test().battle_mut_for_test();
+                let target = (5..ACTOR_SLOTS)
+                    .find(|&i| battle.actor(i).is_some())
+                    .unwrap();
+                battle.actor_mut_for_test(target).extra_drop = 6101;
+            }
+            // Let the skill notice expire naturally. Pressing through it also
+            // dismisses a following spell rank in the same native scan.
+            if chain && active.result_panel.notice.is_some() && tick % 13 == 0 && seen.len() != 2 {
+                pad.confirm = true;
+            }
             host.arena().scene.set_active(true);
             if active.result.is_none() && !host.has_pending_presentations() {
                 let ready = host.commands().ready_actors().find(|&i| i < 2);
@@ -104,6 +139,45 @@ fn run_m02(w: u32, h: u32) {
             .unwrap();
         let panel = victory.panel();
         assert_eq!(panel.rows().len(), 2);
+        if chain {
+            if let Some(index) = active.result_panel.notice
+                && seen.last().map(|&(last, _)| last) != Some(index)
+            {
+                use crate::openpal3::combat::ending_gains::{Gain, GainPanel};
+                let (kind, text, size) = if let Some(n) = victory.gain_notice(index) {
+                    let plain = n.panel() == GainPanel::Plain;
+                    let kind = match report.gains[seen.len()] {
+                        Gain::Level { .. } => "level",
+                        Gain::LearnedSpell { .. } if plain => "skill",
+                        Gain::LearnedSpell { .. } => "learn",
+                        Gain::SpellLevel { .. } => "rank",
+                    };
+                    (
+                        kind,
+                        n.text(),
+                        if plain { [232., 64.] } else { [302., 74.] },
+                    )
+                } else {
+                    let n = victory.reward_notice(index).unwrap();
+                    (
+                        if n.is_money() { "money" } else { "item" },
+                        n.text(),
+                        [358., 90.],
+                    )
+                };
+                seen.push((index, kind));
+                check_notice(draw, text, size);
+                if std::env::var_os("PAL3_UI_PREVIEW").is_some() {
+                    fixture::capture_on(
+                        &format!("ending-chain-{kind}"),
+                        draw,
+                        &font,
+                        render(active.host.arena(), w, h, 0),
+                    );
+                }
+            }
+            continue;
+        }
         let stage = if active.ending_banner {
             assert!(!panel.visible());
             banner_frames += 1;
@@ -149,8 +223,16 @@ fn run_m02(w: u32, h: u32) {
             }
         }
     }
-    let amount = amount.unwrap();
-    if skip {
+    if chain {
+        assert_eq!(
+            seen.iter().map(|s| s.1).collect::<Vec<_>>(),
+            ["level", "skill", "rank", "learn", "money", "item"]
+        );
+        assert_eq!(saved.borrow().stats().character(0).unwrap().level(), 44);
+        assert!(saved.borrow().magic().progress(0, 302).is_some());
+        assert!(saved.borrow().magic().progress(0, 4105).is_some());
+        assert_eq!(saved.borrow().inventory().quantity(6101), 1);
+    } else if skip {
         assert_eq!((banner_frames, notice_frames), (3, 3));
         assert!(retained_frames >= 3 && retained_frames < 120);
     } else {
@@ -158,7 +240,10 @@ fn run_m02(w: u32, h: u32) {
         assert!((149..=152).contains(&notice_frames));
         assert!(retained_frames >= 149);
     }
-    assert_eq!(captured, [true; 3]);
+    let amount = amount.unwrap();
+    if !chain {
+        assert_eq!(captured, [true; 3]);
+    }
     assert!(driver.active.is_none() && adventure.is_active());
     assert_eq!(saved.borrow().money(), before + amount);
     assert!(!driver.update(
@@ -219,5 +304,146 @@ fn check_draw(draw: &imgui::DrawData, stage: usize) {
             assert!((vertex.pos[0] - w / 2.).abs() < 150. * s);
             assert!((vertex.pos[1] - h / 2.).abs() < 28. * s);
         }
+    }
+}
+
+// Check glyph vertices against the visible interior. The six elemental
+// frames in particular have thick side rails and 58 transparent rows.
+fn check_notice(draw: &imgui::DrawData, text: &str, [width, height]: [f32; 2]) {
+    let [w, h] = draw.display_size;
+    let s = (w / 1280.).min(h / 768.);
+    let mut center = draw
+        .draw_lists()
+        .flat_map(|list| list.vtx_buffer().chunks_exact(4))
+        .filter(|q| q[2].pos[1] > h * 0.4 && q[0].pos[1] < h * 0.6);
+    let frame = center.next().expect("missing frame");
+    for (i, dim) in [width, height].into_iter().enumerate() {
+        let mid = draw.display_size[i] / 2.;
+        assert!((frame[0].pos[i] - mid + dim * s / 2.).abs() < 0.1, "{text}");
+        assert!((frame[2].pos[i] - mid - dim * s / 2.).abs() < 0.1, "{text}");
+    }
+    let mut count = 0;
+    for glyph in center {
+        count += 1;
+        for v in glyph {
+            assert!(
+                (v.pos[0] - w / 2.).abs() <= (width / 2. - 20.) * s,
+                "{text} x={}",
+                v.pos[0]
+            );
+            assert!(
+                (v.pos[1] - h / 2.).abs() <= (height / 2. - 12.) * s,
+                "{text} y={}",
+                v.pos[1]
+            );
+        }
+    }
+    assert_eq!(
+        count,
+        text.chars().filter(|c| !c.is_whitespace()).count(),
+        "{text}"
+    );
+}
+
+#[test]
+#[ignore = "uses original PAL3_ASSET_PATH, game labels and fonts"]
+fn shipped_reward_frame_margins() {
+    use crate::openpal3::combat::{
+        ending_gains::{Gain, GainLabels, GainNotice, GainPanel},
+        ending_rewards::{Reward, RewardLabels, RewardNotice},
+    };
+    use radiance_scripting::services::sprite::SpriteUploader;
+    let _ui = TRIAL_UI.lock().unwrap_or_else(|err| err.into_inner());
+    let assets = fixture::shipped();
+    let data = assets.stats_data();
+    let art = assets.ui_art().unwrap();
+    let uploader = SpriteUploader::new(&art.cache.borrow());
+    let labels = GainLabels::load(&assets).unwrap();
+    let rewards = RewardLabels::load(&assets).unwrap();
+    let mut gains = GainNoticeOverlay::load(&assets, &uploader).unwrap();
+    let items = RewardNoticeOverlay::load(&assets, &uploader).unwrap();
+    for [w, h] in [[1280., 768.], [960., 544.]] {
+        let (mut ctx, font) = hud_context(w);
+        ctx.io_mut().display_size = [w, h];
+        let scale = h / 768.;
+        let origin = [w * 0.5 - 400. * scale, h * 0.5 - 300. * scale];
+        let mut panels = [false; 7];
+        let mut gain_count = 0;
+        let mut item_count = 0;
+        let mut check_gain = |gain| {
+            let mut n = GainNotice::new(gain, &labels, &data, 0.).unwrap();
+            let step = n.advance_to(0., EndingUiInput::default(), true).unwrap();
+            gains.apply(&n, &step);
+            gains
+                .draw(ctx.frame(), &mut *art.cache.borrow_mut(), origin, scale)
+                .unwrap();
+            panels[n.panel() as usize] = true;
+            let size = if n.panel() == GainPanel::Plain {
+                [232., 64.]
+            } else {
+                [302., 74.]
+            };
+            let draw = ctx.render();
+            check_notice(draw, n.text(), size);
+            if matches!(
+                gain,
+                Gain::LearnedSpell {
+                    role: 0,
+                    spell: 4106
+                }
+            ) {
+                fixture::capture("ending-long-skill", draw, &font);
+            }
+            gain_count += 1;
+        };
+        for role in 0..5 {
+            check_gain(Gain::Level { role, level: 100 });
+            for m in data
+                .magics()
+                .filter(|m| m.usable_by[role as usize] && m.kind <= 3)
+            {
+                check_gain(Gain::LearnedSpell { role, spell: m.id });
+                if m.kind != 0 {
+                    check_gain(Gain::SpellLevel {
+                        role,
+                        spell: m.id,
+                        level: 4,
+                    });
+                }
+            }
+        }
+        assert_eq!(panels, [true; 7]);
+        for item in data.items().filter(|item| !item.name.is_empty()) {
+            let n = RewardNotice::new(
+                Reward::Item {
+                    id: item.id,
+                    count: 99,
+                },
+                &rewards,
+                &data,
+                0.,
+            )
+            .unwrap();
+            items
+                .draw_text(
+                    ctx.frame(),
+                    &mut *art.cache.borrow_mut(),
+                    origin,
+                    scale,
+                    n.text(),
+                )
+                .unwrap();
+            check_notice(ctx.render(), n.text(), [358., 90.]);
+            item_count += 1;
+        }
+        println!("{}x{}: {gain_count} gains and {item_count} items", w, h);
+        let text = "景天学会 倾国银弹波";
+        crate::openpal3::combat::ending_rewards::draw_notice_fallback(
+            ctx.frame(),
+            text,
+            origin,
+            scale,
+        );
+        check_notice(ctx.render(), text, [358., 90.]);
     }
 }
