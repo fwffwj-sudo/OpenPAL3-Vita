@@ -393,6 +393,9 @@ pub struct SceProcContext {
     program_counter: usize,
     local_vars: HashMap<i16, i32>,
     dlgsel: i32,
+    // Resume a multi-stage command only after its child script returns.
+    // A normal wait here would also block the child's dialogue.
+    continuation: Option<Box<dyn SceCommand>>,
 }
 
 #[cfg(test)]
@@ -464,6 +467,7 @@ impl SceProcContext {
             program_counter: 0,
             local_vars: HashMap::new(),
             dlgsel: 0,
+            continuation: None,
         }
     }
 
@@ -905,8 +909,8 @@ impl SceProcContext {
                     && path.starts_with(b"DealScript\\rest\\")
                     && path.last() == Some(&0)
                 {
-                    self.program_counter += tail.len();
-                    return Some(Box::new(SceCommandUnavailableActivity::Lodging));
+                    let path = data_read::string(self);
+                    return Some(Box::new(SceCommandShowChatRest::new(path, 0, 0, 0)));
                 }
                 command!(
                     self,
@@ -1270,7 +1274,10 @@ mod gameplay_tests {
                 assert!(cmd.contains("after_rest_proc: 1408"));
             } else {
                 assert_eq!(ctx.program_counter, 34);
-                assert_eq!(cmd, "Lodging");
+                assert!(cmd.contains("q07rest.txt"));
+                assert!(cmd.contains("enough_money_proc: 0"));
+                assert!(cmd.contains("not_enough_money_proc: 0"));
+                assert!(cmd.contains("after_rest_proc: 0"));
             }
             assert!(ctx.proc_completed());
         }
@@ -1308,7 +1315,7 @@ mod gameplay_tests {
                     assert!(ctx.get_next_cmd().is_none());
                     continue;
                 }
-                Lodging | Investment => unreachable!(),
+                Investment => unreachable!(),
             }
             assert_eq!(
                 ctx.get_next_cmd().unwrap().debug(),
@@ -1798,8 +1805,16 @@ impl SceExecutionContext {
             .map(|h| h.name.clone())
     }
 
+    pub(super) fn resume_after_call(&mut self, command: Box<dyn SceCommand>) {
+        self.current_proc_context_mut().continuation = Some(command);
+    }
+
     pub fn get_next_cmd(&mut self, global_state: &mut GlobalState) -> Option<Box<dyn SceCommand>> {
-        while let Some(p) = self.task().stack.last() {
+        while let Some(p) = self.task_mut().stack.last_mut() {
+            if let Some(command) = p.continuation.take() {
+                return Some(command);
+            }
+            let p = self.task().stack.last()?;
             if p.proc_completed() {
                 debug!("Sce proc {} completed", p.proc_id);
                 self.proc_end(p, global_state);

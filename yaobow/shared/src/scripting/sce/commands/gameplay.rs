@@ -243,7 +243,6 @@ pub enum SceCommandUnavailableActivity {
     Cave,
     Forge(i32),
     Investment,
-    Lodging,
 }
 
 impl SceCommandUnavailableActivity {
@@ -256,7 +255,7 @@ impl SceCommandUnavailableActivity {
                 1001, 832, 1236, 1096, &[26, 16, 122, 27, 1, 3, 1236],
             ),
             // The operand is only dispatched by a specific event in UI 3.
-            Self::Forge(_) | Self::Investment | Self::Lodging => true,
+            Self::Forge(_) | Self::Investment => true,
         }
     }
 }
@@ -272,7 +271,6 @@ impl SceCommand for SceCommandUnavailableActivity {
         let notice = match self {
             Self::Flies => "打苍蝇暂未开放。",
             Self::Investment => "新安当投资暂未开放。",
-            Self::Lodging => "客栈住宿暂未开放。",
             Self::Cave => {
                 // FadeOut immediately precedes Start_Wolf.
                 state.set_curtain(0.);
