@@ -766,13 +766,17 @@ impl AdventureDirectorProps {
     }
 
     fn do_update(&mut self, delta_sec: f32) -> Option<ComRc<IDirector>> {
-        // Only an uninterrupted field frame may carry a press or route over
-        // to the next tick. All modal/scene-transition returns discard it.
-        let mut pointer = std::mem::take(&mut self.pointer);
-        let free_before = self.field_pointer_enabled();
-        if self.advance_ladder(delta_sec) || self.advance_field_jump(delta_sec) {
+        // A click beyond the opposite bank can carry a final walking leg.
+        // Don't consume it while C04 is still playing. The pointer checks the
+        // scene, layer and leader again before taking the first ground step.
+        if self.advance_field_jump(delta_sec) {
             return None;
         }
+        let mut pointer = std::mem::take(&mut self.pointer);
+        if self.advance_ladder(delta_sec) {
+            return None;
+        }
+        let free_before = self.field_pointer_enabled();
         if self.update_combat_trial(delta_sec) {
             self.map = Default::default();
             return None;
@@ -1123,11 +1127,11 @@ impl AdventureDirectorProps {
         }
 
         if !nav_layer_triggered && !self.sce_vm.is_busy() {
+            self.pointer = pointer;
             if let Some(target) = arrived {
                 self.finish_field_click(scene, nav_layer, position, target);
                 return None;
             }
-            self.pointer = pointer;
         }
 
         let interact_pressed = {

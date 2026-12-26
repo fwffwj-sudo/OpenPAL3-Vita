@@ -185,9 +185,25 @@ impl ScnScene {
 
     pub(crate) fn click_jump(&self, layer: usize, from: Vec3, dest: Vec3) -> Option<Vec3> {
         let delta = Vec3::sub(&dest, &from);
-        if !(24. ..=180.).contains(&delta.x.hypot(delta.z)) { return None; }
+        // Search one jump and up to another jump's length of run-out.
+        // A click on this bank must never trigger the pad's angled fallback.
+        let distance = delta.x.hypot(delta.z);
+        if !(24. ..=336.).contains(&distance) {
+            return None;
+        }
         let landing = self.field_jump_landing(layer, from, delta)?;
-        (Vec3::sub(&landing, &dest).norm() <= 24.).then_some(landing)
+        if self.nav.walkable_segment_height(layer, &from, &dest).is_some()
+            || self.nav.walkable_segment_height(layer, &landing, &dest).is_none()
+        {
+            return None;
+        }
+        let offset = Vec3::sub(&landing, &from);
+        let miss = (offset.x * delta.z - offset.z * delta.x).abs() / distance;
+        // Allow a near-edge tap to settle a little farther onto the bank.
+        // For a deeper tap, only continue along the actual crossing.
+        let close = Vec3::sub(&landing, &dest).norm() <= 24.;
+        let beyond = distance > offset.x.hypot(offset.z) && miss <= 12.;
+        (close || beyond).then_some(landing)
     }
 
     // Bounded A* on the current live PAL3 grid. Only waypoints are planned

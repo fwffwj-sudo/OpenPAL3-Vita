@@ -43,6 +43,119 @@ fn load(slot: &TestSlot, assets: &Rc<AssetManager>, ui: &Rc<UiManager>, area: &s
 
 #[test]
 #[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
+fn shipped_jump_jiulong_pad_and_mouse_cross_the_ravine_only_in_flight() {
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let world = assets.load_scn_deferred("M02", "1");
+        let c = world.get_component(crate::openpal3::comdef::IScnSceneComponent::uuid())
+            .unwrap().query_interface::<crate::openpal3::comdef::IScnSceneComponent>().unwrap();
+        let start = field_cell(c.inner::<ScnScene>(), 108, 254);
+        // A pre-fix walk could leave a save inside the group-1 strip.
+        let legacy = Vec3::new(start.x, -128., start.z + 48.);
+        let route = load(&slot, assets, ui, "M02", "1", legacy, Entrances::default());
+        let component = route.manager.scn_scene().unwrap();
+        let scene = component.inner::<ScnScene>();
+        let role = route.manager.get_resolved_role(route.director.sce_vm().state(), -1).unwrap();
+        let controller = RoleController::get_role_controller(role.clone()).unwrap();
+        let position = || route.director.controlled_role_position().unwrap();
+        let jumping = || route.director.props.borrow().field_jump.is_some();
+
+        let restored = position();
+        assert!(scene.get_distance_to_border_by_scene_coord(0, &restored) > 0.);
+        assert!(Vec3::sub(&legacy, &restored).norm() < 84.);
+        assert!(scene.restore_jump_bank(0, restored).is_none());
+        assert_eq!(route.director.sce_vm().global_state().persistent_state().position().z, restored.z);
+        // Region 63 has a much lower ravine floor than either bank.
+        let mut deep = field_cell(scene, 25, 232);
+        deep.z += 48.;
+        deep.y = -254.6;
+        let safe = scene.restore_jump_bank(0, deep).unwrap();
+        assert!(safe.y > -140. && scene.get_distance_to_border_by_scene_coord(0, &safe) > 0.);
+        // A one-tick walk cannot cross the first blocked cell.
+        let bank = field_cell(scene, 108, 265);
+        assert_eq!(scene.walk_player(0, start, bank).z, start.z);
+        assert!(scene.click_jump(0, start, field_cell(scene, 108, 250)).is_none());
+        // One crossing per authored M02 region, tested from both banks.
+        #[rustfmt::skip]
+        let crossings = [
+            (63, (21, 242), (20, 231)),
+            (64, (35, 247), (40, 235)),
+            (65, (45, 240), (33, 245)),
+            (66, (51, 246), (39, 251)),
+            (67, (103, 254), (104, 265)),
+            (68, (114, 252), (115, 263)),
+            (69, (126, 259), (127, 248)),
+            (70, (190, 185), (201, 191)),
+            (71, (184, 192), (189, 204)),
+            (72, (189, 204), (183, 193)),
+            (73, (174, 205), (179, 217)),
+            (74, (169, 211), (174, 223)),
+            (75, (268, 263), (256, 262)),
+            (76, (317, 210), (316, 199)),
+            (77, (324, 207), (323, 196)),
+            (78, (351, 189), (362, 195)),
+            (79, (369, 191), (357, 186)),
+            (80, (413, 121), (414, 134)),
+            (81, (412, 137), (407, 125)),
+            (82, (404, 129), (409, 141)),
+        ];
+        for (id, (x, z), (u, v)) in crossings {
+            let start = field_cell(scene, x, z);
+            let bank = field_cell(scene, u, v);
+            for (from, to) in [(start, bank), (bank, start)] {
+                assert!(route.director.teleport_controlled_role(from));
+                role.transform().borrow_mut().look_at(&Vec3::new(to.x, from.y, to.z));
+                route.input.borrow().tap(Key::GamePadNorth);
+                route.tick(DT);
+                route.input.borrow().end_frame();
+                assert!(jumping(), "pad #{id} {from:?} -> {to:?}");
+                let mut flying = false;
+                for _ in 0..100 {
+                    if !jumping() { break; }
+                    if scene.get_distance_to_border_by_scene_coord(0, &position()) == 0. {
+                        assert_eq!(controller.inner::<RoleController>().active_animation_name(), "c04");
+                        flying = true;
+                    }
+                    route.tick(DT);
+                }
+                assert!(flying && !jumping());
+                assert!(Vec3::sub(&position(), &to).norm() < 24., "#{id} {to:?} vs {:?}", position());
+                let saved = route.director.sce_vm().global_state().persistent_state().position();
+                assert!(Vec3::sub(&position(), &saved).norm() < 0.1);
+            }
+        }
+
+        // Start a few steps back. The same tap must approach, jump once,
+        // finish the walk to the actual picked point and stop.
+        route.manager.scene().unwrap().camera_mut().set_aspect(960. / 544.);
+        for (z, goal) in [(250, 269), (267, 250)] {
+            let from = field_cell(scene, 108, z);
+            let to = field_cell(scene, 108, goal);
+            assert!(route.director.teleport_controlled_role(from));
+            route.tick(DT);
+            let tap = project(&route, to);
+            let size = ui.imgui_context().context_mut().io().display_size;
+            let picked = scene.pick_field(0, 0, tap.map(f32::floor), size);
+            let Some(ClickTarget::Ground(dest)) = picked else { panic!("target {goal}: {picked:?}") };
+            click(&route, tap);
+            let mut flights = 0;
+            let mut airborne = false;
+            for _ in 0..150 {
+                let now = jumping();
+                if now && !airborne { flights += 1; }
+                airborne = now;
+                assert!(now || scene.get_distance_to_border_by_scene_coord(0, &position()) > 0.);
+                route.tick(DT);
+            }
+            assert_eq!(flights, 1, "{from:?} -> {dest:?}, ended at {:?}", position());
+            assert!(!jumping());
+            assert!(Vec3::sub(&position(), &dest).norm() < 3., "{dest:?} vs {:?}",position());
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
 fn shipped_pointer_save_ring_and_square_open_the_same_menu() {
     with_scene_assets(|assets, ui| {
         let slot = TestSlot::new();
