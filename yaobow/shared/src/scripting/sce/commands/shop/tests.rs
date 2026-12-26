@@ -546,6 +546,13 @@ fn shipped_shop_input_replays_cancel_and_checkout_in_separate_frames() {
         }
     ));
     assert_eq!(state.money(), 100);
+    let mut edit = order.clone();
+    assert!(!render(&mut edit, &mut state, Keys { add_line: true, ..Default::default() }));
+    assert!(!render(&mut edit, &mut state, confirm()));
+    assert_eq!(edit.cart.quantity(6201), 1);
+    assert!(!render(&mut edit, &mut state, cancel()));
+    assert!(edit.reviewing && edit.editing.is_none());
+    assert_eq!(state.money(), 100);
     assert!(!render(&mut order, &mut state, confirm()));
     assert_eq!((state.money(), bag(&state)), (0, vec![(6201, 2)]));
     assert!(!order.ready);

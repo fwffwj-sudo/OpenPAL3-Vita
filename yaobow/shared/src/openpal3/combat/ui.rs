@@ -64,6 +64,8 @@ pub struct BattleUi {
     selection: Selection,
     pending: Option<BattleUiCommand>,
     prompted_source: Option<usize>,
+    wheel_focus: usize,
+    submenu: crate::openpal3::pad_focus::PadFocus<usize>,
     focused_target: Option<usize>,
     keys: TacticsKeys,
     closing_scans: u8,
@@ -129,6 +131,7 @@ impl BattleUi {
             return false;
         }
         self.source = Some(source);
+        self.wheel_focus = 0;
         self.selection = Selection::Command;
         true
     }
@@ -150,6 +153,7 @@ impl BattleUi {
         if self.pending.is_some() || Self::attack_targets(commands, source).is_empty() {
             return false;
         }
+        self.target_press = None;
         self.focused_target = None;
         self.selection = Selection::AttackTarget;
         true
@@ -306,6 +310,8 @@ impl BattleUi {
         } else {
             commands.first_ready(actor_idle)
         };
+        // Reopening a dismissed prompt spends this confirm on the portrait.
+        let reopening = recovery_supported && self.source.is_none() && pad.confirm;
         if recovery_supported && self.closing_scans == 0 {
             let active_party = next.filter(|&slot| slot < 5 && !resolving_action);
             if active_party != self.prompted_source || (self.source.is_none() && pad.confirm) {
@@ -315,6 +321,8 @@ impl BattleUi {
                 }
             }
         }
+        let idle_pad = super::trial::TrialInput::default();
+        let pad = if reopening { &idle_pad } else { pad };
         let [width, height] = ui.io().display_size;
         let _font = radiance::imgui::game_font(radiance::imgui::GameFontSize::LARGE)
             .map(|font| ui.push_font(font));
@@ -325,6 +333,10 @@ impl BattleUi {
         if !native {
             self.fallback_hud(ui, commands, names, actor_idle, next, resolving_action);
         }
+        if self.selection == Selection::Command {
+            self.submenu = Default::default();
+        }
+        self.submenu.begin(pad.target_step, pad.confirm);
         if recovery_supported
             && self.selection == Selection::Command
             && let (Some(a), Some(source)) = (art.as_ref(), self.source)
@@ -336,6 +348,7 @@ impl BattleUi {
                 defend_supported,
                 escape_supported,
                 formation_supported,
+                pad,
             )
         {
             return None;
@@ -456,7 +469,7 @@ impl BattleUi {
                                 [146., 0.],
                             )
                         };
-                        if clicked {
+                        if clicked || self.submenu.item(ui, i, enabled && self.pending.is_none()) {
                             if let Some(slot) = held.take() {
                                 if occupant != Some(slot) {
                                     movement = Some((source, slot, to));
@@ -475,7 +488,7 @@ impl BattleUi {
                     } else {
                         "确定换阵##formation"
                     };
-                    if ui.button(label) {
+                    if ui.button(label) || self.submenu.item(ui, 6, self.pending.is_none()) {
                         self.close_formation(commands);
                     }
                     return;
@@ -508,7 +521,7 @@ impl BattleUi {
                         } else {
                             ui.checkbox(format!("{label}##tactic-{index}"), &mut checked)
                         };
-                        if clicked {
+                        if clicked || self.submenu.item(ui, index, !disabled) {
                             menu.toggle(option);
                         }
                     }
@@ -516,7 +529,7 @@ impl BattleUi {
                     if page.map_or_else(
                         || ui.button("确定##tactics"),
                         |page| page.confirm(ui, "ai"),
-                    ) {
+                    ) || self.submenu.item(ui, 6, self.pending.is_none()) {
                         self.pending = Some(BattleUiCommand::Tactics { source, menu });
                     }
                     ui.same_line();
@@ -537,7 +550,9 @@ impl BattleUi {
                         } else {
                             ui.checkbox(format!("{}##protect-{slot}", names[slot]), &mut selected)
                         };
-                        if clicked {
+                        if self.submenu.item(ui, slot, actor.vitals.enabled) {
+                            target = (target != Some(slot)).then_some(slot);
+                        } else if clicked {
                             target = selected.then_some(slot);
                         }
                     }
@@ -545,7 +560,7 @@ impl BattleUi {
                     if page.map_or_else(
                         || ui.button("确定##protect"),
                         |page| page.confirm(ui, "protect"),
-                    ) {
+                    ) || self.submenu.item(ui, 4, self.pending.is_none()) {
                         if target != commands.battle().protect_target() {
                             self.pending = Some(BattleUiCommand::Protect { source, target });
                         }
@@ -553,9 +568,11 @@ impl BattleUi {
                     }
                     ui.same_line();
                 } else if self.selection == Selection::Recovery {
-                    ui.text("选择道具和目标");
+                    ui.text(if cfg!(vita) { "上下翻页  左右选目标  ○使用" } else { "选择道具和目标" });
                 } else if let Selection::PartyAction { skill } = self.selection {
-                    ui.text(if skill {
+                    ui.text(if cfg!(vita) {
+                        "方向键选招式和目标  ○使用"
+                    } else if skill {
                         "选择特技和目标"
                     } else {
                         "选择仙术和目标"
@@ -1143,6 +1160,88 @@ mod tests {
         ui.back(&commands);
         assert_eq!(ui.apply_pending(&mut commands).unwrap(), None);
         assert!(commands.ready_actors().any(|slot| slot == 0));
+    }
+
+    #[test]
+    #[ignore = "requires local PAL3_ASSET_PATH"]
+    fn shipped_wheel_pad_routes_commands_once_and_skips_disabled_tiles() {
+        use super::super::trial::TrialInput;
+        let assets = crate::openpal3::ui_art::fixture::shipped();
+        let commands = setup(false, true, true);
+        let mut panel = BattleUi { assets: Some(assets), ..Default::default() };
+        let mut ctx = imgui::Context::create();
+        ctx.set_ini_filename(None);
+        ctx.io_mut().display_size = [960., 544.];
+        ctx.fonts().build_rgba32_texture();
+        let names = std::array::from_fn(|slot| format!("actor-{slot}"));
+        let mut frame = |panel: &mut BattleUi, step, confirm, defend, allow| {
+            let mut pad = TrialInput::default();
+            pad.confirm = confirm;
+            pad.defend = defend;
+            pad.target_step = step;
+            panel.draw_with_actor_idle(
+                ctx.frame(), &commands, &names, [true; ACTOR_SLOTS], &[None; ACTOR_SLOTS],
+                allow, true, allow, false, true, &pad,
+            );
+            assert!(ctx.render().total_vtx_count > 0);
+            panel.selection
+        };
+        frame(&mut panel, 0, false, true, false);
+        assert!(panel.pending.is_none());
+        panel.back(&commands);
+        assert!(panel.source.is_none());
+        assert!(frame(&mut panel, 0, true, false, true) == Selection::Command);
+        assert_eq!(panel.source, Some(0));
+        assert!(frame(&mut panel, 0, true, false, true) == Selection::AttackTarget);
+        frame(&mut panel, 0, false, false, true);
+        frame(&mut panel, 1, false, false, true);
+        frame(&mut panel, 0, true, false, true);
+        assert_eq!(panel.take_pending(), Some(BattleUiCommand::Attack { source: 0, target: 6 }));
+        assert!(panel.select_source(&commands, 0));
+        for expected in [
+            Selection::PartyAction { skill: false },
+            Selection::PartyAction { skill: true },
+            Selection::Recovery,
+        ] {
+            assert!(frame(&mut panel, 1, true, false, true) == expected);
+            panel.back(&commands);
+        }
+        assert!(matches!(frame(&mut panel, 1, true, false, false), Selection::Tactics(_)));
+        frame(&mut panel, 0, false, false, true);
+        assert!(matches!(
+            frame(&mut panel, 0, true, false, true),
+            Selection::Tactics(menu) if menu.draft().automatic
+        ));
+        panel.back(&commands);
+        assert!(matches!(frame(&mut panel, 1, true, false, true), Selection::Formation { .. }));
+        frame(&mut panel, 0, false, false, true);
+        assert!(matches!(
+            frame(&mut panel, 0, true, false, true),
+            Selection::Formation { held: Some(1), .. }
+        ));
+        panel.back(&commands);
+        assert!(matches!(frame(&mut panel, 1, true, false, true), Selection::Protection { .. }));
+        frame(&mut panel, 0, false, false, true);
+        assert!(matches!(
+            frame(&mut panel, 0, true, false, true),
+            Selection::Protection { target: Some(1) }
+        ));
+        frame(&mut panel, 1, false, false, true);
+        frame(&mut panel, 0, true, false, true);
+        assert_eq!(panel.take_pending(), Some(BattleUiCommand::Protect { source: 0, target: Some(1) }));
+        assert!(panel.select_source(&commands, 0));
+        frame(&mut panel, -1, false, false, true);
+        assert_eq!(panel.wheel_focus, 8);
+        frame(&mut panel, 1, false, false, true);
+        assert_eq!(panel.wheel_focus, 0);
+        frame(&mut panel, 0, false, true, true);
+        assert_eq!(panel.take_pending(), Some(BattleUiCommand::Defend { source: 0 }));
+        assert!(panel.select_source(&commands, 0));
+        for _ in 0..4 {
+            frame(&mut panel, -1, false, false, true);
+        }
+        frame(&mut panel, 0, true, false, true);
+        assert_eq!(panel.take_pending(), Some(BattleUiCommand::Escape { source: 0 }));
     }
 
     #[test]

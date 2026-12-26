@@ -7,6 +7,42 @@ use fileformats::pal3::gdb::ItemDefinition;
 use std::rc::Rc;
 
 #[test]
+fn gamepad_appraisal_browse_inspect_select_and_confirm_are_distinct() {
+    use Key::*;
+    let mut cmd = SceCommandAppraisal::default();
+    let press = |cmd: &mut SceCommandAppraisal, key| {
+        let action = cmd.key_action(|k| k == key).unwrap();
+        cmd.session.act(action, || true)
+    };
+    assert!(press(&mut cmd, GamePadEast));
+    assert!(press(&mut cmd, GamePadR));
+    assert_eq!(cmd.session.round, 1);
+    assert!(press(&mut cmd, GamePadEast));
+    assert!(press(&mut cmd, GamePadL));
+    assert_eq!(cmd.session.round, ITEMS.len() - 1);
+    assert!(press(&mut cmd, GamePadNorth));
+    assert!(press(&mut cmd, GamePadDPadLeft));
+    assert_eq!(cmd.session.phase, Phase::Inspect(false));
+    assert_eq!(cmd.session.lenses, 2);
+    assert!(press(&mut cmd, GamePadSouth));
+    assert!(!press(&mut cmd, GamePadEast));
+    assert_eq!(cmd.session.selected, None);
+    assert!(press(&mut cmd, GamePadDPadLeft));
+    assert_eq!(cmd.key_action(|k| k == GamePadSouth || k == GamePadEast), Some(Action::Cancel));
+    assert!(press(&mut cmd, GamePadSouth));
+    assert_eq!(cmd.session.selected, None);
+    assert!(press(&mut cmd, GamePadDPadRight));
+    assert_eq!(cmd.session.selected, Some(true));
+    assert!(press(&mut cmd, GamePadEast));
+    assert_eq!(cmd.session.phase, Phase::Verdict(true));
+    assert!(press(&mut cmd, GamePadEast));
+    assert_eq!(cmd.session.phase, Phase::Compare);
+    let mut skip = SceCommandAppraisal::default();
+    assert!(press(&mut skip, GamePadSouth));
+    assert_eq!(skip.session.phase, Phase::Closed);
+}
+
+#[test]
 fn appraisal_requires_confirmation_and_stops_on_first_mistake() {
     let mut s = Session::default();
     assert!(s.act(Action::Confirm, || false));

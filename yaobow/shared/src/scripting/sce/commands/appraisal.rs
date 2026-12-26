@@ -103,6 +103,8 @@ impl SceCommand for SceCommandAppraisal {
         self.sync_view(state.asset_mgr(), ui.io().display_size);
         let input = state.input();
         let keys = [
+            Key::GamePadL,
+            Key::GamePadR,
             Key::GamePadWest,
             Key::GamePadEast,
             Key::GamePadStart,
@@ -126,35 +128,15 @@ impl SceCommand for SceCommandAppraisal {
             });
         let ready = self.arm_input(active, delta);
         let pressed = |key| ready && input.get_key_state(key).pressed();
-        let choosing = matches!(self.session.phase, Phase::Compare | Phase::AimLens);
-        let key_action = if pressed(Key::GamePadSouth) || pressed(Key::Escape) {
-            Some(Action::Cancel)
-        } else if pressed(Key::Space)
-            || pressed(Key::GamePadStart)
-            || (!choosing && pressed(Key::GamePadEast))
-        {
-            Some(Action::Confirm)
-        } else if pressed(Key::GamePadNorth) || pressed(Key::M) {
-            Some(Action::Lens)
-        } else if choosing && (pressed(Key::GamePadWest) || pressed(Key::Left)) {
-            Some(Action::Side(false))
-        } else if choosing && (pressed(Key::GamePadEast) || pressed(Key::Right)) {
-            Some(Action::Side(true))
-        } else if pressed(Key::GamePadDPadLeft) || pressed(Key::Left) {
-            self.browse(false)
-        } else if pressed(Key::GamePadDPadRight) || pressed(Key::Right) {
-            self.browse(true)
-        } else {
-            None
-        };
+        let key_action = self.key_action(pressed);
         let flip = pressed(Key::GamePadDPadUp) || pressed(Key::Up);
         drop(input);
         let assets = state.asset_mgr().stats_data();
         let (click, flip_click) = self
             .native_controls(ui, state.asset_mgr(), ready)
             .unwrap_or_else(|| self.controls(ui, &assets, ready));
-        self.spin(ui, delta, ready && (flip || flip_click));
-        if ready && let Some(action) = click.or(key_action) {
+        self.spin(ui, delta, ready && key_action.is_none() && (flip || flip_click));
+        if ready && let Some(action) = key_action.or(click) {
             if self.session.apply_story(
                 action,
                 &mut state.global_state_mut().persistent_state_mut(),
@@ -191,6 +173,32 @@ fn exhibit_notes(assets: &AssetManager) -> [String; ITEMS.len()] {
 }
 
 impl SceCommandAppraisal {
+    fn key_action(&self, pressed: impl Fn(Key) -> bool) -> Option<Action> {
+        let choosing = matches!(self.session.phase, Phase::Compare | Phase::AimLens);
+        if pressed(Key::GamePadSouth) || pressed(Key::Escape) {
+            Some(Action::Cancel)
+        } else if pressed(Key::Space)
+            || pressed(Key::GamePadStart)
+            || pressed(Key::GamePadEast)
+        {
+            Some(Action::Confirm)
+        } else if pressed(Key::GamePadNorth) || pressed(Key::M) {
+            Some(Action::Lens)
+        } else if choosing
+            && (pressed(Key::GamePadWest) || pressed(Key::GamePadDPadLeft) || pressed(Key::Left))
+        {
+            Some(Action::Side(false))
+        } else if choosing && (pressed(Key::GamePadDPadRight) || pressed(Key::Right)) {
+            Some(Action::Side(true))
+        } else if pressed(Key::GamePadL) || pressed(Key::GamePadDPadLeft) || pressed(Key::Left) {
+            self.browse(false)
+        } else if pressed(Key::GamePadR) || pressed(Key::GamePadDPadRight) || pressed(Key::Right) {
+            self.browse(true)
+        } else {
+            None
+        }
+    }
+
     fn browse(&self, forward: bool) -> Option<Action> {
         let step = if forward { 1 } else { ITEMS.len() - 1 };
         (1..ITEMS.len())
@@ -340,18 +348,18 @@ impl SceCommandAppraisal {
                         }
                         button(
                             if s.selected == Some(false) {
-                                "已选左 □"
+                                "已选左 ←"
                             } else {
-                                "左侧 □"
+                                "左侧 ←"
                             },
                             Action::Side(false),
                         );
                         ui.same_line();
                         button(
                             if s.selected == Some(true) {
-                                "已选右 ○"
+                                "已选右 →"
                             } else {
-                                "右侧 ○"
+                                "右侧 →"
                             },
                             Action::Side(true),
                         );
@@ -365,7 +373,7 @@ impl SceCommandAppraisal {
                             }
                             ui.same_line();
                             let _lock = ui.begin_disabled(s.selected.is_none());
-                            button("确认 START", Action::Confirm);
+                            button("确认 ○", Action::Confirm);
                         }
                     }
                 });

@@ -14,6 +14,7 @@ mod menu_effects;
 pub(crate) mod menu_preview;
 pub mod menu_state;
 pub mod movie_gallery;
+pub(crate) mod pad_focus;
 pub mod save_slots;
 pub mod scene;
 pub mod states;

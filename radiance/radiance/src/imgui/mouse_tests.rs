@@ -158,6 +158,12 @@ fn vita_pointer_click_drag_scroll_and_touch_ownership() {
         assert!(tick(idle, false, true).5);
     }
     tick(press, false, true);
+    let back = tick(Sample { cancel: true, ..idle }, false, true);
+    assert!(!back.4 && !back.5 && back.3[0] < 0.);
+    assert!(!tick(press, false, true).4, "back consumes the old click");
+    tick(idle, false, true);
+    assert!(tick(Sample { shortcut: true, ..toggle }, false, true).0);
+    tick(press, false, true);
     let drag = Sample { stick: [1., -1.], ..press };
     for _ in 0..48 {
         let held = tick(drag, true, true);

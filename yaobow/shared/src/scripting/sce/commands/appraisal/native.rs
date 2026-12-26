@@ -191,7 +191,7 @@ impl SceCommandAppraisal {
                     }
                     _ => {
                         if s.phase == Study {
-                            text(320., 30., "观察真品");
+                            text(320., 30., if cfg!(vita) { "L/R换藏品  ↑翻看  ○开始" } else { "观察真品" });
                         } else {
                             number(360., 30., s.seconds);
                             text(458., 33., &format!("秒    放大镜 ×{}", s.lenses));
@@ -234,7 +234,7 @@ impl SceCommandAppraisal {
                                     },
                                 );
                             } else {
-                                text(274., 450., "按住拖动旋转，翻看器底");
+                                text(274., 450., if cfg!(vita) { "↑翻看器底  ○收起放大镜" } else { "按住拖动旋转，翻看器底" });
                             }
                             flip = button(
                                 99.,
@@ -298,7 +298,9 @@ impl SceCommandAppraisal {
                                 273.,
                                 409.,
                                 if s.phase == AimLens {
-                                    "选择要放大的藏品"
+                                    if cfg!(vita) { "← →放大一侧  ×取消" } else { "选择要放大的藏品" }
+                                } else if cfg!(vita) {
+                                    "L/R换物  ← →选真品  △放大  ○确认"
                                 } else {
                                     "选出真品后确认，再点同侧取消"
                                 },

@@ -185,6 +185,7 @@ impl BattleUi {
         defend: bool,
         escape: bool,
         formation: bool,
+        pad: &super::super::trial::TrialInput,
     ) -> bool {
         let Some(back) = tile(a, "control/back") else {
             return false;
@@ -212,7 +213,21 @@ impl BattleUi {
         let c = Canvas::new(ui);
         let (x, y) = (631., 421.);
         c.paint(ui, back, x, y);
+        // The atlas and gamepad use the same admission checks. If a command
+        // just became unavailable, don't redirect a confirm to its neighbour.
+        let valid = enabled[self.wheel_focus];
+        if !valid || pad.target_step != 0 {
+            let step = if pad.target_step < 0 { -1 } else { 1 };
+            for _ in 0..enabled.len() {
+                self.wheel_focus = (self.wheel_focus as i32 + step)
+                    .rem_euclid(enabled.len() as i32) as usize;
+                if enabled[self.wheel_focus] {
+                    break;
+                }
+            }
+        }
         let mut selected = None;
+        let mut hovered = false;
         ui.window("##pal3-command-wheel")
             .position(c.pos(535., 412.), Condition::Always)
             .size([264. * c.scale, 188. * c.scale], Condition::Always)
@@ -230,11 +245,14 @@ impl BattleUi {
                     let [w, h] = base.map_or([39., 39.], |b| b.size);
                     let (l, t) = (x + dx - w / 2., y + dy - h / 2.);
                     let over = c.hit(ui, l, t, w, h);
+                    hovered |= over;
+                    let focused = (cfg!(vita) || self.wheel_focus != 0)
+                        && !ui.io().mouse_draw_cursor && self.wheel_focus == i;
                     let active = enabled[i] && self.pending.is_none();
                     let frame = if !active {
                         if i == 9 { 2 } else { 3 }
                     } else if !over {
-                        0
+                        usize::from(focused)
                     } else if ui.is_mouse_down(imgui::MouseButton::Left) {
                         2
                     } else {
@@ -267,11 +285,23 @@ impl BattleUi {
                         });
                     }
                 }
+                if !hovered && !ui.io().mouse_draw_cursor && cfg!(vita) {
+                    ui.get_window_draw_list().add_text(
+                        c.pos(553., 527.), [1., 0.95, 0.75, 1.], BUTTONS[self.wheel_focus].1,
+                    );
+                }
                 ui.set_cursor_screen_pos(c.pos(553., 558.));
                 if ui.small_button("取消") {
                     self.cancel();
                 }
             });
+        if selected.is_none() && self.source == Some(source) && self.pending.is_none() {
+            if pad.confirm && valid && enabled[self.wheel_focus] {
+                selected = Some(self.wheel_focus);
+            } else if !pad.confirm && pad.defend && defend {
+                selected = Some(4);
+            }
+        }
         match selected {
             Some(0) => {
                 self.begin_attack(commands);
@@ -373,7 +403,11 @@ impl BattleUi {
             }
             draw.add_text(
                 [x - size[0] / 2., y - size[1] / 2.],
-                [1., 0.95, 0.75, 1.],
+                if self.focused_target == Some(target) && !ui.io().mouse_draw_cursor {
+                    [1., 0.8, 0.18, 1.]
+                } else {
+                    [1., 0.95, 0.75, 1.]
+                },
                 label,
             );
         }
