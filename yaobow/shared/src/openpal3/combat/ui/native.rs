@@ -12,7 +12,7 @@ pub(in crate::openpal3::combat) fn tile(a: &AssetManager, name: &str) -> Option<
 
 // The reference viewport is 1280 by 768. Use its pixel pitch, but anchor
 // directly to the screen edges so wider framebuffers do not shift the HUD.
-pub(super) fn hud_canvas(ui: &Ui) -> Canvas {
+pub(in crate::openpal3::combat) fn hud_canvas(ui: &Ui) -> Canvas {
     let [w, h] = ui.io().display_size;
     let scale = (w / 1280.).min(h / 768.).max(0.001);
     Canvas {
@@ -21,7 +21,7 @@ pub(super) fn hud_canvas(ui: &Ui) -> Canvas {
     }
 }
 
-pub(super) const STRIDE: f32 = 212.;
+pub(in crate::openpal3::combat) const STRIDE: f32 = 212.;
 const BUTTONS: [(&str, &str, f32, f32); 10] = [
     ("attack", "击", 76., 76.),
     ("magic", "术", 21., 76.),
@@ -32,7 +32,7 @@ const BUTTONS: [(&str, &str, f32, f32); 10] = [
     ("ai", "AI", 41., 41.),
     ("lineup", "阵", 41., 111.),
     ("protect", "援", 111., 41.),
-    ("mj", "魔剑技", 205., 76.),
+    ("mj", "魔剑技", 29., 126.5),
 ];
 
 fn digits(ui: &Ui, a: &AssetManager, c: Canvas, center: f32, y: f32, value: i32, tint: [f32; 4]) {
@@ -243,7 +243,9 @@ impl BattleUi {
             .filter(|&s| commands.battle().actor(s).is_some())
             .count();
         let (x, y) = (9. + STRIDE * col as f32, -173.);
-        c.paint(ui, back, x, y);
+        // Resolve both input paths before painting. A newly opened list
+        // takes the wheel's place in this very frame.
+        let mut images = [None; BUTTONS.len()];
         // The atlas and gamepad use the same admission checks. If a command
         // just became unavailable, don't redirect a confirm to its neighbour.
         let valid = enabled[self.wheel_focus];
@@ -261,8 +263,8 @@ impl BattleUi {
         let mut hovered = None;
         let _border = ui.push_style_var(imgui::StyleVar::WindowBorderSize(0.));
         ui.window("##pal3-command-wheel")
-            .position(c.pos(x - 5., y - 5.), Condition::Always)
-            .size([255. * c.scale, 163. * c.scale], Condition::Always)
+            .position(c.pos(x - 15., y - 5.), Condition::Always)
+            .size([171. * c.scale, 175. * c.scale], Condition::Always)
             .no_decoration()
             .movable(false)
             .bg_alpha(0.)
@@ -278,7 +280,8 @@ impl BattleUi {
                     let (l, t) = (x + dx - w / 2., y + dy - h / 2.);
                     let pos = c.pos(l, t);
                     let [mx, my] = ui.io().mouse_pos;
-                    let over = c.hit(ui, l, t, w, h)
+                    let over = hovered.is_none()
+                        && c.hit(ui, l, t, w, h)
                         && a.ui_art().is_some_and(|art| {
                             art.hit(
                                 &format!("combat/control/{key}0"),
@@ -302,12 +305,12 @@ impl BattleUi {
                     } else {
                         1
                     };
-                    if let Some(image) = tile(a, &format!("control/{key}{frame}")).or(base) {
-                        image.paint(&ui.get_window_draw_list(), pos, [w * c.scale, h * c.scale]);
-                    } else {
-                        ui.get_window_draw_list()
-                            .add_text(pos, [1., 1., 1., 1.], label);
-                    }
+                    images[i] = Some((
+                        tile(a, &format!("control/{key}{frame}")).or(base),
+                        pos,
+                        [w * c.scale, h * c.scale],
+                        label,
+                    ));
                 }
                 if ui.is_mouse_clicked(imgui::MouseButton::Left) {
                     self.wheel_press = hovered.filter(|&i| enabled[i] && ui.is_window_hovered());
@@ -324,6 +327,18 @@ impl BattleUi {
                 selected = Some(self.wheel_focus);
             } else if !pad.confirm && pad.defend && defend {
                 selected = Some(4);
+            }
+        }
+        if selected.is_none() {
+            c.paint(ui, back, x, y);
+            let draw = ui.get_background_draw_list();
+            // Draw the sword connector under the two adjoining keys.
+            for (image, pos, size, label) in images.into_iter().rev().flatten() {
+                if let Some(image) = image {
+                    image.paint(&draw, pos, size);
+                } else {
+                    draw.add_text(pos, [1.; 4], label);
+                }
             }
         }
         match selected {
@@ -449,10 +464,6 @@ impl<'a> Page<'a> {
                 .thickness(2.)
                 .build();
         }
-        drop(draw);
-        if ui.is_item_hovered() {
-            ui.tooltip_text(label);
-        }
         clicked
     }
     pub(super) fn tactic(
@@ -502,12 +513,14 @@ impl<'a> Page<'a> {
         held: Option<usize>,
         enabled: bool,
     ) -> bool {
+        // Stored slots are water, fire, wind, thunder, earth, center.
+        // These are the medallions printed on lineup/back, not arena cells.
         let [x, y] = [
-            [148., 82.],
-            [186., 155.],
-            [49., 155.],
-            [117., 196.],
-            [85., 82.],
+            [120., 196.],
+            [67., 159.],
+            [149., 100.],
+            [87., 100.],
+            [170., 159.],
             [117., 133.],
         ][i];
         let key = occupant.map_or_else(String::new, |s| {
@@ -547,7 +560,28 @@ impl<'a> Page<'a> {
         }
         clicked
     }
-    pub(super) fn footer(self, ui: &Ui) {
-        ui.set_cursor_screen_pos(self.canvas.pos(8., self.panel.size[1] + 4.));
+    pub(super) fn footer(self, ui: &Ui, label: &str) -> bool {
+        let c = self.canvas;
+        let pos = c.pos(8., self.panel.size[1] + 4.);
+        ui.set_cursor_screen_pos(pos);
+        let over = c.hit(ui, 8., self.panel.size[1] + 4., 38., 43.);
+        let state = if !over {
+            0
+        } else if ui.is_mouse_down(imgui::MouseButton::Left) {
+            2
+        } else {
+            1
+        };
+        if let Some(image) = self
+            .assets
+            .ui_art()
+            .and_then(|art| art.atlas(&format!("ui/menu/sub_exit{state}.tga")))
+        {
+            let size = [38. * c.scale, 43. * c.scale];
+            image.paint(&ui.get_window_draw_list(), pos, size);
+            ui.invisible_button("##battle-return", size)
+        } else {
+            ui.button(label)
+        }
     }
 }
