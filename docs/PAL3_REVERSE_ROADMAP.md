@@ -1,8 +1,8 @@
 # 仙剑三逆向进度、Vita 接入清单与后续规划
 
-2026-12-26 · 方块版 1.04 / v1.6-cube · `reverse/main` · Beta 61 待真机
+2026-12-26 · 方块版 1.04 / v1.6-cube · `reverse/main` · Beta 62 待机唤醒待复测
 
-[六专题](PAL3_REVERSE_PLAN.md)已合入 `8f1d42bc`。当前按[实机路线](VITA_BETA_B0.md#beta-61-六专题集成)复查桌面结果。下列各阶段的原版对照和历史构建证据保留原验证范围。
+[六专题](PAL3_REVERSE_PLAN.md)已合入 `8f1d42bc`。当前按[实机路线](VITA_BETA_B0.md#beta-62-待机唤醒后切图)复查桌面结果。下列各阶段的原版对照和历史构建证据保留原验证范围。
 
 [项目进度](PROGRESS.md) · [逐轮逆向记录](PAL3_REVERSE_STAGE_REPORT.md) · [Beta 验收条件](VITA_BETA_PLAN.md) · [实机回归路线](VITA_BETA_B0.md)
 
