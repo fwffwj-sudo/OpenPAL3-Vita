@@ -18,14 +18,18 @@ pub(super) fn project(route: &Route, p: Vec3) -> [f32; 2] {
     [x,y]
 }
 
-pub(super) fn click(route: &Route, [x,y]: [f32; 2]) {
+pub(super) fn click(route: &Route, tap: [f32; 2]) {
+    click_with_delta(route, tap, DT);
+}
+
+pub(super) fn click_with_delta(route: &Route, [x, y]: [f32; 2], dt: f32) {
     let context = route.ui.imgui_context();
     let [sx, sy] = context.context_mut().io().display_framebuffer_scale;
     context.mouse_input().borrow_mut().enqueue(MouseInput::Click {
         position: Some([x*sx, y*sy]), button: imgui::MouseButton::Left,
     }).unwrap();
-    route.tick(DT);
-    route.tick(DT);
+    route.tick(dt);
+    route.tick(dt);
 }
 
 fn load(slot: &TestSlot, assets: &Rc<AssetManager>, ui: &Rc<UiManager>, area: &str,

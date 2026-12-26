@@ -57,7 +57,7 @@ fn shipped_all_jumps() {
             for (node, &(layer, min, max)) in nodes.zip(regions) {
                 areas += 1;
                 let label = format!("{name}/{block}/{}", node.index);
-                if !has_crossing(scene, layer, min, max) {
+                if crossings_in(scene, layer, min, max).next().is_none() {
                     for z in min.1..=max.1 {
                         for x in min.0..=max.0 {
                             assert!(scene.nav.get(layer, x, z).unwrap().distance_to_border > 0, "{label}");
@@ -80,30 +80,50 @@ fn shipped_all_jumps() {
     assert_eq!((packs, scenes, maps, areas, crossings, jiulong, gaps), (41, 533, 11, 104, 101, 20, 10388));
 }
 
-fn has_crossing(scene: &ScnScene, layer: usize, min: (i32, i32), max: (i32, i32)) -> bool {
+fn crossings_in(
+    scene: &ScnScene, layer: usize, min: (i32, i32), max: (i32, i32),
+) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
     let origin = scene.nav_min_coord(layer);
-    for z in min.1..=max.1 {
-        for x in min.0..=max.0 {
-            let Some(p) = scene.nav.get(layer, x, z) else { continue };
-            if p.distance_to_border == 0 {
-                continue;
-            }
-            let start = Vec3::new(
-                origin.x + (x as f32 + 0.5) * 12.,
-                p.height,
-                origin.z + (z as f32 + 0.5) * 12.,
-            );
-            for i in 0..8 {
-                let (a, b) = (i as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
-                let heading = Vec3::new(a, 0., b);
-                let Some(end) = scene.field_jump_landing(layer, start, heading) else { continue };
-                if can_cross(scene, layer, start, end) && can_cross(scene, layer, end, start) {
-                    return true;
-                }
-            }
-        }
+    let cells = (min.1..=max.1).flat_map(move |z| (min.0..=max.0).map(move |x| (x, z)));
+    cells.filter_map(move |(x, z)| {
+        let p = scene.nav.get(layer, x, z)?;
+        (p.distance_to_border != 0).then(|| Vec3::new(
+            origin.x + (x as f32 + 0.5) * 12.,
+            p.height,
+            origin.z + (z as f32 + 0.5) * 12.,
+        ))
+    }).flat_map(move |start| {
+        (0..8).filter_map(move |i| {
+            let (a, b) = (i as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+            let end = scene.field_jump_landing(layer, start, Vec3::new(a, 0., b))?;
+            (can_cross(scene, layer, start, end) && can_cross(scene, layer, end, start))
+                .then_some((start, end))
+        })
+    })
+}
+
+impl ScnScene {
+    // Use the same shipped rectangles as the NAV audit. Avoid leaving a
+    // scene in the middle of a batch. M15's exit gets its own story test.
+    pub(crate) fn input_jump_samples(&self, layer: usize) -> Vec<(u16, Vec<(Vec3, Vec3)>)> {
+        self.scn_file.nodes.iter()
+            .filter(|node| node.node_type == ScnNodeTypes::FIELD_JUMP_AREA && node.active != 0)
+            .zip(&self.nav.jump_areas)
+            .filter(|(_, (l, ..))| *l == layer)
+            .map(|(node, &(_, min, max))| {
+                let good = |p| self.test_nav_trigger(layer, &p).is_none()
+                    && !self.test_nav_layer_trigger(layer, &p);
+                let pairs = crossings_in(self, layer, min, max)
+                    .filter(|&(a, b)| good(a) && good(b))
+                    .filter(|&(a, b)| [(a,b), (b,a)].iter().all(|&(from, to)| {
+                        self.click_jump(layer, from, to).is_some_and(|p| {
+                            good(p) && Vec3::sub(&p, &to).norm() <= 24.
+                        })
+                    }))
+                    .take(96).collect();
+                (node.index, pairs)
+            }).collect()
     }
-    false
 }
 
 fn can_cross(scene: &ScnScene, layer: usize, start: Vec3, dest: Vec3) -> bool {

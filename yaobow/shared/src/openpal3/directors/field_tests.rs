@@ -308,6 +308,8 @@ fn layer_cell(scene: &ScnScene, layer: usize, x: i32, z: i32) -> Vec3 {
     center
 }
 
+#[path = "jump_input_tests.rs"]
+mod jump_input_tests;
 #[path = "tower_tests.rs"]
 mod tower_tests;
 #[path = "entrance_tests.rs"]
