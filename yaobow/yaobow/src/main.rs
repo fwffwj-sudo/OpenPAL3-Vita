@@ -214,7 +214,7 @@ fn init_vita_logger() {
         let logger = simplelog::WriteLogger::new(
             simplelog::LevelFilter::Info,
             simplelog::Config::default(),
-            file,
+            vita_log::records(file),
         );
         simplelog::CombinedLogger::init(vec![logger]).unwrap();
     }
