@@ -1855,3 +1855,7 @@ impl SceExecutionContext {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "arrival_tests.rs"]
+mod arrival_tests;

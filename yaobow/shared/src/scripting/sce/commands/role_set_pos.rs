@@ -29,11 +29,17 @@ impl SceCommand for SceCommandRoleSetPos {
                 .get_resolved_role(state, self.role_id)
                 .unwrap();
             let role_controller = RoleController::get_role_controller(role).unwrap();
-            let nav_layer = role_controller.inner::<RoleController>().nav_layer();
+            let controller = role_controller.inner::<RoleController>();
+            let nav_layer = controller.nav_layer();
             let scn = scene_manager.scn_scene().unwrap();
             let s = scn.inner::<crate::openpal3::scene::ScnScene>();
             if player {
-                s.player_script_position(nav_layer, self.nav_x, self.nav_z)
+                let layer = s.player_script_layer(nav_layer, self.nav_x as i32, self.nav_z as i32);
+                if layer != nav_layer {
+                    controller.set_nav_layer(layer);
+                    state.global_state_mut().persistent_state_mut().set_nav_layer(layer);
+                }
+                s.player_script_position(layer, self.nav_x, self.nav_z)
             } else {
                 s.nav_coord_to_scene_coord(nav_layer, self.nav_x, self.nav_z)
             }

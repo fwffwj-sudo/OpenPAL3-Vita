@@ -3422,6 +3422,19 @@ impl ScnScene {
         )
     }
 
+    // Both M17/2056 exits use the same Shushan coordinates as BigMap/128
+    // without first setting layer 1. Never reinterpret a blocked cell as
+    // a different floor: only recover a point outside the entire source grid.
+    pub(crate) fn player_script_layer(&self, layer: usize, x: i32, z: i32) -> usize {
+        if self.nav.native && self.nav.layer_count() == 2 && layer < 2
+            && self.nav.get(layer, x, z).is_none()
+            && self.nav.get(1 - layer, x, z).is_some_and(|p| p.distance_to_border > 0)
+        {
+            return 1 - layer;
+        }
+        layer
+    }
+
     // RoleSetPos uses the script scale, but PAL3 tests the ground in 12-unit
     // cells. Q01/172 otherwise puts the player inside the wall beside the door.
     // Correct only a blocked neighbour of the exact requested, walkable cell.
