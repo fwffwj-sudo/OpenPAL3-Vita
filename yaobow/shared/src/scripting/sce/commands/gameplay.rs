@@ -6,6 +6,32 @@ use crosscom::ComRc;
 use imgui::Ui;
 use radiance::comdef::ISceneManager;
 
+/// SCE 107 supplies the continuation after the skiing activity. PAL3 has
+/// no skiing renderer here yet. Run the supplied callback without awarding
+/// any activity rewards or setting the story counters ourselves.
+#[derive(Clone, Debug)]
+pub struct SceCommandSkiEntry(i32);
+
+impl SceCommandSkiEntry {
+    pub fn new(return_proc: i32) -> Self {
+        Self(return_proc)
+    }
+}
+
+impl SceCommand for SceCommandSkiEntry {
+    fn update(&mut self, _: ComRc<ISceneManager>, _: &Ui, state: &mut SceState, _: f32) -> bool {
+        if state.asset_mgr().game() == GameType::PAL3
+            && let Ok(id) = u32::try_from(self.0)
+            && id != 0
+            && state.context().has_proc(id)
+            && state.context().current_proc_id() != Some(id)
+        {
+            state.call_proc(id);
+        }
+        true
+    }
+}
+
 /// SCE 147 follows the ending movies. The adventure director owns the
 /// current scene until the menu service consumes this one-shot request.
 #[derive(Clone, Debug)]

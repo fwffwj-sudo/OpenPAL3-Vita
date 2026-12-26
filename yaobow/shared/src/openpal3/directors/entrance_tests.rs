@@ -153,3 +153,45 @@ fn shipped_q01_pawnshop_outer_doors_use_the_matching_hall_exit() {
         }
     });
 }
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_m22_slope_continues_to_the_party_reunion() {
+    with_scene_assets(|assets, ui| {
+        for (room, edge, enter, story) in [
+            ("1", (52, 26), 1001, 130200),
+            ("1", (52, 26), 1001, 130400),
+            ("2", (5, 13), 102, 130400),
+            ("2", (5, 13), 102, 130500),
+        ] {
+            let slot = TestSlot::new();
+            let (route, calls) = walk_into(assets, ui, &slot, "M22", room, edge, enter, story);
+            for tick in 0..5000 {
+                if tick % 4 == 1 && !route.director.is_loading() {
+                    route.input.borrow().tap(Key::GamePadEast);
+                }
+                route.tick(1. / 30.);
+                route.input.borrow().end_frame();
+                if !route.director.sce_vm().is_busy() {
+                    break;
+                }
+            }
+            let vm = route.director.sce_vm();
+            let state = vm.global_state().persistent_state();
+            eprintln!("M22 {story}: {:?}, {:?}, {:?}, {:?}", calls.0.borrow(),
+                vm.script_progress(), state.sub_scene_name(), state.get_global(i16::MIN));
+            assert_eq!(state.get_global(i16::MIN), Some(130600));
+            for id in [1003, 1004, 1005] {
+                let expected = usize::from(id != 1003 || story != 130500);
+                assert_eq!(calls.0.borrow().iter().filter(|&&p| p == id).count(), expected);
+            }
+            assert!(!vm.is_busy());
+            assert!(vm.global_state().adv_input_enabled());
+            let comp = route.manager.scn_scene().unwrap();
+            let scene = comp.inner::<ScnScene>();
+            assert_eq!(scene.sub_name(), "3");
+            let p = route.director.controlled_role_position().unwrap();
+            assert!(scene.get_distance_to_border_by_scene_coord(0, &p) > 0.);
+        }
+    });
+}

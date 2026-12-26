@@ -291,6 +291,18 @@ impl SceVm {
                 // Each matching hall exit loads Q01/d at the same front door.
                 target = id + 1;
             }
+            if scene.name().eq_ignore_ascii_case("m22") {
+                let story = self.state.global_state().persistent_state().get_global(i16::MIN);
+                // Older builds could save after 107 without ever running the
+                // callback. Recover on the original slope or the unused exit
+                // of the intervening scene, only at the corresponding stage.
+                match (block, id, story) {
+                    ("1", 1001, Some(130400)) => target = 1003,
+                    ("2", 102, Some(130400)) if !self.state.context().has_proc(id) => target = 1003,
+                    ("2", 102, Some(130500)) if !self.state.context().has_proc(id) => target = 1004,
+                    _ => {}
+                }
+            }
         }
         self.call_proc(target);
     }
@@ -879,10 +891,7 @@ impl SceProcContext {
                 // ENCAMP_Entry
                 nop_command!(self, ENCAMP_Entry, i32)
             }
-            107 => {
-                // SKEE_Entry
-                nop_command!(self, SKEE_Entry, i32)
-            }
+            107 => command!(self, SceCommandSkiEntry, return_proc: i32),
             108 => {
                 // Get Appr
                 command!(self, SceCommandGetAppr, var: i16)

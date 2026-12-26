@@ -95,7 +95,7 @@ pub use gameplay::{
     SceCommandAddItem, SceCommandAddMoney, SceCommandAddSkill, SceCommandAverageLv,
     SceCommandFavorAdd, SceCommandFullRoleAtt, SceCommandFullTeamAtt, SceCommandGetFavor,
     SceCommandPawnshopQuery, SceCommandInTeam, SceCommandLocationNote,
-    SceCommandRemoveItem, SceCommandScriptNotice, SceCommandSetRoleAtt, SceCommandDist,
+    SceCommandRemoveItem, SceCommandSkiEntry, SceCommandScriptNotice, SceCommandSetRoleAtt, SceCommandDist,
     SceCommandSwitch2Menu, SceCommandMenuEnable, SceCommandUnavailableActivity,
 };
 pub use get_appr::SceCommandGetAppr;
