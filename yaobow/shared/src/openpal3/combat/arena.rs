@@ -208,6 +208,16 @@ impl BattleArena {
     /// Measure the actual occupied formation, including headroom for tall actors.
     pub(super) fn frame_formation(&self, initial: bool) {
         let mut camera = self.scene.camera_mut();
+        // z05 has a cabin immediately behind the authored end pose. Keep
+        // that eye even on summons and expand horizontally on wide displays.
+        if self.selection.name.eq_ignore_ascii_case("z05") {
+            let aspect = camera.aspect();
+            if initial && aspect > 1. {
+                let ratio = 0.75 * aspect;
+                camera.set_fov43(2. * (ratio * 25f32.to_radians().tan()).atan() / ratio);
+            }
+            return;
+        }
         let matrix = camera.transform().matrix();
         let view = radiance::math::Mat44::inversed(&matrix);
         let view = view.floats();
@@ -273,6 +283,13 @@ impl BattleArena {
             true,
         )
         .with_context(|| format!("Loading battle arena {}", selection.name))?;
+        // The POL loader keeps raw vertices. Match the reflected X/Z of
+        // the combat camera and RolePos table on the ship's asymmetric deck.
+        if selection.name.eq_ignore_ascii_case("z05") {
+            ground.transform().borrow_mut().rotate_axis_angle(
+                &Vec3::new(0., 1., 0.), std::f32::consts::PI,
+            );
+        }
         let scene = CoreScene::create();
         *scene.camera_mut() = camera;
         scene.set_active(false);
