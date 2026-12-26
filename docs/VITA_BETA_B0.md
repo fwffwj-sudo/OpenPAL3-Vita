@@ -332,7 +332,7 @@ Windows 默认回归通过 shared 932 项、radiance 78 项和 fileformats 107 �
 
 ## Beta 63
 
-2026-12-26 · PAL-01、02、03、09、10 · **待真机**。版本 `00.63`，标题 ID `PAL3V0002`，源码按标签 `beta-63` 检出。[测试包和 SHA-256](https://github.com/fwffwj-sudo/OpenPAL3-Vita-Private/releases/tag/beta-63) · [安装与备份](#安装与存档) · [操作表](reverse/INPUT.md) · [集成记录](PAL3_REVERSE_PLAN.md#2026-12-26-界面与按键集成)
+2026-12-26 · PAL-01、02、03、09、10 · **待真机**。版本 `00.63`，标题 ID `PAL3V0002`，源码按标签 `beta-63` 检出。[测试包和 SHA-256](https://github.com/fwffwj-sudo/OpenPAL3-Vita/releases/tag/beta-63) · [安装与备份](#安装与存档) · [操作表](reverse/INPUT.md) · [集成记录](PAL3_REVERSE_PLAN.md#2026-12-26-界面与按键集成)
 
 ### 联测范围
 

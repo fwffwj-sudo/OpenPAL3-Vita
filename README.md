@@ -1,6 +1,6 @@
 # OpenPAL3 Vita
 
-基于 [OpenPAL3](https://github.com/dontpanic92/OpenPAL3) 的 PlayStation Vita 移植。**[下载 Beta 63 和 SHA-256 校验文件](https://github.com/fwffwj-sudo/OpenPAL3-Vita-Private/releases/tag/beta-63)** · [实体键操作表](docs/reverse/INPUT.md) · [已知问题与进度](docs/PROGRESS.md)
+基于 [OpenPAL3](https://github.com/dontpanic92/OpenPAL3) 的 PlayStation Vita 移植。**[下载 Beta 63 和 SHA-256 校验文件](https://github.com/fwffwj-sudo/OpenPAL3-Vita/releases/tag/beta-63)** · [实体键操作表](docs/reverse/INPUT.md) · [已知问题与进度](docs/PROGRESS.md)
 
 这是公开测试版，尚未在 Vita 上验证完整通关。安装包不含《仙剑奇侠传三》游戏数据。界面在运行时从玩家自备的 PC 版数据中读取图集。
 
