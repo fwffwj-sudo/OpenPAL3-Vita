@@ -201,7 +201,8 @@ impl SceCommand for SceCommandShowChatRest {
             return;
         }
         self.inn = state.asset_mgr().shop_config(&self.config_file).ok().and_then(|s| Inn::parse(&s));
-        if self.inn.is_some() {
+        if let Some(inn) = &self.inn {
+            log::info!("PAL3 inn {} menu price={}", self.config_file, inn.price);
             state.global_state_mut().set_adv_input_enabled(false);
         } else {
             log::warn!("Invalid PAL3 inn configuration {}", self.config_file);
@@ -220,6 +221,7 @@ impl SceCommand for SceCommandShowChatRest {
                         && ![self.enough_money_proc, self.not_enough_money_proc, self.after_rest_proc].contains(&chat)
                         && state.context().has_proc(chat)
                     {
+                        log::info!("PAL3 inn {} conversation {chat}", self.config_file);
                         state.call_proc(chat);
                     } else {
                         state.show_mechanism_notice("掌柜暂时没有话说。".into());
@@ -242,9 +244,11 @@ impl SceCommand for SceCommandShowChatRest {
                     return false;
                 }
                 if state.global_state().persistent_state().money() < inn.price {
+                    log::info!("PAL3 inn {} refused, charge=0", self.config_file);
                     return self.callback(state, self.not_enough_money_proc, inn.refused.clone(), false);
                 }
                 state.global_state_mut().persistent_state_mut().add_money(-inn.price);
+                log::info!("PAL3 inn {} rest charge={}", self.config_file, inn.price);
                 return self.callback(state, self.enough_money_proc, inn.welcome.clone(), true);
             }
             Phase::Line(line, sleep) => {

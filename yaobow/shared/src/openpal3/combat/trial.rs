@@ -1113,6 +1113,8 @@ impl ActiveTrial {
             return Ok(None);
         }
         let (outcome, plan) = self.result.take().unwrap();
+        let reward_money = plan.report().money_gained;
+        let prior_money = state.persistent_state().money();
         state
             .story_battle_mut()
             .finish_presentation(self.id, outcome)
@@ -1120,6 +1122,8 @@ impl ActiveTrial {
         state
             .commit_story_battle_settlement(self.id, plan)
             .map_err(|error| anyhow::anyhow!("Cannot commit battle: {error:?}"))?;
+        // Battle actions can change the wallet independently of victory rewards.
+        let wallet_delta = i64::from(state.persistent_state().money()) - i64::from(prior_money);
         let action = state
             .take_battle_return(self.id)
             .map_err(|error| anyhow::anyhow!("Cannot return from battle: {error:?}"))?
@@ -1128,8 +1132,8 @@ impl ActiveTrial {
             self.resume_adventure(state, scenes, false);
         }
         log::info!(
-            "PAL3 combat trial settled: {:?}, {outcome:?}, return={action:?}",
-            self.id
+            "PAL3 combat trial settled: {:?}, {outcome:?}, return={action:?}, reward_money={reward_money}, money_notice_queued={}, wallet_delta={wallet_delta}",
+            self.id, self.result_panel.money_notice.is_some()
         );
         Ok(Some(action))
     }
