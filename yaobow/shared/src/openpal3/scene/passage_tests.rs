@@ -338,3 +338,130 @@ fn shipped_switch_and_platform_click_routes() {
     assert!(failures.is_empty(), "{failures:?}");
     assert_eq!(totals, [42, 22, 29, 5]);
 }
+
+fn finish_ride(scene: &ScnScene, id: u16, fps: u32) -> usize {
+    for _ in 0..fps * 40 {
+        scene.update_mechanisms(1. / fps as f32);
+        let objects = scene.mechanisms.borrow();
+        let state = objects.iter().find(|m| m.id == id).unwrap().transport().unwrap();
+        if matches!(state.phase, TransportPhase::Start | TransportPhase::End) {
+            assert!(state.rider.is_none() && state.approach.is_none());
+            return state.waypoint;
+        }
+    }
+    panic!("platform {}/{} #{id} did not dock", scene.name(), scene.sub_name());
+}
+
+fn can_step_off(scene: &ScnScene, layer: usize, from: Vec3) -> bool {
+    SIDES.into_iter().any(|(x, z)| {
+        let to = Vec3::new(from.x + x as f32 * 12., from.y, from.z + z as f32 * 12.);
+        let next = scene.walk_player(layer, from, to);
+        (next.x - from.x).hypot(next.z - from.z) > 5.
+    })
+}
+
+#[test]
+#[ignore = "requires original PAL3_ASSET_PATH"]
+fn shipped_platform_two_ended_routes_allow_a_return_trip() {
+    let assets = crate::openpal3::ui_art::fixture::shipped();
+    let mut count = 0;
+    for (map, block) in [
+        ("M17", "2"), ("M17", "4"), ("M17", "6"), ("M17", "7"),
+        ("M20", "1"), ("M20", "3"), ("M20", "4"), ("M23", "2"), ("M25", "2"),
+    ] {
+        let core = assets.load_scn_deferred(map, block);
+        let comp = core.get_component(IScnSceneComponent::uuid()).unwrap()
+            .query_interface::<IScnSceneComponent>().unwrap();
+        let scene = comp.inner::<ScnScene>();
+        scene.load_objects_for_test();
+        let actor = radiance::scene::CoreEntity::create("ROLE_0".into(), true);
+        scene.scene.add_entity(actor.clone());
+        let ids: Vec<_> = scene.mechanisms.borrow().iter().filter(|m| m.kind == 5)
+            .map(|m| (m.id, m.layer as usize)).collect();
+        for (id, layer) in ids {
+            count += 1;
+            let label = format!("{map}/{block} #{id}");
+            scene.restore_mechanisms(&PersistentState::new("ride".into()));
+            scene.set_mechanism_player(Some((actor.clone(), layer)));
+            let target = ClickTarget::Object(id);
+            if scene.switch_state(id) == 0 {
+                // Exercise the same signal as a linked type 23 switch.
+                assert!(scene.click_position(layer, target).is_none());
+                scene.mechanisms.borrow_mut().iter_mut().find(|m| m.id == id).unwrap()
+                    .set_transport_switch(1);
+                finish_ride(scene, id, 30);
+            }
+            let start = scene.click_position(layer, target).unwrap();
+            actor.transform().borrow_mut().set_position(&start);
+            for fps in [30, 60] {
+                let at = actor.transform().borrow().position();
+                let anchor = scene.click_position(layer, target).unwrap();
+                assert!(scene.click_route(layer, at, target, anchor).is_some_and(|r| r.is_empty()),
+                    "{label} at {at:?} to {anchor:?}");
+                scene.activate_click(layer, at, target);
+                assert!(scene.mechanism_input_locked(), "{label}");
+                assert!(scene.click_position(layer, target).is_none());
+                finish_ride(scene, id, fps);
+                assert!(!scene.mechanism_input_locked(), "{label}");
+                assert!(can_step_off(scene, layer, actor.transform().borrow().position()), "{label}");
+                let dock = scene.click_position(layer, target).unwrap();
+                assert_eq!(Vec3::sub(&start, &dock).norm() < 1., fps == 60, "{label}");
+            }
+        }
+    }
+    assert_eq!(count, 33);
+}
+
+#[test]
+#[ignore = "requires original PAL3_ASSET_PATH"]
+fn shipped_platform_ocean_reaches_both_ends_and_all_ten_islands() {
+    let assets = crate::openpal3::ui_art::fixture::shipped();
+    let core = assets.load_scn_deferred("M23", "5");
+    let comp = core.get_component(IScnSceneComponent::uuid()).unwrap()
+        .query_interface::<IScnSceneComponent>().unwrap();
+    let scene = comp.inner::<ScnScene>();
+    scene.load_objects_for_test();
+    let mut save = PersistentState::new("ride".into());
+    scene.restore_mechanisms(&save);
+    let actor = radiance::scene::CoreEntity::create("ROLE_0".into(), true);
+    scene.scene.add_entity(actor.clone());
+    scene.set_mechanism_player(Some((actor.clone(), 0)));
+    let target = ClickTarget::Object(1);
+    // 3 and 12 are turns in open water. Keep the boarding direction until
+    // reaching a real island, then choose again when the player reboards.
+    let stops = [0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 13];
+    let start = scene.walk_cell_center(0, (113, 24)).unwrap();
+    actor.transform().borrow_mut().set_position(&start);
+    let mut back = stops;
+    back.reverse();
+    for (fps, route) in [(30, stops), (60, back)] {
+        for &expected in &route[1..] {
+            let from = actor.transform().borrow().position();
+            if fps == 30 {
+                scene.activate_click(0, from, target);
+            } else {
+                scene.interact_mechanism(0, &from);
+            }
+            assert!(scene.mechanism_input_locked(), "cannot board for {expected} at {from:?}");
+            if expected == 4 || expected == 11 {
+                for _ in 0..fps * 2 { scene.update_mechanisms(1. / fps as f32); }
+                scene.snapshot_mechanisms(&mut save);
+                scene.restore_mechanisms(&save);
+            }
+            assert_eq!(finish_ride(scene, 1, fps), expected);
+            assert!(!scene.mechanism_input_locked());
+            let at = actor.transform().borrow().position();
+            let (x, z) = scene.nav.cell_at(0, &at).unwrap();
+            assert!(scene.nav.nav_file.maps[0].map[z as usize][x as usize].distance_to_border as u8 >= 2,
+                "must stand on shore, not only the moving floor at {expected} ({x},{z})");
+            assert!(can_step_off(scene, 0, at));
+            if expected == 13 {
+                let dest = scene.walk_cell_center(0, (123, 183)).unwrap();
+                assert_eq!(scene.test_nav_trigger(0, &dest), Some(1002));
+                assert!(scene.click_route(0, at, ClickTarget::Ground(dest), dest).is_some());
+            }
+        }
+    }
+    let end = actor.transform().borrow().position();
+    assert!(scene.click_route(0, end, ClickTarget::Ground(start), start).is_some());
+}

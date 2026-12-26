@@ -38,6 +38,10 @@ use std::time::{Duration, Instant};
 mod encounter;
 use encounter::EncounterPursuit;
 
+// The longest M23/5 mooring spans ten 12-unit NAV cells diagonally.
+// Include the shore markers used to board from either side of the island.
+const DOCK_REACH: f32 = 144.;
+
 fn horizontal_facing_cosine(forward: &Vec3, direction: &Vec3) -> f32 {
     let length = forward.x.hypot(forward.z) * direction.x.hypot(direction.z);
     if length > f32::EPSILON {
@@ -911,6 +915,13 @@ impl ScnScene {
 
     pub fn take_mechanism_sounds(&self) -> Vec<String> {
         std::mem::take(&mut *self.mechanism_sounds.borrow_mut())
+    }
+
+    pub(crate) fn carrying_player(&self) -> bool {
+        self.flower_ride_active()
+            || self.mechanisms.borrow().iter().any(|m| {
+                m.active && m.transport().is_some_and(|t| t.rider.is_some() || t.approach.is_some())
+            })
     }
 
     pub fn mechanism_input_locked(&self) -> bool {
@@ -2326,16 +2337,8 @@ impl ScnScene {
                     let next_dot = next.x * state.incoming.x + next.z * state.incoming.z;
                     if previous_dot > next_dot { -1 } else { 1 }
                 };
-                let next = (index as isize + direction as isize) as usize;
-                let length = Vec3::sub(&points[next], &points[index]).norm();
-                if length == 0. {
-                    state.waypoint = next;
-                } else {
-                    state.direction = direction;
-                    state.elapsed = 0.;
-                    state.duration = length / 90.;
-                    state.phase = TransportPhase::Segment;
-                }
+                state.waypoint = index;
+                state.start_segment(points, direction);
             }
             TransportPhase::Segment => {
                 let points = path.points();
@@ -2356,18 +2359,19 @@ impl ScnScene {
                 self.carry_transport_rider(&state, mechanism.layer, &position, &tangent, true);
                 if state.elapsed >= state.duration {
                     state.waypoint = to;
-                    let length = tangent.norm();
-                    let direction = if length > 0. {
-                        Vec3::scalar_mul(1. / length, &tangent)
-                    } else {
-                        Vec3::new(0., 0., 1.)
-                    };
-                    let exit = Vec3::add(&position, &Vec3::scalar_mul(12., &direction));
-                    if self.valid_transport_exit(mechanism.layer as usize, &exit) {
-                        state.exit = Some(exit);
+                    let end = to + 1 == points.len();
+                    state.distance = if end { path.total() } else { 0. };
+                    let exit = self.segment_exit(mechanism.layer as usize, position, tangent);
+                    if exit.is_some() || end || to == 0 {
+                        // A path with no bank even at its endpoint must stop
+                        // on its own floor, never oscillate under input lock.
+                        state.exit = Some(exit.unwrap_or(position));
                         state.phase = TransportPhase::Disembarking;
                     } else {
-                        state.phase = TransportPhase::Select;
+                        // An offshore turn is not a new boarding decision.
+                        // Reusing the old approach vector here reverses the
+                        // shuttle indefinitely between two adjacent knots.
+                        state.start_segment(points, state.direction);
                     }
                 }
             }
@@ -2402,6 +2406,25 @@ impl ScnScene {
                 .borrow_mut()
                 .look_at(&Vec3::add(position, &facing));
         }
+    }
+
+    fn segment_exit(&self, layer: usize, position: Vec3, tangent: Vec3) -> Option<Vec3> {
+        let length = tangent.x.hypot(tangent.z);
+        if length <= f32::EPSILON {
+            return None;
+        }
+        let step = Vec3::scalar_mul(12. / length, &tangent);
+        // Only advance along the incoming segment. A different island or
+        // the return side of this corner can be closer than the right bank.
+        for i in 1..=(DOCK_REACH / 12.) as u32 {
+            let mut at = Vec3::add(&position, &Vec3::scalar_mul(i as f32, &step));
+            let point = self.nav.point_at(layer, &at)?;
+            if point.distance_to_border != 0 {
+                at.y = point.height;
+                return ((at.y - position.y).abs() <= 40.).then_some(at);
+            }
+        }
+        None
     }
 
     fn valid_transport_exit(&self, layer: usize, position: &Vec3) -> bool {

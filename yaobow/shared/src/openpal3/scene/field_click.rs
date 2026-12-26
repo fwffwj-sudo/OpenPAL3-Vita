@@ -243,13 +243,18 @@ impl ScnScene {
                         && horizontal < Self::interaction_radius(&obj) + 24.
                 });
             }
+            // Reboarding spans the gap the platform just crossed. It is
+            // the ride job that moves the player across, never ground A*.
+            if m.kind == 5 {
+                let reach = if m.mode() == 1 { DOCK_REACH } else { 100. };
+                return m.can_board() && (-40. ..=72.).contains(&offset.y)
+                    && horizontal <= reach;
+            }
             Some(m.kind)
         } else { None };
         if horizontal >= 100. { return false; }
         match kind {
             Some(23) => {}
-            Some(5) if offset.y < -40. || offset.y > 72. => return false,
-            Some(5) => {}
             _ if offset.norm2() >= 10000. || offset.y.abs() > 72. => return false,
             _ => {}
         }

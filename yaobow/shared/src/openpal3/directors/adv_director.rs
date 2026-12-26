@@ -883,7 +883,10 @@ impl AdventureDirectorProps {
                     .count(),
             );
             let locked_at_input = scene.mechanism_input_locked();
-            let focused = scene.platform_camera_target().is_some();
+            // A platform can take the player far outside the view while
+            // ordinary movement is locked. Include the final landing tick.
+            let follow_rider = native_pal3 && locked_at_input && scene.carrying_player();
+            let focused = scene.platform_camera_target().is_some() || follow_rider;
             let procs = scene.update_mechanisms(delta_sec);
             if adv_enabled && !scene.treasure_mouse_active() {
                 if let Some(target) = scene.platform_camera_target() {

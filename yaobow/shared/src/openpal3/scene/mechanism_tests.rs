@@ -8236,3 +8236,21 @@ fn free_path_mode_selects_segment_and_uses_ninety_units_per_second() {
         transport.exit
     );
 }
+
+#[test]
+fn free_path_crosses_offshore_knots_and_releases_at_a_blocked_endpoint() {
+    let mut path = path_node(1);
+    path.path_waypoints.insert(1, path.path_waypoints[0]);
+    path.d84 = path.path_waypoints.len() as u32;
+    let scene = transport_scene(path, false);
+    let at = Vec3::new(-10., 10., 0.);
+    cache_player(&scene, at);
+    scene.interact_mechanism(0, &at);
+    assert!(scene.mechanism_input_locked());
+    for _ in 0..180 {
+        scene.update_mechanisms(1. / 30.);
+    }
+    assert!(!scene.mechanism_input_locked());
+    let end = scene.get_root_object(5).unwrap().transform().borrow().position();
+    assert_eq!((end.x, end.z), (100., 100.));
+}

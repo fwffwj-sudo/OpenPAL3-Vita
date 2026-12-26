@@ -908,3 +908,59 @@ fn shipped_pointer_switch_reaches_the_unlocked_m08_ladder() {
         assert_eq!(route.manager.scn_scene().unwrap().inner::<ScnScene>().sub_name(), "4");
     });
 }
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
+fn shipped_ocean_platform_clicks_reach_the_m23_story_fight() {
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let calls = Entrances::default();
+        let route = from_cell(&slot, assets, ui, "M23", "5", (111, 11), calls.clone());
+        route.director.sce_vm_mut().global_state_mut().persistent_state_mut()
+            .set_global(i16::MIN, 140300);
+        let comp = route.manager.scn_scene().unwrap();
+        let scene = comp.inner::<ScnScene>();
+        let root = scene.get_root_object(1).unwrap();
+        route.walk((113, 24));
+        for leg in 1..=11 {
+            let start = root.transform().borrow().position();
+            click(&route, project(&route, start));
+            for _ in 0..240 {
+                if scene.mechanism_input_locked() { break; }
+                route.tick(DT);
+            }
+            assert!(scene.mechanism_input_locked(), "failed to board for leg {leg}");
+            for step in 0..1200 {
+                route.tick(DT);
+                if step % 30 == 0 {
+                    let at = route.director.controlled_role_position().unwrap();
+                    let [x, y] = project(&route, at);
+                    let [w, h] = ui.imgui_context().context_mut().io().display_size;
+                    assert!((x - w / 2.).abs() < 4. && (y - h / 2.).abs() < 4.);
+                }
+                if !scene.mechanism_input_locked() { break; }
+            }
+            assert!(!scene.mechanism_input_locked(), "failed to land after leg {leg}");
+            assert!(Vec3::sub(&root.transform().borrow().position(), &start).norm() > 100.);
+        }
+        let dest = field_cell(scene, 123, 183);
+        click(&route, project(&route, dest));
+        for tick in 0..6000 {
+            if tick % 4 == 1 && calls.0.borrow().contains(&1002) {
+                route.input.borrow().tap(Key::GamePadEast);
+            }
+            route.tick(DT);
+            route.input.borrow().end_frame();
+            let vm = route.director.sce_vm();
+            if let Some(req) = vm.global_state().story_battle().current() {
+                assert_eq!(req.enemies.map(|id| id.unwrap_or_default()), [0, 0, 0, 728, 729, 0]);
+                assert!(req.encounter_role.is_none());
+                assert_eq!(calls.0.borrow().iter().filter(|&&n| n == 1002).count(), 1);
+                return;
+            }
+        }
+        panic!("M23 story stalled: {:?}, {:?}, {:?}",
+            route.director.controlled_role_position(),
+            route.director.sce_vm().script_progress(), calls.0.borrow());
+    });
+}

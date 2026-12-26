@@ -170,6 +170,16 @@ pub struct TransportState {
     pub position: Vec3,
 }
 
+impl TransportState {
+    pub(super) fn start_segment(&mut self, points: &[Vec3], direction: i8) {
+        let next = (self.waypoint as isize + direction as isize) as usize;
+        self.direction = direction;
+        self.elapsed = 0.;
+        self.duration = Vec3::sub(&points[next], &points[self.waypoint]).norm() / 90.;
+        self.phase = TransportPhase::Segment;
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum TransportPhase {
     Start,
