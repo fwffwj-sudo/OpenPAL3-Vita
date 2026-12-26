@@ -549,10 +549,14 @@ impl ActorTravel {
         slot: usize,
         destination: Vec3,
     ) -> Result<Self> {
-        if !matches!(slot, 0 | 1 | 3 | 4) {
-            bail!("Unsupported skill movement callback");
-        }
-        Self::with_clip(entity, slot, destination, "z03", false, None)
+        let clip = match slot {
+            0 | 1 | 3 | 4 => "z03",
+            // Revival group 9 uses 0x50bcd0 for every enemy, independently
+            // of the role-specific melee approach and return callback.
+            5..=10 => "z3",
+            _ => bail!("Unsupported skill movement callback"),
+        };
+        Self::with_clip(entity, slot, destination, clip, false, None)
     }
 
     fn with_clip(

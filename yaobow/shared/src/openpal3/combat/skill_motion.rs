@@ -36,7 +36,9 @@ impl Route {
 
     fn home(source: usize) -> Result<Self> {
         match source {
-            0 | 4 => Ok(Self::Walk),
+            // 0x4ff1b0 dispatches by actor slot, also for a confused
+            // revival of an enemy. Only slots 1, 2 and 3 use special motion.
+            0 | 4..=10 => Ok(Self::Walk),
             1 | 3 => Ok(Self::Flight),
             2 => Ok(Self::Blink),
             _ => bail!("Invalid skill return source"),
@@ -186,9 +188,10 @@ impl SkillMotion {
                 let role = controller.inner::<RoleController>();
                 // 0x50a210 preserves a running loop when the requested
                 // name is unchanged, including a zero-length return.
-                if (role.active_animation_name() != "z04"
+                let clip = if self.source < 5 { "z04" } else { "z1" };
+                if (role.active_animation_name() != clip
                     || role.repeat_mode() != RoleAnimationRepeatMode::Loop)
-                    && !role.try_play_anim("z04", RoleAnimationRepeatMode::Loop)
+                    && !role.try_play_anim(clip, RoleAnimationRepeatMode::Loop)
                 {
                     bail!("Missing skill rest animation");
                 }
@@ -277,7 +280,9 @@ mod tests {
             assert!(motion.advance(1., true, false).unwrap().finished);
             assert_eq!(role.playback_id(), playback);
         }
-        assert!(Route::home(5).is_err());
+        assert_eq!(Route::home(5).unwrap(), Route::Walk);
+        assert_eq!(Route::home(10).unwrap(), Route::Walk);
+        assert!(Route::home(ACTOR_SLOTS).is_err());
     }
 
     #[test]

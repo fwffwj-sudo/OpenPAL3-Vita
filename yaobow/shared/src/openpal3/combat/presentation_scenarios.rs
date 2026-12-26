@@ -1052,3 +1052,82 @@ fn poisoned_party_guards_follow_the_current_reaction_and_expire_at_ready() -> Re
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "needs PAL3_ASSET_PATH; confused rescue packets from pal3_cross_revival.py"]
+fn confused_rescue_restores_hidden_enemy_and_returns_it_to_its_own_place() -> Result<()> {
+    use crate::openpal3::combat::magic::SpellTargets;
+    use radiance::math::Vec3;
+    let assets = assets();
+    let data = assets.stats_data();
+    let mut formation = pair();
+    formation[0] = Some(2);
+    formation[1] = Some(3);
+    formation[10] = Some(6);
+    let mut host = party_host(&assets, formation, |actors| {
+        actors[10].as_mut().unwrap().role_id = Some(701);
+    });
+    let entity = host.arena.actor(10).unwrap();
+    let controller = RoleController::get_role_controller(entity.clone()).unwrap();
+    let role = controller.inner::<RoleController>();
+    let rest = host.arena.rest_positions[10].unwrap();
+    // Use the RNG state at the end of each native 0x4d8760 selection.
+    for (source, id, seed, hp, away) in [
+        (1, 4202, 3867173171, 49, true),
+        (0, 328, 3300992112, 344, false),
+        (0, 6213, 2629964613, 900, true),
+    ] {
+        let b = host.commands.battle_mut_for_test();
+        let target = b.actor_mut_for_test(10);
+        target.vitals.enabled = false;
+        target.vitals.current.hp = 0;
+        target.vitals.maximum.hp = 900;
+        b.timeline_mut().hold_actor(10, true);
+        b.seed_decision_for_test(seed);
+        host.scan_idle_models()?;
+        assert!(!entity.visible());
+        if away {
+            entity.transform().borrow_mut().set_position(&Vec3::new(
+                rest.x + 120.,
+                rest.y,
+                rest.z - 160.,
+            ));
+        }
+        let positions = host.at_rest()?;
+        assert_eq!(positions[10], !away);
+        let b = host.commands.battle_mut_for_test();
+        let targets = SpellTargets::Single(10);
+        let report = if id == 6213 {
+            b.resolve_attack_item(source, data.item(id).unwrap(), targets, positions)
+        } else {
+            b.resolve_party_spell_packet(source, data.magic(id).unwrap(), targets, positions, true)
+                .unwrap()
+        };
+        assert_eq!(report.targets[0].target, 10);
+        assert_eq!(b.actor(10).unwrap().vitals.current.hp, hp, "{id}");
+        let meter = b.timeline().meter(10).unwrap();
+        assert_eq!((meter.ready, meter.action, meter.held()), (7666, 0, false));
+        host.apply_death_presentations()?;
+        assert!(entity.visible());
+        assert_eq!(host.revival_count(), usize::from(away));
+        if away {
+            for frame in 0..8 {
+                let mut step = PresentationHostStep::default();
+                host.advance_revivals(0.125, &mut step)?;
+                assert_eq!(
+                    role.active_animation_name(),
+                    if frame < 5 { "z3" } else { "z1" }
+                );
+                assert_eq!(step.revival_travel.len(), usize::from(frame < 5));
+                assert_eq!(host.revival_count(), usize::from(frame < 7));
+            }
+            let transform = entity.transform();
+            let transform = transform.borrow();
+            let yaw = transform.matrix()[0][2].atan2(transform.matrix()[2][2]);
+            assert!((yaw.to_degrees() - rest_yaw(10)).abs() < 0.01);
+        }
+        assert!(host.arena.actor_at_rest(10)?);
+        assert_eq!(role.active_animation_name(), "z1");
+    }
+    Ok(())
+}

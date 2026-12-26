@@ -72,8 +72,24 @@ impl BattlePresentationHost {
 
     pub(super) fn collect_revivals(&mut self) -> Result<()> {
         for (slot, signalled) in self.commands.take_revivals().into_iter().enumerate() {
-            if !signalled || slot >= 5 || self.arena.actor(slot).is_none() {
+            if !signalled {
                 continue;
+            }
+            let Some(entity) = self.arena.actor(slot) else {
+                continue;
+            };
+            if slot >= 5 {
+                // A confused rescue can target a hidden KO enemy. Reuse its
+                // existing actor. A removed enemy has already left the arena.
+                if !self
+                    .commands
+                    .battle()
+                    .actor(slot)
+                    .is_some_and(|actor| actor.vitals.enabled && !actor.vitals.removed)
+                {
+                    continue;
+                }
+                entity.set_visible(true);
             }
             // 0x4f451f / 0x4f4530 enable the revived model even if its
             // position then prevents the return group from being allocated.
@@ -95,6 +111,9 @@ impl BattlePresentationHost {
             || self.melee_tails[slot].is_some()
             || self.guards[slot].is_some()
             || self.casts[slot].is_some()
+            || self.departures[slot]
+                .as_ref()
+                .is_some_and(departure_host::Departure::walking)
             || self.escape.owns(slot)
             || self.escape.moving(slot)
             || (slot == 0 && self.commands.battle().protection_owns_actor())
@@ -105,7 +124,7 @@ impl BattlePresentationHost {
         delta: f64,
         report: &mut PresentationHostStep,
     ) -> Result<()> {
-        for slot in 0..5 {
+        for slot in 0..ACTOR_SLOTS {
             let Some(mut groups) = self.revivals[slot].take() else {
                 continue;
             };
