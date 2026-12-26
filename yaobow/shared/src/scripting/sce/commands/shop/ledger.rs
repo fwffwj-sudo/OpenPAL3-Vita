@@ -121,7 +121,15 @@ impl Mode {
                 continue;
             }
             let unit = self.price(data.item(id)?)?;
-            if !next.trade_shop_item(id, unit, count, buying) {
+            // Only a validated catalog row can grant a zero-price purchase.
+            // Direct trades still reject caller-supplied free items.
+            if buying && unit == 0 {
+                let owned = next.inventory().quantity(id);
+                if owned < 0 || count <= 0 || count > STACK_LIMIT - owned {
+                    return None;
+                }
+                next.inventory_mut().add_stack(id, count);
+            } else if !next.trade_shop_item(id, unit, count, buying) {
                 return None;
             }
             total = total.checked_add(unit.checked_mul(count)?)?;

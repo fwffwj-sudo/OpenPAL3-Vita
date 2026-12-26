@@ -241,6 +241,7 @@ fn visit_pharmacy(
         drop(component);
         route.settle();
     };
+    let affordable = expected.money() >= price;
     let shop = |route: &Route, buy: bool| {
         let tap = |key| {
             route.input.borrow().tap(key);
@@ -261,7 +262,11 @@ fn visit_pharmacy(
             for _ in 0..row {
                 tap(Key::GamePadDPadDown);
             }
-            tap(Key::GamePadEast);
+            tap(Key::GamePadEast); // Review the basket.
+            tap(Key::GamePadEast); // Confirm payment.
+            if !affordable {
+                tap(Key::GamePadSouth); // A rejected payment stays in review.
+            }
         }
         tap(Key::GamePadSouth);
         route.settle();
@@ -276,7 +281,6 @@ fn visit_pharmacy(
     check(&route, &expected, room);
     shop(&route, true);
     assert_eq!(assets.stats_data().item(item).unwrap().price, price);
-    let affordable = expected.money() >= price;
     assert_eq!(expected.trade_shop_item(item, price, 1, true), affordable);
     check(&route, &expected, room);
     for _ in 0..2 {
