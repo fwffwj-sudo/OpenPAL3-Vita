@@ -16,14 +16,23 @@ pub(super) struct Motion {
 }
 
 impl AdventureDirectorProps {
+    pub(super) fn use_ladder(&mut self, from: Vec3, ladder: LadderTestResult) {
+        match ladder {
+            LadderTestResult::Traverse { id, entry, landing, layer } => {
+                self.start_ladder(id, from, entry, landing, layer);
+            }
+            LadderTestResult::SceProc(proc_id) => {
+                debug!("Ladder detected, proc_id {}", &proc_id);
+                self.sce_vm.call_proc(proc_id);
+            }
+        }
+    }
+
     pub(super) fn start_ladder(&mut self, id: u16, from: Vec3, entry: Vec3, landing: Vec3, layer: usize) {
         let Some(role) = self.scene_manager.get_resolved_role(self.sce_vm.state(), -1) else { return };
         let Some(controller) = RoleController::get_role_controller(role.clone()) else { return };
         let controller = controller.inner::<RoleController>();
-        let mut mount = Vec3::lerp(&entry, &landing, 0.2);
-        let mut dismount = Vec3::lerp(&entry, &landing, 0.8);
-        mount.y = entry.y;
-        dismount.y = landing.y;
+        let (mount, dismount) = ScnScene::ladder_span(entry, landing);
         let approach = (Vec3::sub(&mount, &from).norm() / 145.).max(0.12);
         let climb = (Vec3::sub(&dismount, &mount).norm() / 96.).max(0.55);
         let exit = (Vec3::sub(&landing, &dismount).norm() / 145.).max(0.12);
@@ -94,6 +103,13 @@ impl AdventureDirectorProps {
             let scene = scene.inner::<ScnScene>();
             scene.set_mechanism_player(Some((role.clone(), m.layer)));
             self.layer_switch_triggered = scene.test_nav_layer_trigger(m.layer, &position);
+            // The top of M15/a is inside the story event for meeting Changqing.
+            // Record the landing even if the next input immediately walks away.
+            if self.sce_vm.state().asset_mgr().game() == crate::GameType::PAL3
+                && let Some(id) = scene.walk_trigger(m.layer, &m.from, &position)
+            {
+                self.sce_vm.enter_nav_region(scene, id);
+            }
         }
         let mut saved = self.sce_vm.global_state_mut().persistent_state_mut();
         saved.set_nav_layer(m.layer);

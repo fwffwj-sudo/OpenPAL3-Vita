@@ -794,6 +794,14 @@ impl AdventureDirectorProps {
         }
         let mut pointer = std::mem::take(&mut self.pointer);
         if self.advance_ladder(delta_sec) {
+            // Finish the arrival check before accepting the next gesture.
+            // An empty story branch must not eat the release of a click
+            // made on the first frame back in control.
+            if self.ladder.is_none() && self.sce_vm.is_busy()
+                && self.sce_vm.state().asset_mgr().game() == crate::GameType::PAL3
+            {
+                return self.sce_vm.update(delta_sec);
+            }
             return None;
         }
         let free_before = self.field_pointer_enabled();
@@ -1181,15 +1189,8 @@ impl AdventureDirectorProps {
             if scene.mechanism_input_locked() {
                 return None;
             }
-            match ladder {
-                Some(LadderTestResult::Traverse { id, entry, landing, layer }) => {
-                    self.start_ladder(id, position, entry, landing, layer);
-                }
-                Some(LadderTestResult::SceProc(proc_id)) => {
-                    debug!("Ladder detected, proc_id {}", &proc_id);
-                    self.sce_vm.call_proc(proc_id);
-                }
-                None => {}
+            if let Some(ladder) = ladder {
+                self.use_ladder(position, ladder);
             }
         }
 

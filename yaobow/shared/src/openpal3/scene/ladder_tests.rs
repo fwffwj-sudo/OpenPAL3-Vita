@@ -62,11 +62,16 @@ fn shipped_all_ladders() {
                     (t.id, t.active, t.position, t.layer, t.sce_proc_id, scene.ladder_cells(t))
                 };
                 let label = format!("{}/{}/{}", name.to_ascii_uppercase(), block.to_ascii_uppercase(), id);
+                let selected = ClickTarget::Ladder(id);
+                if !active {
+                    assert!(scene.click_position(layer, selected).is_none(), "{label}");
+                }
                 if proc_id != 0 {
                     scripts += 1;
                     let triggers = || matches!(scene.test_ladder(layer, &pos),
                         Some(LadderTestResult::SceProc(p)) if p == proc_id);
                     assert_eq!(triggers(), active, "{label}");
+                    assert_eq!(scene.click_position(layer, selected).is_some(), active, "{label}");
                     let wrong_floor = match label.as_str() {
                         "M08/1A/6" => Some((0, (13, 35))),
                         "M08/1B/3" => Some((1, (100, 32))),
@@ -103,6 +108,11 @@ fn shipped_all_ladders() {
                         scene.test_ladder(source, &start)
                     else { panic!("unusable {label} from {source}/{from:?}") };
                     assert_eq!((hit, layer), (id, target), "{label}");
+                    let anchor = scene.click_position(source, selected).expect(&label);
+                    assert!(scene.click_route(source, start, selected, anchor).expect(&label).is_empty());
+                    assert!(matches!(scene.ladder_at(source, &start, Some(id)),
+                        Some(LadderTestResult::Traverse { id: chosen, layer: l, .. })
+                            if chosen == id && l == target), "{label}");
                     assert_eq!(scene.nav.cell_at(layer, &landing), Some(to), "{label}");
                     assert!(scene.get_distance_to_border_by_scene_coord(layer, &landing) > 0.);
                     assert!([(0., 12.), (0., -12.), (-12., 0.), (12., 0.)].into_iter().any(|(dx, dz)| {
@@ -124,6 +134,7 @@ fn shipped_all_ladders() {
                     let start = scene.walk_cell_center(a.0, a.1).unwrap();
                     let stone = scene.nav.floors.borrow_mut().remove(&47).unwrap();
                     assert!(scene.test_ladder(a.0, &start).is_none());
+                    assert!(scene.click_position(a.0, selected).is_none());
                     scene.nav.floors.borrow_mut().insert(47, stone);
                 }
                 scene.set_mechanism_active(id, active);

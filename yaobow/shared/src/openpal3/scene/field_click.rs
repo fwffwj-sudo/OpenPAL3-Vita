@@ -10,6 +10,7 @@ pub(crate) enum ClickTarget {
     Role(i32, i32),
     Object(u16),
     Item(u16, u32),
+    Ladder(u16),
 }
 
 impl ScnScene {
@@ -22,6 +23,20 @@ impl ScnScene {
     pub(crate) fn click_position(&self, layer: usize, target: ClickTarget) -> Option<Vec3> {
         let entity = match target {
             ClickTarget::Ground(p) => return Some(p),
+            ClickTarget::Ladder(id) => {
+                let ladders = self.ladder_triggers.borrow();
+                let t = ladders.iter().find(|t| t.active && t.id == id)?;
+                let e = self.get_root_object(id.into()).filter(|e| e.visible())?;
+                if t.sce_proc_id != 0 {
+                    // The model may straddle layers. Check height again when
+                    // the player has approached the chosen scripted ladder.
+                    return Some(e.transform().borrow().position());
+                }
+                let [(a, first), (b, last)] = self.ladder_cells(t)?;
+                let start = self.walk_cell_center(a, first)?;
+                let end = self.walk_cell_center(b, last)?;
+                return if layer == a { Some(start) } else if layer == b { Some(end) } else { None };
+            }
             ClickTarget::Role(id, proc_id) => {
                 let e = self.get_role_entity(id)?;
                 let rc = RoleController::get_role_controller(e.clone())?;
@@ -97,6 +112,13 @@ impl ScnScene {
                     [a.x, a.y, a.z], [b.x, b.y, b.z], transform.matrix(),
                 );
                 center = Vec3::new((a[0]+b[0])*0.5, (a[1]+b[1])*0.5, (a[2]+b[2])*0.5);
+                if matches!(target, ClickTarget::Ladder(_)) {
+                    let steps = ((b[1] - a[1]) / 16.).ceil().clamp(1., 48.) as usize;
+                    for part in 0..=steps {
+                        let y = a[1] + (b[1] - a[1]) * part as f32 / steps as f32;
+                        hit(Vec3::new(center.x, y, center.z), (h * 0.035).clamp(12., 24.), z, target);
+                    }
+                }
             }
             hit(center, (h * 0.045).clamp(16., 32.), z, target);
             hit(transform.position(), 10., z, target);
@@ -106,6 +128,31 @@ impl ScnScene {
         }
         for t in self.item_triggers.borrow().iter().filter(|t| t.sce_proc_id != 0) {
             object(t.id, t.layer, ClickTarget::Item(t.id, t.sce_proc_id));
+        }
+        for t in self.ladder_triggers.borrow().iter().filter(|t| t.active) {
+            let target = ClickTarget::Ladder(t.id);
+            if self.click_position(layer, target).is_some() {
+                object(t.id, layer, target);
+            }
+        }
+        // The model origin and even its local bounding box can be far
+        // below the upper rungs (M15/a). Include the actual climbing span.
+        for t in self.ladder_triggers.borrow().iter().filter(|t| t.active && t.sce_proc_id == 0) {
+            let Some([(a, start), (b, end)]) = self.ladder_cells(t) else { continue };
+            if layer != a && layer != b { continue; }
+            let Some(entry) = self.walk_cell_center(a, start) else { continue };
+            let Some(landing) = self.walk_cell_center(b, end) else { continue };
+            if !self.get_root_object(t.id.into()).is_some_and(|e| e.visible()) { continue; }
+            let (lo, hi) = Self::ladder_span(entry, landing);
+            let steps = (Vec3::sub(&lo, &hi).norm() / 16.).ceil().clamp(1., 48.) as usize;
+            let target = ClickTarget::Ladder(t.id);
+            let radius = (h * 0.035).clamp(12., 24.);
+            for part in 0..=steps {
+                hit(Vec3::lerp(&lo, &hi, part as f32 / steps as f32), radius, layer, target);
+            }
+            for y in [lo.y, hi.y] {
+                hit(Vec3::new(t.position.x, y, t.position.z), radius, layer, target);
+            }
         }
         if let Some((z, target)) = best {
             return (z == layer).then_some(target);
@@ -146,6 +193,9 @@ impl ScnScene {
     }
 
     fn click_reachable(&self, layer: usize, from: Vec3, target: ClickTarget, anchor: Vec3) -> bool {
+        if let ClickTarget::Ladder(id) = target {
+            return self.ladder_at(layer, &from, Some(id)).is_some();
+        }
         let offset = Vec3::sub(&from, &anchor);
         if let ClickTarget::Role(_, proc_id) = target
             && self.across_inn_desk(proc_id, offset)
@@ -179,7 +229,7 @@ impl ScnScene {
             ClickTarget::Role(_, proc_id) => Some(proc_id as u32),
             ClickTarget::Item(_, proc_id) => Some(proc_id),
             ClickTarget::Object(id) => self.interact_with_mechanism(layer, &from, Some(id)).flatten(),
-            ClickTarget::Ground(_) => None,
+            ClickTarget::Ground(_) | ClickTarget::Ladder(_) => None,
         }
     }
 

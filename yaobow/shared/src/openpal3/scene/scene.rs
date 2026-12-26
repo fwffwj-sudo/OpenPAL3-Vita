@@ -3381,12 +3381,29 @@ impl ScnScene {
         coord.y >= min[1] - 45. && coord.y <= max[1] + 45.
     }
 
+    pub(crate) fn ladder_span(entry: Vec3, landing: Vec3) -> (Vec3, Vec3) {
+        let mut mount = Vec3::lerp(&entry, &landing, 0.2);
+        let mut dismount = Vec3::lerp(&entry, &landing, 0.8);
+        mount.y = entry.y;
+        dismount.y = landing.y;
+        (mount, dismount)
+    }
+
     pub fn test_ladder(&self, layer: usize, coord: &Vec3) -> Option<LadderTestResult> {
+        self.ladder_at(layer, coord, None)
+    }
+
+    pub(crate) fn ladder_at(
+        &self, layer: usize, coord: &Vec3, selected: Option<u16>,
+    ) -> Option<LadderTestResult> {
         let here = self.nav.cell_at(layer, coord)?;
+        // Pointer routes approach the actual entry. Circle also works from
+        // nearby cells when the approach is clear.
+        let reach = if selected.is_some() { 1 } else { 7 };
         let mut nearest = None;
         let mut best = f32::INFINITY;
         for ladder in &*self.ladder_triggers.borrow() {
-            if !ladder.active {
+            if !ladder.active || selected.is_some_and(|id| id != ladder.id) {
                 continue;
             }
             if ladder.sce_proc_id != 0 {
@@ -3398,7 +3415,7 @@ impl ScnScene {
 
             let Some([a, b]) = self.ladder_cells(ladder) else { continue };
             for ((source, start), (target, end)) in [(a, b), (b, a)] {
-                if layer != source || here.0.abs_diff(start.0).saturating_add(here.1.abs_diff(start.1)) > 7 {
+                if layer != source || here.0.abs_diff(start.0).saturating_add(here.1.abs_diff(start.1)) > reach {
                     continue;
                 }
                 let Some(entry) = self.walk_cell_center(source, start) else { continue };

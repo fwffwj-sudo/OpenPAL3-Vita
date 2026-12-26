@@ -676,3 +676,120 @@ fn shipped_pit_routes_m06_use_the_incense_burner_instead_of_walking_through_it()
         }
     });
 }
+
+fn from_cell(slot: &TestSlot, assets: &Rc<AssetManager>, ui: &Rc<UiManager>, map: &str,
+             block: &str, cell: (i32, i32), calls: Entrances) -> Route {
+    let world = assets.load_scn_deferred(map, block);
+    let comp = world.get_component(crate::openpal3::comdef::IScnSceneComponent::uuid())
+        .unwrap().query_interface::<crate::openpal3::comdef::IScnSceneComponent>().unwrap();
+    let p = field_cell(comp.inner::<ScnScene>(), cell.0, cell.1);
+    let route = load(slot, assets, ui, map, block, p, calls);
+    route.manager.scene().unwrap().camera_mut().set_aspect(960. / 544.);
+    route.tick(DT);
+    route
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
+fn shipped_pointer_ladder_climbs_and_descends_without_a_second_click() {
+    with_scene_assets(|assets, ui| {
+        for (map, room, id, source, dest, layer) in [
+            ("M02", "1", 3, (230, 50), (236, 50), 0),
+            ("M15", "a", 4, (47, 46), (3, 15), 1),
+        ] {
+            let slot = TestSlot::new();
+            let route = from_cell(&slot, assets, ui, map, room, source, Entrances::default());
+            let comp = route.manager.scn_scene().unwrap();
+            let scene = comp.inner::<ScnScene>();
+            let root = scene.get_root_object(id.into()).unwrap();
+            for (end, z) in [(dest, layer), (source, 0)] {
+                let p = route.director.controlled_role_position().unwrap();
+                let mut point = root.transform().borrow().position();
+                point.y = p.y;
+                let tap = project(&route, point);
+                let display = ui.imgui_context().context_mut().io().display_size;
+                let current = route.director.sce_vm().global_state().persistent_state().nav_layer();
+                let pick = scene.pick_field(current, 0, tap.map(f32::floor), display);
+                assert!(matches!(pick, Some(ClickTarget::Ladder(hit)) if hit == id),
+                    "{map}/{room}: {point:?} from {p:?} -> {pick:?}");
+                click(&route, tap);
+                let mut climbing = false;
+                for _ in 0..300 {
+                    if route.director.props.borrow().ladder.is_some() {
+                        climbing = true;
+                    } else if climbing {
+                        break;
+                    }
+                    route.tick(DT);
+                }
+                assert!(climbing && route.director.props.borrow().ladder.is_none());
+                let vm = route.director.sce_vm();
+                let state = vm.global_state().persistent_state();
+                assert_eq!(state.nav_layer(), z);
+                assert_eq!(scene.nav().cell_at(z, &state.position()), Some(end));
+                let at = route.director.controlled_role_position().unwrap();
+                assert_eq!(scene.nav().cell_at(z, &at), Some(end));
+            }
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
+fn shipped_pointer_ladder_calls_script_once_and_respects_deactivation() {
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let calls = Entrances::default();
+        let route = from_cell(&slot, assets, ui, "M02", "3", (4, 29), calls.clone());
+        let comp = route.manager.scn_scene().unwrap();
+        let scene = comp.inner::<ScnScene>();
+        let root = scene.get_root_object(3).unwrap();
+        let tap = project(&route, root.transform().borrow().position());
+        scene.set_mechanism_active(3, false);
+        let display = ui.imgui_context().context_mut().io().display_size;
+        assert!(!matches!(scene.pick_field(0, 0, tap, display), Some(ClickTarget::Ladder(3))));
+        scene.set_mechanism_active(3, true);
+        assert!(matches!(scene.pick_field(0, 0, tap, display), Some(ClickTarget::Ladder(3))));
+        click(&route, tap);
+        for _ in 0..90 {
+            if calls.0.borrow().contains(&105) { break; }
+            route.tick(DT);
+        }
+        route.settle();
+        assert_eq!(calls.0.borrow().iter().filter(|&&n| n == 105).count(), 1);
+        let comp = route.manager.scn_scene().unwrap();
+        assert_eq!(comp.inner::<ScnScene>().sub_name(), "4");
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
+fn shipped_pointer_ladder_runs_the_m15_story_into_a_real_battle() {
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let calls = Entrances::default();
+        let route = from_cell(&slot, assets, ui, "M15", "a", (47, 46), calls.clone());
+        route.director.sce_vm_mut().global_state_mut().persistent_state_mut()
+            .set_global(i16::MIN, 72000);
+        let comp = route.manager.scn_scene().unwrap();
+        let scene = comp.inner::<ScnScene>();
+        let ladder = scene.get_root_object(4).unwrap();
+        click(&route, project(&route, ladder.transform().borrow().position()));
+        for tick in 0..6000 {
+            if tick % 4 == 1 && route.director.props.borrow().ladder.is_none() {
+                route.input.borrow().tap(Key::GamePadEast);
+            }
+            route.tick(DT);
+            route.input.borrow().end_frame();
+            let vm = route.director.sce_vm();
+            if let Some(req) = vm.global_state().story_battle().current() {
+                assert_eq!(req.enemies.map(|id| id.unwrap_or_default()), [0, 0, 0, 0, 0, 717]);
+                assert!(req.encounter_role.is_none());
+                assert_eq!(calls.0.borrow().iter().filter(|&&n| n == 1004).count(), 1);
+                return;
+            }
+        }
+        panic!("M15 story did not reach the boss: {:?}, {:?}",
+            route.director.sce_vm().script_progress(), calls.0.borrow());
+    });
+}
