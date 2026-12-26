@@ -42,14 +42,21 @@ def harness():
     vec = vec[vec.index("\npub struct Vec3 {") : vec.index("pub struct Vec4 {")]
     loader = (PAL / "loaders/nav_loader.rs").read_text(encoding="utf-8")
     collision = (SCENE / "collision.rs").read_text(encoding="utf-8")
+    grid = (SCENE / "interaction_grid.rs").read_text(encoding="utf-8")
+    flowers = (SCENE / "flowers.rs").read_text(encoding="utf-8")
     src = {
         "vector": "#[derive(Clone, Copy, Debug)]\n" + extract(vec, "pub struct Vec3 {") + "impl Vec3 {\n"
         + methods(vec, "new new_zeros add sub scalar_mul norm norm2 dot cross lerp") + "}\n",
         "point": "#[derive(Clone, Copy, Debug)]\n" + extract(loader, "pub struct NavMapPoint {"),
         "nav": extract(scene, "pub struct Nav {") + "#[derive(Clone, Copy)]\n"
         + extract(scene, "struct MechanismFloor {")
-        + extract(scene, "impl MechanismFloor {") + extract(scene, "pub struct SceNavTrigger {"),
-        "sampling": methods(nav, "new get cell_size cell_at point_at floor_in_cell floor_at in_jump_area is_jump_gap walkable_segment_height"),
+        + methods(grid, "polygon_edge_hit extended_round rounded_quotient")
+        + extract(grid, "impl MechanismFloor {") + extract(scene, "pub struct SceNavTrigger {"),
+        "flowers": extract(flowers, "struct Flower {") + extract(flowers, "impl Flower {")
+        + "impl Nav {\n" + methods(flowers, "apply_flower_floor") + "}\n"
+        + "impl ScnScene {\n" + methods(flowers, "lift_at lift_landing") + "}\n",
+        "sampling": methods(nav, "new get get_except cell_size cell_at point_at floor_in_cell floor_at in_jump_area is_jump_gap walkable_segment_height")
+        + methods(grid, "blocked_by_box object_cell"),
         "walking": methods(scene, "walk_player nav_min_coord nav_block_size scene_coord_to_nav_coord "
                                   "test_nav_trigger test_coord_in_bound field_jump_landing"),
         "landing": (SCENE / "field_jump.rs").read_text(encoding="utf-8").split("pub(crate) struct FieldJump")[0],

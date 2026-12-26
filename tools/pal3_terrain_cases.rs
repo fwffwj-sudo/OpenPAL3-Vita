@@ -52,6 +52,10 @@ mod openpal3 {
             map: Vec<Vec<NavMapPoint>>,
         }
         // @nav
+        mod flowers {
+            use super::*;
+            // @flowers
+        }
         impl Nav {
             // @sampling
         }
@@ -64,6 +68,9 @@ mod openpal3 {
         }
         struct Entity(Mat44);
         impl Entity {
+            fn visible(&self) -> bool {
+                true
+            }
             fn transform(&self) -> &Self {
                 self
             }
