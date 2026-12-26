@@ -262,12 +262,12 @@ impl GainNoticeOverlay {
         }
         let mut sprites = Vec::new();
         for panel in GainPanel::ALL {
-            let bytes = assets.vfs().read_to_end(format!(
-                "/basedata/basedata/ui/combat/result/panel/{}",
-                panel.filename()
-            ))?;
-            let rgba =
-                image::load_from_memory_with_format(&bytes, image::ImageFormat::Tga)?.to_rgba8();
+            let name = panel.filename().trim_end_matches(".tga");
+            let rgba = crate::openpal3::ui_art::load_visible(
+                assets,
+                &format!("combat/result/panel/{name}"),
+            )
+            .context("Missing gain notice frame")?;
             sprites.push(
                 uploader
                     .upload(rgba.to_vec(), rgba.width(), rgba.height())

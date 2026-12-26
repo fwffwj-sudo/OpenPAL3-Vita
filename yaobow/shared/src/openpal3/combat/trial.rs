@@ -151,6 +151,9 @@ struct ResultPanel {
     confirmed: bool,
     pending_click: bool,
     notice: Option<usize>,
+    // Keep the earned amount legible during the final wait after a skip.
+    // A live item or progression notice always takes priority.
+    money_notice: Option<usize>,
 }
 
 impl ResultPanel {
@@ -1046,9 +1049,13 @@ impl ActiveTrial {
         if !first_scan {
             self.ending_elapsed += delta;
         }
+        let tap = self.animated_ending
+            && (self.ending_banner
+                || (self.cards.is_some() && self.result_panel.interactive() && !ui.io().want_capture_mouse))
+            && ui.is_mouse_clicked(imgui::MouseButton::Left);
         let pressed = self
             .result_panel
-            .animation_input(confirm, self.animated_ending);
+            .animation_input(confirm || tap, self.animated_ending);
         let mut panel_ready = false;
         if self.animated_ending && self.terminal.outcome().is_none() {
             scene.set_active(true);
@@ -1066,6 +1073,9 @@ impl ActiveTrial {
                 }
                 Err(error) => {
                     log::warn!("PAL3 result animation stopped: {error:#}");
+                    // A skip intended for the failed animation must not confirm
+                    // the fallback report before it has appeared.
+                    self.result_panel = ResultPanel::default();
                     self.animated_ending = false;
                     self.ending_banner = false;
                     self.ending_fade = [0; 4];
@@ -1226,43 +1236,38 @@ impl ActiveTrial {
                 // Each running callback reports a step, even on frames with
                 // no visibility change. A new notice can start in this scan.
                 self.result_panel.notice = None;
-                if let Some(victory) = self.host.ending().and_then(|e| e.victory_presentation()) {
-                    for event in &group.events {
-                        match event {
-                            VictoryEvent::Gain { index, step } => {
-                                if let (Some(view), Some(n)) = (&mut self.gains, victory.gain_notice(*index)) { view.apply(n, step); }
-                            }
-                            VictoryEvent::Reward { index, step } => {
-                                if let (Some(view), Some(n)) = (&mut self.rewards, victory.reward_notice(*index)) { view.apply(n, step); }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
+                let victory = self.host.ending().and_then(|e| e.victory_presentation());
                 for event in &group.events {
                     match event {
                         VictoryEvent::Ui(step) => apply(step),
-                        VictoryEvent::Gain { index, step } if !step.finished => {
-                            self.result_panel.notice = Some(*index);
+                        VictoryEvent::Gain { index, step } => {
+                            if let (Some(view), Some(n)) =
+                                (&mut self.gains, victory.and_then(|v| v.gain_notice(*index)))
+                            {
+                                view.apply(n, step);
+                            }
+                            if !step.finished {
+                                self.result_panel.notice = Some(*index);
+                            }
                         }
-                        VictoryEvent::Reward { index, step } if !step.finished => {
-                            self.result_panel.notice = Some(*index);
+                        VictoryEvent::Reward { index, step } => {
+                            if step.reward_notice == Some(true)
+                                && victory.and_then(|v| v.reward_notice(*index)).is_some_and(|n| n.is_money())
+                            {
+                                self.result_panel.money_notice = Some(*index);
+                            }
+                            if !step.finished {
+                                self.result_panel.notice = Some(*index);
+                            }
                         }
                         _ => {}
                     }
                 }
-                Ok(
-                    if self
-                        .host
-                        .ending()
-                        .and_then(|ending| ending.victory_presentation())
-                        .is_some_and(|victory| victory.panel().visible())
-                    {
-                        EndingProgress::Panel
-                    } else {
-                        EndingProgress::Waiting
-                    },
-                )
+                Ok(if victory.is_some_and(|v| v.panel().visible()) {
+                    EndingProgress::Panel
+                } else {
+                    EndingProgress::Waiting
+                })
             }
             EndingGroupStep::Defeat(group) => {
                 for event in &group.events {
@@ -1273,6 +1278,14 @@ impl ActiveTrial {
                 Ok(EndingProgress::Waiting)
             }
         }
+    }
+
+    // The field is widescreen, but cards still use the HUD pixel pitch.
+    // Anchor the sliding rows to the top, not to a centered 800×600 menu.
+    fn ending_canvas(ui: &Ui) -> Canvas {
+        let mut c = super::ui::native::hud_canvas(ui);
+        c.origin[1] = 0.;
+        c
     }
 
     fn draw_ending_transition(&self, ui: &Ui, outcome: BattleOutcome, state: &GlobalState) {
@@ -1287,7 +1300,7 @@ impl ActiveTrial {
             let key = if outcome == BattleOutcome::Victory { "result/bigwin" } else { "result/biglose" };
             if let Some(image) = tile(&state.asset_mgr(), key) {
                 // ending_ui.rs: original y=-50 plus 163 transparent rows.
-                Canvas::new(ui).paint(ui, image, 150., 113.);
+                Self::ending_canvas(ui).paint(ui, image, 150., 113.);
                 return;
             }
             let banner = if outcome == BattleOutcome::Victory { "战斗胜利" } else { "战斗失败" };
@@ -1348,7 +1361,7 @@ impl ActiveTrial {
         let native_panel = presentation.map(|victory| victory.panel());
         let notice = presentation
             .and_then(|victory| {
-                let index = self.result_panel.notice?;
+                let index = self.result_panel.notice.or(self.result_panel.money_notice)?;
                 victory
                     .gain_notice(index)
                     .map(|gain| gain.text())
@@ -1357,10 +1370,6 @@ impl ActiveTrial {
             .or_else(|| self.host.theft_notice());
         let _font = radiance::imgui::game_font(radiance::imgui::GameFontSize::LARGE)
             .map(|font| ui.push_font(font));
-        ui.get_background_draw_list()
-            .add_rect([0., 0.], [width, height], [0.03, 0.04, 0.07, 0.78 * reveal])
-            .filled(true)
-            .build();
         if animating && self.ending_fade[3] > 0 {
             ui.get_foreground_draw_list()
                 .add_rect(
@@ -1377,47 +1386,38 @@ impl ActiveTrial {
             && panel.visible()
             && let Ok(mut cache) = art.cache.try_borrow_mut()
         {
-            let c = Canvas::new(ui);
+            let c = Self::ending_canvas(ui);
             if cards
                 .draw(panel, ui, &mut *cache, c.origin, c.scale)
                 .is_ok()
             {
-                let shown = self.result_panel.notice.is_some_and(|index| {
-                    if presentation.is_some_and(|v| v.gain_notice(index).is_some()) {
-                        self.gains
-                            .as_ref()
-                            .is_some_and(|g| g.draw(ui, &mut *cache, c.origin, c.scale).is_ok())
+                if let Some(text) = notice {
+                    // The notice is centered on the field independently of party size.
+                    let origin = [width * 0.5 - 400. * c.scale, height * 0.5 - 300. * c.scale];
+                    let shown = if self.result_panel.notice.is_some_and(|index| {
+                        presentation.is_some_and(|v| v.gain_notice(index).is_some())
+                    }) {
+                        self.gains.as_ref().is_some_and(|g| {
+                            g.draw(ui, &mut *cache, origin, c.scale).is_ok()
+                        })
                     } else {
-                        self.rewards
-                            .as_ref()
-                            .is_some_and(|r| r.draw(ui, &mut *cache, c.origin, c.scale).is_ok())
+                        self.rewards.as_ref().is_some_and(|r| {
+                            r.draw_text(ui, &mut *cache, origin, c.scale, text).is_ok()
+                        })
+                    };
+                    drop(cache);
+                    if !shown {
+                        Self::draw_notice(ui, state, text);
                     }
-                });
-                drop(cache);
-                if !shown && let Some(text) = notice {
-                    Self::draw_notice(ui, state, text);
                 }
-                return ui
-                    .window("##pal3-card-confirm")
-                    .position(c.pos(310., 516.), imgui::Condition::Always)
-                    .no_decoration()
-                    .movable(false)
-                    .always_auto_resize(true)
-                    .bg_alpha(0.)
-                    .build(|| {
-                        let _disabled = ui.begin_disabled(reveal < 1.);
-                        ui.button_with_size(
-                            if self.result_panel.confirmed {
-                                "加快演出"
-                            } else {
-                                "继续"
-                            },
-                            [150. * c.scale, 38. * c.scale],
-                        )
-                    })
-                    .unwrap_or(false);
+                // The same press edge as the keyboard/pad advances the group.
+                return false;
             }
         }
+        ui.get_background_draw_list()
+            .add_rect([0., 0.], [width, height], [0.03, 0.04, 0.07, 0.78 * reveal])
+            .filled(true)
+            .build();
         ui.window("##PAL3 battle result")
             .position(
                 [width * 0.5, height * 0.5 + (1. - reveal) * 28.],
@@ -1958,6 +1958,10 @@ mod tests {
         scene::DefaultSceneManager,
     };
     use std::cell::RefCell;
+
+    mod ending_screen_tests {
+        include!("ending_screen_tests.rs");
+    }
 
     fn synthetic_pad() -> radiance::input::SyntheticInputBridge {
         use radiance::input::{Axis, AxisState, InputEngine, Key, KeyState, SyntheticInputBridge};

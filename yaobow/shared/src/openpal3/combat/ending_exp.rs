@@ -16,12 +16,12 @@ use super::{
 
 const GAUGE_RECTS: [[i32; 4]; 3] = [[83, 46, 168, 58], [86, 71, 171, 83], [84, 97, 169, 109]];
 const USE_RECTS: [[i32; 4]; 6] = [
-    [136, 134, 200, 166],
-    [51, 134, 115, 166],
-    [51, 108, 115, 140],
-    [136, 108, 200, 140],
-    [51, 160, 115, 192],
-    [136, 160, 200, 192],
+    [115, 134, 179, 166],
+    [30, 134, 94, 166],
+    [30, 108, 94, 140],
+    [115, 108, 179, 140],
+    [30, 160, 94, 192],
+    [115, 160, 179, 192],
 ];
 
 #[derive(Debug, Clone, Copy)]
@@ -312,9 +312,16 @@ impl ExpPanelOverlay {
                 .build();
             };
             image(0, [0., 0., 256., 256.], [0., 0., 1., 1.], u32::MAX);
+            // Xue Jian and Chang Qing have 128-wide backing images, the rest 64.
+            let portrait = &self.sprites[row.role + 1];
             image(
                 row.role + 1,
-                [15., -15., 79., 113.],
+                [
+                    15.,
+                    -15.,
+                    15. + portrait.width() as f32,
+                    -15. + portrait.height() as f32,
+                ],
                 [0., 0., 1., 1.],
                 rgba_color(row.portrait_tint),
             );
@@ -346,7 +353,7 @@ impl ExpPanelOverlay {
                     );
                 }
             }
-            image(10, [66., 42., 130., 109.], [0., 0., 1., 1.], u32::MAX);
+            image(10, [66., -19., 130., 109.], [0., 0., 1., 1.], u32::MAX);
             for (text, rect) in row.spell_use_text.iter().zip(USE_RECTS) {
                 draw_centered_text(ui, text, rect, origin, scale);
             }
@@ -377,7 +384,7 @@ impl ExpPanelOverlay {
                         11,
                         [x, position[1] - 15.6, x + 12., position[1]],
                         [column / 4., row / 3., (column + 1.) / 4., (row + 1.) / 3.],
-                        rgba_color(color),
+                        color,
                     );
                 }
             }
@@ -436,6 +443,11 @@ fn centered_glyphs(text: &str, rect: [i32; 4]) -> Vec<super::ending_rewards::Gly
 fn draw_centered_text(ui: &imgui::Ui, text: &str, rect: [i32; 4], origin: [f32; 2], scale: f32) {
     let _font = radiance::imgui::game_font(radiance::imgui::GameFontSize::SMALL)
         .map(|font| ui.push_font(font));
+    let size = (16. * scale).max(12.).min(20. * scale);
+    let center = [
+        (rect[0] + rect[2]) as f32 * 0.5,
+        (rect[1] + rect[3]) as f32 * 0.5,
+    ];
     for glyph in centered_glyphs(text, rect) {
         let mut buffer = [0; 4];
         let text = glyph.ch.encode_utf8(&mut buffer);
@@ -443,10 +455,12 @@ fn draw_centered_text(ui: &imgui::Ui, text: &str, rect: [i32; 4], origin: [f32; 
             imgui::sys::ImDrawList_AddText_FontPtr(
                 imgui::sys::igGetBackgroundDrawList_Nil(),
                 imgui::sys::igGetFont(),
-                12. * scale,
+                size,
                 imgui::sys::ImVec2 {
-                    x: origin[0] + glyph.position[0] * scale,
-                    y: origin[1] + (glyph.position[1] - 12.) * scale,
+                    x: origin[0] + center[0] * scale + (glyph.position[0] - center[0]) * size / 12.,
+                    y: origin[1]
+                        + center[1] * scale
+                        + (glyph.position[1] - 12. - center[1]) * size / 12.,
                 },
                 u32::MAX,
                 text.as_ptr().cast(),

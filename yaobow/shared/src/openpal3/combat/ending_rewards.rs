@@ -66,6 +66,7 @@ pub(super) fn notice_label(text: &str, wanted: &str) -> Result<String> {
 /// Read-only native 0x5027e0 notice. Rewards have already been staged by
 /// settlement; neither construction, advancement nor painting grants them.
 pub struct RewardNotice {
+    money: bool,
     text: String,
     task: EndingUiTask,
 }
@@ -112,6 +113,7 @@ impl RewardNotice {
             _ => bail!("Invalid reward notice amount"),
         };
         Ok(Self {
+            money: matches!(reward, Reward::Money(_)),
             text,
             task: EndingUiTask::new(
                 EndingUiKind::RewardNotice,
@@ -120,6 +122,10 @@ impl RewardNotice {
                 [0; 3],
             )?,
         })
+    }
+
+    pub(super) fn is_money(&self) -> bool {
+        self.money
     }
 
     pub fn text(&self) -> &str {
@@ -146,10 +152,9 @@ impl RewardNoticeOverlay {
         if assets.game() != crate::GameType::PAL3 {
             bail!("Reward notices are only verified for PAL3");
         }
-        let bytes = assets
-            .vfs()
-            .read_to_end("/basedata/basedata/ui/combat/result/panel/getitem.tga")?;
-        let rgba = image::load_from_memory_with_format(&bytes, image::ImageFormat::Tga)?.to_rgba8();
+        // The 512×128 page has 38 empty rows above the actual frame.
+        let rgba = crate::openpal3::ui_art::load_visible(assets, "combat/result/panel/getitem")
+            .context("Missing reward notice frame")?;
         let sprite = uploader
             .upload(rgba.to_vec(), rgba.width(), rgba.height())
             .context("Cannot upload reward notice")?;
@@ -177,6 +182,17 @@ impl RewardNoticeOverlay {
         let Some(text) = &self.text else {
             return Ok(());
         };
+        self.draw_text(ui, textures, origin, scale, text)
+    }
+
+    pub(super) fn draw_text(
+        &self,
+        ui: &imgui::Ui,
+        textures: &mut dyn TextureResolver,
+        origin: [f32; 2],
+        scale: f32,
+        text: &str,
+    ) -> Result<()> {
         let texture = textures
             .resolve(i64::from(self.sprite.com_id()))
             .context("Reward notice texture is unavailable")?;
@@ -203,17 +219,33 @@ pub(super) fn draw_notice_text(
 ) {
     let _font = radiance::imgui::game_font(radiance::imgui::GameFontSize::SMALL)
         .map(|font| ui.push_font(font));
-    for glyph in notice_glyphs(text, rect) {
+    // Keep the original line breaks and half-width digits. Fit the ink into
+    // the visible frame rather than the transparent padding of the TGA.
+    let glyphs = notice_glyphs(text, rect);
+    let width = glyphs
+        .iter()
+        .map(|g| g.position[0] - rect[0] as f32 - 8. + if g.ch.is_ascii() { 6. } else { 12. })
+        .fold(1., f32::max);
+    let height = glyphs
+        .last()
+        .map_or(12., |g| g.position[1] - rect[1] as f32 - 8.);
+    let pitch = scale
+        * (22. / 12.0f32)
+            .min((rect[2] - rect[0] - 36) as f32 / width)
+            .min((rect[3] - rect[1] - 22) as f32 / height);
+    let left = origin[0] + (rect[0] + rect[2]) as f32 * 0.5 * scale - width * pitch * 0.5;
+    let top = origin[1] + (rect[1] + rect[3]) as f32 * 0.5 * scale - height * pitch * 0.5;
+    for glyph in glyphs {
         let mut buffer = [0; 4];
         let text = glyph.ch.encode_utf8(&mut buffer);
         unsafe {
             imgui::sys::ImDrawList_AddText_FontPtr(
                 imgui::sys::igGetBackgroundDrawList_Nil(),
                 imgui::sys::igGetFont(),
-                12. * scale,
+                12. * pitch,
                 imgui::sys::ImVec2 {
-                    x: origin[0] + glyph.position[0] * scale,
-                    y: origin[1] + (glyph.position[1] - 12.) * scale,
+                    x: left + (glyph.position[0] - rect[0] as f32 - 8.) * pitch,
+                    y: top + (glyph.position[1] - rect[1] as f32 - 20.) * pitch,
                 },
                 u32::MAX,
                 text.as_ptr().cast(),
