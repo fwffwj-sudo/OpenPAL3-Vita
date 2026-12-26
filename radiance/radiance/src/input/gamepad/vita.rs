@@ -1,10 +1,24 @@
 use crate::input::{Axis, AxisState, Key, KeyState};
 
-pub struct VitaGamepadInput;
+use super::super::pad_pointer::{PadPointer, Sample};
+use std::{cell::RefCell, rc::Rc};
+
+pub struct VitaGamepadInput {
+    pointer: Rc<RefCell<PadPointer>>,
+}
 
 impl VitaGamepadInput {
-    pub fn new() -> Self {
-        Self {}
+    pub fn new(platform: &crate::application::Platform) -> Self {
+        use vitasdk_sys::psp2::ctrl::{sceCtrlGetSamplingMode, sceCtrlSetSamplingMode};
+        use vitasdk_sys::psp2common::ctrl::SceCtrlPadInputMode::*;
+        // Preserve an existing wide-range setting.
+        let mut mode = SCE_CTRL_MODE_DIGITAL;
+        unsafe {
+            if sceCtrlGetSamplingMode(&mut mode) >= 0 && mode == SCE_CTRL_MODE_DIGITAL {
+                sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG);
+            }
+        }
+        Self { pointer: platform.pad_pointer.clone() }
     }
 
     pub fn process_message(&mut self, states: &mut [KeyState], axis_states: &mut [AxisState]) {
@@ -13,15 +27,37 @@ impl VitaGamepadInput {
         use vitasdk_sys::psp2common::ctrl::*;
         unsafe {
             let mut ctrl: SceCtrlData = std::mem::zeroed();
-            if sceCtrlPeekBufferPositive(0, &mut ctrl, 1) <= 0
-                || ctrl.buttons & SCE_CTRL_INTERCEPTED != 0
-            {
+            let valid = sceCtrlPeekBufferPositive(0, &mut ctrl, 1) > 0
+                && ctrl.buttons & SCE_CTRL_INTERCEPTED == 0;
+            if !valid {
                 ctrl.buttons = 0;
                 ctrl.lx = 128;
                 ctrl.ly = 128;
                 ctrl.rx = 128;
                 ctrl.ry = 128;
             }
+            let down = |mask| ctrl.buttons & mask != 0;
+            let (x, y) = normalize_stick(ctrl.rx, ctrl.ry);
+            let capture = self.pointer.borrow_mut().sample(valid, Sample {
+                select: down(SCE_CTRL_SELECT),
+                circle: down(SCE_CTRL_CIRCLE),
+                stick: [x, -y],
+                arrows: [
+                    i8::from(down(SCE_CTRL_RIGHT)) - i8::from(down(SCE_CTRL_LEFT)),
+                    i8::from(down(SCE_CTRL_DOWN)) - i8::from(down(SCE_CTRL_UP)),
+                ],
+                wheel: i8::from(down(SCE_CTRL_LTRIGGER)) - i8::from(down(SCE_CTRL_RTRIGGER)),
+            });
+            if capture {
+                ctrl.buttons &= !(SCE_CTRL_CIRCLE | SCE_CTRL_LEFT | SCE_CTRL_RIGHT
+                    | SCE_CTRL_UP | SCE_CTRL_DOWN | SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER);
+                ctrl.lx = 128;
+                ctrl.ly = 128;
+                ctrl.rx = 128;
+                ctrl.ry = 128;
+            }
+            set_key_state(states, Key::GamePadL, ctrl.buttons & SCE_CTRL_LTRIGGER != 0);
+            set_key_state(states, Key::GamePadR, ctrl.buttons & SCE_CTRL_RTRIGGER != 0);
             set_key_state(
                 states,
                 Key::GamePadEast,

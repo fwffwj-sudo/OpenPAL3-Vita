@@ -68,7 +68,7 @@ pub struct MenuState(
     book_first: int = 0, book_selection: int = 0, book_line: int = 0,
     forge_page: int = 0, casting_spell: int = 0,
     pad_back: bool = false, pad_confirm: bool = false, exit_yes: bool = false,
-    exit_pad: bool = false,
+    exit_pad: bool = false, tab_step: int = 0, exit_pressed: bool = false,
 ) {
     // Original 0x402a90: release-idle >100ms resets the cycle, not press duration.
     pub fn tick(self: &Self, now: int, down: bool) -> bool {
@@ -98,9 +98,15 @@ pub struct MenuState(
     }
 
     pub fn read_save_controls(self: &Self, input: &scripting_services.IInputService) {
+        self.tab_step = 0; self.exit_pressed = false;
+        if !self.exit_confirmation && self.browser.confirmation == 0 && !save_load.pad_back(input) {
+            self.tab_step = (if input.key_pressed(53) { 1 } else { 0 })
+                - (if input.key_pressed(52) { 1 } else { 0 });
+            self.exit_pressed = self.tab == 7 && input.key_pressed(46) && self.tab_step == 0;
+        }
         if self.tab == 7 && !self.exit_confirmation {
             self.pad_back = false; self.pad_confirm = false;
-            self.browser.read_controls(input);
+            if !self.exit_pressed && self.tab_step == 0 { self.browser.read_controls(input); }
             return;
         }
         self.pad_back = save_load.pad_back(input);
@@ -111,6 +117,15 @@ pub struct MenuState(
                 self.exit_yes = input.key_pressed(49) && !input.key_pressed(50);
             }
         }
+    }
+
+    fn change_tab(self: &Self, game: &openpal3.IPal3MenuState, tab: int) {
+        if self.tab == 5 { game.forge_cancel(); }
+        if self.tab == 7 { self.audio.finish(game); }
+        self.tab = tab; self.page = 0; self.item = 0; self.held = -1;
+        self.from_bag = false; self.description_first = 0;
+        self.cancel_item(); self.feedback = "";
+        if tab == 7 { self.browser.begin(game.save_slots(), game.can_save_here()); }
     }
 
     pub fn on_open(self: &Self, gameplay: &openpal3.IPal3MenuState) {
@@ -183,6 +198,16 @@ pub struct MenuState(
         let c = &Canvas(ui, atlas, rect.x, rect.y, s);
         let nx = (mx - rect.x) / s;
         let ny = (my - rect.y) / s;
+        if self.tab_step != 0 && !down && !release {
+            for step in Range(1, 8) {
+                let candidate = (self.tab + step * self.tab_step + 8) % 8;
+                if gameplay.menu_page_enabled(candidate) {
+                    self.change_tab(gameplay, candidate);
+                    break;
+                }
+            }
+            self.pad_confirm = false;
+        }
         if self.pad_back && self.tab != 7 {
             self.held = -1;
             if self.using_item != 0 || self.casting_spell != 0 {
@@ -302,11 +327,7 @@ pub struct MenuState(
             }
             c.blit(name, x, 546.0, 110.0, 50.0);
             if enabled && !modal && self.button(i, over, press, release) {
-                if self.tab == 5 { gameplay.forge_cancel(); }
-                self.tab = i; self.page = 0; self.item = 0;
-                self.from_bag = false; self.description_first = 0;
-                self.cancel_item(); self.feedback = "";
-                if i == 7 { self.browser.begin(gameplay.save_slots(), gameplay.can_save_here()); }
+                self.change_tab(gameplay, i);
             }
             if over && !enabled {
                 c.text(312.0, 524.0, if gameplay.available() { "尚未开启" } else { "此功能尚未实现" }, true);
@@ -337,8 +358,9 @@ pub struct MenuState(
                 if quit_over && !modal { "1" } else { "0" }
             };
             c.blit(ROOT + "System/ExitGame" + quit_variant + ".tga", 696.0, 456.0, 73.0, 75.0);
-            if !modal && self.browser.confirmation == 0 && self.button(21, quit_over, press, release) {
-                self.exit_yes = false; self.exit_pad = false;
+            if !modal && self.browser.confirmation == 0
+                && (self.exit_pressed || self.button(21, quit_over, press, release)) {
+                self.exit_yes = false; self.exit_pad = self.exit_pressed;
                 self.exit_confirmation = true;
             }
             self.audio.paint(ui, atlas, gameplay, mx, my, press, release, down,

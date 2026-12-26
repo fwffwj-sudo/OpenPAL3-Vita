@@ -37,6 +37,7 @@ struct Order {
     cart: DealCart,
     reviewing: bool,
     offer: Option<i32>,
+    tier: i32,
     dialogue: Option<DealOfferDialogue>,
     refusals: i32,
     rng: DealRng,
@@ -237,7 +238,14 @@ impl Order {
         }
     }
 
-    fn review(&mut self, ui: &Ui, state: &mut PersistentState, data: &StatsData, confirm: bool) {
+    fn review(
+        &mut self,
+        ui: &Ui,
+        state: &mut PersistentState,
+        data: &StatsData,
+        confirm: bool,
+        haggle: bool,
+    ) {
         ui.text("核对清单");
         let mut reduce = None;
         let mut remove = None;
@@ -307,7 +315,8 @@ impl Order {
             }
             if self.mode == Mode::Gear && self.config.dk != 0 {
                 ui.same_line();
-                if ui.button("还价") {
+                if ui.button(if cfg!(vita) { "还价 △" } else { "还价" }) || haggle {
+                    self.tier = 0;
                     self.dialogue = self.intro.clone();
                     self.offer = Some(0);
                 }
@@ -332,6 +341,8 @@ impl Order {
             close,
             switch,
             review,
+            add_line,
+            maximum,
             vertical,
             horizontal,
         } = keys;
@@ -353,9 +364,13 @@ impl Order {
                 return false;
             }
             let total = self.cart.total(data).unwrap_or_default();
+            self.tier = (self.tier + vertical as i32).clamp(floor, 4);
             for tier in floor..5 {
                 let price = DealConfig::discounted_price(total, tier).unwrap_or_default();
-                if ui.button(format!("{} 折    {price} 文", tier + 5)) {
+                let marker = if cfg!(vita) && tier == self.tier { "> " } else { "" };
+                if ui.button(format!("{marker}{} 折    {price} 文", tier + 5))
+                    || (confirm && tier == self.tier)
+                {
                     self.bid(state, data, tier);
                     break;
                 }
@@ -366,7 +381,7 @@ impl Order {
             if close {
                 self.reviewing = false;
             } else {
-                self.review(ui, state, data, confirm);
+                self.review(ui, state, data, confirm, review);
             }
             return false;
         }
@@ -502,7 +517,7 @@ impl Order {
             self.quantity = (self.quantity + 1).min(limit.max(1));
         }
         ui.same_line();
-        if ui.button("最大") {
+        if ui.button(if cfg!(vita) { "最大 R" } else { "最大" }) || maximum {
             self.quantity = limit.max(1);
         }
         ui.same_line();
@@ -513,7 +528,7 @@ impl Order {
         ));
         let (add, buy) = {
             let _disabled = ui.begin_disabled(limit <= 0);
-            let add = ui.button("加入清单");
+            let add = ui.button(if cfg!(vita) { "加入清单 L" } else { "加入清单" }) || add_line;
             ui.same_line();
             let buy = ui.button(if self.mode == Mode::Sell {
                 "核对出售 ○"
@@ -540,6 +555,8 @@ struct Keys {
     close: bool,
     switch: bool,
     review: bool,
+    add_line: bool,
+    maximum: bool,
     vertical: isize,
     horizontal: i32,
 }
@@ -598,6 +615,8 @@ impl SceCommand for SceCommandOpenShop {
                         Key::GamePadSouth,
                         Key::GamePadWest,
                         Key::GamePadNorth,
+                        Key::GamePadL,
+                        Key::GamePadR,
                         Key::Escape,
                         Key::Space,
                     ]
@@ -610,6 +629,8 @@ impl SceCommand for SceCommandOpenShop {
                 close: pressed(Key::GamePadSouth) || pressed(Key::Escape),
                 switch: pressed(Key::GamePadWest),
                 review: pressed(Key::GamePadNorth),
+                add_line: pressed(Key::GamePadL),
+                maximum: pressed(Key::GamePadR),
                 vertical: isize::from(pressed(Key::GamePadDPadDown) || pressed(Key::Down))
                     - isize::from(pressed(Key::GamePadDPadUp) || pressed(Key::Up)),
                 horizontal: i32::from(pressed(Key::GamePadDPadRight) || pressed(Key::Right))

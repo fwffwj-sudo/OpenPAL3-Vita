@@ -482,8 +482,15 @@ fn shipped_shop_cancel_held_confirm_and_reload_apply_each_trade_once() {
         route.input.borrow().release(Key::GamePadEast);
         assert!(!frame(&mut shop));
         assert_eq!(state().battle_fields(), before);
-        route.input.borrow().tap(Key::GamePadDPadRight);
+        // Stage one unit without paying, then add another via the normal review path.
+        route.input.borrow().tap(Key::GamePadL);
         assert!(!frame(&mut shop));
+        assert_eq!(state().battle_fields(), before);
+        route.input.borrow().tap(Key::GamePadNorth);
+        assert!(!frame(&mut shop));
+        route.input.borrow().tap(Key::GamePadSouth);
+        assert!(!frame(&mut shop));
+        assert_eq!(state().battle_fields(), before);
         checkout(&mut shop);
         route.input.borrow().tap(Key::Escape);
         assert!(frame(&mut shop));

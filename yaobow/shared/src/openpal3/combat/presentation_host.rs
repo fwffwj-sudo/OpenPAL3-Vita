@@ -2399,11 +2399,12 @@ impl BattlePresentationHost {
         self.commands.restore_session(session);
     }
 
-    pub(super) fn poll_shortcuts(&mut self, ui: &imgui::Ui, cancel_pressed: bool) {
+    pub(super) fn poll_shortcuts(&mut self, ui: &imgui::Ui, cancel_pressed: bool, pad: [bool; 3]) {
         if cancel_pressed {
             self.ui.back(&self.commands);
         }
-        let levels = [imgui::Key::F5, imgui::Key::R, imgui::Key::F].map(|key| ui.is_key_down(key));
+        let keys = [imgui::Key::F5, imgui::Key::R, imgui::Key::F];
+        let levels = std::array::from_fn(|i| pad[i] || ui.is_key_down(keys[i]));
         self.ui.poll_shortcuts(
             &mut self.commands,
             levels,
@@ -2517,7 +2518,7 @@ impl BattlePresentationHost {
     }
 
     pub fn draw_ui(&mut self, ui: &imgui::Ui, names: &[String; ACTOR_SLOTS]) {
-        self.draw_controls(ui, names, false, false, false);
+        self.draw_controls(ui, names, false, false, false, &Default::default());
     }
 
     pub(crate) fn draw_trial_ui(
@@ -2525,6 +2526,7 @@ impl BattlePresentationHost {
         ui: &imgui::Ui,
         names: &[String; ACTOR_SLOTS],
         escape_supported: bool,
+        pad: &super::trial::TrialInput,
     ) {
         if self.trial_item_source().is_none()
             && self.trial_party_action_source().is_none()
@@ -2576,7 +2578,7 @@ impl BattlePresentationHost {
                     }
                 });
         }
-        self.draw_controls(ui, names, true, escape_supported, false);
+        self.draw_controls(ui, names, true, escape_supported, false, pad);
     }
 
     fn draw_controls(
@@ -2586,6 +2588,7 @@ impl BattlePresentationHost {
         recovery: bool,
         escape_supported: bool,
         resolving_action: bool,
+        pad: &super::trial::TrialInput,
     ) {
         if !self.entry_finished
             || self.blocked.is_some()
@@ -2613,6 +2616,7 @@ impl BattlePresentationHost {
             escape_supported,
             resolving_action,
             formation_supported,
+            pad,
         );
         if let Some((source, slot, to)) = movement
             && self.commands.move_party_member(source, slot, to)

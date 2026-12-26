@@ -276,6 +276,7 @@ pub struct Browser(
             }
         });
         if !down { self.held = -1; }
+        self.nav_step = 0; self.mode_step = 0;
         self.confirm_pressed = false; self.back_pressed = false;
         return self.action;
     }

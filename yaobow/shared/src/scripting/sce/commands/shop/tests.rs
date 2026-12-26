@@ -528,6 +528,13 @@ fn shipped_shop_input_replays_cancel_and_checkout_in_separate_frames() {
     assert!(!order.chat);
     assert_eq!((state.money(), bag(&state)), (100, vec![]));
     let mut order = Order::open(cfg, &data, &state).unwrap();
+    assert!(!render(&mut order, &mut state, Keys { maximum: true, ..Default::default() }));
+    assert_eq!(order.quantity, order.mode.limit(&state, 6201));
+    assert!(!render(&mut order, &mut state, Keys { add_line: true, ..Default::default() }));
+    assert_eq!(order.cart.quantity(6201), order.mode.limit(&state, 6201));
+    assert!(!order.reviewing);
+    assert_eq!(state.money(), 100);
+    order.reset();
     assert!(!render(
         &mut order,
         &mut state,
@@ -560,8 +567,10 @@ fn shipped_shop_input_replays_cancel_and_checkout_in_separate_frames() {
     let mut order = Order::open(gear, &data, &state).unwrap();
     assert!(!render(&mut order, &mut state, confirm()));
     assert!(!render(&mut order, &mut state, Keys::default()));
-    order.offer = Some(0);
-    assert!(!render(&mut order, &mut state, Keys::default()));
+    assert!(!render(&mut order, &mut state, Keys { review: true, ..Default::default() }));
+    assert_eq!(order.offer, Some(0));
+    assert!(!render(&mut order, &mut state, Keys { vertical: 1, ..Default::default() }));
+    assert_eq!(order.tier, 1);
     assert!(!render(&mut order, &mut state, cancel()));
     assert_eq!(state.money(), 25);
 }

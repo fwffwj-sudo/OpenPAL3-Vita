@@ -2,12 +2,14 @@ mod font;
 mod screen;
 
 pub struct Platform {
+    pub(crate) pad_pointer: std::rc::Rc<std::cell::RefCell<crate::input::pad_pointer::PadPointer>>,
     quit_requested: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
 impl Platform {
     pub fn new() -> Self {
         Self {
+            pad_pointer: Default::default(),
             quit_requested: std::rc::Rc::new(std::cell::Cell::new(false)),
         }
     }

@@ -61,6 +61,7 @@ pub struct BattleUi {
     selection: Selection,
     pending: Option<BattleUiCommand>,
     prompted_source: Option<usize>,
+    focused_target: Option<usize>,
     keys: TacticsKeys,
     closing_scans: u8,
 }
@@ -145,6 +146,7 @@ impl BattleUi {
         if self.pending.is_some() || Self::attack_targets(commands, source).is_empty() {
             return false;
         }
+        self.focused_target = None;
         self.selection = Selection::AttackTarget;
         true
     }
@@ -255,6 +257,7 @@ impl BattleUi {
             false,
             false,
             false,
+            &Default::default(),
         );
     }
 
@@ -270,6 +273,7 @@ impl BattleUi {
         escape_supported: bool,
         resolving_action: bool,
         formation_supported: bool,
+        pad: &super::trial::TrialInput,
     ) -> Option<(usize, usize, u8)> {
         let mut movement = None;
         if self
@@ -279,7 +283,11 @@ impl BattleUi {
             self.cancel();
         }
         if ui.is_key_pressed_no_repeat(imgui::Key::Escape) {
-            self.back(commands);
+            if matches!(self.selection, Selection::Formation { .. }) {
+                self.close_formation(commands);
+            } else {
+                self.cancel();
+            }
         }
         if let Some(actor) = self.source.and_then(|slot| commands.battle().actor(slot)) {
             if (self.selection == Selection::Recovery && actor.item_sealed())
@@ -296,7 +304,7 @@ impl BattleUi {
         };
         if recovery_supported && self.closing_scans == 0 {
             let active_party = next.filter(|&slot| slot < 5 && !resolving_action);
-            if active_party != self.prompted_source {
+            if active_party != self.prompted_source || (self.source.is_none() && pad.confirm) {
                 self.prompted_source = active_party;
                 if let Some(slot) = active_party {
                     self.select_source(commands, slot);
@@ -422,13 +430,13 @@ impl BattleUi {
                         "等待行动"
                     });
                     if recovery_supported && commands.battle().tactics.iter().any(|t| t.automatic) {
-                        ui.text_disabled("F5 取消自动");
+                        ui.text_disabled(if cfg!(vita) { "L 取消自动" } else { "F5 取消自动" });
                     }
                     return;
                 };
                 ui.text(&names[source]);
                 if self.selection == Selection::AttackTarget {
-                    ui.text("选择攻击目标");
+                    ui.text(if cfg!(vita) { "方向键选择目标  ○确定  ×返回" } else { "选择攻击目标" });
                     let mut targets = Self::attack_targets(commands, source);
                     if let Some(origin) = positions[source] {
                         let distance = |slot: usize| {
@@ -438,12 +446,28 @@ impl BattleUi {
                         targets
                             .sort_by(|&a, &b| distance(a).total_cmp(&distance(b)).then(a.cmp(&b)));
                     }
+                    // Keep focus on the actor across changes in distance order.
+                    // A gone target must never redirect the same confirm to its replacement.
+                    let previous = targets.iter().position(|&slot| Some(slot) == self.focused_target);
+                    self.focused_target = if targets.is_empty() {
+                        None
+                    } else {
+                        let index = (previous.unwrap_or(0) as i32 + pad.target_step)
+                            .rem_euclid(targets.len() as i32);
+                        Some(targets[index as usize])
+                    };
                     for (index, target) in targets.into_iter().enumerate() {
                         if index % 2 == 1 {
                             ui.same_line();
                         }
                         let _disabled = ui.begin_disabled(self.pending.is_some());
-                        if ui.button(format!("{}##battle-target-{target}", names[target])) {
+                        let focused = self.focused_target == Some(target);
+                        let _highlight = (cfg!(vita) && focused).then(|| {
+                            ui.push_style_color(StyleColor::Button, ui.style_color(StyleColor::ButtonHovered))
+                        });
+                        if ui.button(format!("{}##battle-target-{target}", names[target]))
+                            || (focused && previous.is_some() && pad.confirm)
+                        {
                             self.choose_target(commands, target);
                         }
                     }
@@ -560,7 +584,7 @@ impl BattleUi {
                             self.pending.is_some()
                                 || Self::attack_targets(commands, source).is_empty(),
                         );
-                        if ui.button("攻击") {
+                        if ui.button(if cfg!(vita) { "攻击 ○" } else { "攻击" }) || pad.confirm {
                             self.begin_attack(commands);
                         }
                     }
@@ -579,7 +603,9 @@ impl BattleUi {
                         ui.same_line();
                         let _disabled =
                             ui.begin_disabled(self.pending.is_some() || !defend_supported);
-                        if ui.button("防御") {
+                        if ui.button(if cfg!(vita) { "防御 △" } else { "防御" })
+                            || (pad.defend && !pad.confirm && defend_supported)
+                        {
                             self.choose_defend();
                         }
                         if !defend_supported
@@ -663,7 +689,11 @@ impl BattleUi {
                     }
                 }
                 if recovery_supported && self.selection == Selection::Command {
-                    ui.text_disabled("R 重复   F 攻击   F5 取消自动");
+                    ui.text_disabled(if cfg!(vita) {
+                        "□ 攻击  R 重复  L 取消自动  SELECT 光标"
+                    } else {
+                        "R 重复   F 攻击   F5 取消自动"
+                    });
                 }
                 if ui.button("取消") {
                     if self.selection == Selection::Command {
@@ -679,6 +709,8 @@ impl BattleUi {
     pub(super) fn back(&mut self, commands: &BattleCommands) {
         if matches!(self.selection, Selection::Formation { .. }) {
             self.close_formation(commands);
+        } else if self.selection != Selection::Command && self.pending.is_none() {
+            self.selection = Selection::Command;
         } else {
             self.cancel();
         }
@@ -795,6 +827,10 @@ mod tests {
     };
 
     fn commands(unsupported: bool) -> BattleCommands {
+        commands_with_targets(unsupported, false)
+    }
+
+    fn commands_with_targets(unsupported: bool, extra: bool) -> BattleCommands {
         let actor = || {
             let mut actor = PhysicalActor::new(
                 20,
@@ -819,6 +855,9 @@ mod tests {
         player.magic_sword = unsupported;
         actors[0] = Some(player);
         actors[5] = Some(actor());
+        if extra {
+            actors[6] = Some(actor());
+        }
         BattleCommands::new(BattleState::new(actors, Opening::PartyReady, 1, 0))
     }
 
@@ -874,7 +913,51 @@ mod tests {
     }
 
     #[test]
+    fn gamepad_attack_requires_visible_target_and_defend_respects_admission() {
+        use super::super::trial::TrialInput;
+        let _lock = super::super::trial::TRIAL_UI.lock().unwrap();
+        let commands = commands_with_targets(false, true);
+        let mut panel = BattleUi::default();
+        assert!(panel.select_source(&commands, 0));
+        let mut context = imgui::Context::create();
+        context.set_ini_filename(None);
+        context.io_mut().display_size = [960., 544.];
+        context.fonts().build_rgba32_texture();
+        let names = std::array::from_fn(|slot| format!("actor-{slot}"));
+        let mut frame = |panel: &mut BattleUi, confirm, defend, supported, step| {
+            let mut pad = TrialInput::default();
+            pad.confirm = confirm;
+            pad.defend = defend;
+            pad.target_step = step;
+            panel.draw_with_actor_idle(
+                context.frame(), &commands, &names, [true; ACTOR_SLOTS], &[None; ACTOR_SLOTS],
+                supported, false, false, false, false, &pad,
+            );
+            context.render();
+        };
+        frame(&mut panel, true, false, true, 0);
+        assert!(panel.selection == Selection::AttackTarget);
+        frame(&mut panel, true, false, true, 0);
+        assert_eq!(panel.focused_target, Some(5));
+        assert!(panel.pending.is_none());
+        panel.back(&commands);
+        assert!(panel.selection == Selection::Command);
+        frame(&mut panel, false, true, false, 0);
+        assert!(panel.pending.is_none());
+        frame(&mut panel, false, true, true, 0);
+        assert_eq!(panel.take_pending(), Some(BattleUiCommand::Defend { source: 0 }));
+        assert!(panel.select_source(&commands, 0));
+        frame(&mut panel, true, false, true, 0);
+        frame(&mut panel, false, false, true, 0);
+        frame(&mut panel, false, false, true, -1);
+        assert_eq!(panel.focused_target, Some(6));
+        frame(&mut panel, true, false, true, 0);
+        assert_eq!(panel.take_pending(), Some(BattleUiCommand::Attack { source: 0, target: 6 }));
+    }
+
+    #[test]
     fn drawing_clears_a_pending_click_when_its_actor_has_become_busy() {
+        let _lock = super::super::trial::TRIAL_UI.lock().unwrap();
         let mut commands = commands(false);
         let mut panel = BattleUi::default();
         assert!(panel.select_source(&commands, 0));

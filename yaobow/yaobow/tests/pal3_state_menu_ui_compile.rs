@@ -741,8 +741,16 @@ fn system_menu_keeps_slider_capture_and_requires_confirmation_to_return_to_menu(
         stay
     };
     assert_eq!(tap(Key::GamePadSouth), Data::Int(0));
-    click(1100.0, 570.0);
-    click(1130.0, 490.0);
+    for name in ["Prop", "Equip", "Magic", "Battle_Array", "System", "State"] {
+        assert_eq!(tap(Key::GamePadR), Data::Int(1));
+        assert!(recorder.calls.borrow().iter().any(|call| matches!(call,
+            UiCall::ImageRect { texture_com_id, .. }
+            if *texture_com_id == sprite_id(&format!("ui/GameMainUI/Communal/StpCtl/Un{name}.tga"))
+        )), "should reach {name} and skip locked tabs");
+    }
+    tap(Key::GamePadL);
+    tap(Key::GamePadNorth);
+    tap(Key::GamePadR); // A modal must keep ownership of the shoulder buttons.
     assert_eq!(tap(Key::GamePadEast), Data::Int(1));
     assert!(!requested_exit(), "default No");
     click(1130.0, 490.0);

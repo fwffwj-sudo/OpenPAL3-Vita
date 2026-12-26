@@ -460,25 +460,17 @@ enum SaveLoadPhase {
 
 impl AdventureDirectorProps {
     fn update_combat_trial(&mut self, delta_sec: f32) -> bool {
-        let (item_page_step, confirm_pressed, cancel_pressed) = if delta_sec > 0. {
-            let input = self.input_engine.borrow();
-            (
-                i32::from(input.get_key_state(Key::GamePadDPadDown).pressed())
-                    - i32::from(input.get_key_state(Key::GamePadDPadUp).pressed()),
-                input.get_key_state(Key::GamePadEast).pressed(),
-                input.get_key_state(Key::GamePadSouth).pressed(),
-            )
+        let pad = if delta_sec > 0. {
+            trial::TrialInput::read(&*self.input_engine.borrow())
         } else {
-            (0, false, false)
+            trial::TrialInput::default()
         };
         let active = self.combat_trial.update(
             self.sce_vm.global_state_mut(),
             &self.scene_manager,
             self.ui.ui(),
             delta_sec,
-            item_page_step,
-            confirm_pressed && !cancel_pressed,
-            cancel_pressed,
+            pad,
         );
         if self.combat_trial.take_return_to_title() {
             self.sce_vm.state().request_menu_exit();

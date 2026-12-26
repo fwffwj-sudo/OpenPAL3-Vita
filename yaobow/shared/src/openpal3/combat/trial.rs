@@ -44,6 +44,42 @@ pub(crate) fn enable_requested(state: &mut GlobalState) {
 }
 
 #[derive(Default)]
+pub(crate) struct TrialInput {
+    page: i32,
+    pub(super) target_step: i32,
+    pub(super) defend: bool,
+    pub(super) confirm: bool,
+    cancel: bool,
+    shortcuts: [bool; 3],
+}
+
+impl TrialInput {
+    pub(crate) fn read(input: &dyn radiance::input::InputEngine) -> Self {
+        use radiance::input::Key;
+        let pressed = |key| input.get_key_state(key).pressed();
+        let cancel = pressed(Key::GamePadSouth);
+        let page = i32::from(pressed(Key::GamePadDPadDown)) - i32::from(pressed(Key::GamePadDPadUp));
+        Self {
+            page,
+            target_step: if page != 0 { page } else {
+                i32::from(pressed(Key::GamePadDPadRight)) - i32::from(pressed(Key::GamePadDPadLeft))
+            },
+            defend: !cancel && pressed(Key::GamePadNorth),
+            confirm: !cancel && pressed(Key::GamePadEast),
+            cancel,
+            // Keep levels, not edges: TacticsKeys owns repeat and release timing.
+            shortcuts: [Key::GamePadL, Key::GamePadR, Key::GamePadWest]
+                .map(|key| input.get_key_state(key).is_down()),
+        }
+    }
+
+    #[cfg(test)]
+    fn confirmation(confirm: bool) -> Self {
+        Self { confirm, ..Self::default() }
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct StoryBattleTrial {
     active: Option<ActiveTrial>,
     session: super::commands::party_commands::PartySession,
@@ -299,9 +335,7 @@ impl StoryBattleTrial {
         scenes: &ComRc<ISceneManager>,
         ui: &Ui,
         delta: f32,
-        item_page_step: i32,
-        confirm_pressed: bool,
-        cancel_pressed: bool,
+        pad: TrialInput,
     ) -> bool {
         if self.game_over {
             return true;
@@ -361,9 +395,7 @@ impl StoryBattleTrial {
             scenes,
             ui,
             delta,
-            item_page_step,
-            confirm_pressed,
-            cancel_pressed,
+            pad,
         );
         match result {
             Ok(Some(action)) => {
@@ -597,9 +629,7 @@ impl ActiveTrial {
         scenes: &ComRc<ISceneManager>,
         ui: &Ui,
         delta: f32,
-        item_page_step: i32,
-        confirm_pressed: bool,
-        cancel_pressed: bool,
+        pad: TrialInput,
     ) -> Result<Option<BattleReturn>> {
         let delta = crate::openpal3::asset_manager::pal3_actor_frame_delta(delta);
         let scene = scenes.scene().context("Battle scene was removed")?;
@@ -611,7 +641,7 @@ impl ActiveTrial {
             || self.host.prepare_pearl_movies(delta),
             state,
             ui,
-            cancel_pressed || ui.is_key_pressed_no_repeat(imgui::Key::Escape),
+            pad.cancel || ui.is_key_pressed_no_repeat(imgui::Key::Escape),
         )?
         else {
             return Ok(None);
@@ -628,11 +658,11 @@ impl ActiveTrial {
             }
             numbers.retain(|number| number.elapsed < DAMAGE_NUMBER_SECS);
         }
-        let confirm = confirm_pressed || ui.is_key_pressed_no_repeat(imgui::Key::Enter);
+        let confirm = pad.confirm || ui.is_key_pressed_no_repeat(imgui::Key::Enter);
         let mut first_scan = false;
         if self.result.is_none() {
             scene.set_active(true);
-            self.host.poll_shortcuts(ui, cancel_pressed);
+            self.host.poll_shortcuts(ui, pad.cancel, pad.shortcuts);
             let first_form: [bool; ACTOR_SLOTS] = std::array::from_fn(|slot| {
                 slot >= 5
                     && self
@@ -890,9 +920,9 @@ impl ActiveTrial {
                 self.host
                     .queue_ready_trial_orders(state.persistent_state().magic())?;
                 self.host
-                    .draw_trial_ui(ui, &self.names, self.encounter_role.is_some());
+                    .draw_trial_ui(ui, &self.names, self.encounter_role.is_some(), &pad);
                 self.draw_combat_feedback(ui);
-                self.draw_battle_items(state, ui, item_page_step);
+                self.draw_battle_items(state, ui, pad.page);
                 self.draw_party_actions(state, ui);
                 if let Some(notice) = self.host.theft_notice() {
                     Self::draw_notice(ui, notice);
@@ -995,7 +1025,7 @@ impl ActiveTrial {
                 return Ok(None);
             }
             let (_, plan) = self.result.as_ref().unwrap();
-            if self.draw_result(ui, state, outcome, plan, item_page_step) {
+            if self.draw_result(ui, state, outcome, plan, pad.page) {
                 self.result_panel.click();
             }
         }
@@ -1794,6 +1824,49 @@ mod tests {
     use std::cell::RefCell;
 
     #[test]
+    fn pad_shortcuts_sample_hold_and_release_once() {
+        use super::super::tactics::{TacticShortcuts, TacticsKeys};
+        use radiance::input::{Axis, AxisState, InputEngine, Key, KeyState, SyntheticInputBridge};
+
+        struct Idle;
+        impl InputEngine for Idle {
+            fn get_key_state(&self, _: Key) -> KeyState { KeyState::default() }
+            fn get_axis_state(&self, _: Axis) -> AxisState { AxisState::default() }
+        }
+        let pad = SyntheticInputBridge::new(Rc::new(RefCell::new(Idle)));
+        let mut keys = TacticsKeys::default();
+        let mut sample = || {
+            let input = TrialInput::read(&pad);
+            pad.end_frame();
+            keys.sample(input.shortcuts, false)
+        };
+        let none = TacticShortcuts::default();
+        for (key, expected) in [
+            (Key::GamePadL, TacticShortcuts { clear: true, ..none }),
+            (Key::GamePadR, TacticShortcuts { repeat: true, ..none }),
+            (Key::GamePadWest, TacticShortcuts { quick: true, ..none }),
+        ] {
+            pad.press_down(key);
+            assert_eq!(sample(), none);
+            assert_eq!(sample(), expected);
+            assert_eq!(sample(), none);
+            pad.release(key);
+            assert_eq!(sample(), none);
+            pad.tap(key);
+            assert_eq!(sample(), none);
+            assert_eq!(sample(), expected);
+        }
+        pad.tap(Key::GamePadDPadLeft);
+        pad.tap(Key::GamePadNorth);
+        let input = TrialInput::read(&pad);
+        assert!(input.defend && input.target_step == -1 && input.page == 0);
+        pad.tap(Key::GamePadSouth);
+        pad.tap(Key::GamePadEast);
+        let input = TrialInput::read(&pad);
+        assert!(input.cancel && !input.confirm && !input.defend);
+    }
+
+    #[test]
     fn control_cures_use_one_based_status_ids_and_reject_mixed_unsupported_effects() {
         let mut herb = ItemDefinition {
             id: 6216, category: 1, use_scope: 1, use_context: 3, ..Default::default()
@@ -2168,7 +2241,7 @@ mod tests {
                     }
                 }
             }
-            let handled = driver.update(&mut state, &scenes, context.frame(), dt, 0, press, false);
+            let handled = driver.update(&mut state, &scenes, context.frame(), dt, TrialInput::confirmation(press));
             context.render();
             assert!(
                 driver.blocked.is_none(),
@@ -2258,7 +2331,7 @@ mod tests {
         }
         let settled = persistent.borrow().battle_fields();
         assert_eq!(
-            driver.update(&mut state, &scenes, context.frame(), dt, 0, false, false),
+            driver.update(&mut state, &scenes, context.frame(), dt, TrialInput::default()),
             !returned
         );
         context.render();
@@ -2333,7 +2406,7 @@ mod tests {
         state.request_story_battle([0, 0, 0, 0, 0, 7359]).unwrap();
         let mut driver = StoryBattleTrial::default();
         for _ in 0..600 {
-            driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false, false);
+            driver.update(&mut state, &scenes, context.frame(), 1. / 60., TrialInput::default());
             context.render();
             assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
             let host = &driver.active.as_ref().unwrap().host;
@@ -2380,7 +2453,7 @@ mod tests {
         }
         let expected_rng = (final_rng.0 + after_labels.draws(), after_labels.state());
         for frame in 0..240 {
-            driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false, false);
+            driver.update(&mut state, &scenes, context.frame(), 1. / 60., TrialInput::default());
             context.render();
             assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
             let host = &driver.active.as_ref().unwrap().host;
@@ -2463,7 +2536,7 @@ mod tests {
             .unwrap();
         let mut driver = StoryBattleTrial::default();
         for _ in 0..600 {
-            driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false, false);
+            driver.update(&mut state, &scenes, context.frame(), 1. / 60., TrialInput::default());
             context.render();
             assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
             let host = &driver.active.as_ref().unwrap().host;
@@ -2508,7 +2581,7 @@ mod tests {
         }
         assert!(timeline.advance_to(time, [false; ACTOR_SLOTS]));
         for _ in 0..3 {
-            driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false, false);
+            driver.update(&mut state, &scenes, context.frame(), 1. / 60., TrialInput::default());
             context.render();
             assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
         }
@@ -2605,7 +2678,7 @@ mod tests {
             .unwrap();
         let mut driver = StoryBattleTrial::default();
         let mut step = |driver: &mut StoryBattleTrial, state: &mut GlobalState| {
-            driver.update(state, &scenes, context.frame(), 1. / 30., 0, false, false);
+            driver.update(state, &scenes, context.frame(), 1. / 30., TrialInput::default());
             context.render();
             assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
         };
@@ -2701,7 +2774,7 @@ mod tests {
             .unwrap();
         state.request_story_battle([7394, 0, 0, 0, 0, 0]).unwrap();
         let mut driver = StoryBattleTrial::default();
-        driver.update(&mut state, &scenes, context.frame(), 0., 0, false, false);
+        driver.update(&mut state, &scenes, context.frame(), 0., TrialInput::default());
         context.render();
         assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
         for _ in 0..600 {
@@ -2710,7 +2783,7 @@ mod tests {
                 break;
             }
             active.host.arena().scene.set_active(true);
-            driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false, false);
+            driver.update(&mut state, &scenes, context.frame(), 1. / 60., TrialInput::default());
             context.render();
             assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
             scenes.scene().unwrap().update(1. / 60.);
@@ -2739,7 +2812,7 @@ mod tests {
             };
             active.host.arena().scene.set_active(true);
             let confirm = active.result_panel.interactive();
-            driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, confirm, false);
+            driver.update(&mut state, &scenes, context.frame(), 1. / 60., TrialInput::confirmation(confirm));
             context.render();
             assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
             scenes.scene().unwrap().update(1. / 60.);
@@ -2827,7 +2900,7 @@ mod tests {
             }
             assert!(active(&saved.borrow()));
             assert_eq!(saved.borrow().money(), money);
-            assert!(driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, confirm, false));
+            assert!(driver.update(&mut state, &scenes, context.frame(), 1. / 60., TrialInput::confirmation(confirm)));
             context.render();
             assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
             if driver.active.is_none() {
@@ -2990,7 +3063,7 @@ mod tests {
                 })
                 .unwrap();
             let mut driver = StoryBattleTrial::default();
-            assert!(driver.update(&mut state, &scenes, context.frame(), 0., 0, false, false));
+            assert!(driver.update(&mut state, &scenes, context.frame(), 0., TrialInput::default()));
             context.render();
             assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
             assert!(!adventure.is_active());
@@ -3136,7 +3209,7 @@ mod tests {
                         attacks += 1;
                     }
                 }
-                driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false, false);
+                driver.update(&mut state, &scenes, context.frame(), 1. / 60., TrialInput::default());
                 context.render();
                 assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
                 scenes.scene().unwrap().update(1. / 60.);
@@ -3152,7 +3225,7 @@ mod tests {
                         animation.inner::<radiance::components::mesh::AnimatedMeshComponent>();
                     if role.active_animation_name() == "z01" && !mesh.is_to_end() {
                         for _ in 0..3 {
-                            driver.update(&mut state, &scenes, context.frame(), 0., 0, false, false);
+                            driver.update(&mut state, &scenes, context.frame(), 0., TrialInput::default());
                             context.render();
                             scenes.scene().unwrap().update(10.);
                         }
@@ -3243,7 +3316,7 @@ mod tests {
                     .clone();
                 let snapshot = active.result.as_ref().unwrap().1.report().clone();
                 for _ in 0..360 {
-                    driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false, false);
+                    driver.update(&mut state, &scenes, context.frame(), 1. / 60., TrialInput::default());
                     context.render();
                     scenes.scene().unwrap().update(1. / 60.);
                     assert!(
@@ -3358,14 +3431,14 @@ mod tests {
                     if driver.active.as_ref().unwrap().result_panel.interactive() {
                         break;
                     }
-                    driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false, false);
+                    driver.update(&mut state, &scenes, context.frame(), 1. / 60., TrialInput::default());
                     context.render();
                 }
                 let active = driver.active.as_ref().unwrap();
                 assert!(active.result_panel.interactive());
                 let waiting = active.animated_ending && active.terminal.outcome().is_none();
                 context.io_mut().add_key_event(imgui::Key::Enter, true);
-                driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false, false);
+                driver.update(&mut state, &scenes, context.frame(), 1. / 60., TrialInput::default());
                 context.render();
                 context.io_mut().add_key_event(imgui::Key::Enter, false);
                 if waiting && outcome == BattleOutcome::Victory {
@@ -3385,7 +3458,7 @@ mod tests {
                 assert!(active.terminal.outcome().is_none());
                 assert!(state.story_battle().suspended());
                 assert_eq!(persistent.borrow().battle_fields(), before);
-                driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false, false);
+                driver.update(&mut state, &scenes, context.frame(), 1. / 60., TrialInput::default());
                 context.render();
             }
             assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
@@ -3414,7 +3487,7 @@ mod tests {
                 );
             }
             assert_eq!(
-                driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false, false),
+                driver.update(&mut state, &scenes, context.frame(), 1. / 60., TrialInput::default()),
                 !returned
             );
             context.render();
