@@ -622,8 +622,11 @@ fn shipped_script_turn_adds_degrees_to_each_absolute_direction() {
 
 #[test]
 #[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
-fn shipped_ladder_circle_climbs_both_ways_and_saves_walkable_landings() {
+fn shipped_ladder_pad_and_pointer_climb_both_ways_and_save_walkable_landings() {
+    use crate::openpal3::scene::ClickTarget;
+
     with_scene_assets(|assets, ui| {
+        let mut climbs = 0;
         for (map, block, a, b, other_layer) in [
             ("M02", "1", (230, 50), (236, 50), 0),
             ("M02", "1", (102, 144), (95, 140), 0),
@@ -693,15 +696,34 @@ fn shipped_ladder_circle_climbs_both_ways_and_saves_walkable_landings() {
                 origin.z + (a.1 as f32 + 0.5) * 12.,
             );
             assert!(route.director.teleport_controlled_role(from));
-            for (source, target, expected) in [(0, other_layer, b), (other_layer, 0, a)] {
+            route.manager.scene().unwrap().camera_mut().set_aspect(960. / 544.);
+            for (pointer, source, target, expected) in [
+                (false, 0, other_layer, b), (false, other_layer, 0, a),
+                (true, 0, other_layer, b), (true, other_layer, 0, a),
+            ] {
                 let from = route.director.controlled_role_position().unwrap();
-                let Some(LadderTestResult::Traverse { landing, .. }) = scene.test_ladder(source, &from)
+                let Some(LadderTestResult::Traverse { id, landing, .. }) = scene.test_ladder(source, &from)
                 else { panic!("missing ladder {map}/{block} {from:?} -> {expected:?}") };
                 assert_eq!(scene.nav().cell_at(target, &landing), Some(expected));
                 let clip = if from.y < landing.y { "c05" } else { "c052" };
-                route.input.borrow().tap(Key::GamePadEast);
-                route.tick(1. / 30.);
-                route.input.borrow().end_frame();
+                if pointer {
+                    route.tick(1. / 30.);
+                    let (start, end) = ScnScene::ladder_span(from, landing);
+                    // M11/2 spans over 1600 units. Aim at a rung near
+                    // this end so the camera can see it from both banks.
+                    let len = Vec3::sub(&end, &start).norm();
+                    let p = Vec3::lerp(&start, &end, (32. / len).min(0.1));
+                    let tap = pointer_tests::project(&route, p);
+                    let size = ui.imgui_context().context_mut().io().display_size;
+                    let pick = scene.pick_field(source, 0, tap.map(f32::floor), size);
+                    assert!(matches!(pick, Some(ClickTarget::Ladder(hit)) if hit == id),
+                        "{map}/{block} #{id} from {from:?}: {pick:?}");
+                    pointer_tests::click(&route, tap);
+                } else {
+                    route.input.borrow().tap(Key::GamePadEast);
+                    route.tick(1. / 30.);
+                    route.input.borrow().end_frame();
+                }
                 assert!(route.director.props.borrow().ladder.is_some(), "{map} {expected:?}");
                 let mut intermediate = 0;
                 for i in 0..720 {
@@ -745,6 +767,7 @@ fn shipped_ladder_circle_climbs_both_ways_and_saves_walkable_landings() {
                     if walked { break; }
                 }
                 assert!(walked, "pad input stuck at {map} {expected:?}");
+                climbs += 1;
                 let old = scene.nav_coord_to_scene_coord(target, expected.0 as f32, expected.1 as f32);
                 let stuck = scene.get_distance_to_border_by_scene_coord(target, &old) == 0.;
                 if map == "M02" {
@@ -761,6 +784,7 @@ fn shipped_ladder_circle_climbs_both_ways_and_saves_walkable_landings() {
                 }
             }
         }
+        assert_eq!(climbs, 44 * 4);
     });
 }
 
