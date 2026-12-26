@@ -40,6 +40,9 @@ use super::{
 };
 use crate::openpal3::ui_art::Canvas;
 
+#[path = "trial_loading.rs"]
+mod loading;
+
 #[path = "native_list.rs"]
 mod native_list;
 
@@ -90,6 +93,9 @@ impl TrialInput {
 #[derive(Default)]
 pub(crate) struct StoryBattleTrial {
     active: Option<ActiveTrial>,
+    loading: Option<Box<loading::Entry>>,
+    #[cfg(test)]
+    staged: bool,
     session: super::commands::party_commands::PartySession,
     blocked: Option<String>,
     game_over: bool,
@@ -377,10 +383,14 @@ impl StoryBattleTrial {
         }
         if self.active.is_none() {
             let Some(request) = state.story_battle().current().copied() else {
+                self.loading.take();
                 return false;
             };
-            let preparation = std::time::Instant::now();
-            let result = ActiveTrial::prepare(state, scenes, ui, request).and_then(|trial| {
+            let result = self.load_entry(state, scenes, ui, request).and_then(|ready| {
+                let Some((trial, mut timing)) = ready else {
+                    return Ok(None);
+                };
+                let activation = std::time::Instant::now();
                 state
                     .story_battle_mut()
                     .begin(request.id)
@@ -392,18 +402,23 @@ impl StoryBattleTrial {
                 trial.adventure.set_active(false);
                 scenes.push_scene(trial.host.arena().scene.clone());
                 trial.host.arena().scene.set_active(false);
-                Ok(trial)
+                timing.record("activate", activation.elapsed());
+                Ok(Some((trial, timing)))
             });
             match result {
-                Ok(mut trial) => {
-                    trial.prepare_hit_sounds(state);
+                Ok(None) => return true,
+                Ok(Some((mut trial, timing))) => {
                     trial.host.restore_session(self.session);
                     log::info!(
-                        "PAL3 combat trial started: {:?}, enemies={:?}, opening={:?}, prepare_ms={}",
+                        "PAL3 combat trial started: {:?}, enemies={:?}, opening={:?}, prepare_ms={} work_ms={} slices={} peak_ms={} peak_phase={}",
                         request.id,
                         request.enemies,
                         trial.opening,
-                        preparation.elapsed().as_millis(),
+                        timing.started.elapsed().as_millis(),
+                        timing.work.as_millis(),
+                        timing.slices,
+                        timing.peak.as_millis(),
+                        timing.phase,
                     );
                     self.timing = BattleTiming::default();
                     self.active = Some(trial);
@@ -477,18 +492,30 @@ enum EndingProgress {
 }
 
 impl ActiveTrial {
+    #[cfg(test)]
     fn prepare_hit_sounds(&self, state: &mut GlobalState) {
-        let start = std::time::Instant::now();
+        for name in self.hit_sounds() {
+            state.prepare_combat_hit_sound(&name);
+        }
+    }
+
+    fn hit_sounds(&self) -> VecDeque<String> {
+        let mut sounds = VecDeque::new();
+        let mut add = |name: &str| {
+            if !sounds.iter().any(|s| s == name) {
+                sounds.push_back(name.to_owned());
+            }
+        };
         let battle = self.host.commands().battle();
         let markers = super::commands::AttackMarkers::NATIVE;
         for slot in 5..ACTOR_SLOTS {
             let Some(actor) = battle.actor(slot) else { continue };
             if let Some(name) = super::enemy_cues::enemy_reaction_sound(actor) {
-                state.prepare_combat_hit_sound(name);
+                add(name);
             }
             let marker = markers.primary;
             if let Some(cue) = super::enemy_cues::enemy_melee_cue(actor, marker) {
-                state.prepare_combat_hit_sound(cue.sound);
+                add(cue.sound);
             }
         }
         for slot in 0..5 {
@@ -497,32 +524,48 @@ impl ActiveTrial {
                 if let Some(name) = super::melee_presentation::party_attack_sound(
                     slot, actor.weapon_subtype, actor.magic_sword, marker, markers,
                 ) {
-                    state.prepare_combat_hit_sound(name);
+                    add(name);
                 }
             }
             for name in [
                 super::reaction_presentation::party_reaction_sound(slot, false),
                 super::melee_presentation::party_travel_sound(slot),
             ].into_iter().flatten() {
-                state.prepare_combat_hit_sound(name);
+                add(name);
             }
         }
         // Guard, cleanup, item cue, results and upgrades. Long or looping
         // samples keep their usual streaming path on the first marker.
         for name in ["we020", "wd020", "wd206", "wa012", "wa013", "wa014", "wa015"] {
-            state.prepare_combat_hit_sound(name);
+            add(name);
         }
-        log::info!("PAL3 battle hit sounds prepared in {}ms", start.elapsed().as_millis());
+        sounds
     }
 
-    // Keep the battle setup's large temporaries out of the idle update's stack frame.
-    #[cfg_attr(target_os = "vita", inline(never))]
+    #[cfg(test)]
     fn prepare(
         state: &GlobalState,
         scenes: &ComRc<ISceneManager>,
         ui: &Ui,
         request: StoryBattleRequest,
     ) -> Result<Self> {
+        let mut task = Self::prepare_steps(state, scenes, ui, request, Default::default())?;
+        loop {
+            if let std::task::Poll::Ready(result) = loading::poll(&mut task) {
+                return result;
+            }
+        }
+    }
+
+    // Keep the battle setup's large temporaries out of the idle update's stack frame.
+    #[cfg_attr(target_os = "vita", inline(never))]
+    fn prepare_steps(
+        state: &GlobalState,
+        scenes: &ComRc<ISceneManager>,
+        ui: &Ui,
+        request: StoryBattleRequest,
+        progress: loading::Progress,
+    ) -> Result<loading::Task> {
         if request.enemies.iter().all(Option::is_none) {
             bail!("The combat trial requires an authored enemy formation");
         }
@@ -572,156 +615,168 @@ impl ActiveTrial {
                 }
             }
         }
-        let config = ArenaConfig::load(&assets)?;
-        // PC 0x407320 selects from the leader's cell for both story and map
-        // battles. Keep the authored default for synthetic scenes with no actor.
+        // Snapshot the inputs now. No UI, GlobalState or scene borrow
+        // survives a yield. All graphics and sound calls stay on the main thread.
         let terrain = scn.battle_terrain(state.role_controlled()).unwrap_or(0);
-        let selection = config.select(scn.name(), scn.sub_name(), terrain)?;
-        setup.battle.set_arena_element(selection.element);
         let [width, height] = ui.io().display_size;
-        let (mut arena, entry) = BattleArena::load_ordinary_entry(
-            &assets,
-            &config,
-            selection,
-            &setup.formation_slots,
-            width / height,
-        )?;
-        let mut names = std::array::from_fn(|_| String::new());
-        for (slot, name) in names.iter_mut().enumerate() {
-            let Some(actor) = setup.battle.actor(slot) else {
-                continue;
-            };
-            let (model, idle) = if slot < 5 {
-                (
-                    party_battle_model(slot)
-                        .context("Missing party battle model")?
-                        .to_owned(),
-                    "z04",
-                )
-            } else {
-                (
-                    data.combat_role(actor.role_id.unwrap())
-                        .context("Missing battle enemy definition")?
-                        .model
-                        .clone(),
-                    "z1",
-                )
-            };
-            *name = match actor.role_id {
-                Some(id) => data
-                    .combat_role(id)
-                    .filter(|definition| !definition.name.is_empty())
-                    .map_or_else(|| model.clone(), |definition| definition.name.clone()),
-                None => ["景天", "雪见", "龙葵", "紫萱", "长卿"][slot].to_owned(),
-            };
-            if let Some(id) = actor.role_id {
-                let effective = actor.effective_attributes();
-                log::info!(
-                    "PAL3 enemy slot {slot} id {id}: Lv={} HP={} MP={} ATK={} DEF={} SPD={} LUK={}",
-                    actor.level,
-                    actor.vitals.maximum.hp,
-                    actor.vitals.maximum.mp,
-                    effective.attack,
-                    effective.defense,
-                    effective.speed,
-                    effective.luck,
-                );
-            }
-            arena.add_actor(
-                slot,
-                create_mv3_entity(
-                    Rc::clone(&assets),
-                    &model,
-                    idle,
-                    format!("trial-battle-{slot}"),
-                    true,
-                )
-                .map_err(|error| anyhow::anyhow!("Cannot load battle actor {model}: {error:?}"))?,
-            )?;
-            if slot < 5 {
-                let weapon = state
-                    .persistent_state()
-                    .stats()
-                    .character(slot as i32)
-                    .unwrap()
-                    .equipment()[5];
-                if let Some(id) = weapon {
-                    super::weapons::attach(
-                        &assets,
-                        &arena.scene,
-                        slot,
-                        arena.actor(slot).unwrap(),
-                        data.item(id)
-                            .context("Missing equipped weapon definition")?,
-                    )?;
-                }
-            }
-        }
-        number_duplicate_enemies(&mut names);
-        let mut host = Box::new(BattlePresentationHost::new(
-            arena,
-            BattleCommands::new(setup.battle),
-            entry,
-        )?);
-        host.enable_trial_casting(&assets)?;
-        let warm = std::time::Instant::now();
-        host.prepare_trial_art(&assets);
-        let art_ms = warm.elapsed().as_millis();
-        // Keep failures non-fatal. The original paths can still retry or
-        // fall back if an optional resource is missing at the end of combat.
-        if let Err(err) = assets.battle_labels() {
-            log::warn!("PAL3 battle labels not prepared: {err}");
-        }
-        for slot in 0..5 {
-            if let Some(controller) = host.arena().actor(slot)
-                .and_then(crate::openpal3::scene::RoleController::get_role_controller)
-            {
-                let role = controller.inner::<crate::openpal3::scene::RoleController>();
-                for clip in ["z14", "z142", "z15", "z20"] {
-                    role.prepare_anim(clip);
-                }
-            }
-        }
-        log::info!("PAL3 battle warm ms: art={art_ms} poses_labels={}", warm.elapsed().as_millis() - art_ms);
-        host.set_max_rounds(request.settings.max_rounds);
-        // Only encounter requests have a map enemy to release. Keep story
-        // battles under the same restriction for manual and item escapes.
-        host.block_escape(request.encounter_role.is_none());
-        let uploader = assets.ui_art().map(|art| {
-            radiance_scripting::services::sprite::SpriteUploader::new(&art.cache.borrow())
+        let weapons: [_; 5] = std::array::from_fn(|slot| {
+            state.persistent_state().stats().character(slot as i32)
+                .and_then(|c| c.equipment()[5])
         });
-        Ok(Self {
-            id: request.id,
-            host,
-            pearl_movies: Default::default(),
-            adventure_active: adventure.is_active(),
-            adventure,
-            terminal: BattleTerminal::new(request.settings),
-            encounter_role: request.encounter_role,
-            names,
-            result: None,
-            animated_ending: false,
-            ending_elapsed: 0.,
-            ending_banner: false,
-            ending_fade: [0; 4],
-            cards: uploader.as_ref().and_then(|u| ExpPanelOverlay::load(&assets, u).ok()),
-            gains: uploader.as_ref().and_then(|u| GainNoticeOverlay::load(&assets, u).ok()),
-            rewards: uploader.as_ref().and_then(|u| RewardNoticeOverlay::load(&assets, u).ok()),
-            native_list: Default::default(),
-            result_panel: ResultPanel::default(),
-            game_over_on_defeat: request.settings.game_over_enabled,
-            opening: setup.opening,
-            opening_notice_secs: 2.5,
-            escape_failure_secs: 0.,
-            loss_notices: VecDeque::new(),
-            item_page: 0,
-            list_focus: Default::default(),
-            item_touch_y: None,
-            impacts: [0.; ACTOR_SLOTS],
-            spell_flashes: [0.; ACTOR_SLOTS],
-            damage_numbers: std::array::from_fn(|_| VecDeque::new()),
-            framed_formation: false,
-        })
+        let adventure_active = adventure.is_active();
+        Ok(Box::pin(async move {
+            let config = ArenaConfig::load(&assets)?;
+            let scn = component.inner::<ScnScene>();
+            let selection = config.select(scn.name(), scn.sub_name(), terrain)?;
+            setup.battle.set_arena_element(selection.element);
+            progress.step(0.06, "arena").await;
+            let (mut arena, entry) = BattleArena::load_ordinary_entry(
+                &assets,
+                &config,
+                selection,
+                &setup.formation_slots,
+                width / height,
+            )?;
+            progress.step(0.20, "actors").await;
+            let mut names = std::array::from_fn(|_| String::new());
+            for (slot, name) in names.iter_mut().enumerate() {
+                let Some(actor) = setup.battle.actor(slot) else {
+                    continue;
+                };
+                let (model, idle) = if slot < 5 {
+                    (
+                        party_battle_model(slot)
+                            .context("Missing party battle model")?
+                            .to_owned(),
+                        "z04",
+                    )
+                } else {
+                    (
+                        data.combat_role(actor.role_id.unwrap())
+                            .context("Missing battle enemy definition")?
+                            .model
+                            .clone(),
+                        "z1",
+                    )
+                };
+                *name = match actor.role_id {
+                    Some(id) => data
+                        .combat_role(id)
+                        .filter(|definition| !definition.name.is_empty())
+                        .map_or_else(|| model.clone(), |definition| definition.name.clone()),
+                    None => ["景天", "雪见", "龙葵", "紫萱", "长卿"][slot].to_owned(),
+                };
+                if let Some(id) = actor.role_id {
+                    let effective = actor.effective_attributes();
+                    log::info!(
+                        "PAL3 enemy slot {slot} id {id}: Lv={} HP={} MP={} ATK={} DEF={} SPD={} LUK={}",
+                        actor.level,
+                        actor.vitals.maximum.hp,
+                        actor.vitals.maximum.mp,
+                        effective.attack,
+                        effective.defense,
+                        effective.speed,
+                        effective.luck,
+                    );
+                }
+                arena.add_actor(
+                    slot,
+                    create_mv3_entity(
+                        Rc::clone(&assets),
+                        &model,
+                        idle,
+                        format!("trial-battle-{slot}"),
+                        true,
+                    )
+                    .map_err(|error| anyhow::anyhow!("Cannot load battle actor {model}: {error:?}"))?,
+                )?;
+                if slot < 5 {
+                    let weapon = weapons[slot];
+                    if let Some(id) = weapon {
+                        super::weapons::attach(
+                            &assets,
+                            &arena.scene,
+                            slot,
+                            arena.actor(slot).unwrap(),
+                            data.item(id)
+                                .context("Missing equipped weapon definition")?,
+                        )?;
+                    }
+                }
+                progress.step(0.20 + 0.26 * (slot + 1) as f32 / ACTOR_SLOTS as f32, "actors").await;
+            }
+            progress.step(0.46, "commands").await;
+            number_duplicate_enemies(&mut names);
+            let mut host = Box::new(BattlePresentationHost::new(
+                arena,
+                BattleCommands::new(setup.battle),
+                entry,
+            )?);
+            progress.step(0.50, "effects").await;
+            host.enable_trial_casting(&assets)?;
+            progress.step(0.60, "art").await;
+            let warm = std::time::Instant::now();
+            host.prepare_trial_art(&assets);
+            let art_ms = warm.elapsed().as_millis();
+            progress.step(0.65, "labels").await;
+            // Keep failures non-fatal. The original paths can still retry or
+            // fall back if an optional resource is missing at the end of combat.
+            if let Err(err) = assets.battle_labels() {
+                log::warn!("PAL3 battle labels not prepared: {err}");
+            }
+            for slot in 0..5 {
+                if let Some(controller) = host.arena().actor(slot)
+                    .and_then(crate::openpal3::scene::RoleController::get_role_controller)
+                {
+                    let role = controller.inner::<crate::openpal3::scene::RoleController>();
+                    for clip in ["z14", "z142", "z15", "z20"] {
+                        progress.step(0.66 + 0.024 * slot as f32, "poses").await;
+                        role.prepare_anim(clip);
+                    }
+                }
+            }
+            log::info!("PAL3 battle art ms: {art_ms}");
+            progress.step(0.79, "cards").await;
+            host.set_max_rounds(request.settings.max_rounds);
+            // Only encounter requests have a map enemy to release. Keep story
+            // battles under the same restriction for manual and item escapes.
+            host.block_escape(request.encounter_role.is_none());
+            let uploader = assets.ui_art().map(|art| {
+                radiance_scripting::services::sprite::SpriteUploader::new(&art.cache.borrow())
+            });
+            Ok(Self {
+                id: request.id,
+                host,
+                pearl_movies: Default::default(),
+                adventure_active,
+                adventure,
+                terminal: BattleTerminal::new(request.settings),
+                encounter_role: request.encounter_role,
+                names,
+                result: None,
+                animated_ending: false,
+                ending_elapsed: 0.,
+                ending_banner: false,
+                ending_fade: [0; 4],
+                cards: uploader.as_ref().and_then(|u| ExpPanelOverlay::load(&assets, u).ok()),
+                gains: uploader.as_ref().and_then(|u| GainNoticeOverlay::load(&assets, u).ok()),
+                rewards: uploader.as_ref().and_then(|u| RewardNoticeOverlay::load(&assets, u).ok()),
+                native_list: Default::default(),
+                result_panel: ResultPanel::default(),
+                game_over_on_defeat: request.settings.game_over_enabled,
+                opening: setup.opening,
+                opening_notice_secs: 2.5,
+                escape_failure_secs: 0.,
+                loss_notices: VecDeque::new(),
+                item_page: 0,
+                list_focus: Default::default(),
+                item_touch_y: None,
+                impacts: [0.; ACTOR_SLOTS],
+                spell_flashes: [0.; ACTOR_SLOTS],
+                damage_numbers: std::array::from_fn(|_| VecDeque::new()),
+                framed_formation: false,
+            })
+        }))
     }
 
     fn advance(

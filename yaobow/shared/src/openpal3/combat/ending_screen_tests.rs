@@ -92,8 +92,28 @@ fn run_m02(w: u32, h: u32, skip: bool) {
     let mut notice_frames = 0;
     let mut retained_frames = 0;
     let mut party_slid = false;
+    driver.staged = w == 960;
+    if w == 960 && skip {
+        // A discarded preparation must restore both scene flags and must
+        // leave the pending encounter and money intact for the retry.
+        let mut cancelled = StoryBattleTrial { staged: true, ..Default::default() };
+        let pending = state.story_battle().current().unwrap().id;
+        assert!(cancelled.update(&mut state, &scenes, ctx.frame(), 0., TrialInput::default()));
+        ctx.render();
+        assert_eq!(cancelled.loading_progress(), Some(0.));
+        assert!(!adventure.visible() && !adventure.is_active());
+        drop(cancelled);
+        assert!(adventure.visible() && adventure.is_active());
+        assert_eq!(state.story_battle().current().unwrap().id, pending);
+        assert_eq!(saved.borrow().money(), before);
+    }
+    let mut progress = 0.;
+    let mut entered = false;
+    paths.borrow_mut().clear();
     for frame in 0..3000 {
-        paths.borrow_mut().clear();
+        if entered {
+            paths.borrow_mut().clear();
+        }
         let mut pad = TrialInput::default();
         // Simulate separate press edges. Cancel cannot undo a victory. A tap
         // dismisses only the banner; holding it must not skip the admission.
@@ -118,8 +138,18 @@ fn run_m02(w: u32, h: u32, skip: bool) {
         assert_eq!(saved.borrow().money(), before);
         assert!(driver.update(&mut state, &scenes, ctx.frame(), 1. / 30., pad));
         let draw = ctx.render();
+        if let Some(now) = driver.loading_progress() {
+            assert!(w == 960 && !entered && now >= progress && now < 1.);
+            assert!(!adventure.is_active() && !adventure.visible());
+            assert!(std::ptr::eq(&*scenes.scene().unwrap(), &*adventure));
+            progress = now;
+            continue;
+        }
         let files = paths.borrow();
-        if frame == 0 {
+        if !entered {
+            assert_eq!(frame > 0, w == 960);
+            assert!(adventure.visible());
+            entered = true;
             for key in ["305/z1.mv3", "305/z3.mv3", "305/b.mv3", "305/g.mv3"] {
                 let opens = files.iter()
                     .filter(|p| p.replace('\\', "/").ends_with(key)).count();
@@ -247,7 +277,7 @@ fn run_m02(w: u32, h: u32, skip: bool) {
         assert!(retained_frames >= 149);
     }
     assert_eq!(captured, [true; 3]);
-    assert!(driver.active.is_none() && adventure.is_active());
+    assert!(entered && driver.active.is_none() && adventure.is_active() && adventure.visible());
     assert_eq!(saved.borrow().money(), before + amount);
     assert!(!driver.update(
         &mut state,

@@ -288,7 +288,9 @@ impl AdventureDirector {
 
     pub fn is_loading(&self) -> bool {
         let props = self.props.borrow();
-        props.pending_load.is_some() || props.sce_vm.is_loading()
+        props.pending_load.is_some()
+            || props.combat_trial.loading_progress().is_some()
+            || props.sce_vm.is_loading()
     }
 
     pub fn is_in_combat(&self) -> bool {
@@ -303,6 +305,7 @@ impl AdventureDirector {
     pub(crate) fn can_save_here(&self) -> bool {
         let props = self.props.borrow();
         props.pending_load.is_none()
+            && props.combat_trial.loading_progress().is_none()
             && props.field_jump.is_none()
             && props.sce_vm.state().can_save_here(&props.scene_manager)
     }
@@ -409,7 +412,7 @@ impl IDirectorImpl for AdventureDirector {
         // The same borrow also reads `/v1/time/fast_forward`, which we
         // push onto the SCE state so commands can skip input-blocked
         // waits (dialog / movie) and collapse timed tweens this frame.
-        let loading = self.props.borrow().sce_vm.is_loading();
+        let loading = self.is_loading();
         let (effective_dt, fast_forward) = match self.props.borrow().agent_bridge.as_ref() {
             Some(bridge) if loading => (delta_sec, bridge.fast_forward.get()),
             Some(bridge) => match bridge.effective_dt(delta_sec) {
@@ -484,6 +487,9 @@ impl AdventureDirectorProps {
             delta_sec,
             pad,
         );
+        if let Some(progress) = self.combat_trial.loading_progress() {
+            self.sce_vm.state().render_loading(progress, delta_sec);
+        }
         if self.combat_trial.take_return_to_title() {
             self.sce_vm.state().request_menu_exit();
         }
