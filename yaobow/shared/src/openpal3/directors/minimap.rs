@@ -1,7 +1,7 @@
 //! Current-area view. The scene supplies the active NAV layer; these cells
 //! are a snapshot for display only, never a second pathfinding authority.
 use super::*;
-use crate::openpal3::ui_art::{Art, Canvas, Tile};
+use crate::openpal3::ui_art::{Art, Canvas, Flex, Tile};
 use imgui::{MouseButton, Ui};
 use radiance_scripting::{comdef::services::ISprite, services::sprite::SpriteUploader};
 
@@ -166,24 +166,13 @@ impl Map {
             draw.add_rect(c.pos(86., 56.), c.pos(714., 544.), [0.04, 0.09, 0.15, 0.96])
                 .filled(true)
                 .build();
-            // Same corner, edge and center order as the shipped flex dialog.
-            for (i, (x, y, w, h)) in [
-                (80., 50., 32., 32.),
-                (80., 518., 32., 32.),
-                (688., 518., 32., 32.),
-                (688., 50., 32., 32.),
-                (80., 82., 32., 436.),
-                (112., 518., 576., 32.),
-                (688., 82., 32., 436.),
-                (112., 50., 576., 32.),
-                (112., 82., 576., 436.),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                if let Some(t) = art.loose(assets, &format!("flex/map{i}")) {
-                    t.paint(&draw, c.pos(x, y), [w * c.scale, h * c.scale]);
-                }
+            if let Some(frame) = Flex::load(assets, "map") {
+                frame.paint(
+                    &draw,
+                    c.pos(80., 50.),
+                    [640. * c.scale, 500. * c.scale],
+                    32. * c.scale,
+                );
             }
             let names = assets.scene_names();
             let title = names

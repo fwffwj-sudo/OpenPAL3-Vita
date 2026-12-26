@@ -91,6 +91,54 @@ fn load_visible(assets: &AssetManager, name: &str) -> Option<image::RgbaImage> {
     })
 }
 
+/// PAL3 flex sprites are ordered TL, BL, BR, TR, left, bottom, right, top, center.
+/// Resolve all nine before painting so a missing page can't leave half a frame.
+pub(crate) struct Flex([Tile; 9]);
+
+impl Flex {
+    pub fn load(assets: &AssetManager, name: &str) -> Option<Self> {
+        let art = assets.ui_art()?;
+        let part = |i| art.loose(assets, &format!("flex/{name}{i}"));
+        Some(Self([
+            part(0)?,
+            part(1)?,
+            part(2)?,
+            part(3)?,
+            part(4)?,
+            part(5)?,
+            part(6)?,
+            part(7)?,
+            part(8)?,
+        ]))
+    }
+
+    pub fn paint(
+        &self,
+        draw: &imgui::DrawListMut<'_>,
+        [x, y]: [f32; 2],
+        [w, h]: [f32; 2],
+        edge: f32,
+    ) {
+        let edge = edge.min(w * 0.5).min(h * 0.5);
+        let xs = [x, x + edge, x + w - edge, x + w];
+        let ys = [y, y + edge, y + h - edge, y + h];
+        let cells = [
+            (0, 0),
+            (0, 2),
+            (2, 2),
+            (2, 0),
+            (0, 1),
+            (1, 2),
+            (2, 1),
+            (1, 0),
+            (1, 1),
+        ];
+        for (tile, (i, j)) in self.0.iter().zip(cells) {
+            tile.paint(draw, [xs[i], ys[j]], [xs[i + 1] - xs[i], ys[j + 1] - ys[j]]);
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Tile {
     pub id: TextureId,
