@@ -240,6 +240,7 @@ fn shipped_progress_layer_inputs_and_immediate_reload() {
             ("M03", "1", 1, 3, 4, 1, -1),
             ("M20", "1", 1, 3, 5, 1, -1),
             ("M22", "6", 1, 473, 9, 1, 0),
+            ("M22", "3", 1, 255, 89, -1, 0),
             ("M22", "4", 0, 82, 138, -1, 0),
             ("M22", "4", 1, 42, 67, 1, 0),
             ("Q02", "Q02", 1, 37, 130, 0, 1),
@@ -265,6 +266,23 @@ fn shipped_progress_layer_inputs_and_immediate_reload() {
                 slot.app(), assets, ui, "wg005", Default::default(), NoHooks,
             );
             let route = load();
+            if map == "M22" && block == "3" {
+                // The diagonal tip used to strand the party at (257,95)
+                // on L0. Stay on L1, walk back and retry a little further
+                // down the ramp. The normal crossing must remain usable.
+                route.step_toward(-1., -1., 12. * std::f32::consts::SQRT_2);
+                check_layer(&route, slot.app(), layer);
+                let cell = || {
+                    let comp = route.manager.scn_scene().unwrap();
+                    let pos = route.director.controlled_role_position().unwrap();
+                    comp.inner::<ScnScene>().nav().cell_at(layer, &pos).unwrap()
+                };
+                assert_eq!(cell(), (254, 88));
+                route.step_toward(1., 0., 12.);
+                route.step_toward(0., 1., 12.);
+                route.step_toward(0., 1., 12.);
+                assert_eq!(cell(), (255, 90));
+            }
             let (dx, dz) = (dx as f32, dz as f32);
             route.step_toward(dx, dz, dx.hypot(dz) * 12.);
             let other = 1 - layer;

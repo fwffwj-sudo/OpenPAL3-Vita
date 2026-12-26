@@ -26,7 +26,7 @@ impl ScnScene {
                 }
                 probe.y = point.height;
                 if self.layer_exit_open(other, from, probe) {
-                    direct = Some(self.finish_strip_entry(other, from, probe, direction));
+                    direct = self.finish_strip_entry(other, from, probe, direction);
                 }
                 break;
             }
@@ -49,28 +49,67 @@ impl ScnScene {
         Some(to)
     }
 
-    // On offset grids a projection can stop on a one-cell lip before
-    // the return strip (M22/4). The next step then immediately switches
-    // back. Finish stepping onto the strip with the landing latch held,
-    // but only if the normal walk can reach it without crossing an event.
-    fn finish_strip_entry(&self, layer: usize, from: Vec3, at: Vec3, dir: Vec3) -> Vec3 {
-        if self.test_nav_layer_trigger(layer, &at) || self.test_nav_trigger(layer, &at).is_some() {
-            return at;
+    // A projection can fall on a narrow ledge in front of the return
+    // strip. Even with several neighbors (M11/1) it can have no exit
+    // without immediately switching back. M22/3 also has two completely
+    // isolated cells. Never choose that island as a landing.
+    fn finish_strip_entry(&self, layer: usize, from: Vec3, at: Vec3, dir: Vec3) -> Option<Vec3> {
+        let keep = |p: &Vec3| {
+            self.test_nav_trigger(layer, p).is_some()
+                || self.pressure_plate_at(layer, p).is_some()
+                || self.nav.floor_at(layer, p).is_some()
+        };
+        if self.test_nav_layer_trigger(layer, &at) || keep(&at) {
+            return Some(at);
         }
+        // A straight approach takes precedence, even where it is
+        // possible to walk around the end of the strip (M22/4 downhill).
         let step = 12. / dir.x.abs().max(dir.z.abs());
         let next = Vec3::new(at.x + dir.x * step, at.y, at.z + dir.z * step);
-        if !self.test_nav_layer_trigger(layer, &next) {
-            return at;
+        if self.test_nav_layer_trigger(layer, &next) {
+            let to = self.walk_player(layer, at, next);
+            if self.test_nav_layer_trigger(layer, &to) && !keep(&to)
+                && self.layer_exit_open(layer, from, to)
+            {
+                return Some(to);
+            }
         }
-        let to = self.walk_player(layer, at, next);
-        if self.test_nav_layer_trigger(layer, &to)
-            && self.test_nav_trigger(layer, &to).is_none()
-            && self.layer_exit_open(layer, from, to)
-        {
-            to
-        } else {
-            at
+        let origin = self.nav.cell_at(layer, &at)?;
+        let mut search = vec![(origin, at, 0)];
+        let mut landing = None;
+        let mut index = 0;
+        while index < search.len() {
+            let ((x, z), p, steps) = search[index];
+            index += 1;
+            // Stop on an ordinary path. Do not skip any scripted exit,
+            // plate or moving floor. Only inspect the width of a seam.
+            if (x - origin.0).abs().max((z - origin.1).abs()) >= 7
+                || search.len() >= 24 || keep(&p)
+            {
+                return Some(at);
+            }
+            for cell in [(x - 1, z), (x + 1, z), (x, z - 1), (x, z + 1)] {
+                if search.iter().any(|(seen, _, _)| *seen == cell) {
+                    continue;
+                }
+                let Some(to) = self.walk_cell_center(layer, cell) else { continue };
+                if self.nav.cell_at(layer, &self.walk_player(layer, p, to)) != Some(cell) {
+                    continue;
+                }
+                if self.test_nav_layer_trigger(layer, &to) {
+                    // The ledge can be two cells deep. Keep the latch
+                    // for a reachable strip, never jump over a closed gate.
+                    if landing.is_none() && steps < 2 && !keep(&to)
+                        && self.layer_exit_open(layer, from, to)
+                    {
+                        landing = Some(to);
+                    }
+                } else {
+                    search.push((cell, to, steps + 1));
+                }
+            }
         }
+        landing
     }
 
     fn layer_exit_open(&self, layer: usize, from: Vec3, to: Vec3) -> bool {

@@ -44,19 +44,25 @@ fn shipped_stone_gates_block_independently_until_their_plates_release_them() {
     }
 }
 
+// Reaching an adjacent cell is insufficient. Walk six cells clear of
+// the landing with the director's latch rule: we may leave a strip,
+// but entering it again from ordinary ground would change layers.
 fn exits_strip(scene: &ScnScene, layer: usize, start: Vec3) -> bool {
-    let mut seen = vec![scene.nav.cell_at(layer, &start).unwrap()];
+    let origin = scene.nav.cell_at(layer, &start).unwrap();
+    let mut seen = vec![origin];
     let mut i = 0;
     while i < seen.len() {
         let (x, z) = seen[i];
-        let from = scene.walk_cell_center(layer, (x, z)).unwrap();
-        if !scene.test_nav_layer_trigger(layer, &from) {
+        let from = if i == 0 { start } else { scene.walk_cell_center(layer, (x, z)).unwrap() };
+        let latched = scene.test_nav_layer_trigger(layer, &from);
+        if !latched && (x - origin.0).abs().max((z - origin.1).abs()) >= 6 {
             return true;
         }
         for (dx, dz) in SIDES {
             let next = (x + dx, z + dz);
             if !seen.contains(&next)
                 && let Some(to) = scene.walk_cell_center(layer, next)
+                && (latched || !scene.test_nav_layer_trigger(layer, &to))
                 && scene.nav.cell_at(layer, &scene.walk_player(layer, from, to)) == Some(next)
             {
                 seen.push(next);
@@ -227,26 +233,33 @@ fn shipped_progress_layer_routes() {
                                 if scene.test_nav_layer_trigger(layer, &start) {
                                     continue;
                                 }
-                                let at = scene.walk_player(layer, start, p);
-                                if !scene.test_nav_layer_trigger(layer, &at) {
-                                    continue;
-                                }
-                                entries += 1;
                                 let dir = Vec3::new(dx as f32, 0., dz as f32);
                                 let dir = Vec3::scalar_mul(1. / dir.norm(), &dir);
-                                let Some(dest) = scene.layer_landing(layer, at, dir) else { continue };
-                                let q = scene.nav.point_at(other, &dest).unwrap();
-                                if q.distance_to_border == 0 || q.height != dest.y
-                                    || (q.height - at.y).abs() > 45.
-                                    || !exits_strip(scene, other, dest)
-                                {
-                                    unsafe_landings.push(format!(
-                                        "{name}/{block} {layer} ({x},{z}) via {dx},{dz} from {} to {} on {}",
-                                        at.y, dest.y, q.height
-                                    ));
-                                } else {
-                                    reached = true;
-                                    crossings += 1;
+                                // Include the edges and corners at which a diagonal step
+                                // used to land on the two-cell island in M22/3.
+                                const OFFSETS: [f32; 5] = [-5.75, -3., 0., 3., 5.75];
+                                for (ox, oz) in OFFSETS.into_iter().flat_map(|a| OFFSETS.map(|b| (a, b))) {
+                                    let offset = Vec3::new(ox, 0., oz);
+                                    let at = scene.walk_player(
+                                        layer, Vec3::add(&start, &offset), Vec3::add(&p, &offset),
+                                    );
+                                    if !scene.test_nav_layer_trigger(layer, &at) {
+                                        continue;
+                                    }
+                                    entries += 1;
+                                    let Some(dest) = scene.layer_landing(layer, at, dir) else { continue };
+                                    let q = scene.nav.point_at(other, &dest).unwrap();
+                                    if q.distance_to_border == 0 || q.height != dest.y
+                                        || (q.height - at.y).abs() > 45.
+                                        || !exits_strip(scene, other, dest)
+                                    {
+                                        unsafe_landings.push(format!(
+                                            "{name}/{block} L{layer} {x},{z} via {dx},{dz} offset {ox},{oz} at {dest:?}"
+                                        ));
+                                    } else {
+                                        reached |= ox == 0. && oz == 0.;
+                                        crossings += 1;
+                                    }
                                 }
                             }
                         }
@@ -260,7 +273,7 @@ fn shipped_progress_layer_routes() {
         }
     }
     eprintln!("{packs} packs, {scenes} scenes, {multi} dual, {maps} maps, {strips} strips, {cells} cells, {entries} entries, {crossings} crossings");
-    assert_eq!(entries, 1861);
+    assert!(entries > 45_000 && crossings > 32_000);
     assert_eq!((packs, scenes, multi, maps, strips, cells), (41, 533, 43, 28, 116, 665));
     assert!(unsafe_landings.is_empty(), "{} unsafe: {:?}", unsafe_landings.len(),
             &unsafe_landings[..unsafe_landings.len().min(5)]);
