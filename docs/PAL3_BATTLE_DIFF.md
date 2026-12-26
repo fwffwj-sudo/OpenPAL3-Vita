@@ -8,7 +8,7 @@
 
 2026-12-15 · PAL-07 · [项目进度](PROGRESS.md) · [战斗入口、撤退与回图](PAL3_BATTLE_FLOW.md)
 
-**当前有两个可以从原版脚本直接复现的剧情阻断点。** 打开试验开关后，Vita 的建战检查会拒绝 M15 的魔骨和 M25 的重楼。关闭时则会跳过剧情战请求。地图能遇敌无法证明剧情战可用。进入战斗后，行动条会丢失小数，蓄力完成的处理又可能比方块版早一次更新。两项偏差方向相反，只比较最后的出招时间很容易漏掉其中一项。
+**早期版本的剧情战入口和特殊敌人检查曾阻断剧情。** 开发分支已移除入口开关，并补测 M15 的魔骨和 M25 的重楼。下文保留原对照记录，最新验证范围见[回归记录](VITA_BETA_B0.md#beta-68-后续剧情战与机关排查)。进入战斗后，行动条会丢失小数，蓄力完成的处理又可能比方块版早一次更新。两项偏差方向相反，只比较最后的出招时间很容易漏掉其中一项。
 
 ## 范围与阅读顺序
 
@@ -26,9 +26,9 @@ OpenPAL3 的本地分叉点 `f220659f` 已有 53 个战斗目录文件，包含�
 
 ### 入战检查
 
-1. 在 [adv_director.rs](../yaobow/shared/src/openpal3/directors/adv_director.rs#L894) 看地图接触。Vita Beta 构建标记可满足地图战的开关判断。
-2. 在 [combat.rs](../yaobow/shared/src/scripting/sce/commands/combat.rs#L27) 看 SCE 80。这里单独要求 `trial_enabled()`。关闭时不请求也不阻塞。若此前没有结果，[get_combat.rs](../yaobow/shared/src/scripting/sce/commands/get_combat.rs) 还会按真返回。方块版静态脚本中可定位 43 个 SCE 80 调用点。
-3. [初始化](../yaobow/shared/src/openpal3/combat/trial.rs#L35)检查 `YAOBOW_PAL3_COMBAT_TRIAL=1`。[菜单](../yaobow/yaobow/scripts/openpal3/state_menu.p7#L290)还有独立的切换入口，由 [SCE VM](../yaobow/shared/src/scripting/sce/mod.rs#L522)同步。未读取玩家掌机上的实际开关状态。
+1. [地图接触](../yaobow/shared/src/openpal3/directors/adv_director.rs) 仍受 Vita Beta 构建条件约束。
+2. [SCE 80](../yaobow/shared/src/scripting/sce/commands/combat.rs) 在 PAL3 中直接请求并等待。方块版脚本的 43 处调用均已核对。
+3. [SCE 132](../yaobow/shared/src/scripting/sce/commands/get_combat.rs) 读取实际结果。PAL3 尚无战果时返回 0。
 
 ## 剧情战的两个阻断点
 
@@ -185,6 +185,6 @@ if ($LASTEXITCODE -ne 0) { throw '编译失败' }
 
 ## 下一轮验收
 
-1. 分别测试开关关闭、正常剧情战、魔骨、两阶段重楼。记录六槽、请求编号、等待释放与 SCE 132 结果，验证 1005 和 1006 两个分支。
+1. 分别从新档和读档测试正常剧情战、魔骨、两阶段重楼。记录六槽、请求编号、等待释放与 SCE 132 结果，验证 1005 和 1006 两个分支。
 2. 先确定是否以方块版补丁为兼容目标，再验证行动条小数、蓄满和演出登记的顺序。保留普通命中、法术命中、沉默、四级瞬发与前置空槽五个边界用例。
 3. 继续核对 255、260、256 和 213 的选招与状态，再测试击败一人后撤退、失败允许继续和正常胜利的奖励与地图对象。阶段 6 自然入口、回图后的敌人重生与实机输入恢复仍待确认。

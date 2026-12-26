@@ -455,10 +455,12 @@ fall back gracefully.
 
 ### Experimental PAL3 story combat
 
-`YAOBOW_PAL3_COMBAT_TRIAL=1` opts into the work-in-progress `CombatBoss`
-handoff. It is disabled by default. A **limited windowed story round trip**
-has been validated using an isolated, overleveled checkpoint, not a natural
-walkthrough or balanced-playability test. B06 retains its native offensive AI
+PAL3 now dispatches `CombatBoss` directly on new and loaded games.
+No menu option or environment variable is required. The script waits for
+settlement. Finite rounds, forced defeat and continuation after defeat
+come from the script. Desktop coverage includes all 43 entry points with
+a fixed arena and controlled late-game routes. A natural playthrough and
+device coverage are pending. B06 retains its native offensive AI
 and spells 207/215:
 actual casting poses, authored effect clocks, MP costs, wind/fire poison
 and accepted-turn poison damage are integrated. Unsupported profiles still

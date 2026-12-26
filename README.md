@@ -2,18 +2,18 @@
 
 **本分支仅针对 PlayStation Vita（PS Vita）进行修改、维护和发布。** 移植工作包括手柄操作、界面适配、游戏功能补全、性能优化和实机兼容性修复。其他平台的版本和支持请前往上游 [OpenPAL3](https://github.com/dontpanic92/OpenPAL3)。
 
-**[下载 PS Vita Beta 64 和 SHA-256 校验文件](https://github.com/fwffwj-sudo/OpenPAL3-Vita/releases/tag/beta-64)** · [实体键操作表](docs/reverse/INPUT.md) · [已知问题与进度](docs/PROGRESS.md)
+**[下载 PS Vita Beta 68 和 SHA-256 校验文件](https://github.com/fwffwj-sudo/OpenPAL3-Vita/releases/tag/beta-68)** · [安装与升级](https://github.com/fwffwj-sudo/OpenPAL3-Vita/blob/vita-pal3-beta/docs/VITA_INSTALL.md) · [实体键操作表](docs/reverse/INPUT.md) · [已知问题与进度](docs/PROGRESS.md)
 
 这是公开测试版，尚未在 Vita 上验证完整通关。安装包不含《仙剑奇侠传三》游戏数据。界面在运行时从玩家自备的 PC 版数据中读取图集。
 
-[Beta 64 实机路线](docs/VITA_BETA_B0.md#beta-64)覆盖逍遥客栈柜台对话、光标点选、地面存档标志、状态与队列、战斗菜单和目标血量。
+**开发分支 `reverse/main` 已移除剧情战测试开关。** 新档、读档都会在剧情触发时直接进战，结算后按胜负继续。已下载的 Beta 68 仍沿用旧版操作。详见[回归记录](docs/VITA_BETA_B0.md#beta-68-后续剧情战与机关排查)。
 
 ## 安装与试用
 
-1. 备份 `ux0:/data/yaobow-beta/OpenPAL3/Save/`。Beta 64 沿用 `PAL3V0002`，版本 `00.64`，可覆盖旧 Beta。与 Alpha 的 `PAL3V0001` 分开安装。迁移旧档时先[复制测试槽](docs/VITA_BETA_B0.md#安装与存档)。
+1. 备份 `ux0:/data/yaobow-beta/OpenPAL3/Save/`。Beta 68 沿用 `PAL3V0002`，版本 `00.68`，可覆盖旧 Beta。与 Alpha 的 `PAL3V0001` 分开安装。迁移旧档时先[复制测试槽](docs/VITA_BETA_B0.md#安装与存档)。
 2. 在支持自制程序并已配置 `libshacccg.suprx` 的 Vita 上，用 VitaShell 安装 VPK。将正版 PC 游戏数据放在 `ux0:/data/PAL3/`，保留 `basedata`、`scene`、`music`、`movie`、`snd` 等目录及其中的 CPK 文件。
 3. 用左摇杆移动，○ 确定，× 返回，START 开关菜单。按 SELECT 切换手柄光标，用右摇杆移动、方向键微调、○ 点击或按住拖动，L/R 滚动。在场景内可点地面行走，点人物或物件接近并互动。× 停止本次移动。再按 SELECT 恢复快捷键。
-4. 普通遇敌可直接测试。要测剧情战，在系统页开启“剧情战斗测试”，读档后复查。反馈问题时请在重启前保留 `ux0:/data/pal3-vita-beta.log`，注明版本、地图、操作顺序和出现异常的时刻。
+4. 普通遇敌由地图接触触发。开发版剧情战跟随剧情，无需设置。仅使用已发布的 Beta 68 时，需要在系统页启用剧情战。遇到异常请保留触发前存档和 `ux0:/data/pal3-vita-beta.log`，注明版本、地图、操作顺序和出现异常的时刻。
 
 ## 与上游的关系
 
@@ -25,7 +25,7 @@
 
 `vita-pal3-beta` 是测试包对应的发布分支。开发在 `reverse/main` 汇总战斗、地形、机关、商店、剧情、存档、[界面](docs/reverse/UI.md)和[按键](docs/reverse/INPUT.md)。[分支索引](docs/PAL3_REVERSE_PLAN.md) · [逆向进度](docs/PAL3_REVERSE_ROADMAP.md) · [Beta 规划](docs/VITA_BETA_PLAN.md) · [逐版回归](docs/VITA_BETA_B0.md) · [Git 与文档规范](AGENTS.md)
 
-在已准备好 [Vita 开发环境](docs/VITA_ALPHA.md#构建)、子模块和锁定依赖的 Windows 上，从 `beta-64` 标签执行 `./Build-Vita-Test.ps1 -Offline -BetaBuild 64`。输出位于 `target/vita-beta-64/`，其中 `build-manifest.json` 记录源码、依赖和包体校验值。
+在已准备好 [Vita 开发环境](docs/VITA_ALPHA.md#构建)、子模块和锁定依赖的 Windows 上，复现已发布的 Beta 68 时，从 `beta-68` 标签执行 `./Build-Vita-Test.ps1 -Offline -BetaBuild 68`。输出位于 `target/vita-beta-68/`，其中 `build-manifest.json` 记录源码、依赖和包体校验值。
 
 ## 仙三开源版上游项目
 
