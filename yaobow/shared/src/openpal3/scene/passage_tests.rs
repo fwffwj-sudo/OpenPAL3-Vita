@@ -283,6 +283,7 @@ fn shipped_switch_and_platform_click_routes() {
     let path = std::env::var("PAL3_ASSET_PATH").unwrap();
     let mut totals = [0usize; 4];
     let mut approaches = 0;
+    let mut modes = [0usize; 3];
     let mut failures = Vec::new();
     for item in std::fs::read_dir(Path::new(&path).join("scene")).unwrap() {
         let item = item.unwrap().path();
@@ -305,6 +306,12 @@ fn shipped_switch_and_platform_click_routes() {
                 let layer = usize::from(m.layer);
                 let anchor = scene.click_position(layer, target);
                 let node = scene.scn_file.nodes.iter().find(|n| n.index == m.id).unwrap();
+                if m.kind == 23 {
+                    let mode = node.ladder_nav_coord1.1 as usize;
+                    modes[mode] += 1;
+                    let callback = (mode != 2 && node.sce_proc_id != 0).then_some(node.sce_proc_id);
+                    assert_eq!(m.completion_proc(), callback, "{name}/{block} #{}", m.id);
+                }
                 let usable = if m.kind == 5 {
                     node.switch_state != 0
                 } else {
@@ -339,6 +346,7 @@ fn shipped_switch_and_platform_click_routes() {
         }
     }
     assert!(failures.is_empty(), "{failures:?}");
+    assert_eq!(modes, [40, 22, 2]);
     assert_eq!(approaches, 40);
     assert_eq!(totals, [42, 22, 29, 5]);
 }

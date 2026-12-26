@@ -952,7 +952,11 @@ impl Mechanism {
     }
 
     pub fn completion_proc(&self) -> Option<u32> {
-        (matches!(self.kind, 22 | 23 | 33) && self.proc_id != 0).then_some(self.proc_id)
+        // Mode 2 already dispatches its script on interaction. That script
+        // runs Trigger(124) to animate the lock. Dispatching it again at
+        // animation end pulls the player back through the open door.
+        let on_end = matches!(self.kind, 22 | 33) || (self.kind == 23 && self.mode != 2);
+        (on_end && self.proc_id != 0).then_some(self.proc_id)
     }
 
     pub fn activation_proc(&self) -> Option<u32> {
@@ -1190,6 +1194,7 @@ mod tests {
         assert_eq!(switch.state.remaining, 0);
         assert!(!switch.update(0.2, 1.));
         assert!(switch.update(0.3, 1.));
+        assert_eq!(switch.completion_proc(), None);
         assert!(!switch.update(1., 1.));
         assert_eq!(switch.activate(true), Activation::Ignored);
     }
@@ -1198,7 +1203,11 @@ mod tests {
     fn unlimited_switch_rejects_reentry_but_can_toggle_again() {
         let mut switch = mechanism(23);
         switch.state.remaining = 255;
+        switch.mode = 0;
+        switch.proc_id = 504;
+        assert_eq!(switch.completion_proc(), Some(504));
         switch.mode = 1;
+        assert_eq!(switch.completion_proc(), Some(504));
         assert_eq!(switch.activate(false), Activation::Ignored);
         assert_eq!(switch.activate(true), Activation::Started);
         assert_eq!(switch.activate(true), Activation::Ignored);
