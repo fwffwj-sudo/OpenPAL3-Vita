@@ -705,7 +705,16 @@ impl AdventureDirectorProps {
                 if let Some(scene) = self.scene_manager.scn_scene() {
                     let scene = scene.inner::<ScnScene>();
                     scene.set_mechanism_player(Some((role.clone(), controller.nav_layer())));
-                    scene.enter_flower(controller.nav_layer(), position, 0., true);
+                    // A jump bypasses move_role. Process the edge on landing,
+                    // before the next frame sees two points inside the same
+                    // exit (M15/b1). Never test the cells in mid-air.
+                    let layer = controller.nav_layer();
+                    if !scene.enter_flower(layer, position, 0., true)
+                        && let Some(id) = scene.walk_trigger(layer, &jump.takeoff(), &ground)
+                    {
+                        self.pointer = Default::default();
+                        self.sce_vm.enter_nav_region(scene, id);
+                    }
                 }
             }
             let mut saved = self.sce_vm.global_state_mut().persistent_state_mut();

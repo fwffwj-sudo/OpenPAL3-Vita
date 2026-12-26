@@ -89,6 +89,10 @@ impl FieldJump {
         }
     }
 
+    pub(crate) fn takeoff(&self) -> Vec3 {
+        self.from
+    }
+
     pub(crate) fn advance(&mut self, delta: f32) -> (Vec3, Vec3, bool) {
         let elapsed = crate::openpal3::asset_manager::pal3_actor_frame_delta(delta);
         self.progress = (self.progress + elapsed / self.duration).clamp(0., 1.);

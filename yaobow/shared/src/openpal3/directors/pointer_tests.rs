@@ -564,3 +564,115 @@ fn shipped_pointer_pays_once_across_inn_scripts_and_short_records() {
         }
     });
 }
+
+fn walk_after_exit(route: &Route, scene: &ScnScene) {
+    let p = route.director.controlled_role_position().unwrap();
+    let layer = route.director.sce_vm().global_state().persistent_state().nav_layer();
+    assert!(scene.get_distance_to_border_by_scene_coord(layer, &p) > 0.);
+    let (x, z) = super::entrance_tests::STEPS.into_iter().find(|&(x, z)| {
+        let step = Vec3::new(p.x + 12. * x as f32, p.y, p.z + 12. * z as f32);
+        let next = scene.walk_player(layer, p, step);
+        (next.x - p.x).hypot(next.z - p.z) > 6.
+            && scene.test_nav_trigger(layer, &next).is_none()
+    }).expect("walkable exit");
+    route.step_toward(x as f32, z as f32, 12.);
+    let after = route.director.controlled_role_position().unwrap();
+    assert!((after.x - p.x).hypot(after.z - p.z) > 6., "{p:?} -> {after:?}");
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
+fn shipped_pit_routes_jump_into_m15_and_take_the_exit_once() {
+    with_scene_assets(|assets, ui| {
+        for pointer in [false, true] {
+            let slot = TestSlot::new();
+            let calls = Entrances::default();
+            let world = assets.load_scn_deferred("M15", "b1");
+            let comp = world.get_component(crate::openpal3::comdef::IScnSceneComponent::uuid())
+                .unwrap().query_interface::<crate::openpal3::comdef::IScnSceneComponent>().unwrap();
+            let from = field_cell(comp.inner::<ScnScene>(), 45, 28);
+            let route = load(&slot, assets, ui, "M15", "b1", from, calls.clone());
+            route.manager.scene().unwrap().camera_mut().set_aspect(960. / 544.);
+            route.tick(DT);
+            let comp = route.manager.scn_scene().unwrap();
+            let scene = comp.inner::<ScnScene>();
+            let p = route.director.controlled_role_position().unwrap();
+            let goal = field_cell(scene, 45, 34);
+            let heading = Vec3::sub(&goal, &p);
+            let landing = scene.field_jump_landing(0, p, heading).unwrap();
+            assert_eq!(scene.test_nav_trigger(0, &landing), Some(121));
+            if pointer {
+                click(&route, project(&route, goal));
+            } else {
+                let role = route.manager.get_resolved_role(route.director.sce_vm().state(), -1).unwrap();
+                role.transform().borrow_mut().look_at(&Vec3::new(goal.x, p.y, goal.z));
+                route.input.borrow().tap(Key::GamePadNorth);
+                route.tick(DT);
+                route.input.borrow().end_frame();
+            }
+            let mut jumped = false;
+            for _ in 0..160 {
+                if route.director.props.borrow().field_jump.is_some() {
+                    assert!(!calls.0.borrow().contains(&121));
+                    jumped = true;
+                } else if jumped {
+                    break;
+                }
+                route.tick(DT);
+            }
+            assert!(jumped, "pointer {pointer}, {p:?} -> {goal:?}");
+            route.settle();
+            let comp = route.manager.scn_scene().unwrap();
+            let scene = comp.inner::<ScnScene>();
+            assert_eq!(calls.0.borrow().iter().filter(|&&n| n == 121).count(), 1,
+                "pointer {pointer}: {:?}", calls.0.borrow());
+            assert!(scene.sub_name().eq_ignore_ascii_case("a1"));
+            walk_after_exit(&route, scene);
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
+fn shipped_pit_routes_m06_use_the_incense_burner_instead_of_walking_through_it() {
+    with_scene_assets(|assets, ui| {
+        let world = assets.load_scn_deferred("M06", "2");
+        let comp = world.get_component(crate::openpal3::comdef::IScnSceneComponent::uuid())
+            .unwrap().query_interface::<crate::openpal3::comdef::IScnSceneComponent>().unwrap();
+        let from = field_cell(comp.inner::<ScnScene>(), 184, 169);
+        for pointer in [false, true] {
+            let slot = TestSlot::new();
+            let calls = Entrances::default();
+            let route = load(&slot, assets, ui, "M06", "2", from, calls.clone());
+            route.manager.scene().unwrap().camera_mut().set_aspect(960. / 544.);
+            route.tick(DT);
+            let comp = route.manager.scn_scene().unwrap();
+            let scene = comp.inner::<ScnScene>();
+            let p = route.director.controlled_role_position().unwrap();
+            let goal = field_cell(scene, 184, 170);
+            assert!(p.y - goal.y > 70.);
+            // The visible censer covers the lower cell at the unused 117
+            // exit. Both input modes need to use its authored 500 action.
+            assert_eq!(scene.walk_player(0, p, goal).z, p.z);
+            if pointer {
+                click(&route, project(&route, Vec3::new(goal.x, p.y, goal.z)));
+            } else {
+                route.input.borrow().tap(Key::GamePadEast);
+                route.tick(DT);
+                route.input.borrow().end_frame();
+            }
+            for _ in 0..48 {
+                if calls.0.borrow().contains(&500) { break; }
+                route.tick(DT);
+            }
+            route.settle();
+            assert_eq!(calls.0.borrow().iter().filter(|&&n| n == 500).count(), 1,
+                "pointer {pointer}: {:?}", calls.0.borrow());
+            assert!(!calls.0.borrow().contains(&117));
+            let comp = route.manager.scn_scene().unwrap();
+            let scene = comp.inner::<ScnScene>();
+            assert!(scene.sub_name().eq_ignore_ascii_case("3"));
+            walk_after_exit(&route, scene);
+        }
+    });
+}
