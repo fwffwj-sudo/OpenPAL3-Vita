@@ -548,6 +548,11 @@ impl AdventureDirectorProps {
             position = bank;
             global_state.persistent_state_mut().set_position(position);
         }
+        if let Some(ground) = scn.restore_field_height(role.inner::<RoleController>().nav_layer(), position) {
+            log::info!("PAL3 restored saved height {} to {}", position.y, ground.y);
+            position = ground;
+            global_state.persistent_state_mut().set_position(position);
+        }
         role_entity.transform().borrow_mut().set_position(&position);
         global_state.play_default_bgm();
         if global_state.asset_mgr().game() == crate::GameType::PAL3 {

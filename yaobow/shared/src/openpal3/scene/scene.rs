@@ -3257,6 +3257,25 @@ impl ScnScene {
         Some(ends)
     }
 
+    // Old saves may retain the previous layer's height, or zero. Once the
+    // step limit is enforced even a flat first step then rolls back forever.
+    // Resolve the restored floor only under the player, after moving objects
+    // are restored. Never move across a wall, change layer or search for land.
+    pub(crate) fn restore_field_height(&self, layer: usize, mut pos: Vec3) -> Option<Vec3> {
+        if !self.nav.native {
+            return None;
+        }
+        let point = self.nav.point_at(layer, &pos)?;
+        if point.distance_to_border == 0
+            || !point.height.is_finite()
+            || (f64::from(point.height + 1.) - f64::from(pos.y + 1.)).abs() <= 45.
+        {
+            return None;
+        }
+        pos.y = point.height;
+        Some(pos)
+    }
+
     pub(crate) fn restore_ladder_landing(&self, layer: usize, pos: Vec3) -> Option<Vec3> {
         if self.get_distance_to_border_by_scene_coord(layer, &pos) != 0. {
             return None;
