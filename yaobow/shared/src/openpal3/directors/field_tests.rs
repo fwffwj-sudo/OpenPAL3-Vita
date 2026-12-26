@@ -72,7 +72,10 @@ impl IPal3DialogRendererImpl for Dialog {
     fn set_curtain(&self, _: f32) {}
 }
 
-struct Hud;
+#[derive(Default)]
+struct Hud {
+    menu_open: std::cell::Cell<bool>,
+}
 ComObject_Pal3StatusRenderer!(super::Hud);
 impl IPal3StatusRendererImpl for Hud {
     fn render_status(&self, _: ComRc<IUiHost>, _: f32, _: ComRc<IPal3MenuState>) {}
@@ -81,11 +84,13 @@ impl IPal3StatusRendererImpl for Hud {
     fn render_loading(&self, _: ComRc<IUiHost>, _: f32, _: f32) -> bool {
         true
     }
-    fn set_menu_open(&self, _: bool) {}
+    fn set_menu_open(&self, open: bool) {
+        self.menu_open.set(open);
+    }
     fn open_save_menu(&self) {}
     fn set_save_input(&self, _: ComRc<IInputService>) {}
     fn is_menu_open(&self) -> bool {
-        false
+        self.menu_open.get()
     }
 }
 
@@ -135,7 +140,7 @@ impl Route {
             }),
             1,
             ComRc::from_object(Dialog),
-            ComRc::from_object(Hud),
+            ComRc::from_object(Hud::default()),
         )
         .unwrap();
         let route = Self {

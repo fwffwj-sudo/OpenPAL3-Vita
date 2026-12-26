@@ -31,7 +31,7 @@ Cargo.lock 的 SHA-256 前缀为 0077172386ef5817。基线常规组 24 项通过
 
 明暗切换条件和头像步长依据像素边界选择，仍需核实原版时机与位置。图集仅提供源矩形。状态页列宽仍为 148，底纹源宽 149，右侧框从 195 缩到 192。经验、属性提示、遮罩、存档文字和损坏提示仍由脚本绘制。未调整按键、提示或交易与战斗逻辑。
 
-## 其余覆盖与后续顺序
+## 第一轮结束时的覆盖与后续顺序
 
 1. 先用相同队伍和窗口比例核对封面旋转中心、按钮按下帧、五人存档亮暗变化、立绘及文字基线。缺页回归覆盖脚本和适配器，尚未模拟 GPU 上传失败或 Vita 唤醒。主菜单有 btn_babitongyou 三态按钮图，当前 dispatch_click 无对应流程。
 2. 字体入口在 service.rs 和 shared/src/lib.rs。已确认本机 simsun.ttc 可读为 SimSun Regular，缺失沿用内置字体。menu_preview.rs 引用的阵型 wl.pol、魔剑 Sword.pol、降妖谱 close.CVD 均能读出，分别为 368、17156、11906 字节。待核对实际渲染、镜头和翻页动画。对话框使用角色图与 dlg0 至 dlg8，加载页使用独立 TGA。
@@ -40,12 +40,14 @@ Cargo.lock 的 SHA-256 前缀为 0077172386ef5817。基线常规组 24 项通过
 
 ## 第二轮需求与验收清单
 
-2026-12-26 · 基线 e99cbd51 · 进行中。沿用本机只读安装和缺资源降级，不改变按键映射、战斗演出、伤害、时钟和结算规则。
+前三项已接入，下列勾选以整项验收为准。
+
+2026-12-26 · 基线 e99cbd51 · 桌面功能已测，原版同帧待验证。沿用本机只读安装和缺资源降级，不改变按键映射、战斗演出、伤害、时钟和结算规则。
 
 - [ ] 战斗优先。进入战斗检查指令、角色状态、行动条、仙术特技、物品、选目标、提示与结算。逐件核对原图、层级、字形、动画、选中禁用态和点击范围。
 - [ ] 鉴宝。检查鉴定与浏览的模型、切换、判断、反馈和退出。核对商店、当铺和其他自绘页，将可识别的原件接入控件。
 - [ ] 迷宫。先测璧山 M01/1，再测其他有图区域。核对左下入口、解锁条件、位置朝向、切层更新、开关地图与探索恢复。对话、菜单和战斗期间隐藏，阻止点击穿透。无图安全降级。
-- [ ] 分项跑桌面回归，记录同场景证据、尚未对齐部分和提交号。没有原版同帧记录的项目保持待验证。
+- [x] 分项跑桌面回归，记录同场景证据、尚未对齐部分和提交号。没有原版同帧记录的项目保持待验证。
 
 ### 战斗界面第一批
 
@@ -85,3 +87,20 @@ Cargo.lock 的 SHA-256 前缀为 0077172386ef5817。基线常规组 24 项通过
 战斗子页批次 603dc709。DlgSel 与 DlgTime 共用原 flex/dlg0～8 与 scene/selpic 可见 128×14 部分，按现有对话框的九片顺序绘制，文字宽度和行高随字体调整。沿用原始按键、脚本选择值与进入页面时的输入隔离。缺任意一片则回文字列表。地图边框也改用同一拼接函数，缺片整框降级。未增加限时答题规则。
 
 桌面 `--include-ignored shipped_choices_draw shipped_bishan_compass` 通过 3 项，见 target/ui/dialog.log。验证真实选中条纹理、缺图组、打开时按下松手被拦截、可操作后选择第二项及地图切层。原版选项框尺寸、行距、选中效果和限时条位置仍待同帧。
+
+### 第二轮桌面联测与待核验项
+
+剧情选项批次 08f47a70。测试仅使用本树 target/ui 下的临时目录，设置 TEMP 和 TMP 后在上面的桌面环境执行。共享模块在 target/ui/overall.log 中 46 项通过，菜单三组在 target/ui/menus-final.log 中共 26 项通过。以下为共享模块的筛选范围。
+
+```powershell
+$env:TEMP = (Resolve-Path target/ui).Path
+$env:TMP = $env:TEMP
+cargo +nightly-2026-12-02 test --locked --offline -p shared --lib -- --include-ignored openpal3::combat::ui:: shipped_trial_fights_settles_once result_confirmation_waits static_result_still scripting::sce::commands::appraisal:: shipped_choices_draw shipped_bishan_compass scripting::sce::commands::shop:: scripting::sce::commands::pawnshop_ui:: scripting::sce::commands::pawnshop:: --test-threads=1
+cargo +nightly-2026-12-02 test --locked --offline -p shared --lib -- --ignored shipped_maze_compass shipped_bishan_compass --nocapture --test-threads=1
+```
+
+输入隔离补测在加载 M01/1 后切换测试 HUD 的菜单状态、执行 SceCommandDlg 初始化、将战斗生命周期切到 Active，分别检查完整按下松手都未被地图接管。这里单独驱动输入检查，未在真机上叠加渲染各窗口。战斗与菜单不修改底层按键映射。
+
+最后复跑地图 3 项通过，含 1 项新增批量检查，本轮去重共 73 项。target/ui/map-final.log 记录本机 M01～M26 中 22 个安装包的 101 个类型 2 分区、124 层，逐层打开场景并断言栅格纹理尺寸与 NAV 一致。M01/1 取距左上角 65.5、73.5 格处的世界坐标，以 12 单位为一格，按 261×293 画布校验 0° 与顺时针 90° 指针左上角顶点，绘制误差在 0.01 像素以内。批量结果仅覆盖数据和纹理生成，未逐层跑剧情。
+
+下一步按原版同状态实测补证。先核对进入璧山前后、取得地图线索前后、换层时入口与地图内容。再核对同队伍战斗的面板中心、状态图对应关系、目标指针和结算计时，补齐三份原版轨迹。鉴宝和交易以相同模型、同一份报价对照光标状态、字形与窗口层级。场景跳跃提示、脚本错误诊断和部分自绘状态页仍沿用移植界面。未对原游戏目录写入数据，未提交素材。

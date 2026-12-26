@@ -61,7 +61,7 @@ fn sword_route(assets: &Rc<AssetManager>, ui: &Rc<UiManager>, pick: Key, win: bo
         state,
         None,
         ComRc::from_object(Dialog),
-        ComRc::from_object(Hud),
+        ComRc::from_object(Hud::default()),
     );
     vm.state_mut().set_fast_forward(true);
     let movies = Rc::new(RefCell::new(Vec::new()));

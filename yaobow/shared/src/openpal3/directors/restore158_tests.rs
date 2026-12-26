@@ -166,7 +166,7 @@ fn check_restore(assets: &Rc<AssetManager>, ui: &Rc<UiManager>, case: Case) -> u
         global,
         None,
         ComRc::from_object(Dialog),
-        ComRc::from_object(Hud),
+        ComRc::from_object(Hud::default()),
     ));
 
     // All 29 segments are N * 158, one mode change, then 63. Run the second

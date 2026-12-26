@@ -67,15 +67,35 @@ fn shipped_bishan_compass_pauses_exploration_through_the_closing_release() {
         tick();
         assert!(scene.is_active());
 
-        route
-            .director
-            .props_mut()
-            .sce_vm
-            .global_state_mut()
-            .set_adv_input_enabled(false);
-        click();
-        tick();
-        tick();
+        // Exercise each gate without ticking the VM: it would clear the
+        // synthetic dialog or start a full battle before we can check capture.
+        let assert_blocked = || {
+            click();
+            for _ in 0..2 {
+                ui.update(1. / 30., |_| {
+                    assert!(!route.director.props_mut().map_input());
+                });
+            }
+        };
+        let hud = route.director.sce_vm().state().status_renderer();
+        hud.set_menu_open(true);
+        assert_blocked();
+        hud.set_menu_open(false);
+        crate::scripting::sce::commands::SceCommandDlg::new("test".into())
+            .initialize(
+                route.manager.clone(),
+                route.director.props_mut().sce_vm.state_mut(),
+            );
+        assert_blocked();
+        {
+            let mut props = route.director.props_mut();
+            let state = props.sce_vm.global_state_mut();
+            state.set_adv_input_enabled(true);
+            let battle = state.story_battle_mut();
+            let id = battle.request([301, 0, 0, 0, 0, 0], true).unwrap();
+            battle.begin(id).unwrap();
+        }
+        assert_blocked();
         assert!(scene.is_active());
     });
 }

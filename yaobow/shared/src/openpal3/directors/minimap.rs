@@ -264,6 +264,60 @@ mod tests {
     use crate::openpal3::comdef::IScnSceneComponent;
     #[test]
     #[ignore = "local PAL3_ASSET_PATH"]
+    fn shipped_maze_compass_raster_matches_each_m_pack_nav_layer() {
+        use mini_fs::StoreExt;
+        use std::path::Path;
+        let assets = crate::openpal3::ui_art::fixture::shipped();
+        let art = assets.ui_art().unwrap();
+        let mut total = (0, 0, 0);
+        for id in 1..=26 {
+            let name = format!("M{id:02}");
+            let Ok(entries) = assets.vfs().entries(format!("/scene/{name}")) else {
+                continue;
+            };
+            let mut counts = (0, 0);
+            for entry in entries {
+                let entry = entry.unwrap();
+                let path = Path::new(&entry.name);
+                if !path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("scn"))
+                {
+                    continue;
+                }
+                let block = path.file_stem().unwrap().to_str().unwrap();
+                let core = assets.load_scn_deferred(&name, block);
+                let component = core
+                    .get_component(IScnSceneComponent::uuid())
+                    .unwrap()
+                    .query_interface::<IScnSceneComponent>()
+                    .unwrap();
+                let scene = component.inner::<ScnScene>();
+                if scene.scene_type() != 2 {
+                    continue;
+                }
+                counts.0 += 1;
+                for layer in 0..scene.nav().layer_count() {
+                    let (w, h) = scene.nav().get_map_size(layer);
+                    let image = raster(scene, layer, &art)
+                        .unwrap_or_else(|| panic!("{name}/{block} layer {layer}: {w}x{h}"));
+                    assert_eq!(art.tile(&image).unwrap().size, [w as f32, h as f32]);
+                    counts.1 += 1;
+                }
+            }
+            if counts.0 > 0 {
+                println!("{name}: {} areas, {} layers", counts.0, counts.1);
+                total.0 += 1;
+                total.1 += counts.0;
+                total.2 += counts.1;
+            }
+        }
+        println!("packs, areas, layers = {total:?}");
+        assert_eq!(total, (22, 101, 124));
+    }
+
+    #[test]
+    #[ignore = "local PAL3_ASSET_PATH"]
     fn shipped_bishan_compass_consumes_drag_open_and_close_and_refreshes_area() {
         let assets = crate::openpal3::ui_art::fixture::shipped();
         let art = assets.ui_art().unwrap();
@@ -293,18 +347,45 @@ mod tests {
             );
             for layer in 0..scene.nav().layer_count() {
                 let (w, h) = scene.nav().get_map_size(layer);
-                let position =
-                    scene.nav_coord_to_scene_coord(layer, w as f32 * 0.5, h as f32 * 0.5);
-                let mut tick = |map: &mut Map, x: f32, y: f32, held| {
-                    let io = ctx.io_mut();
-                    io.mouse_pos = [x, y];
-                    io.mouse_down[0] = held;
-                    let captured =
-                        map.frame(ctx.frame(), &assets, &art, scene, layer, position, 0.);
-                    let frame = ctx.render();
-                    assert_eq!(frame.total_vtx_count > 0, scene.scene_type() == 2);
-                    captured
+                let bishan = name == "m01" && block == "1";
+                let position = if bishan {
+                    let mut pos = scene.nav_min_coord(layer);
+                    pos.x += 65.5 * 12.;
+                    pos.z += 73.5 * 12.;
+                    pos
+                } else {
+                    scene.nav_coord_to_scene_coord(layer, w as f32 * 0.5, h as f32 * 0.5)
                 };
+                let mut tick =
+                    |map: &mut Map, x: f32, y: f32, held| {
+                        let io = ctx.io_mut();
+                        io.mouse_pos = [x, y];
+                        io.mouse_down[0] = held;
+                        let yaw = if held {
+                            std::f32::consts::FRAC_PI_2
+                        } else {
+                            0.
+                        };
+                        let captured =
+                            map.frame(ctx.frame(), &assets, &art, scene, layer, position, yaw);
+                        let frame = ctx.render();
+                        assert_eq!(frame.total_vtx_count > 0, scene.scene_type() == 2);
+                        if bishan && map.open {
+                            // M01/1 grid 261x293, player at cell (65,73), centered at (400,313).
+                            // Probe's top-left corner turns clockwise by 90 degrees on the held frame.
+                            let k = 388. / 293.;
+                            let scale = 544. / 600.;
+                            let (dx, dy) = if held { (13., -9.5) } else { (-9.5, -13.) };
+                            let px = 480. + (-65. * k + dx) * scale;
+                            let py = (313. - 73. * k + dy) * scale;
+                            assert!(frame.draw_lists().flat_map(|list| list.vtx_buffer()).any(
+                                |v| (v.pos[0] - px).abs() < 0.01
+                                    && (v.pos[1] - py).abs() < 0.01
+                                    && v.uv == [0., 0.]
+                            ));
+                        }
+                        captured
+                    };
                 if name == "q01" {
                     assert!(!tick(&mut map, 42., 493., true));
                     assert!(!map.open);
