@@ -80,6 +80,13 @@ impl CpkArchive {
         self.open_entry(index)
     }
 
+    #[cfg(any(vita, test))]
+    pub(super) fn stored_region(&self, name: &[u8]) -> Option<(u64, u64)> {
+        let e = self._get_entry_by_crc(super::crc_checksum(name))?;
+        (e.is_file() && !e.is_dir() && !e.is_compressed() && e.packed_size >= 1024 * 1024)
+            .then_some((e.start_pos.into(), e.packed_size.into()))
+    }
+
     pub fn open_str(&mut self, file_name: &str) -> IoResult<MemoryFile> {
         let file_name = encoding::all::GBK
             .encode(&file_name.to_lowercase(), encoding::EncoderTrap::Strict)
