@@ -13,6 +13,7 @@ use fileformats::pal3::gdb::ItemDefinition;
 use super::inventory::{InventoryState, linked_items};
 use super::magic::MagicState;
 use super::party::PartyState;
+use super::pawnshop::PawnshopState;
 use super::save_file;
 use super::scene_roles::{self, SceneRoles};
 use super::stats::{Resource, StatsState};
@@ -45,6 +46,12 @@ pub struct PersistentState {
     #[serde(default)]
     huaying_joined: bool,
     money: i32,
+    #[serde(default)]
+    pub(crate) pawnshop: PawnshopState,
+    #[serde(default)]
+    appraisal_attempted: bool,
+    #[serde(default)]
+    appraisal_won: bool,
     #[serde(default)]
     favor: [i32; 5],
     #[serde(default)]
@@ -95,6 +102,9 @@ impl PersistentState {
             money: 0,
             favor: [initial_favor; 5],
             huaying_favor: initial_favor,
+            pawnshop: PawnshopState::default(),
+            appraisal_attempted: false,
+            appraisal_won: false,
             play_seconds: 0.0,
             encounter_items: EncounterItems::default(),
             thumbnail_png: None,
@@ -388,6 +398,23 @@ impl PersistentState {
 
     pub fn inventory(&self) -> &InventoryState {
         &self.inventory
+    }
+
+    pub(crate) fn inventory_mut(&mut self) -> &mut InventoryState {
+        &mut self.inventory
+    }
+
+    pub(crate) fn appraisal_attempted(&self) -> bool {
+        self.appraisal_attempted
+    }
+
+    pub(crate) fn appraisal_won(&self) -> bool {
+        self.appraisal_won
+    }
+
+    pub(crate) fn finish_appraisal(&mut self, won: bool) {
+        self.appraisal_attempted = true;
+        self.appraisal_won = won;
     }
 
     pub(crate) fn consume_battle_item(&mut self, id: u32) {

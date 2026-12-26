@@ -16,7 +16,11 @@ impl SceCommand for SceCommandGetAppr {
         state: &mut SceState,
         _delta_sec: f32,
     ) -> bool {
-        let result = i32::from(state.asset_mgr().game() != crate::GameType::PAL3 || state.appraisal_succeeded);
+        // PAL3 0x4370c0 reads the saved win flag even if 104 skipped re-entry.
+        let result = i32::from(
+            state.asset_mgr().game() != crate::GameType::PAL3
+                || state.global_state().persistent_state().appraisal_won(),
+        );
         if self.var < 0 {
             state
                 .global_state_mut()

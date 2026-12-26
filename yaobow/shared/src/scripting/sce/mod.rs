@@ -147,7 +147,6 @@ pub struct SceState {
     mechanism_notice: Option<(String, f32)>,
     reward_notices: Vec<RewardNotice>,
     hazard_damage_feedback: Vec<HazardDamageFeedback>,
-    appraisal_succeeded: bool,
     save_marker_press: Option<[f32; 2]>,
 }
 
@@ -243,7 +242,6 @@ impl SceState {
             mechanism_notice: None,
             reward_notices: vec![],
             hazard_damage_feedback: vec![],
-            appraisal_succeeded: false,
             save_marker_press: None,
         }
     }
