@@ -204,38 +204,15 @@ pub struct BattleArena {
 }
 
 impl BattleArena {
-    /// Pull the ordinary gameplay camera back along its original viewing axis.
-    /// Measure the actual occupied formation, including headroom for tall actors.
+    /// Group 0 ends at the exact starting pose of both ending tracks.
+    /// Reframing occupied slots here causes a jump on entry and on victory.
+    /// A summon must also leave the temporary lineup camera untouched.
     pub(super) fn frame_formation(&self, initial: bool) {
-        let mut camera = self.scene.camera_mut();
-        // z05 has a cabin immediately behind the authored end pose. Keep
-        // that eye even on summons and expand horizontally on wide displays.
-        if self.selection.name.eq_ignore_ascii_case("z05") {
-            let aspect = camera.aspect();
-            if initial && aspect > 1. {
-                let ratio = 0.75 * aspect;
-                camera.set_fov43(2. * (ratio * 25f32.to_radians().tan()).atan() / ratio);
-            }
-            return;
+        if initial {
+            super::camera::frame_viewport(&mut self.scene.camera_mut());
         }
-        let matrix = camera.transform().matrix();
-        let view = radiance::math::Mat44::inversed(&matrix);
-        let view = view.floats();
-        let projection = camera.projection_matrix().floats();
-        let mut retreat = if initial { 125.0f32 } else { 0. };
-        for point in self.rest_positions.iter().flatten() {
-            for height in [0., 105.] {
-                let p = [point.x, point.y + height, point.z, 1.];
-                let eye = view.map(|row| row.into_iter().zip(p).map(|(a, b)| a * b).sum::<f32>());
-                let depth = (eye[0].abs() + 32.) * projection[0][0].abs() / 0.78;
-                let depth = depth.max((eye[1].abs() + 20.) * projection[1][1].abs() / 0.69);
-                retreat = retreat.max(depth + eye[2]);
-            }
-        }
-        let back = Vec3::new(matrix[0][2], matrix[1][2], matrix[2][2]);
-        let eye = camera.transform().position();
-        camera.transform_mut().set_position(&Vec3::add(&eye, &Vec3::scalar_mul(retreat, &back)));
     }
+
     pub fn load_ordinary_entry(
         assets: &AssetManager,
         config: &ArenaConfig,
@@ -244,7 +221,8 @@ impl BattleArena {
         aspect: f32,
     ) -> Result<(Self, EntryCamera)> {
         let entry = EntryCamera::load(assets)?;
-        let camera = entry.initial_camera(aspect)?;
+        let mut camera = entry.initial_camera(aspect)?;
+        super::camera::frame_viewport(&mut camera);
         Ok((
             Self::load(assets, config, selection, formation, camera)?,
             entry,
@@ -284,8 +262,8 @@ impl BattleArena {
         )
         .with_context(|| format!("Loading battle arena {}", selection.name))?;
         // The POL loader keeps raw vertices. Match the reflected X/Z of
-        // the combat camera and RolePos table on the ship's asymmetric deck.
-        if selection.name.eq_ignore_ascii_case("z05") {
+        // combat camera and RolePos table on the verified deck and clearing.
+        if selection.name.eq_ignore_ascii_case("z05") || selection.name.eq_ignore_ascii_case("z08") {
             ground.transform().borrow_mut().rotate_axis_angle(
                 &Vec3::new(0., 1., 0.), std::f32::consts::PI,
             );
@@ -621,6 +599,10 @@ impl BattleArena {
         )
     }
 }
+
+#[cfg(test)]
+#[path = "arena/camera_tests.rs"]
+mod camera_tests;
 
 #[cfg(test)]
 mod tests {

@@ -85,15 +85,34 @@ pub fn configure_projection(camera: &mut Camera, aspect: f32) -> Result<()> {
     if !aspect.is_finite() || aspect <= 0. {
         bail!("Invalid battle camera aspect");
     }
-    let horizontal = 50f32.to_radians();
-    let fov43 = if aspect > 1. {
-        horizontal / (0.75 * aspect)
-    } else {
-        2. * ((horizontal * 0.5).tan() / aspect).atan()
-    };
     camera.set_aspect(aspect);
-    camera.set_fov43(fov43);
+    camera.set_fov43(native_fov43(aspect));
     Ok(())
+}
+
+const HORIZONTAL: f32 = 50f32.to_radians();
+
+fn native_fov43(aspect: f32) -> f32 {
+    if aspect > 1. {
+        HORIZONTAL / (0.75 * aspect)
+    } else {
+        2. * ((HORIZONTAL * 0.5).tan() / aspect).atan()
+    }
+}
+
+/// Widescreen PAL3 keeps the 4:3 vertical span and exposes more at the sides.
+/// Radiance scales the angle itself by 3*aspect/4, so convert the tangent
+/// first. Keep the unpatched horizontal limit for narrow windows.
+pub(super) fn frame_viewport(camera: &mut Camera) {
+    let ratio = 0.75 * camera.aspect();
+    let fov = if ratio > 1. {
+        2. * (ratio * (HORIZONTAL * 0.5).tan()).atan() / ratio
+    } else {
+        native_fov43(camera.aspect())
+    };
+    if (camera.fov43() - fov).abs() > f32::EPSILON {
+        camera.set_fov43(fov);
+    }
 }
 
 pub struct EntryCamera {
@@ -240,7 +259,7 @@ impl EntryCamera {
         }
         let (pose, done) = self.advance_to(time)?;
         pose.apply(camera)?;
-        configure_projection(camera, aspect)?;
+        frame_viewport(camera);
         Ok(done)
     }
 
