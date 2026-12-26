@@ -176,6 +176,10 @@ fn shipped_jiulong_battle_camera() {
         };
         for outcome in [Ending::Defeat, Ending::Victory] {
             let mut ending = EndingCamera::load(&assets, outcome).unwrap();
+            if outcome == Ending::Victory {
+                ending =
+                    ending.with_victory_party(std::array::from_fn(|i| arena.rest_positions[i]));
+            }
             assert!(
                 !ending
                     .update_camera(&mut arena.scene.camera_mut(), 0.)

@@ -466,10 +466,7 @@ pub(in crate::openpal3::combat) fn render(
     let mut depth = vec![0.; (w * h) as usize];
     let mut additive = 0;
     let vp = view(arena);
-    for entity in arena.scene.entities() {
-        if !entity.visible() {
-            continue;
-        }
+    for entity in arena.scene.visible_entities() {
         let matrix = Mat44::multiplied(&vp, entity.world_transform().matrix());
         let mut draw = |geometry: &Geometry| {
             if geometry.material.blend() == BlendMode::Additive {

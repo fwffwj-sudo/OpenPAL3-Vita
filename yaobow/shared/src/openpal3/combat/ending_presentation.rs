@@ -451,7 +451,12 @@ impl BattleEndingHost {
         if (0..5).any(|slot| battle.actor(slot).is_some() != report.result_cards[slot].is_some()) {
             bail!("Victory report does not match the ending roster");
         }
-        let camera = EndingCamera::load(assets, Ending::Victory)?;
+        let camera = EndingCamera::load(assets, Ending::Victory)?.with_victory_party(
+            std::array::from_fn(|slot| {
+                battle.actor(slot).filter(|actor| actor.vitals.enabled)?;
+                arena.rest_positions[slot]
+            }),
+        );
         let tasks = VictoryPresentation::new(
             start,
             report,

@@ -9,12 +9,12 @@ use crate::openpal3::{
 #[ignore = "uses original PAL3_ASSET_PATH and CPU battle scenes"]
 fn shipped_animated_victory_on_m02() {
     let _ui = TRIAL_UI.lock().unwrap_or_else(|err| err.into_inner());
-    for (w, h) in [(1280, 768), (960, 544)] {
-        run_m02(w, h);
+    for (w, h, skip) in [(1280, 768, false), (960, 544, true), (960, 544, false)] {
+        run_m02(w, h, skip);
     }
 }
 
-fn run_m02(w: u32, h: u32) {
+fn run_m02(w: u32, h: u32, skip: bool) {
     let assets = fixture::shipped();
     let mut save = PersistentState::new("OpenPAL3".into());
     save.set_scene_name("M02".into(), "1".into());
@@ -60,7 +60,6 @@ fn run_m02(w: u32, h: u32) {
     let mut notice_frames = 0;
     let mut retained_frames = 0;
     let mut party_slid = false;
-    let skip = w == 960;
     for _ in 0..3000 {
         let mut pad = TrialInput::default();
         // Simulate separate press edges. Cancel cannot undo a victory. A tap
@@ -92,6 +91,27 @@ fn run_m02(w: u32, h: u32) {
             continue;
         };
         assert_eq!(*outcome, BattleOutcome::Victory);
+        // Unlike the reference camera test (front seats 1 and 2), play the
+        // actual starting formation through the end of the close-up.
+        {
+            use radiance::math::Mat44;
+            let arena = active.host.arena();
+            let camera = arena.scene.camera();
+            let vp = Mat44::multiplied(
+                camera.projection_matrix(),
+                &Mat44::inversed(camera.transform().matrix()),
+            );
+            for slot in [0, 1] {
+                let p = arena.rest_positions[slot].unwrap();
+                let [x, y] =
+                    crate::scripting::sce::project_world_point(&vp, p, [w as f32, h as f32])
+                        .unwrap();
+                assert!(
+                    x > 0. && x < w as f32 && y > 0. && y <= 0.901 * h as f32,
+                    "seat {slot} in {w}x{h}: {x}, {y}"
+                );
+            }
+        }
         assert!(active.animated_ending && active.cards.is_some() && active.rewards.is_some());
         let report = plan.report();
         assert_eq!(report.money_gained, 36);
@@ -107,6 +127,14 @@ fn run_m02(w: u32, h: u32) {
         let stage = if active.ending_banner {
             assert!(!panel.visible());
             banner_frames += 1;
+            if banner_frames == 36 && std::env::var_os("PAL3_UI_PREVIEW").is_some() {
+                fixture::capture_on(
+                    "ending-victory",
+                    draw,
+                    &font,
+                    render(active.host.arena(), w, h, 0),
+                );
+            }
             0
         } else if let Some(n) = active
             .result_panel

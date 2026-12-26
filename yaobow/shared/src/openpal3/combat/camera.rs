@@ -132,7 +132,10 @@ pub enum Ending {
 }
 
 /// Authored terminal camera only; its completion is not a battle-result gate.
-pub struct EndingCamera(EntryCamera);
+pub struct EndingCamera {
+    track: EntryCamera,
+    party_feet: [Option<Vec3>; 5],
+}
 
 impl EndingCamera {
     pub fn load(assets: &AssetManager, ending: Ending) -> Result<Self> {
@@ -165,15 +168,43 @@ impl EndingCamera {
             }
             track.flags[9] = 0;
         }
-        Ok(Self(EntryCamera::new(track)?))
+        Ok(Self {
+            track: EntryCamera::new(track)?,
+            party_feet: [None; 5],
+        })
+    }
+
+    pub(super) fn with_victory_party(mut self, feet: [Option<Vec3>; 5]) -> Self {
+        self.party_feet = feet;
+        self
     }
 
     pub fn advance_to(&mut self, time: f32) -> Result<(CameraPose, bool)> {
-        self.0.advance_to(time)
+        self.track.advance_to(time)
     }
 
     pub fn update_camera(&mut self, camera: &mut Camera, time: f32) -> Result<bool> {
-        self.0.update_camera(camera, time)
+        let finished = self.track.update_camera(camera, time)?;
+        // In the default formation, the nearest seat can be below the frame
+        // at the end of the dolly. Allow room for shoes and a contact shadow.
+        // Work from the authored pose and fixed formation on every frame so
+        // melee returns, idle motion and skips cannot produce camera bob.
+        let pose = camera.transform().matrix();
+        let mut slope = 0.0_f32;
+        for point in self.party_feet.iter().flatten() {
+            let delta = Vec3::sub(point, &camera.transform().position());
+            let axis = |i: usize| delta.x * pose[0][i] + delta.y * pose[1][i] + delta.z * pose[2][i];
+            let depth = -axis(2);
+            if depth > camera.near_clip() {
+                slope = slope.max(-axis(1) / depth);
+            }
+        }
+        let limit = 0.80 / camera.projection_matrix()[1][1];
+        if slope > limit {
+            let pitch = limit.atan() - slope.atan();
+            camera.transform_mut().rotate_axis_angle_local(&Vec3::new(1., 0., 0.), pitch);
+        }
+        Ok(finished)
     }
 }
 
@@ -400,7 +431,7 @@ mod tests {
                 .group(case["group"].as_u64().unwrap() as usize)
                 .unwrap()[0];
             let mut ending = EndingCamera::new(input).unwrap();
-            let mut camera = ending.0.initial_camera(16. / 9.).unwrap();
+            let mut camera = ending.track.initial_camera(16. / 9.).unwrap();
             for frame in case["frames"].as_array().unwrap() {
                 let (pose, done) = ending
                     .advance_to(frame["time"].as_f64().unwrap() as f32)
