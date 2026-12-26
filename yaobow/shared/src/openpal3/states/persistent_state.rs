@@ -8,7 +8,6 @@ use crate::openpal3::combat::{encounter_items::EncounterItems, learning};
 use crate::openpal3::loaders::stats::StatsData;
 use crate::openpal3::scene::MechanismState;
 use crate::ydirs;
-use fileformats::pal3::gdb::ItemDefinition;
 
 use super::inventory::{InventoryState, linked_items};
 use super::magic::MagicState;

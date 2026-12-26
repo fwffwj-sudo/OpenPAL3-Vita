@@ -577,6 +577,7 @@ fn spell_book_targeting_and_learning_survive_departure_and_reload() {
         &[MagicDefinition {
             id: 311,
             kind: 2,
+            elements: [false, false, false, true, false],
             usable_by: [false, true, true, true, true],
             ..Default::default()
         }],
