@@ -915,7 +915,7 @@ impl ScnScene {
     }
 
     fn mechanism_role(&self, name: &str) -> Option<ComRc<IEntity>> {
-        self.scene.entities().into_iter().find(|e| e.name() == name)
+        self.scene.find_named(name, true)
     }
 
     pub fn take_mechanism_procs(&self) -> Vec<u32> {
@@ -1558,11 +1558,17 @@ impl ScnScene {
             }
             self.capture_platform_rider(mechanism);
             self.update_switch_interaction(mechanism, delta_sec.max(0.));
-            let duration = self
-                .get_root_object(mechanism.id as i32)
-                .map(|e| cvd_entity::animation_duration(&e))
-                .unwrap_or(0.);
             let animating = mechanism.animation_time().is_some();
+            // An action may enter Animating before its first time sample.
+            let duration = if animating || mechanism.state.action.as_ref()
+                .is_some_and(|a| a.phase == ActionPhase::Animating)
+            {
+                self.get_root_object(mechanism.id as i32)
+                    .map(|e| cvd_entity::animation_duration(&e))
+                    .unwrap_or(0.)
+            } else {
+                0.
+            };
             let completed = mechanism.update(delta_sec, duration);
             if mechanism.kind == 29 && animating && mechanism.state.animation_time.is_none() {
                 self.mechanism_sounds
@@ -3309,43 +3315,19 @@ impl ScnScene {
     }
 
     pub fn get_object(&self, id: i32) -> Option<ComRc<IEntity>> {
-        self.scene
-            .entities()
-            .iter()
-            .find(|e| e.name() == format!("OBJECT_{}", id))
-            .map(|e| e.clone())
+        self.scene.find_named(&format!("OBJECT_{id}"), true)
     }
 
     pub fn get_root_object(&self, id: i32) -> Option<ComRc<IEntity>> {
-        self.scene
-            .root_entities()
-            .iter()
-            .find(|e| e.name() == format!("OBJECT_{}", id))
-            .cloned()
+        self.scene.find_named(&format!("OBJECT_{id}"), false)
     }
 
     pub fn get_role_entity(&self, id: i32) -> Option<ComRc<IEntity>> {
-        let pos = self
-            .scene
-            .entities()
-            .iter()
-            .position(|e| e.name() == format!("ROLE_{}", id));
-
-        if let Some(pos) = pos {
-            self.scene.entities().get(pos).cloned()
-        } else {
-            None
-        }
+        self.scene.find_named(&format!("ROLE_{id}"), true)
     }
 
-    /// All role entities currently in the scene (named `ROLE_<n>`).
     pub fn role_entities(&self) -> Vec<ComRc<IEntity>> {
-        self.scene
-            .entities()
-            .iter()
-            .filter(|e| e.name().starts_with("ROLE_"))
-            .cloned()
-            .collect()
+        self.scene.entities_with_prefix("ROLE_")
     }
 
     pub(crate) fn load_huaying_actor(&self) -> Option<ComRc<IEntity>> {

@@ -69,22 +69,6 @@ impl CoreScene {
         self.visible.set(visible);
     }
 
-    fn collect_entities(entity: ComRc<IEntity>, entities: &mut Vec<ComRc<IEntity>>) {
-        entities.push(entity.clone());
-        for e in entity.children() {
-            Self::collect_entities(e, entities);
-        }
-    }
-
-    fn collect_visible_entities(entity: ComRc<IEntity>, entities: &mut Vec<ComRc<IEntity>>) {
-        entities.push(entity.clone());
-        for e in entity.children() {
-            if e.visible() {
-                Self::collect_visible_entities(e, entities);
-            }
-        }
-    }
-
     fn do_remove_entities_by_name_immediate(&self, name: &str) -> Vec<ComRc<IEntity>> {
         let mut entities = vec![];
         let mut i = 0;
@@ -200,22 +184,21 @@ impl CoreScene {
         self.entities.borrow().clone()
     }
 
-    pub fn entities(&self) -> Vec<ComRc<IEntity>> {
-        let mut entities = vec![];
-        for e in self.entities.borrow().clone() {
-            Self::collect_entities(e, &mut entities);
+    fn collect_tree(&self, visible_only: bool, prefix: &str) -> Vec<ComRc<IEntity>> {
+        let roots = self.entities.borrow();
+        let mut out = Vec::with_capacity(if prefix.is_empty() { roots.len() } else { 0 });
+        for entity in roots.iter() {
+            super::entity::CoreEntity::collect_tree(entity, visible_only, prefix, &mut out);
         }
-        entities
+        out
+    }
+
+    pub fn entities(&self) -> Vec<ComRc<IEntity>> {
+        self.collect_tree(false, "")
     }
 
     pub fn visible_entities(&self) -> Vec<ComRc<IEntity>> {
-        let mut entities = vec![];
-        for e in self.entities.borrow().clone() {
-            if e.visible() {
-                Self::collect_visible_entities(e, &mut entities);
-            }
-        }
-        entities
+        self.collect_tree(true, "")
     }
 
     pub fn find_entities_by_tag(&self, tag: &str) -> Vec<ComRc<IEntity>> {
@@ -259,6 +242,9 @@ pub trait ISceneExt {
     fn root_entities(&self) -> Vec<ComRc<IEntity>>;
     fn entities(&self) -> Vec<ComRc<IEntity>>;
     fn visible_entities(&self) -> Vec<ComRc<IEntity>>;
+    /// First match in scene order, including hidden entities.
+    fn find_named(&self, name: &str, recursive: bool) -> Option<ComRc<IEntity>>;
+    fn entities_with_prefix(&self, prefix: &str) -> Vec<ComRc<IEntity>>;
 
     /// Find all entities carrying `tag`, anywhere in the scene tree.
     ///
@@ -319,6 +305,13 @@ impl ISceneExt for ComRc<IScene> {
     }
     fn entities(&self) -> Vec<ComRc<IEntity>> {
         self.inner::<CoreScene>().entities()
+    }
+    fn find_named(&self, name: &str, recursive: bool) -> Option<ComRc<IEntity>> {
+        self.inner::<CoreScene>().entities.borrow().iter()
+            .find_map(|e| super::entity::CoreEntity::find_named(e, name, recursive))
+    }
+    fn entities_with_prefix(&self, prefix: &str) -> Vec<ComRc<IEntity>> {
+        self.inner::<CoreScene>().collect_tree(false, prefix)
     }
     fn visible_entities(&self) -> Vec<ComRc<IEntity>> {
         self.inner::<CoreScene>().visible_entities()
@@ -448,6 +441,28 @@ impl IComponentContainerImpl for CoreScene {
 mod tests {
     use super::*;
     use crate::scene::entity::CoreEntity;
+
+    #[test]
+    fn named_walk_preserves_order_and_tracks_visibility_renames_and_removal() {
+        let scene = CoreScene::create();
+        let root = CoreEntity::create("parent".into(), false);
+        let child = CoreEntity::create("ROLE_1".into(), true);
+        child.add_tag("nested");
+        root.attach(child.clone());
+        scene.add_entity(root.clone());
+        scene.add_entity(CoreEntity::create("ROLE_1".into(), true));
+        assert!(scene.find_named("ROLE_1", true).unwrap().has_tag("nested"));
+        assert!(!scene.find_named("ROLE_1", false).unwrap().has_tag("nested"));
+        assert_eq!(scene.entities_with_prefix("ROLE_").len(), 2);
+        assert_eq!(scene.visible_entities().len(), 1);
+        child.set_name("ROLE_2");
+        assert!(scene.find_named("ROLE_2", false).is_none());
+        assert!(scene.find_named("ROLE_2", true).is_some());
+        root.set_visible(true);
+        assert_eq!(scene.visible_entities().len(), 3);
+        scene.remove_entities_by_name("parent");
+        assert!(scene.find_named("ROLE_2", true).is_none());
+    }
 
     #[test]
     fn tag_queries_walk_nested_entities() {

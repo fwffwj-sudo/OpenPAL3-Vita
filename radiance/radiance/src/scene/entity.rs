@@ -165,6 +165,35 @@ impl CoreEntity {
     // `CoreEntity`; callers holding a `ComRc<IEntity>` reach them via
     // the [`IEntityExt`] extension trait.
 
+    // Read-only walk. Clone only matches, never the whole list of children.
+    pub(super) fn find_named(
+        entity: &ComRc<IEntity>, name: &str, recursive: bool,
+    ) -> Option<ComRc<IEntity>> {
+        let props = entity.inner::<Self>().props();
+        if props.name == name {
+            return Some(entity.clone());
+        }
+        if !recursive {
+            return None;
+        }
+        props.children.iter().find_map(|child| Self::find_named(child, name, true))
+    }
+
+    pub(super) fn collect_tree(
+        entity: &ComRc<IEntity>, visible_only: bool, prefix: &str, out: &mut Vec<ComRc<IEntity>>,
+    ) {
+        let props = entity.inner::<Self>().props();
+        if visible_only && !props.visible {
+            return;
+        }
+        if props.name.starts_with(prefix) {
+            out.push(entity.clone());
+        }
+        for child in &props.children {
+            Self::collect_tree(child, visible_only, prefix, out);
+        }
+    }
+
     pub fn name(&self) -> String {
         self.props().name.clone()
     }

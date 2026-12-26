@@ -17,7 +17,21 @@ use std::{
     rc::Rc,
 };
 
+#[cfg(any(vita, test))]
+#[derive(Default)]
+struct FrameSample {
+    frames: u32,
+    scene_us: u64,
+    audio_us: u64,
+    update_us: u64,
+    render_us: u64,
+    over_50: u32,
+    worst_us: u64,
+}
+
 pub struct CoreRadianceEngine {
+    #[cfg(any(vita, test))]
+    sample: RefCell<FrameSample>,
     rendering_engine: Rc<RefCell<dyn RenderingEngine>>,
     audio_engine: Rc<dyn AudioEngine>,
     input_engine: Rc<RefCell<dyn InputEngineInternal>>,
@@ -55,6 +69,8 @@ impl CoreRadianceEngine {
             task_manager: Rc::new(TaskManager::new()),
             services: RefCell::new(HashMap::new()),
             ui_renderer: RefCell::new(None),
+            #[cfg(any(vita, test))]
+            sample: RefCell::default(),
         }
     }
 
@@ -185,6 +201,8 @@ impl CoreRadianceEngine {
         // engine methods doesn't double-borrow `ui_renderer`.
         let ui_renderer = self.ui_renderer.borrow().clone();
         let phase_start = std::time::Instant::now();
+        #[cfg(any(vita, test))]
+        let phases = std::cell::Cell::new((0u64, 0u64));
         let ui_frame = self.ui_manager.update(delta_sec, |ui| {
             // Drive the registered UI layers *before*
             // scene_manager.update so their `render` runs in
@@ -210,6 +228,8 @@ impl CoreRadianceEngine {
             }
             let scene_update_start = std::time::Instant::now();
             scene_manager.update(delta_sec);
+            #[cfg(any(vita, test))]
+            let scene_us = scene_update_start.elapsed().as_micros() as u64;
             crate::perf::count(
                 "engine.scene_update_total_ns",
                 scene_update_start.elapsed().as_nanos() as u64,
@@ -218,7 +238,11 @@ impl CoreRadianceEngine {
             // Pump the audio engine once per frame so streaming
             // OpenAL sources (BGM, sound effects) keep their decode
             // queues fed without per-caller bookkeeping.
+            #[cfg(any(vita, test))]
+            let audio_start = std::time::Instant::now();
             audio_engine.update(delta_sec);
+            #[cfg(any(vita, test))]
+            phases.set((scene_us, audio_start.elapsed().as_micros() as u64));
 
             // Push the listener pose from the active scene's camera so
             // 3D-spatialized audio sources pan/attenuate relative to the
@@ -305,12 +329,29 @@ impl CoreRadianceEngine {
         #[cfg(any(vita, test))]
         {
             let total = frame_start.elapsed();
+            let (scene, audio) = phases.get();
+            let mut s = self.sample.borrow_mut();
+            s.frames += 1;
+            s.scene_us += scene;
+            s.audio_us += audio;
+            s.update_us += before_render.as_micros() as u64;
+            s.render_us += (total - before_render).as_micros() as u64;
+            s.over_50 += u32::from(total.as_millis() >= 50);
+            s.worst_us = s.worst_us.max(total.as_micros() as u64);
+            if s.frames == 120 {
+                log::info!("vita: 120 frames avg us: update={} scene={} audio={} render_present={} worst={} frames_ge50={}",
+                    s.update_us / 120, s.scene_us / 120, s.audio_us / 120,
+                    s.render_us / 120, s.worst_us, s.over_50);
+                *s = FrameSample::default();
+            }
             if total.as_millis() >= 200 {
                 log::info!(
-                    "vita: slow frame ms: update={} render_present={} total={}",
+                    "vita: slow frame ms: update={} render_present={} total={} scene={} audio={}",
                     before_render.as_millis(),
                     (total - before_render).as_millis(),
-                    total.as_millis()
+                    total.as_millis(),
+                    scene / 1000,
+                    audio / 1000,
                 );
             }
         }

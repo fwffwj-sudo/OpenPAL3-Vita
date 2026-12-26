@@ -304,3 +304,32 @@ fn check_draw(draw: &imgui::DrawData, stage: usize) {
         }
     }
 }
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH"]
+fn shipped_m02_field_cost() {
+    let assets = Rc::new(AssetManager::new(
+        Rc::new(UnusedFactory),
+        Rc::new(packfs::init_virtual_fs(std::env::var("PAL3_ASSET_PATH").unwrap(), None)),
+    ));
+    let scenes: ComRc<ISceneManager> = ComRc::from_object(DefaultSceneManager::new());
+    let scene = assets.load_scn("M02", "1");
+    scenes.push_scene(scene.clone());
+    let component = scenes.scn_scene().unwrap();
+    let scn = component.inner::<ScnScene>();
+    let mut save = PersistentState::new("OpenPAL3".into());
+    scn.bind_current_roles(&mut save);
+    let started = std::time::Instant::now();
+    let mut found = 0;
+    for _ in 0..180 {
+        std::hint::black_box(scn.update_mechanisms(1./30.));
+        found += usize::from(scn.get_role_entity(18).is_some());
+        assert!(scn.get_role_entity(7777).is_none());
+    }
+    eprintln!("M02 mechanism loop us={} found={found}",started.elapsed().as_micros());
+    assert_eq!(found, 180);
+    let actor = std::time::Instant::now();
+    for _ in 0..90 { scene.update(1./30.); }
+    eprintln!("M02 entity loop us={}",actor.elapsed().as_micros());
+    scenes.unload_all_scenes();
+}
