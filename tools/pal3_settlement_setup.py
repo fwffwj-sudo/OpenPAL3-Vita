@@ -533,7 +533,7 @@ def requests(e):
     return rows
 
 
-def inventory(pc):
+def inventory(pc, observe=None):
     import collections
     import ctypes
 
@@ -583,6 +583,8 @@ def inventory(pc):
                             count[f"decode failure {exc}"] += 1
                             count["op73_in_unknown"] += code[off:].count(b"\x49\x00")
                             break
+                        if observe is not None:
+                            observe(desc, op, mask, code[off + 4 : next_off])
                         if op in (73, 80, 82, 83, 131, 132):
                             sites.append((file.name, idx, name, pid, off, op, mask))
                             count[op] += 1
