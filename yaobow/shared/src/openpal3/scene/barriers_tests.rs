@@ -129,6 +129,34 @@ fn shipped_leader_barrier_footprints_and_reloads() {
                     .distance_to_border,
                 0
             );
+            // The outer timber is on the bank. Once the adjacent
+            // pieces have been cut, both paths to the loot must work
+            // without opening that bank or walking through the timber.
+            let (start, item) = match (room, id) {
+                ("M02/1", 25) => ((72, 173), 38),
+                ("M03/1", 31) => ((246, 371), 81),
+                _ => panic!("{room}/{id}"),
+            };
+            let mut at = scene.walk_cell_center(layer, start).unwrap();
+            let target = ClickTarget::Object(item);
+            let anchor = scene.click_position(layer, target).unwrap();
+            let path = scene
+                .click_route(layer, at, target, anchor)
+                .unwrap_or_else(|| panic!("{room}/{id} blocks {item}"));
+            assert!(!path.is_empty());
+            for point in path {
+                let d = Vec3::sub(&point, &at);
+                let steps = (d.x.hypot(d.z) / 18.).ceil() as usize;
+                for _ in 0..steps {
+                    at = scene.walk_player(layer, at, point);
+                }
+                assert!(
+                    Vec3::sub(&at, &point).norm() < 0.1,
+                    "{room}/{id} at {at:?} to {point:?}"
+                );
+            }
+            assert!(scene.click_reachable(layer, at, target, anchor));
+            assert!(scene.get_root_object(id.into()).unwrap().visible());
             blocked.push(format!("{room}/{id}"));
         }
         let mut after = PersistentState::new("after".into());
