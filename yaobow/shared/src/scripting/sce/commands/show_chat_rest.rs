@@ -247,8 +247,6 @@ impl SceCommand for SceCommandShowChatRest {
                     log::info!("PAL3 inn {} refused, charge=0", self.config_file);
                     return self.callback(state, self.not_enough_money_proc, inn.refused.clone(), false);
                 }
-                state.global_state_mut().persistent_state_mut().add_money(-inn.price);
-                log::info!("PAL3 inn {} rest charge={}", self.config_file, inn.price);
                 return self.callback(state, self.enough_money_proc, inn.welcome.clone(), true);
             }
             Phase::Line(line, sleep) => {
@@ -264,6 +262,16 @@ impl SceCommand for SceCommandShowChatRest {
                     let mut saved = state.global_state_mut().persistent_state_mut();
                     for stat in [0, 2] {
                         saved.restore_attribute(6, stat, &data);
+                    }
+                    saved.add_money(-inn.price);
+                    log::info!("PAL3 inn {} rest charge={}", self.config_file, inn.price);
+                    // The inn advances these two nights itself (0x44b326).
+                    // The scripts only test the new value on the way out:
+                    // Q01/398 selects daylight, Q13/1002 opens the ghost route.
+                    match saved.get_global(i16::MIN) {
+                        Some(11101) => saved.set_global(i16::MIN, 11200),
+                        Some(120301) => saved.set_global(i16::MIN, 120302),
+                        _ => {}
                     }
                     self.phase = Phase::Morning(SceCommandFadeIn::new());
                 }

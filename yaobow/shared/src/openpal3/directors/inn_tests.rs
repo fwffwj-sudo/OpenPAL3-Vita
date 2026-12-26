@@ -198,16 +198,20 @@ fn shipped_xiaoyao_inn_li_lan_story_respects_both_glove_choices() {
 
 #[test]
 #[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
-fn shipped_xiaoyao_inn_payment_is_once_and_ordered() {
+fn shipped_inn_payment_is_once_and_ordered() {
     with_scene_assets(|assets, ui| {
-        for (story, entry, welcome, refused, goodbye) in [
-            (10600, 1415, 1418, 1419, 1420),
-            (121200, 1801, 1421, 1422, 1423),
+        let yuzhou = Vec3::new(84., -0.4, -8.);
+        let fengdu = Vec3::new(38., 0., -166.);
+        for (scene, room, pos, story, after, entry, welcome, refused, goodbye) in [
+            ("Q01", "xn01", yuzhou, 10600, 10600, 1415, 1418, 1419, 1420),
+            ("Q01", "xn01a", yuzhou, 11101, 11200, 1415, 1418, 1419, 1420),
+            ("Q01", "xn01", yuzhou, 121200, 121200, 1801, 1421, 1422, 1423),
+            ("Q13", "n06", fengdu, 120301, 120302, 1407, 1411, 1412, 1413),
         ] {
             let slot = TestSlot::new();
             let mut seed = PersistentState::new(slot.app().into());
-            seed.set_scene_name("Q01".into(), "xn01".into());
-            seed.set_position(Vec3::new(84., -0.4, -8.));
+            seed.set_scene_name(scene.into(), room.into());
+            seed.set_position(pos);
             seed.set_global(i16::MIN, story);
             seed.add_money(49);
             seed.party_mut().set_in_team(1, true);
@@ -267,6 +271,7 @@ fn shipped_xiaoyao_inn_payment_is_once_and_ordered() {
             route.settle();
             assert_eq!(&*calls.0.borrow(), &[entry]);
             assert_eq!(saved().money(), 49);
+            assert_eq!(saved().get_global(i16::MIN), Some(story));
 
             offer();
             key(Key::GamePadEast);
@@ -274,6 +279,7 @@ fn shipped_xiaoyao_inn_payment_is_once_and_ordered() {
             key(Key::GamePadEast);
             route.settle();
             assert_eq!(saved().money(), 49);
+            assert_eq!(saved().get_global(i16::MIN), Some(story));
             assert_eq!(saved().battle_fields(), before.battle_fields());
             route.director.sce_vm_mut().state_mut().global_state_mut().persistent_state_mut()
                 .add_money(1);
@@ -284,8 +290,9 @@ fn shipped_xiaoyao_inn_payment_is_once_and_ordered() {
             for _ in 0..6 { tick(); }
             route.input.borrow().release(Key::GamePadEast);
             tick();
-            assert_eq!(saved().money(), 0);
+            assert_eq!(saved().money(), 50);
             assert_eq!(&*calls.0.borrow(), &[entry, welcome]);
+            assert_eq!(saved().get_global(i16::MIN), Some(story));
             assert_eq!(saved().stats().character(0).unwrap().current().hp, 3);
             key(Key::GamePadEast);
             let mut dark = false;
@@ -296,12 +303,14 @@ fn shipped_xiaoyao_inn_payment_is_once_and_ordered() {
             }
             assert!(dark);
             assert_eq!(&*calls.0.borrow(), &[entry, welcome, goodbye]);
+            assert_eq!(saved().money(), 0);
+            assert_eq!(saved().get_global(i16::MIN), Some(after));
             tick();
             key(Key::GamePadEast);
             route.settle();
             let result = saved();
             assert_eq!(result.money(), 0);
-            assert_eq!(result.get_global(i16::MIN), Some(story));
+            assert_eq!(result.get_global(i16::MIN), Some(after));
             for id in [0, 1] {
                 let now = result.stats().character(id).unwrap().current();
                 let max = result.stats().attributes(id, &data).unwrap();
@@ -312,6 +321,7 @@ fn shipped_xiaoyao_inn_payment_is_once_and_ordered() {
             assert!(route.director.sce_vm().global_state().adv_input_enabled());
             result.try_save(1).unwrap();
             let restored = PersistentState::try_load(slot.app(), 1).unwrap();
+            assert_eq!(restored.get_global(i16::MIN), Some(after));
             assert_eq!(restored.battle_fields(), result.battle_fields());
         }
     });
