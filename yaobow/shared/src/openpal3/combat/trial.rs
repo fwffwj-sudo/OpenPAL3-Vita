@@ -121,6 +121,7 @@ struct ActiveTrial {
     loss_notices: VecDeque<(String, f32)>,
     item_page: usize,
     showing_items: bool,
+    list_focus: crate::openpal3::pad_focus::PadFocus<(u32, Option<usize>)>,
     item_touch_y: Option<f32>,
     impacts: [f32; ACTOR_SLOTS],
     spell_flashes: [f32; ACTOR_SLOTS],
@@ -633,6 +634,7 @@ impl ActiveTrial {
             loss_notices: VecDeque::new(),
             item_page: 0,
             showing_items: false,
+            list_focus: Default::default(),
             item_touch_y: None,
             impacts: [0.; ACTOR_SLOTS],
             spell_flashes: [0.; ACTOR_SLOTS],
@@ -937,10 +939,24 @@ impl ActiveTrial {
             } else {
                 self.host
                     .queue_ready_trial_orders(state.persistent_state().magic())?;
-                self.host
-                    .draw_trial_ui(ui, &self.names, self.encounter_role.is_some(), &pad);
+                let before = (self.host.trial_item_source(), self.host.trial_party_action_source());
+                self.host.draw_trial_ui(ui, &self.names, self.encounter_role.is_some(), &pad);
                 self.draw_combat_feedback(ui);
-                self.draw_battle_items(state, ui, pad.page);
+                let list = (self.host.trial_item_source(), self.host.trial_party_action_source());
+                // Opening a list consumes the wheel's confirm. Never apply it
+                // to a target, even when the same list was open last turn.
+                let first = list != before || list == (None, None);
+                if first {
+                    self.list_focus = Default::default();
+                }
+                let page = if first { 0 } else { pad.page };
+                let step = if first || (list.0.is_some() && page != 0) {
+                    0
+                } else {
+                    pad.target_step
+                };
+                self.list_focus.begin(step, !first && pad.confirm && page == 0);
+                self.draw_battle_items(state, ui, page);
                 self.draw_party_actions(state, ui);
                 if let Some(notice) = self.host.theft_notice() {
                     Self::draw_notice(ui, state, notice);
@@ -1699,6 +1715,7 @@ impl ActiveTrial {
             .build(|| {
                 if native && Self::tabs(ui, state, "itemlist", &["recover","attack","treasure"], &mut self.item_filter) {
                     self.item_page = 0;
+                    self.list_focus = Default::default();
                 }
                 // 0x4f95f0 and 0x40d6b0(3) sort a working copy of the
                 // live battle bag. Keep zero-use pearls and signed stacks.
@@ -1744,6 +1761,9 @@ impl ActiveTrial {
                     0
                 };
                 step += swipe;
+                if step != 0 {
+                    self.list_focus = Default::default();
+                }
                 self.item_page = self
                     .item_page
                     .saturating_add_signed(step as isize)
@@ -1769,13 +1789,13 @@ impl ActiveTrial {
                         ui.text_disabled("当前无法使用");
                         continue;
                     };
-                    let _buttons = ui.begin_disabled(
-                        row.count <= 0
-                            || !battle.item_bag.usable_item(id)
-                            || !self.host.has_party_spell_timing(id),
-                    );
+                    let enabled = row.enabled && row.count > 0
+                        && battle.item_bag.usable_item(id)
+                        && self.host.has_party_spell_timing(id);
+                    let _buttons = ui.begin_disabled(!enabled);
                     if matches!(item.use_scope, 2 | 4) {
-                        if ui.button(format!("敌方全体##item-{}-{id}", row.page)) && swipe == 0
+                        let clicked = ui.button(format!("敌方全体##item-{}-{id}", row.page));
+                        if (clicked || self.list_focus.item(ui, (id, None), enabled)) && swipe == 0
                         {
                             choice = Some((item, None));
                         }
@@ -1787,10 +1807,11 @@ impl ActiveTrial {
                         if index % 3 != 0 {
                             ui.same_line();
                         }
-                        if ui.button(format!(
+                        let clicked = ui.button(format!(
                             "{}##{}-{id}-{target}",
                             self.names[target], row.page
-                        )) && swipe == 0
+                        ));
+                        if (clicked || self.list_focus.item(ui, (id, Some(target)), enabled)) && swipe == 0
                         {
                             choice = Some((item, Some(target)));
                         }
@@ -1842,7 +1863,12 @@ impl ActiveTrial {
         .build(|| {
             let mut rows = battle.party_spell_rows(&data, persistent.magic(), source, skill);
             if native && !skill {
-                Self::tabs(ui, state, "magiclist", &["water","fire","thunder","wind","earth","double"], &mut self.magic_filter);
+                if Self::tabs(ui, state, "magiclist",
+                    &["water", "fire", "thunder", "wind", "earth", "double"],
+                    &mut self.magic_filter,
+                ) {
+                    self.list_focus = Default::default();
+                }
                 rows.retain(|row| self.magic_filter.is_none_or(|p| p == row.page));
             } else if native && let Some(icon) = tile(&state.asset_mgr(), "control/skilllist/skill0") {
                 icon.paint(&ui.get_window_draw_list(), ui.cursor_screen_pos(), icon.size);
@@ -1868,9 +1894,9 @@ impl ActiveTrial {
                     ));
                 }
                 let mask = battle.manual_spell_targets(spell);
-                let _buttons = ui.begin_disabled(
-                    !mask.contains(&true) || !self.host.has_party_spell_timing(spell.id),
-                );
+                let enabled = row.enabled && mask.contains(&true)
+                    && self.host.has_party_spell_timing(spell.id);
+                let _buttons = ui.begin_disabled(!enabled);
                 if matches!(spell.target_mode, 2 | 4) {
                     if ui.button(format!(
                         "{}##party-spell-{}",
@@ -1880,7 +1906,7 @@ impl ActiveTrial {
                             "敌方全体"
                         },
                         spell.id
-                    )) {
+                    )) || self.list_focus.item(ui, (spell.id, None), enabled) {
                         choice = Some((spell, rank, SpellTargets::Group(mask)));
                     }
                     continue;
@@ -1896,7 +1922,9 @@ impl ActiveTrial {
                         ui.same_line();
                     }
                     visible += 1;
-                    if ui.button(format!("{name}##party-spell-{}-{slot}", spell.id)) {
+                    if ui.button(format!("{name}##party-spell-{}-{slot}", spell.id))
+                        || self.list_focus.item(ui, (spell.id, Some(slot)), enabled)
+                    {
                         choice = Some((spell, rank, SpellTargets::Single(slot)));
                     }
                 }
@@ -1971,9 +1999,7 @@ mod tests {
     };
     use std::cell::RefCell;
 
-    #[test]
-    fn pad_shortcuts_sample_hold_and_release_once() {
-        use super::super::tactics::{TacticShortcuts, TacticsKeys};
+    fn synthetic_pad() -> radiance::input::SyntheticInputBridge {
         use radiance::input::{Axis, AxisState, InputEngine, Key, KeyState, SyntheticInputBridge};
 
         struct Idle;
@@ -1981,7 +2007,14 @@ mod tests {
             fn get_key_state(&self, _: Key) -> KeyState { KeyState::default() }
             fn get_axis_state(&self, _: Axis) -> AxisState { AxisState::default() }
         }
-        let pad = SyntheticInputBridge::new(Rc::new(RefCell::new(Idle)));
+        SyntheticInputBridge::new(Rc::new(RefCell::new(Idle)))
+    }
+
+    #[test]
+    fn pad_shortcuts_sample_hold_and_release_once() {
+        use super::super::tactics::{TacticShortcuts, TacticsKeys};
+        use radiance::input::Key;
+        let pad = synthetic_pad();
         let mut keys = TacticsKeys::default();
         let mut sample = || {
             let input = TrialInput::read(&pad);
@@ -2012,6 +2045,72 @@ mod tests {
         pad.tap(Key::GamePadEast);
         let input = TrialInput::read(&pad);
         assert!(input.cancel && !input.confirm && !input.defend);
+    }
+
+    #[test]
+    #[ignore = "requires local PAL3_ASSET_PATH"]
+    fn shipped_pad_trial_lists_page_cancel_and_queue_once() {
+        use radiance::input::Key::*;
+        let _lock = TRIAL_UI.lock().unwrap_or_else(|e| e.into_inner());
+        let assets = crate::openpal3::ui_art::fixture::shipped();
+        let data = assets.stats_data();
+        let mut save = PersistentState::new("test-pad".into());
+        for item in [6101, 6110, 6121, 6201] {
+            assert!(save.add_item(item, 1, &data));
+        }
+        for _ in 0..20 {
+            assert!(save.advance_level(0, &data));
+        }
+        save.stats_mut().fill_all_resources(&data);
+        let persistent = Rc::new(RefCell::new(save));
+        let mut state = GlobalState::new(assets.clone(), Rc::new(SilentAudio), persistent.clone());
+        let scenes: ComRc<ISceneManager> = ComRc::from_object(DefaultSceneManager::new());
+        let adventure = assets.load_scn("q01", "x");
+        scenes.push_scene(adventure.clone());
+        adventure.set_active(true);
+        state.set_adv_input_enabled(true);
+        state.request_encounter(250, [7301, 0, 0, 0, 0, 0], Opening::PartyReady).unwrap();
+        let mut ctx = imgui::Context::create();
+        ctx.set_ini_filename(None);
+        ctx.io_mut().display_size = [960., 544.];
+        ctx.fonts().build_rgba32_texture();
+        let pad = synthetic_pad();
+        let mut driver = StoryBattleTrial::default();
+        let mut frame = |driver: &mut StoryBattleTrial, key| {
+            if let Some(key) = key {
+                pad.tap(key);
+            }
+            driver.update(&mut state, &scenes, ctx.frame(), 1. / 60., TrialInput::read(&pad));
+            pad.end_frame();
+            ctx.render();
+            assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
+            let active = driver.active.as_ref().unwrap();
+            active.host.arena().scene.set_active(true);
+            scenes.scene().unwrap().update(1. / 60.);
+        };
+        for _ in 0..600 {
+            frame(&mut driver, None);
+            if driver.active.as_ref().unwrap().host.command_ui().is_open() {
+                break;
+            }
+        }
+        for skill in [false, true] {
+            frame(&mut driver, Some(GamePadDPadRight));
+            frame(&mut driver, Some(GamePadEast));
+            assert_eq!(driver.active.as_ref().unwrap().host.trial_party_action_source(), Some((0, skill)));
+            frame(&mut driver, Some(GamePadDPadDown));
+            frame(&mut driver, Some(GamePadSouth));
+            assert_eq!(driver.active.as_ref().unwrap().host.trial_party_action_source(), None);
+        }
+        frame(&mut driver, Some(GamePadDPadRight));
+        frame(&mut driver, Some(GamePadEast));
+        assert_eq!(driver.active.as_ref().unwrap().host.trial_item_source(), Some(0));
+        frame(&mut driver, Some(GamePadDPadDown));
+        assert_eq!(driver.active.as_ref().unwrap().item_page, 1);
+        frame(&mut driver, None);
+        frame(&mut driver, Some(GamePadEast));
+        assert_eq!(driver.active.as_ref().unwrap().host.trial_item_source(), None);
+        assert_eq!(persistent.borrow().inventory().quantity(6121), 1);
     }
 
     #[test]
@@ -3586,10 +3685,17 @@ mod tests {
                 let active = driver.active.as_ref().unwrap();
                 assert!(active.result_panel.interactive());
                 let waiting = active.animated_ending && active.terminal.outcome().is_none();
-                context.io_mut().add_key_event(imgui::Key::Enter, true);
-                driver.update(&mut state, &scenes, context.frame(), 1. / 60., TrialInput::default());
+                if restore_input {
+                    context.io_mut().add_key_event(imgui::Key::Enter, true);
+                }
+                driver.update(
+                    &mut state, &scenes, context.frame(), 1. / 60.,
+                    TrialInput::confirmation(!restore_input),
+                );
                 context.render();
-                context.io_mut().add_key_event(imgui::Key::Enter, false);
+                if restore_input {
+                    context.io_mut().add_key_event(imgui::Key::Enter, false);
+                }
                 if waiting && outcome == BattleOutcome::Victory {
                     assert!(
                         driver.active.is_some(),

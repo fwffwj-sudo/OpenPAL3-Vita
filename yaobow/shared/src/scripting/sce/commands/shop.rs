@@ -38,6 +38,7 @@ struct Order {
     feedback: String,
     cart: DealCart,
     reviewing: bool,
+    editing: Option<crate::openpal3::pad_focus::PadFocus<(u32, usize)>>,
     offer: Option<i32>,
     tier: i32,
     dialogue: Option<DealOfferDialogue>,
@@ -99,6 +100,7 @@ impl Order {
         self.refusals = 0;
         self.cart = DealCart::default();
         self.reviewing = false;
+        self.editing = None;
         self.offer = None;
         self.dialogue = None;
         self.quantity = 1;
@@ -245,11 +247,22 @@ impl Order {
         ui: &Ui,
         state: &mut PersistentState,
         data: &StatsData,
-        confirm: bool,
-        haggle: bool,
+        keys: Keys,
         art: TradeArt<'_>,
     ) {
-        ui.text("核对清单");
+        let editing = self.editing.is_some();
+        if let Some(focus) = self.editing.as_mut() {
+            focus.begin(keys.vertical as i32 + keys.horizontal, keys.confirm);
+        }
+        let mut edit = |id, action| self.editing.as_mut()
+            .is_some_and(|focus| focus.item(ui, (id, action), true));
+        ui.text(if editing {
+            "方向键选择操作  ○执行  ×返回核对"
+        } else if cfg!(vita) {
+            "核对清单  L编辑  ○结账"
+        } else {
+            "核对清单"
+        });
         let mut reduce = None;
         let mut remove = None;
         let mut assign = None;
@@ -260,11 +273,11 @@ impl Order {
             total += value;
             ui.text(format!("{} × {count}    {value} 文", item.name));
             ui.same_line();
-            if ui.button(format!("减一##{id}")) {
+            if ui.button(format!("减一##{id}")) || edit(id, 0) {
                 reduce = Some(id);
             }
             ui.same_line();
-            if ui.button(format!("移除##{id}")) {
+            if ui.button(format!("移除##{id}")) || edit(id, 1) {
                 remove = Some(id);
             }
             if self.mode == Mode::Gear {
@@ -290,7 +303,7 @@ impl Order {
                         if ui.small_button(format!(
                             "{}{name}{label}##{id}-{slot}",
                             if staged { "已选 " } else { "装备 " }
-                        )) {
+                        )) || edit(id, 2 + role * 6 + slot) {
                             assign = Some((role, slot, id, staged));
                         }
                         ui.same_line();
@@ -312,7 +325,9 @@ impl Order {
         } else {
             ui.separator();
             ui.text(format!("合计 {total} 文"));
-            if ui.button("确认结账 ○") || confirm {
+            if ui.button(if editing { "确认结账" } else { "确认结账 ○" })
+                || (!editing && keys.confirm && !keys.add_line)
+            {
                 self.checkout(state, data, -1);
                 return;
             }
@@ -324,7 +339,8 @@ impl Order {
                     "ui/assistant/communal/bdicker",
                     "ui/assistant/communal/undicker",
                     true,
-                ) || haggle {
+                ) || (!editing && keys.review) {
+                    self.editing = None;
                     self.tier = 0;
                     self.dialogue = self.intro.clone();
                     self.offer = Some(0);
@@ -332,6 +348,7 @@ impl Order {
             }
             ui.same_line();
             if ui.button("继续选择") {
+                self.editing = None;
                 self.reviewing = false;
             }
             ui.same_line();
@@ -403,9 +420,17 @@ impl Order {
         }
         if self.reviewing {
             if close {
-                self.reviewing = false;
+                if self.editing.take().is_none() {
+                    self.reviewing = false;
+                }
             } else {
-                self.review(ui, state, data, confirm, review, art);
+                if add_line {
+                    if self.editing.take().is_none() {
+                        self.editing = Some(Default::default());
+                    }
+                    ui.set_scroll_y(0.);
+                }
+                self.review(ui, state, data, keys, art);
             }
             return false;
         }

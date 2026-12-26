@@ -41,6 +41,8 @@ impl VitaGamepadInput {
             let capture = self.pointer.borrow_mut().sample(valid, Sample {
                 select: down(SCE_CTRL_SELECT),
                 circle: down(SCE_CTRL_CIRCLE),
+                cancel: down(SCE_CTRL_CROSS),
+                shortcut: down(SCE_CTRL_SQUARE | SCE_CTRL_TRIANGLE),
                 stick: [x, -y],
                 arrows: [
                     i8::from(down(SCE_CTRL_RIGHT)) - i8::from(down(SCE_CTRL_LEFT)),
@@ -49,7 +51,8 @@ impl VitaGamepadInput {
                 wheel: i8::from(down(SCE_CTRL_LTRIGGER)) - i8::from(down(SCE_CTRL_RTRIGGER)),
             });
             if capture {
-                ctrl.buttons &= !(SCE_CTRL_CIRCLE | SCE_CTRL_LEFT | SCE_CTRL_RIGHT
+                ctrl.buttons &= !(SCE_CTRL_CIRCLE | SCE_CTRL_SQUARE | SCE_CTRL_TRIANGLE
+                    | SCE_CTRL_LEFT | SCE_CTRL_RIGHT
                     | SCE_CTRL_UP | SCE_CTRL_DOWN | SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER);
                 ctrl.lx = 128;
                 ctrl.ly = 128;

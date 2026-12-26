@@ -8,6 +8,7 @@ use radiance_scripting::{comdef::services::ISprite, services::sprite::SpriteUplo
 #[derive(Default)]
 pub(super) struct Map {
     held: Option<Hit>,
+    releasing: bool,
     open: bool,
     area: Option<(String, String, usize)>,
     surface: Option<ComRc<ISprite>>,
@@ -60,6 +61,9 @@ impl AdventureDirectorProps {
         let transform = transform.borrow();
         let m = transform.matrix();
         let yaw = (-m[0][2]).atan2(m[2][2]);
+        let input = self.input_engine.borrow();
+        let controls = [Key::GamePadL, Key::GamePadSouth]
+            .map(|key| input.get_key_state(key).pressed());
         self.map.frame(
             self.ui.ui(),
             state.asset_mgr(),
@@ -68,6 +72,7 @@ impl AdventureDirectorProps {
             layer,
             transform.position(),
             yaw,
+            controls,
         )
     }
 }
@@ -82,6 +87,7 @@ impl Map {
         layer: usize,
         position: Vec3,
         yaw: f32,
+        [toggle, back]: [bool; 2],
     ) -> bool {
         if scene.scene_type() != 2 || layer >= scene.nav().layer_count() || !yaw.is_finite() {
             *self = Self::default();
@@ -121,8 +127,14 @@ impl Map {
         if ui.is_mouse_clicked(MouseButton::Left) && (self.open || !ui.io().want_capture_mouse) {
             self.held = hit;
         }
-        let captured = self.held.is_some();
-        if ui.is_mouse_released(MouseButton::Left) {
+        let captured = self.held.is_some() || self.releasing;
+        if toggle || (back && was_open) || self.releasing {
+            self.held = None;
+            if !self.releasing {
+                self.open = !back && !was_open;
+            }
+            self.releasing = ui.is_mouse_down(MouseButton::Left);
+        } else if ui.is_mouse_released(MouseButton::Left) {
             if let Some(start) = self.held.take()
                 && hit == Some(start)
             {
@@ -216,7 +228,7 @@ impl Map {
         } else {
             self.surface = None;
         }
-        captured || self.open || was_open
+        toggle || captured || self.open || was_open
     }
 }
 
@@ -367,7 +379,7 @@ mod tests {
                             0.
                         };
                         let captured =
-                            map.frame(ctx.frame(), &assets, &art, scene, layer, position, yaw);
+                            map.frame(ctx.frame(), &assets, &art, scene, layer, position, yaw, [false; 2]);
                         let frame = ctx.render();
                         assert_eq!(frame.total_vtx_count > 0, scene.scene_type() == 2);
                         if bishan && map.open {

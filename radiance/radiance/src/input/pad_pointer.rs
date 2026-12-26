@@ -6,6 +6,8 @@ use imgui::{Io, MouseButton};
 pub(crate) struct Sample {
     pub select: bool,
     pub circle: bool,
+    pub cancel: bool,
+    pub shortcut: bool,
     pub stick: [f32; 2],
     pub arrows: [i8; 2],
     pub wheel: i8,
@@ -27,19 +29,22 @@ pub(crate) struct PadPointer {
 impl PadPointer {
     /// Return true when the game must not see the pointer controls.
     pub fn sample(&mut self, valid: bool, pad: Sample) -> bool {
-        if !valid {
+        // Back wins over both a held drag and its release frame. Release off
+        // screen so a button in the newly exposed window cannot take the click.
+        if !valid || (self.active && pad.cancel && (self.down || pad.circle)) {
             self.interrupted = true;
             self.wait_for_release = true;
             self.pad = Sample::default();
             return true;
         }
         if self.wait_for_release {
-            self.wait_for_release = pad.circle || pad.select || pad.arrows != [0; 2] || pad.wheel != 0;
+            self.wait_for_release = pad.circle || pad.select || pad.shortcut
+                || pad.arrows != [0; 2] || pad.wheel != 0;
             self.pad = Sample::default();
             return true;
         }
         // Do not turn a held click into a second action when changing modes.
-        if pad.select && !self.pad.select && !pad.circle && !self.down
+        if pad.select && !self.pad.select && !pad.circle && !pad.shortcut && !self.down
             && pad.arrows == [0; 2] && pad.wheel == 0
         {
             self.active = !self.active;

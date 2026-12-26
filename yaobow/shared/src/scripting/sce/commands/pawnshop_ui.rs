@@ -49,8 +49,19 @@ enum Exit {
     Chat,
 }
 
+#[derive(Default)]
+struct PawnKeys {
+    cancel: bool,
+    confirm: bool,
+    vertical: i32,
+    horizontal: i32,
+    large: i32,
+    maximum: bool,
+}
+
 #[derive(Clone)]
 struct Screen {
+    focus: crate::openpal3::pad_focus::PadFocus<usize>,
     levels: Rc<PawnshopLevels>,
     page: Page,
     amount: i32,
@@ -68,6 +79,7 @@ impl Screen {
             .map(|n| format!("本次分红 {n} 文，已入账。"))
             .unwrap_or_default();
         Self {
+            focus: Default::default(),
             levels,
             notice,
             page: if state.pawnshop.principal == 0 {
@@ -88,6 +100,7 @@ impl Screen {
             return Exit::Close;
         }
         self.page = Page::Main;
+        self.focus = Default::default();
         self.selected.clear();
         self.sales.clear();
         self.offers.clear();
@@ -137,7 +150,9 @@ impl Screen {
             ui.text(title);
             for (choice, label) in choices.iter().enumerate() {
                 ui.same_line();
-                if ui.radio_button_bool(format!("{label}##{group}"), active == choice) {
+                if ui.radio_button_bool(format!("{label}##{group}"), active == choice)
+                    || self.focus.item(ui, group * 4 + choice, true)
+                {
                     self.levels.select(shop, group, choice);
                 }
             }
@@ -150,7 +165,7 @@ impl Screen {
         ui: &Ui,
         state: &mut PersistentState,
         data: &StatsData,
-        cancel: bool,
+        keys: PawnKeys,
         art: TradeArt<'_>,
     ) -> Exit {
         let shop = &state.pawnshop;
@@ -165,7 +180,7 @@ impl Screen {
             ui.text_wrapped(&self.notice);
         }
         ui.separator();
-        if cancel
+        if keys.cancel
             || art.pawn(
                 ui,
                 if self.page == Page::Main {
@@ -178,6 +193,12 @@ impl Screen {
         {
             return self.back(shop);
         }
+        let step = if keys.vertical != 0 || self.page == Page::Sell {
+            keys.vertical
+        } else {
+            keys.horizontal
+        };
+        self.focus.begin(step, keys.confirm);
         match self.page {
             Page::Main => {
                 for (mask, page, label) in [
@@ -187,8 +208,10 @@ impl Screen {
                     (INVEST, Page::Invest, "增资"),
                 ] {
                     ui.same_line();
-                    if art.pawn(ui, label, flags & mask != 0) {
+                    let enabled = flags & mask != 0;
+                    if art.pawn(ui, label, enabled) || self.focus.item(ui, mask as usize, enabled) {
                         self.page = page;
+                        self.focus = Default::default();
                         self.notice.clear();
                         if page == Page::Buy {
                             self.offers = self.levels.offers(state, data);
@@ -197,7 +220,7 @@ impl Screen {
                     }
                 }
                 ui.same_line();
-                if art.pawn(ui, "聊天", true) {
+                if art.pawn(ui, "聊天", true) || self.focus.item(ui, 0, true) {
                     return Exit::Chat;
                 }
                 ui.text("投资累计达到 125000、250000、375000、500000 文时升级。");
@@ -209,14 +232,18 @@ impl Screen {
                     ui.text("目前没有可投入的现银。");
                     return Exit::Stay;
                 }
+                let delta = keys.horizontal - keys.vertical * 1000 + keys.large * 25000;
+                self.amount = self.amount.saturating_add(delta).clamp(0, limit);
                 art.investment(ui, limit, &mut self.amount);
                 ui.input_int("精确金额", &mut self.amount).build();
                 self.amount = self.amount.clamp(0, limit);
-                if art.pawn(ui, "全部投入", true) {
+                if art.pawn(ui, "全部投入", true) || keys.maximum {
                     self.amount = limit;
                 }
                 ui.same_line();
-                if art.pawn(ui, "确认投资", self.amount > 0) {
+                if art.pawn(ui, "确认投资", self.amount > 0)
+                    || (keys.confirm && self.amount > 0 && delta == 0 && !keys.maximum)
+                {
                     self.transact(state, data);
                 }
             }
@@ -242,7 +269,11 @@ impl Screen {
                     } else {
                         ui.checkbox(&label, &mut chosen)
                     };
-                    if changed {
+                    let toggle = self.focus.item(ui, id as usize, true);
+                    if toggle && !changed {
+                        chosen = !chosen;
+                    }
+                    if changed || toggle {
                         if chosen {
                             self.selected.push(id);
                         } else {
@@ -254,7 +285,9 @@ impl Screen {
                     }
                 }
                 ui.text(format!("合计 {total} 文"));
-                if art.pawn(ui, "确认收购", !self.selected.is_empty()) {
+                if art.pawn(ui, "确认收购", !self.selected.is_empty())
+                    || self.focus.item(ui, usize::MAX, !self.selected.is_empty())
+                {
                     self.transact(state, data);
                 }
             }
@@ -270,12 +303,24 @@ impl Screen {
                         continue;
                     }
                     let mut count = self.sales.iter().find(|s| s.0 == id).map_or(0, |s| s.1);
-                    if ui.slider(
+                    let old = count;
+                    if self.focus.focused(id as usize) {
+                        count = if keys.maximum {
+                            stack.count.min(99)
+                        } else {
+                            (count + keys.horizontal).clamp(0, stack.count.min(99))
+                        };
+                    }
+                    let changed = ui.slider(
                         format!("{}    {price} 文##{id}", item.name),
                         0,
                         stack.count.min(99),
                         &mut count,
-                    ) {
+                    );
+                    if self.focus.item(ui, id as usize, true) && !changed && count == old {
+                        count = if count == 0 { 1 } else { 0 };
+                    }
+                    if count != old {
                         self.sales.retain(|s| s.0 != id);
                         if count > 0 {
                             self.sales.push((id, count));
@@ -284,7 +329,9 @@ impl Screen {
                     total += i64::from(count) * i64::from(price);
                 }
                 ui.text(format!("合计 {total} 文"));
-                if art.pawn(ui, "确认典当", !self.sales.is_empty()) {
+                if art.pawn(ui, "确认典当", !self.sales.is_empty())
+                    || self.focus.item(ui, usize::MAX, !self.sales.is_empty())
+                {
                     self.transact(state, data);
                 }
             }
@@ -330,15 +377,28 @@ impl SceCommand for SceCommandOpenPawnshop {
             return true;
         };
         let ready = screen.ready;
-        let cancel = {
+        let keys = {
             let input = state.input();
-            let keys = [Key::Escape, Key::GamePadSouth];
+            let keys = [
+                Key::Escape, Key::GamePadSouth, Key::GamePadEast, Key::GamePadNorth,
+                Key::GamePadDPadLeft, Key::GamePadDPadRight, Key::GamePadDPadUp,
+                Key::GamePadDPadDown, Key::GamePadL, Key::GamePadR,
+            ];
             if !ready {
                 screen.ready = !ui.is_mouse_down(MouseButton::Left)
                     && !ui.is_mouse_released(MouseButton::Left)
                     && keys.iter().all(|&k| input.get_key_state(k).is_up());
             }
-            ready && keys.iter().any(|&k| input.get_key_state(k).pressed())
+            let pressed = |k| ready && input.get_key_state(k).pressed();
+            let axis = |minus, plus| i32::from(pressed(plus)) - i32::from(pressed(minus));
+            PawnKeys {
+                cancel: pressed(Key::Escape) || pressed(Key::GamePadSouth),
+                confirm: pressed(Key::GamePadEast),
+                maximum: pressed(Key::GamePadNorth),
+                vertical: axis(Key::GamePadDPadUp, Key::GamePadDPadDown),
+                horizontal: axis(Key::GamePadDPadLeft, Key::GamePadDPadRight),
+                large: axis(Key::GamePadL, Key::GamePadR),
+            }
         };
         let art = state.asset_mgr().ui_art();
         let data = state.asset_mgr().stats_data();
@@ -354,7 +414,7 @@ impl SceCommand for SceCommandOpenPawnshop {
                     ui,
                     &mut state.global_state_mut().persistent_state_mut(),
                     &data,
-                    cancel,
+                    keys,
                     TradeArt(art.as_deref()),
                 )
             })
@@ -468,13 +528,42 @@ fn shipped_pawnshop_entry_payments_merchant_and_story_markers() {
         let exit = ui
             .window("pawnshop-test")
             .size([800., 480.], Condition::Always)
-            .build(|| screen.draw(ui, &mut state, &data, false, TradeArt(Some(&art))))
+            .build(|| screen.draw(ui, &mut state, &data, PawnKeys::default(), TradeArt(Some(&art))))
             .unwrap();
         assert_eq!(exit, Exit::Stay);
         assert!(imgui.render().total_vtx_count > 0);
     }
-    screen.sales.push((6201, 2));
-    screen.transact(&mut state, &data);
+    let mut frame = |screen: &mut Screen, state: &mut PersistentState, keys| {
+        let ui = imgui.frame();
+        let exit = ui.window("pawnshop-test")
+            .size([800., 480.], Condition::Always)
+            .build(|| screen.draw(ui, state, &data, keys, TradeArt(Some(&art))))
+            .unwrap();
+        imgui.render();
+        exit
+    };
+    let confirm = || PawnKeys { confirm: true, ..Default::default() };
+    let next = || PawnKeys { vertical: 1, ..Default::default() };
+    screen.back(&state.pawnshop);
+    frame(&mut screen, &mut state, PawnKeys::default());
+    frame(&mut screen, &mut state, confirm());
+    assert_eq!(screen.page, Page::Sell);
+    frame(&mut screen, &mut state, PawnKeys::default());
+    frame(&mut screen, &mut state, PawnKeys { maximum: true, ..Default::default() });
+    assert_eq!(screen.sales, [(6201, 2)]);
+    frame(&mut screen, &mut state, next());
+    frame(&mut screen, &mut state, confirm());
+    assert_eq!(screen.page, Page::Main);
+    frame(&mut screen, &mut state, PawnKeys::default());
+    for _ in 0..3 {
+        frame(&mut screen, &mut state, next());
+    }
+    frame(&mut screen, &mut state, confirm());
+    assert_eq!(screen.page, Page::Invest);
+    frame(&mut screen, &mut state, PawnKeys { large: 1, ..Default::default() });
+    assert_eq!(screen.amount, 25000);
+    frame(&mut screen, &mut state, PawnKeys { cancel: true, ..confirm() });
+    assert_eq!(screen.page, Page::Main);
     assert_eq!(
         (state.money(), state.inventory().quantity(6201)),
         (75050, 0)
@@ -491,7 +580,7 @@ fn shipped_pawnshop_entry_payments_merchant_and_story_markers() {
     let mut restored = PersistentState::load_from_path("OpenPAL3", &slot).unwrap();
     std::fs::remove_file(slot).unwrap();
     std::fs::remove_dir(dir).unwrap();
-    let screen = Screen::open(levels, &mut restored);
+    let mut screen = Screen::open(levels, &mut restored);
     assert_eq!(screen.page, Page::Main);
     assert_eq!(
         (
@@ -502,4 +591,26 @@ fn shipped_pawnshop_entry_payments_merchant_and_story_markers() {
         ),
         (75050, 2, 2, 0)
     );
+    for (steps, page) in [(1, Page::Buy), (2, Page::Policy), (4, Page::Main)] {
+        frame(&mut screen, &mut restored, PawnKeys::default());
+        for _ in 0..steps {
+            frame(&mut screen, &mut restored, next());
+        }
+        let exit = frame(&mut screen, &mut restored, confirm());
+        assert_eq!(screen.page, page);
+        if page == Page::Main {
+            assert_eq!(exit, Exit::Chat);
+            break;
+        }
+        assert_eq!(exit, Exit::Stay);
+        frame(&mut screen, &mut restored, PawnKeys::default());
+        frame(&mut screen, &mut restored, confirm());
+        if page == Page::Policy {
+            assert_eq!(restored.pawnshop.policy, 1);
+        } else if let Some(&(id, _)) = screen.offers.first() {
+            assert_eq!(screen.selected, [id]);
+        }
+        frame(&mut screen, &mut restored, PawnKeys { cancel: true, ..confirm() });
+        assert_eq!(restored.money(), 75050);
+    }
 }

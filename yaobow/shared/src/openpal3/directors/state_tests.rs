@@ -67,14 +67,32 @@ fn shipped_bishan_compass_pauses_exploration_through_the_closing_release() {
         tick();
         assert!(scene.is_active());
 
+        for close in [Key::GamePadSouth, Key::GamePadL] {
+            route.input.borrow().tap(Key::GamePadL);
+            tick();
+            route.input.borrow().end_frame();
+            assert!(!scene.is_active());
+            tick();
+            assert!(!scene.is_active());
+            route.input.borrow().tap(close);
+            route.input.borrow().tap(Key::GamePadEast);
+            tick();
+            route.input.borrow().end_frame();
+            assert!(!scene.is_active(), "closing frame belongs to the map");
+            tick();
+            assert!(scene.is_active());
+        }
+
         // Exercise each gate without ticking the VM: it would clear the
         // synthetic dialog or start a full battle before we can check capture.
         let assert_blocked = || {
+            route.input.borrow().tap(Key::GamePadL);
             click();
             for _ in 0..2 {
                 ui.update(1. / 30., |_| {
                     assert!(!route.director.props_mut().map_input());
                 });
+                route.input.borrow().end_frame();
             }
         };
         let hud = route.director.sce_vm().state().status_renderer();

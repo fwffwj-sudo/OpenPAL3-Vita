@@ -2409,7 +2409,7 @@ impl BattlePresentationHost {
         self.ui.poll_shortcuts(
             &mut self.commands,
             levels,
-            !self.entry_finished || self.ending.is_some() || ui.io().want_text_input,
+            cancel_pressed || !self.entry_finished || self.ending.is_some() || ui.io().want_text_input,
         );
     }
 
