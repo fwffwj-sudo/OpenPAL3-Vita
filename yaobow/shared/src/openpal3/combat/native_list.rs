@@ -232,21 +232,20 @@ impl List {
                         uses: r.uses,
                         group: matches!(def.target_mode, 2 | 4),
                         mask,
-                        // The spell book paints the catalog's resource check.
+                        // 0x4f91b0 and 0x4f9390 paint the catalog's resource check.
                         // Targets and effect timing gate selection separately.
-                        enabled: if skill { selectable } else { r.enabled },
+                        enabled: r.enabled,
                         selectable,
                     }
                 })
                 .collect()
         };
         let mut c = native::hud_canvas(ui);
-        let col = (0..source).filter(|&s| battle.actor(s).is_some()).count();
-        // Only the spell book stays above the first portrait for every caster.
-        let left = if group == "magic" {
-            2.
-        } else {
+        let left = if item {
+            let col = (0..source).filter(|&s| battle.actor(s).is_some()).count();
             6. + native::column(col)
+        } else {
+            2.
         };
         c.origin = c.pos(left, -panel.size[1] - 17.);
         c.origin[0] = c.origin[0].min(ui.io().display_size[0] - panel.size[0] * c.scale);
@@ -295,7 +294,9 @@ impl List {
                 Err(e) => log::warn!("PAL3 {group} {} rejected: {e:?}", row.id),
             }
         }
-        if let Some(slot) = list.focus.and_then(|f| f.target).filter(|&s| s != source) {
+        if (!skill || list.highlight)
+            && let Some(slot) = list.focus.and_then(|f| f.target).filter(|&s| s != source)
+        {
             host.command_ui()
                 .actor_marker(ui, host.commands(), host.arena(), slot);
         }
@@ -378,11 +379,19 @@ impl Panel<'_> {
             };
         }
         for (i, row) in self.visible(tab, list.offset).enumerate() {
-            if c.hit(ui, 30., TOP + i as f32 * PITCH, bar_x - 30., PITCH) {
+            if self.group == "skill" {
+                // The six cells in SkillPanel start just below the printed
+                // heading. Keep the last cell clear of the description.
+                let edges = [78., 98., 117., 136., 155., 175., 194.];
+                if c.hit(ui, 29., edges[i] + 1., 194., edges[i + 1] - edges[i] - 1.) {
+                    hit = Some(Hit::Row(row.id));
+                }
+            } else if c.hit(ui, 30., TOP + i as f32 * PITCH, bar_x - 30., PITCH) {
                 hit = Some(Hit::Row(row.id));
             }
         }
         if !self.inside(ui)
+            && (self.group != "skill" || list.highlight)
             && let Some(choice) = list.focus
             && let Some(row) = self
                 .rows
@@ -432,6 +441,27 @@ impl Panel<'_> {
                 click = Some(start);
             }
         }
+        if self.group == "skill" && !first && (pad.page != 0 || step != 0) {
+            // One page of six skills. Move one usable row, independent of
+            // how many targets the previous skill offered.
+            let direction = if pad.page != 0 {
+                pad.page
+            } else {
+                step.signum()
+            };
+            let rows = self
+                .visible(tab, 0)
+                .filter(|r| r.selectable)
+                .collect::<Vec<_>>();
+            let old = prev.and_then(|v| rows.iter().position(|r| r.id == v.id));
+            let index = old.map_or(0, |i| {
+                (i as i32 + direction).rem_euclid(rows.len() as i32) as usize
+            });
+            list.focus = rows.get(index).and_then(|row| row.choices().next());
+            list.highlight = true;
+            list.pressed = None;
+            return None;
+        }
         let mut next = tab;
         if let Some(Hit::Tab(i)) = click {
             next = i;
@@ -480,6 +510,9 @@ impl Panel<'_> {
         let old = prev.and_then(|v| choices.iter().position(|&c| c == v));
         list.focus = if changed || choices.is_empty() {
             choices.first().copied()
+        } else if self.group == "skill" && old.is_none() && pad.target_step == 0 && !pad.confirm {
+            // Leaving a disabled row must not silently arm the first skill.
+            None
         } else {
             let index =
                 (old.unwrap_or(0) as i32 + pad.target_step).rem_euclid(choices.len() as i32);
@@ -490,7 +523,7 @@ impl Panel<'_> {
             && (ui.io().mouse_delta != [0., 0.]
                 || ui.is_mouse_clicked(Left)
                 || click.is_some()
-                || (self.group == "magic" && prev.is_none()))
+                || (self.group != "item" && prev.is_none()))
         {
             match hit {
                 Some(Hit::Row(id)) if list.focus.is_none_or(|f| f.id != id) => {
@@ -503,15 +536,27 @@ impl Panel<'_> {
         if (changed && !drag) || pad.target_step != 0 {
             list.pressed = None;
         }
-        if changed {
+        if changed || (self.group == "skill" && list.focus.is_none()) {
             list.highlight = false;
-        } else if pad.target_step != 0 || matches!(hit, Some(Hit::Row(_) | Hit::Actor(_))) {
+        } else if pad.target_step != 0
+            || (matches!(hit, Some(Hit::Row(_) | Hit::Actor(_)))
+                && (self.group != "skill"
+                    || ui.io().mouse_delta != [0., 0.]
+                    || ui.is_mouse_clicked(Left)))
+        {
+            // The wheel button may be directly over row one. A stationary
+            // cursor after opening is not a hover change.
             list.highlight = true;
+        }
+        if self.group == "skill" && !list.highlight && pad.confirm && !changed {
+            // Show the current row and its target before accepting a pad order.
+            list.highlight = true;
+            return None;
         }
         let confirm = old.is_some()
             && prev == list.focus
             && pad.confirm
-            && (self.group != "magic" || (!ui.is_mouse_down(Left) && !ui.is_mouse_released(Left)));
+            && (self.group == "item" || (!ui.is_mouse_down(Left) && !ui.is_mouse_released(Left)));
         list.focus.filter(|&focus| {
             !changed
                 && pad.target_step == 0
@@ -580,7 +625,7 @@ impl Panel<'_> {
         }
         // Match a 14px CJK advance on the PC grid. Keep the larger face at
         // handheld resolutions rather than thickening a ten-pixel glyph.
-        let bold = group == "magic" && c.scale >= 0.9;
+        let bold = !item && c.scale >= 0.9;
         let font = ListFont {
             size: if bold {
                 (14. * ui.current_font_size() / ui.calc_text_size("水")[0].max(1.)).clamp(14., 17.)
@@ -593,7 +638,7 @@ impl Panel<'_> {
             let y = TOP + PITCH * i as f32;
             let selected = list.focus.is_some_and(|f| f.id == row.id);
             if selected
-                && (group != "magic" || list.highlight)
+                && (item || list.highlight)
                 && let Some(pic) = tile(assets, "control/itemlist/selpic")
             {
                 pic.paint(
@@ -604,25 +649,36 @@ impl Panel<'_> {
             }
             let ink = if row.enabled { 0xff060403 } else { 0xff706763 };
             let cost = row.amount.to_string();
-            if item || skill {
+            if item {
                 font.text(ui, c, 48., y, 130., row.name, ink);
                 font.text(ui, c, 197., y, 26., &cost, ink);
             } else {
                 let width = |s: &str| ui.calc_text_size(s)[0] * font.size / ui.current_font_size();
                 let cost_width = width(&cost).clamp(1., 33.);
-                let progress = rank_uses(row.rank, row.uses);
-                let progress_width = width(&progress).clamp(1., 55.);
-                font.text(ui, c, 49., y, 75., row.name, ink);
-                font.text(ui, c, 159. - cost_width, y, cost_width + 1., &cost, ink);
+                let (name_width, cost_right) = if skill { (128., 219.) } else { (75., 159.) };
+                font.text(ui, c, 49., y, name_width, row.name, ink);
                 font.text(
                     ui,
                     c,
-                    196. - progress_width * 0.5,
+                    cost_right - cost_width,
                     y,
-                    progress_width + 1.,
-                    &progress,
+                    cost_width + 1.,
+                    &cost,
                     ink,
                 );
+                if !skill {
+                    let progress = rank_uses(row.rank, row.uses);
+                    let progress_width = width(&progress).clamp(1., 55.);
+                    font.text(
+                        ui,
+                        c,
+                        196. - progress_width * 0.5,
+                        y,
+                        progress_width + 1.,
+                        &progress,
+                        ink,
+                    );
+                }
             }
             if selected
                 || (list.focus.is_none()
@@ -630,8 +686,9 @@ impl Panel<'_> {
                         || (i == 0 && !matches!(hit, Some(Hit::Row(_))))))
             {
                 let hint = short_hint(row.description);
-                if group == "magic" {
-                    font.text(ui, c, 48., bottom + 1., 193., hint, 0xff364a51);
+                if !item {
+                    let width = if skill { 175. } else { 193. };
+                    font.text(ui, c, 48., bottom + 1., width, hint, 0xff364a51);
                 } else {
                     font.text(ui, c, 44., bottom + 1., bar_x - 36., hint, 0xff060403);
                 }

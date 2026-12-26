@@ -139,9 +139,7 @@ impl BattleUi {
         // offset toward the front of the stance. Keep selection reticles
         // and their hit tests unchanged outside this page.
         let marker_scale = match self.selection {
-            Selection::Tactics(_) | Selection::PartyAction { skill: false }
-                if self.source == Some(slot) =>
-            {
+            Selection::Tactics(_) | Selection::PartyAction { .. } if self.source == Some(slot) => {
                 let height = (feet[1] - y).abs().min(200. * scale);
                 x = (x - height * 0.14).max(20. * scale);
                 if matches!(self.selection, Selection::Tactics(_)) {
