@@ -84,7 +84,7 @@ pub struct PresentationHostStep {
 }
 
 #[cfg(test)]
-mod lineup_tests;
+pub(super) mod lineup_tests;
 
 #[cfg(test)]
 mod tests {

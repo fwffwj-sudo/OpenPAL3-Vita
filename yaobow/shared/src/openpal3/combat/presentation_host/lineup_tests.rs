@@ -139,44 +139,71 @@ fn view(arena: &BattleArena) -> Mat44 {
     )
 }
 
+pub(in crate::openpal3::combat) fn hud_context(w: f32) -> (imgui::Context, RgbaImage) {
+    let mut ctx = imgui::Context::create();
+    ctx.set_ini_filename(None);
+    let vita = w == 960.;
+    let face = if vita {
+        std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../radiance/radiance-assets/src/embed/fonts/LXGWNeoXiHeiScreen.ttf"
+        ))
+        .unwrap()
+    } else {
+        crate::load_game_font(
+            crate::GameType::PAL3,
+            &std::env::var("PAL3_ASSET_PATH").unwrap(),
+        )
+        .unwrap()
+    };
+    let mut config = imgui::FontConfig {
+        glyph_ranges: imgui::FontGlyphRanges::chinese_full(),
+        ..Default::default()
+    };
+    if vita {
+        ctx.fonts().tex_desired_width = 2048;
+        ctx.fonts()
+            .flags
+            .insert(imgui::FontAtlasFlags::NO_POWER_OF_TWO_HEIGHT);
+        config.oversample_h = 1;
+    }
+    ctx.fonts().add_font(&[imgui::FontSource::TtfData {
+        data: &face,
+        size_pixels: if vita { 18. } else { 20. },
+        config: Some(config),
+    }]);
+    let font = ctx.fonts().build_rgba32_texture();
+    let font = RgbaImage::from_raw(font.width, font.height, font.data.to_vec()).unwrap();
+    (ctx, font)
+}
+
+pub(in crate::openpal3::combat) fn spell_ship(
+    aspect: f32,
+) -> (
+    Box<BattlePresentationHost>,
+    std::rc::Rc<crate::openpal3::asset_manager::AssetManager>,
+) {
+    let host = ship(aspect, 3);
+    host.arena.frame_formation(true);
+    let assets = host.trial_assets.as_ref().unwrap().clone();
+    (host, assets)
+}
+
+pub(in crate::openpal3::combat) fn queued_spell(
+    host: &BattlePresentationHost,
+    slot: usize,
+) -> Option<(u32, super::super::magic::SpellTargets)> {
+    let id = host.queued[slot]?;
+    let (source, spell) = host.commands.spell_action(id).unwrap();
+    assert_eq!(slot, source);
+    Some((spell, host.commands.spell_targets(id).unwrap()))
+}
+
 #[test]
 #[ignore = "uses local PAL3_ASSET_PATH and the real z05 arena"]
 fn shipped_ai_third_actor_on_ship() {
     for [w, h] in [[1280., 768.], [960., 544.]] {
-        let mut ctx = imgui::Context::create();
-        ctx.set_ini_filename(None);
-        let vita = w == 960.;
-        let face = if vita {
-            std::fs::read(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../radiance/radiance-assets/src/embed/fonts/LXGWNeoXiHeiScreen.ttf"
-            ))
-            .unwrap()
-        } else {
-            crate::load_game_font(
-                crate::GameType::PAL3,
-                &std::env::var("PAL3_ASSET_PATH").unwrap(),
-            )
-            .unwrap()
-        };
-        let mut config = imgui::FontConfig {
-            glyph_ranges: imgui::FontGlyphRanges::chinese_full(),
-            ..Default::default()
-        };
-        if vita {
-            ctx.fonts().tex_desired_width = 2048;
-            ctx.fonts()
-                .flags
-                .insert(imgui::FontAtlasFlags::NO_POWER_OF_TWO_HEIGHT);
-            config.oversample_h = 1;
-        }
-        ctx.fonts().add_font(&[imgui::FontSource::TtfData {
-            data: &face,
-            size_pixels: if vita { 18. } else { 20. },
-            config: Some(config),
-        }]);
-        let font = ctx.fonts().build_rgba32_texture();
-        let font = RgbaImage::from_raw(font.width, font.height, font.data.to_vec()).unwrap();
+        let (mut ctx, font) = hud_context(w);
         let mut host = ship(w / h, 3);
         let entry = *host.arena.scene.camera().transform().matrix().floats();
         host.arena.frame_formation(true);
@@ -420,7 +447,12 @@ fn shipped_lineup_camera_and_hud() {
 // Replay the loaded scene's geometry with its real view-projection matrix.
 // Match VitaGL lightmap culling and reject fragments before the near plane.
 // Triangles crossing the eye are skipped, not geometrically clipped.
-fn render(arena: &BattleArena, w: u32, h: u32, expected_additive: usize) -> RgbaImage {
+pub(in crate::openpal3::combat) fn render(
+    arena: &BattleArena,
+    w: u32,
+    h: u32,
+    expected_additive: usize,
+) -> RgbaImage {
     let mut dst = RgbaImage::from_pixel(w, h, Rgba([38, 55, 57, 255]));
     let mut depth = vec![0.; (w * h) as usize];
     let mut additive = 0;
