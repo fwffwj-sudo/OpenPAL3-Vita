@@ -302,6 +302,21 @@ impl ScnScene {
                 SceneRoles::bind(self.scene.root_entities(), &self.scn_file.roles),
                 self.nav.layer_count(),
             );
+            // Both keepers start hidden. Q01/1508 activates just one on entry
+            // and on load. Beta 63 saves can have both standing at this desk.
+            if self.name().eq_ignore_ascii_case("Q01")
+                && self.sub_name().eq_ignore_ascii_case("xn01")
+            {
+                for keeper in self.scn_file.roles.iter().filter(|role| {
+                    matches!(role.sce_proc_id, 1415 | 1801) && role.flag_0x54 as u8 == 0
+                }) {
+                    if let Some(entity) = self.get_role_entity(i32::from(keeper.index))
+                        && let Some(role) = RoleController::get_role_controller(entity)
+                    {
+                        role.inner::<RoleController>().set_active(false);
+                    }
+                }
+            }
         }
     }
 
@@ -3104,8 +3119,24 @@ impl ScnScene {
 
     pub fn test_role_trigger(&self, coord: &Vec3, exclude_role: i32) -> Option<u32> {
         const D: f32 = 100.;
+        // On the customer side of the Xiaoyao Inn desk the centre of the
+        // first walkable row is already ~110 units from the keeper. Allow
+        // twelve NAV cells in front, but never reach around the side wall.
+        const DESK_REACH: f32 = 144.;
+        const DESK_HALF_WIDTH: f32 = 72.;
+        let inn = self.asset_mgr.game() == crate::GameType::PAL3
+            && self.name().eq_ignore_ascii_case("Q01")
+            && (self.sub_name().eq_ignore_ascii_case("xn01")
+                || self.sub_name().eq_ignore_ascii_case("xn01a"));
         let excluded = format!("ROLE_{exclude_role}");
-        let player_layer = self.mechanism_player.borrow().as_ref().map(|(_, layer)| *layer);
+        let player = self.mechanism_player.borrow();
+        let player_layer = player.as_ref().map(|(_, layer)| *layer);
+        // At the centre of the desk a guest on the right is closer than
+        // the keeper. Only give the keeper priority when facing the desk
+        // (-Z) in the central three cells. Turning right picks the guest.
+        let facing_desk = inn && player.as_ref().is_some_and(|(entity, _)| {
+            entity.transform().borrow().matrix()[2][2] >= std::f32::consts::FRAC_1_SQRT_2
+        });
         self.scene
             .entities()
             .iter()
@@ -3114,14 +3145,22 @@ impl ScnScene {
                 let controller = RoleController::get_role_controller(role.clone())?;
                 let controller = controller.inner::<RoleController>();
                 let proc_id = controller.proc_id();
-                let distance = Vec3::sub(coord, &role.transform().borrow().position()).norm2();
+                let offset = Vec3::sub(coord, &role.transform().borrow().position());
+                let distance = offset.norm2();
+                let across_desk = inn
+                    && matches!(proc_id, 1415 | 1801)
+                    && offset.z > 0.
+                    && offset.x.abs() <= DESK_HALF_WIDTH
+                    && offset.y.abs() <= 45.
+                    && distance <= DESK_REACH * DESK_REACH;
+                let aimed = across_desk && facing_desk && offset.x.abs() <= 18.;
                 (proc_id > 0
                     && player_layer.is_none_or(|layer| layer == controller.nav_layer())
-                    && distance < D * D)
-                    .then_some((distance, proc_id as u32))
+                    && (distance < D * D || across_desk))
+                    .then_some((aimed, distance, proc_id as u32))
             })
-            .min_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, proc_id)| proc_id)
+            .min_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.total_cmp(&b.1)))
+            .map(|(_, _, proc_id)| proc_id)
     }
 
     pub(crate) fn detect_warehouse_guard(&self, layer: usize, position: &Vec3) -> Option<u8> {

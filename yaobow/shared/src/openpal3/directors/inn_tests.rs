@@ -1,0 +1,188 @@
+//! Walk to the Xiaoyao Inn desk and talk through the normal field button.
+use super::*;
+
+fn confirm(route: &Route) {
+    route.input.borrow().tap(Key::GamePadEast);
+    route.tick(1. / 30.);
+    route.input.borrow().end_frame();
+    route.tick(1. / 30.);
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_xiaoyao_inn_uses_the_active_keeper_and_returns_control() {
+    with_scene_assets(|assets, ui| {
+        for (block, story, keeper, entry, chat) in [
+            ("xn01", 10600, 12, 1415, 1416),
+            ("xn01", 121200, 11, 1801, 1802),
+            ("xn01a", 10600, 13, 1415, 1416),
+        ] {
+            let slot = TestSlot::new();
+            let mut seed = PersistentState::new("OpenPAL3".into());
+            seed.set_global(i16::MIN, story);
+            seed.add_money(100);
+            let street = block == "xn01" && story == 10600;
+            if street {
+                seed.set_scene_name("Q01".into(), "x".into());
+                seed.set_position(Vec3::new(196., 0., -299.));
+            } else {
+                seed.set_scene_name("Q01".into(), block.into());
+                seed.set_position(Vec3::new(-5., -0.4, 130.));
+            }
+            seed.set_nav_layer(0);
+            seed.save_to_path(&slot.0.join("Save/1.json")).unwrap();
+            let calls = Entrances::default();
+            let load = || {
+                Route::load_with_audio(
+                    slot.app(), assets, ui, "wg005", Default::default(), calls.clone(),
+                )
+            };
+            let route = load();
+            if street {
+                route.walk((236, 45));
+                assert!(calls.0.borrow().contains(&207));
+            }
+            let component = route.manager.scn_scene().unwrap();
+            let scene = component.inner::<ScnScene>();
+            assert_eq!(scene.sub_name(), block);
+            let npc = scene.get_role_entity(keeper).unwrap();
+            assert!(npc.visible());
+            if block == "xn01" {
+                let inactive = if keeper == 12 { 11 } else { 12 };
+                assert!(!scene.get_role_entity(inactive).unwrap().visible());
+            }
+            let target = npc.transform().borrow().position();
+            route.walk((28, 19));
+            let stand = route.director.controlled_role_position().unwrap();
+            let distance = Vec3::sub(&stand, &target).norm();
+            eprintln!("{block} story {story}, distance {distance}, {entry} -> {chat}");
+            assert!(distance > 100.);
+            assert_eq!(scene.test_role_trigger(&stand, keeper), None);
+            let player = scene.get_role_entity(0).unwrap();
+            scene.set_mechanism_player(Some((player.clone(), 1)));
+            assert_eq!(scene.test_role_trigger(&stand, 0), None);
+            scene.set_mechanism_player(Some((player, 0)));
+            let probe = |x, z| scene.test_role_trigger(&scene.nav_coord_to_scene_coord(0, x, z), 0);
+            assert_ne!(probe(18.5, 10.5), Some(entry)); // across the side wall
+            assert_ne!(probe(28.5, 23.5), Some(entry)); // too far away
+            if block == "xn01" {
+                assert_eq!(probe(31.5, 19.5), Some(1261)); // nearer guest
+            }
+            for row in [19, 21] {
+                if row != 19 {
+                    route.walk((28, row));
+                }
+                calls.0.borrow_mut().clear();
+                confirm(&route);
+                assert_eq!(&*calls.0.borrow(), &[entry, chat]);
+                let vm = route.director.sce_vm();
+                assert!(vm.is_busy());
+                assert_eq!(vm.state().context().current_proc_id(), Some(chat));
+                // The wait must be on a real Dlg in the selected procedure.
+                let (pc, waits, _) = vm.script_progress();
+                assert_eq!(waits, 1);
+                assert!(matches!(
+                    (chat, pc),
+                    (1416, Some(169 | 278)) | (1802, Some(3713))
+                ));
+                drop(vm);
+                confirm(&route);
+                route.settle();
+                assert_eq!(&*calls.0.borrow(), &[entry, chat]);
+            }
+            {
+                let vm = route.director.sce_vm();
+                assert!(vm.global_state().adv_input_enabled());
+                let saved = vm.global_state().persistent_state();
+                assert_eq!(saved.money(), 100);
+                assert_eq!(saved.get_global(i16::MIN), Some(story));
+            }
+            if block == "xn01" {
+                // At the middle of the counter the guest to the right is
+                // actually closer. Face the counter, then turn to the guest.
+                route.walk((29, 19));
+                let selected = || {
+                    let here = route.director.controlled_role_position().unwrap();
+                    scene.test_role_trigger(&here, 0)
+                };
+                assert_eq!(selected(), Some(entry));
+                route.step_toward(1., 0., 1.);
+                assert_eq!(selected(), Some(1261));
+                route.walk((28, 21));
+            }
+            if street {
+                // Emulate a Beta 63 indoor slot with both keepers visible.
+                let other = scene.get_role_entity(11).unwrap();
+                RoleController::get_role_controller(other)
+                    .unwrap()
+                    .inner::<RoleController>()
+                    .set_active(true);
+                route.save();
+                let restored = load();
+                let component = restored.manager.scn_scene().unwrap();
+                let scene = component.inner::<ScnScene>();
+                assert!(!scene.get_role_entity(11).unwrap().visible());
+                calls.0.borrow_mut().clear();
+                confirm(&restored);
+                assert_eq!(&*calls.0.borrow(), &[entry, chat]);
+                confirm(&restored);
+                restored.settle();
+            }
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_xiaoyao_inn_li_lan_story_respects_both_glove_choices() {
+    with_scene_assets(|assets, ui| {
+        for give in [false, true] {
+            let slot = TestSlot::new();
+            let mut seed = PersistentState::new("OpenPAL3".into());
+            seed.set_scene_name("Q01".into(), "xn01".into());
+            seed.set_position(Vec3::new(84., -0.4, -8.));
+            seed.set_global(i16::MIN, 121200);
+            seed.set_global(-32763, 0);
+            assert!(seed.grant_world_item(8130, &assets.stats_data()));
+            seed.save_to_path(&slot.0.join("Save/1.json")).unwrap();
+            let calls = Entrances::default();
+            let route = Route::load_with_audio(
+                slot.app(), assets, ui, "wg005", Default::default(), calls.clone(),
+            );
+            calls.0.borrow_mut().clear();
+            confirm(&route);
+            assert_eq!(&*calls.0.borrow(), &[1801, 1802]);
+            let mut chose = false;
+            for tick in 0..1800 {
+                if !route.director.sce_vm().is_busy() {
+                    break;
+                }
+                // Q01/1802 DlgTime at 1291. Wait for release before choosing
+                // silence (first row) or taking out the gloves (second row).
+                let (pc, waits, _) = route.director.sce_vm().script_progress();
+                if !chose && pc == Some(1314) && waits == 1 {
+                    route.tick(1. / 30.);
+                    if give {
+                        route.input.borrow().tap(Key::GamePadDPadDown);
+                        route.tick(1. / 30.);
+                        route.input.borrow().end_frame();
+                    }
+                    confirm(&route);
+                    chose = true;
+                } else if tick % 6 == 0 {
+                    confirm(&route);
+                } else {
+                    route.tick(1. / 30.);
+                }
+            }
+            route.settle();
+            let vm = route.director.sce_vm();
+            let saved = vm.global_state().persistent_state();
+            assert!(chose);
+            assert_eq!(saved.get_global(-32763), Some(if give { 2 } else { 1 }));
+            assert_eq!(saved.inventory().contains(8130), !give);
+            assert_eq!(saved.get_global(i16::MIN), Some(121200));
+            assert_eq!(&*calls.0.borrow(), &[1801, 1802]);
+        }
+    });
+}

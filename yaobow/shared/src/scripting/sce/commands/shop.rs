@@ -1,12 +1,13 @@
 mod art;
 pub(super) use art::TradeArt;
 mod deal;
+pub(super) use deal::DealConfig;
 mod ledger;
 #[cfg(test)]
 mod tests;
 
 use self::deal::{
-    BargainOutcome, DealCart, DealConfig, DealOfferAfter, DealOfferDialogue, DealOfferResult,
+    BargainOutcome, DealCart, DealOfferAfter, DealOfferDialogue, DealOfferResult,
     DealRng,
 };
 use crate::{
