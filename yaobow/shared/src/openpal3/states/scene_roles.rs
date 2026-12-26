@@ -25,6 +25,10 @@ struct Pose {
     layer: usize,
     facing_degrees: f32,
     procedure: i32,
+    // Position and heading do not identify the next waypoint on a
+    // looping or reversing guard patrol.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    guard_patrol: Option<(usize, bool)>,
 }
 
 // Read the actual controller at save time, even mid-command or before the
@@ -37,6 +41,7 @@ enum Role {
         id: u8,
         entity: ComRc<IEntity>,
         controller: ComRc<IRoleController>,
+        guard: bool,
     },
 }
 
@@ -88,6 +93,7 @@ impl Role {
                 id,
                 entity,
                 controller,
+                guard,
             } => {
                 let role = controller.inner::<RoleController>();
                 let transform = entity.transform();
@@ -99,6 +105,7 @@ impl Role {
                     layer: role.nav_layer(),
                     facing_degrees: facing(&transform).unwrap_or(0.),
                     procedure: role.proc_id(),
+                    guard_patrol: if *guard { role.patrol_progress() } else { None },
                 }
             }
         }
@@ -113,7 +120,7 @@ impl Role {
 
     fn apply(&self, pose: Pose, max_layer: usize) {
         let Self::Live {
-            entity, controller, ..
+            entity, controller, guard, ..
         } = self
         else {
             return;
@@ -124,6 +131,9 @@ impl Role {
         }
         role.set_nav_layer(pose.layer.min(max_layer));
         role.set_proc_id(pose.procedure);
+        if *guard && let Some(progress) = pose.guard_patrol {
+            role.restore_patrol_progress(progress);
+        }
         let transform = entity.transform();
         let mut transform = transform.borrow_mut();
         transform.set_position(&pose.position);
@@ -133,6 +143,10 @@ impl Role {
 
 impl SceneRoles {
     pub(crate) fn bind(entities: Vec<ComRc<IEntity>>, source: &[ScnRole]) -> Self {
+        let mut guards = [false; 256];
+        for role in source.iter().filter(|r| r.is_warehouse_patrol()) {
+            guards[usize::from(role.index)] = true;
+        }
         let mut by_id = entities
             .into_iter()
             .filter_map(|entity| {
@@ -144,6 +158,7 @@ impl SceneRoles {
                         id,
                         entity,
                         controller,
+                        guard: guards[usize::from(id)],
                     },
                 ))
             })

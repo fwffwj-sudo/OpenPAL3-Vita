@@ -39,9 +39,10 @@ impl SceCommand for SceCommandStartHideFight {
         _delta_sec: f32,
     ) -> bool {
         if state.asset_mgr().game() == crate::GameType::PAL3 {
-            // 0x4072d0 starts mode 8. Crossing rooms keeps the timer unless
-            // the next procedure explicitly starts a new search.
-            state.global_state_mut().persistent_state_mut().hide_fight_elapsed = Some(0.);
+            // 0x4072d0 starts mode 8. Loading a save in Q09/fa reruns
+            // 1515, including this command. Only a new attempt starts at
+            // zero. Failure clears the previous timer before calling 1702.
+            state.global_state_mut().persistent_state_mut().hide_fight_elapsed.get_or_insert(0.);
         } else {
             state.call_proc(1701);
         }

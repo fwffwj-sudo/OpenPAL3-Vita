@@ -558,6 +558,17 @@ impl RoleController {
         *self.patrol_speed.borrow()
     }
 
+    pub(crate) fn patrol_progress(&self) -> Option<(usize, bool)> {
+        self.has_patrol().then(|| (*self.patrol_index.borrow(), *self.patrol_forward.borrow()))
+    }
+
+    pub(crate) fn restore_patrol_progress(&self, (index, forward): (usize, bool)) {
+        if self.has_patrol() && index < self.patrol_path.borrow().len() {
+            *self.patrol_index.borrow_mut() = index;
+            *self.patrol_forward.borrow_mut() = forward;
+        }
+    }
+
     /// Current patrol target waypoint, if any.
     pub fn patrol_target(&self) -> Option<Vec3> {
         let path = self.patrol_path.borrow();

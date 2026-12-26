@@ -210,7 +210,15 @@ impl AdventureDirector {
             p_state.set_scene_name(scene_name.clone(), sub_scene_name.to_owned());
         }
 
-        let show_loading = asset_mgr.game() == crate::GameType::PAL3;
+        let native_pal3 = asset_mgr.game() == crate::GameType::PAL3;
+        // Unlike Q09/fa, Q01's room initialization never starts the search.
+        // A legacy save after 1013 needs the missing timer to recognize
+        // the outfit, including one already in the inventory.
+        if native_pal3 && scene_name.eq_ignore_ascii_case("Q01")
+            && p_state.get_global(i16::MIN) == Some(30901)
+        {
+            p_state.hide_fight_elapsed.get_or_insert(0.);
+        }
         let global_state = GlobalState::new(
             asset_mgr.clone(),
             audio_engine.clone(),
@@ -250,11 +258,11 @@ impl AdventureDirector {
                 camera_rotation: 0.,
                 layer_switch_triggered: false,
                 hazard_cooldown: 0.,
-                pending_load: show_loading.then_some(SaveLoadPhase::Paint),
+                pending_load: native_pal3.then_some(SaveLoadPhase::Paint),
                 agent_bridge: None,
             }),
         };
-        if !show_loading {
+        if !native_pal3 {
             let mut props = director.props_mut();
             props.create_scene(false).ok()?;
             props.restore_scene();
