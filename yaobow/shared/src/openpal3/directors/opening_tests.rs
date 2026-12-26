@@ -677,3 +677,86 @@ fn parallel_entry_waits_belong_to_their_own_task() {
         );
     });
 }
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_opening_pose_handoff() {
+    use radiance::comdef::IEntity;
+
+    // Idle is installed during the controller callback. The newly queued
+    // mesh should still display its initial geometry at the end of this tick.
+    fn check_idle(entity: &ComRc<IEntity>, actor: &RoleController) -> f32 {
+        let expected = actor
+            .active_animation()
+            .inner::<AnimatedMeshComponent>()
+            .blend_morph_target(0.);
+        let rendering = entity.get_rendering_component().unwrap();
+        let objects = rendering.render_objects();
+        assert!(!expected.is_empty());
+        assert_eq!(objects.len(), expected.len());
+        let worst = std::cell::Cell::new(0_f32);
+        for (object, pose) in objects.iter().zip(expected) {
+            object.as_dyn().update_vertices(&|buffer| {
+                assert_eq!(pose.vertices.count(), buffer.count());
+                for i in 0..buffer.count() {
+                    let delta = Vec3::sub(
+                        buffer.position(i).unwrap(),
+                        pose.vertices.position(i).unwrap(),
+                    );
+                    assert!(delta.norm().is_finite());
+                    worst.set(worst.get().max(delta.norm()));
+                }
+            });
+        }
+        worst.get()
+    }
+
+    with_scene_assets(|assets, ui| {
+        for hz in [30, 60] {
+            for rapid in [true, false] {
+                ui.set_texture_resolver(Rc::new(RefCell::new(Images::default())));
+                let dt = 1. / hz as f32;
+                let (route, _panel) = enter_dialogue(assets, ui, dt);
+                let actors = [-1, 1].map(|role| {
+                    let entity = route
+                        .manager
+                        .get_resolved_role(route.director.sce_vm().state(), role)
+                        .unwrap();
+                    let controller = RoleController::get_role_controller(entity.clone()).unwrap();
+                    (entity, controller)
+                });
+                let mut previous = [String::new(), String::new()];
+                let mut checked = Vec::new();
+                for tick in 1..=hz * 12 {
+                    // Six taps per second vs. two isolated confirmations.
+                    let press = if rapid {
+                        tick % (hz / 6) == 2
+                    } else {
+                        tick == 3 * hz || tick == 6 * hz
+                    };
+                    tick_story(&route, dt, press.then_some(Key::GamePadEast));
+                    for (i, (entity, ctrl)) in actors.iter().enumerate() {
+                        let actor = ctrl.inner::<RoleController>();
+                        let name = actor.active_animation_name();
+                        let from = std::mem::replace(&mut previous[i], name.clone());
+                        if from.is_empty() || from == name || actor.state() != RoleState::Idle {
+                            continue;
+                        }
+                        let error = check_idle(entity, actor);
+                        let model = actor.model_name();
+                        eprintln!(
+                            "{hz} Hz rapid={rapid} tick={tick} {model}/{from}->{name} max={error}"
+                        );
+                        assert!(error < 0.001, "{model}/{from} overwrote {name} by {error}");
+                        checked.push((model, from));
+                    }
+                }
+                assert!(checked.contains(&("101".into(), "j02".into())));
+                assert!(checked.contains(&("101".into(), "j05".into())));
+                if rapid {
+                    assert!(checked.contains(&("104".into(), "j05".into())));
+                }
+            }
+        }
+    });
+}

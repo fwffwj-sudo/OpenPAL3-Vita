@@ -437,11 +437,15 @@ impl AnimatedMeshComponent {
     fn render(&self, timestamp: f32) {
         self.rendered_time.set(timestamp);
         self.animation_events.borrow_mut().tick_to(timestamp);
-        if self.entity.get_rendering_component().is_none() {
+        let Some(rc) = self.entity.get_rendering_component() else {
+            return;
+        };
+        // A controller can switch clips during the entity update. The new
+        // component loads immediately, but the previous mesh still gets its
+        // last callback before the queued replacement is committed.
+        if self.rendering.borrow().as_ptr() != Rc::as_ptr(&rc) {
             return;
         }
-
-        let rc = self.entity.get_rendering_component().unwrap();
         let objects = rc.render_objects();
         let sampler = self.props().vertex_sampler.clone();
         let looping = self.props().loop_playback;

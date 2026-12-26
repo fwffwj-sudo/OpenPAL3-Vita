@@ -879,6 +879,30 @@ pub(crate) mod actor_animation_tests {
     }
 
     #[test]
+    fn replaced_animation_cannot_write_the_new_clips_vertices() {
+        use crate::openpal3::scene::mechanism_tests::UnusedFactory;
+        use radiance::rendering::ShaderProgram;
+
+        let entity = CoreEntity::create("pose handoff".into(), true);
+        let clip = || alpha_clip(entity.clone(), Rc::new(UnusedFactory), ShaderProgram::Pal3Actor);
+        let old = clip();
+        let mesh = old.inner::<AnimatedMeshComponent>();
+        let sampled = Rc::new(Cell::new(false));
+        let flag = sampled.clone();
+        mesh.set_vertex_sampler(Rc::new(move |_, _, _, _| flag.set(true)));
+
+        // A preview can retain the previous rendering while the actor
+        // installs its new clip. Only the currently bound mesh may write.
+        let saved = entity.get_rendering_component().unwrap();
+        let _new_clip = clip();
+        mesh.on_updating(0.);
+        assert!(!sampled.get());
+        entity.set_rendering_component(Some(saved));
+        mesh.on_updating(0.);
+        assert!(sampled.get());
+    }
+
+    #[test]
     fn movement_uses_cached_idle_and_remembers_the_first_playable_clip_for_each_gait() {
         let factory = Rc::new(AlphaFactory::default());
         let assets = Rc::new(AssetManager::new(
