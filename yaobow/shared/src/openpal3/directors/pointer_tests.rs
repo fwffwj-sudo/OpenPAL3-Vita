@@ -128,6 +128,19 @@ fn shipped_pointer_inn_pad_walks_to_keeper_and_ignores_guest() {
             if route.director.sce_vm().is_busy() { break; }
         }
         for _ in 0..4 { frame(Sample::default()); }
+        assert_eq!(&*calls.0.borrow(), &[1415]);
+        let chat = [size[0] / 2., size[1] * 0.32 + 14.];
+        for _ in 0..90 {
+            if (pos[0] - chat[0]).hypot(pos[1] - chat[1]) < 1. { break; }
+            let stick = std::array::from_fn(|i| {
+                let delta = chat[i] - pos[i];
+                delta.signum() * (delta.abs() / (780. * DT)).sqrt().min(1.)
+            });
+            pos = frame(Sample { stick, ..Default::default() });
+        }
+        frame(Sample { circle: true, ..Default::default() });
+        assert_eq!(&*calls.0.borrow(), &[1415]);
+        for _ in 0..4 { frame(Sample::default()); }
         assert_eq!(&*calls.0.borrow(), &[1415, 1416], "{start:?} -> {last:?}, keeper {target:?}");
         assert!(route.director.sce_vm().is_busy());
         // The release that advances dialogue may not become a new ground order.
@@ -340,6 +353,10 @@ fn shipped_pointer_near_inn_blocked_press_and_specific_keeper() {
         click(&route, tap);
         route.tick(DT);
         route.tick(DT);
+        assert_eq!(&*calls.0.borrow(), &[1801]);
+        let [w, h] = context.context_mut().io().display_size;
+        click(&route, [w / 2., h * 0.32 + 14.]);
+        route.tick(DT);
         assert_eq!(&*calls.0.borrow(), &[1801, 1802]);
         assert!(Vec3::sub(&start, &route.director.controlled_role_position().unwrap()).norm() < 0.1);
     });
@@ -374,5 +391,63 @@ fn shipped_pointer_stops_on_bishan_layer_transition() {
         for _ in 0..12 { route.tick(DT); }
         assert_eq!(layer(), 1);
         assert!(Vec3::sub(&route.director.controlled_role_position().unwrap(), &landed).norm() < 0.1);
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
+fn shipped_pointer_pays_once_across_inn_scripts_and_short_records() {
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let calls = Entrances::default();
+        let route = load(&slot, assets, ui, "Q01", "xn01", Vec3::new(84., -0.4, -8.), calls.clone());
+        let [w, h] = ui.imgui_context().context_mut().io().display_size;
+        let wallet = || route.director.sce_vm().global_state().persistent_state().money();
+        // Keep the same test room and replace only the SCE program. No need
+        // to force each town through its map entrance or story prerequisites.
+        for (area, entry, welcome, goodbye) in [
+            ("Q01", 1415, 1418, 1420), ("Q01", 1801, 1421, 1423),
+            ("Q02", 1405, 1407, 1409), ("Q03", 1405, 1407, 1409),
+            ("Q06", 1407, 1409, 1411), ("Q07", 1404, 1406, 1408),
+            ("Q09", 1407, 1409, 1411), ("Q11", 1407, 1409, 1411),
+            ("Q12", 1403, 1405, 1407), ("Q13", 1407, 1411, 1413),
+            ("Q15", 1403, 1405, 1407), ("Q16", 1407, 1409, 1411),
+            ("T01", 1404, 0, 0), ("T02", 1404, 0, 0),
+        ] {
+            calls.0.borrow_mut().clear();
+            let funds = wallet();
+            {
+                let mut vm = route.director.sce_vm_mut();
+                vm.state_mut().context_mut().set_sce(Rc::new(assets.load_sce(area)), area.into());
+                vm.state_mut().global_state_mut().persistent_state_mut().add_money(150 - funds);
+                vm.call_proc(entry);
+            }
+            route.tick(DT);
+            route.tick(DT);
+            let y = h * 0.32;
+            let step = 24. * (h / 540.).clamp(1., 1.6);
+            click(&route, [w / 2., y + 1.5 * step]);
+            route.tick(DT);
+            assert_eq!(wallet(), 150, "{area}");
+            assert_eq!(&*calls.0.borrow(), &[entry]);
+            click(&route, [w / 2., y + 0.5 * step]);
+            route.tick(DT);
+            assert_eq!(wallet(), 100, "{area}");
+            for i in 0..360 {
+                if !route.director.sce_vm().is_busy() { break; }
+                if i % 10 == 0 {
+                    click(&route, [w / 2., y + 0.5 * step]);
+                } else {
+                    route.tick(DT);
+                }
+            }
+            assert!(!route.director.sce_vm().is_busy(), "{area}");
+            assert_eq!(wallet(), 100, "{area}");
+            if welcome == 0 {
+                assert_eq!(&*calls.0.borrow(), &[entry], "{area}");
+            } else {
+                assert_eq!(&*calls.0.borrow(), &[entry, welcome, goodbye], "{area}");
+            }
+        }
     });
 }

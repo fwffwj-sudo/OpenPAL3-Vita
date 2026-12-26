@@ -74,6 +74,9 @@ fn shipped_xiaoyao_inn_uses_the_active_keeper_and_returns_control() {
                 }
                 calls.0.borrow_mut().clear();
                 confirm(&route);
+                assert_eq!(&*calls.0.borrow(), &[entry]);
+                route.tick(1. / 30.);
+                confirm(&route);
                 assert_eq!(&*calls.0.borrow(), &[entry, chat]);
                 let vm = route.director.sce_vm();
                 assert!(vm.is_busy());
@@ -124,6 +127,9 @@ fn shipped_xiaoyao_inn_uses_the_active_keeper_and_returns_control() {
                 assert!(!scene.get_role_entity(11).unwrap().visible());
                 calls.0.borrow_mut().clear();
                 confirm(&restored);
+                assert_eq!(&*calls.0.borrow(), &[entry]);
+                restored.tick(1. / 30.);
+                confirm(&restored);
                 assert_eq!(&*calls.0.borrow(), &[entry, chat]);
                 confirm(&restored);
                 restored.settle();
@@ -150,6 +156,9 @@ fn shipped_xiaoyao_inn_li_lan_story_respects_both_glove_choices() {
                 slot.app(), assets, ui, "wg005", Default::default(), calls.clone(),
             );
             calls.0.borrow_mut().clear();
+            confirm(&route);
+            assert_eq!(&*calls.0.borrow(), &[1801]);
+            route.tick(1. / 30.);
             confirm(&route);
             assert_eq!(&*calls.0.borrow(), &[1801, 1802]);
             let mut chose = false;
@@ -183,6 +192,127 @@ fn shipped_xiaoyao_inn_li_lan_story_respects_both_glove_choices() {
             assert_eq!(saved.inventory().contains(8130), !give);
             assert_eq!(saved.get_global(i16::MIN), Some(121200));
             assert_eq!(&*calls.0.borrow(), &[1801, 1802]);
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_xiaoyao_inn_payment_is_once_and_ordered() {
+    with_scene_assets(|assets, ui| {
+        for (story, entry, welcome, refused, goodbye) in [
+            (10600, 1415, 1418, 1419, 1420),
+            (121200, 1801, 1421, 1422, 1423),
+        ] {
+            let slot = TestSlot::new();
+            let mut seed = PersistentState::new(slot.app().into());
+            seed.set_scene_name("Q01".into(), "xn01".into());
+            seed.set_position(Vec3::new(84., -0.4, -8.));
+            seed.set_global(i16::MIN, story);
+            seed.add_money(49);
+            seed.party_mut().set_in_team(1, true);
+            let data = assets.stats_data();
+            for id in 0..3 {
+                for (key, value) in [(0, 3), (1, 2), (2, 1)] {
+                    seed.stats_mut().set_script_resource(id, key, value);
+                }
+            }
+            seed.try_save(1).unwrap();
+            let calls = Entrances::default();
+            let route = Route::load_with_audio(
+                slot.app(), assets, ui, "wg005", Default::default(), calls.clone(),
+            );
+            let tick = || {
+                route.tick(1. / 30.);
+                route.input.borrow().end_frame();
+            };
+            let key = |key| {
+                route.input.borrow().tap(key);
+                tick();
+                tick();
+            };
+            let saved = || route.director.sce_vm().global_state().persistent_state().clone();
+            let before = saved();
+            let open = || {
+                calls.0.borrow_mut().clear();
+                route.input.borrow().press_down(Key::GamePadEast);
+                for _ in 0..5 { tick(); }
+                route.input.borrow().release(Key::GamePadEast);
+                tick();
+                tick();
+                assert_eq!(&*calls.0.borrow(), &[entry]);
+                assert!(route.director.sce_vm().is_busy());
+                assert!(!route.director.sce_vm().global_state().adv_input_enabled());
+            };
+            let offer = || {
+                open();
+                key(Key::GamePadDPadDown);
+                route.input.borrow().press_down(Key::GamePadEast);
+                for _ in 0..6 { tick(); }
+                route.input.borrow().release(Key::GamePadEast);
+                tick();
+                tick();
+                assert_eq!(&*calls.0.borrow(), &[entry]);
+                assert!(route.director.sce_vm().is_busy());
+            };
+            offer();
+            key(Key::GamePadSouth);
+            assert!(route.director.sce_vm().is_busy());
+            key(Key::GamePadSouth);
+            route.settle();
+            assert_eq!(&*calls.0.borrow(), &[entry]);
+            open();
+            key(Key::GamePadDPadUp);
+            key(Key::GamePadEast);
+            route.settle();
+            assert_eq!(&*calls.0.borrow(), &[entry]);
+            assert_eq!(saved().money(), 49);
+
+            offer();
+            key(Key::GamePadEast);
+            assert_eq!(&*calls.0.borrow(), &[entry, refused]);
+            key(Key::GamePadEast);
+            route.settle();
+            assert_eq!(saved().money(), 49);
+            assert_eq!(saved().battle_fields(), before.battle_fields());
+            route.director.sce_vm_mut().state_mut().global_state_mut().persistent_state_mut()
+                .add_money(1);
+
+            offer();
+            assert_eq!(saved().money(), 50);
+            route.input.borrow().press_down(Key::GamePadEast);
+            for _ in 0..6 { tick(); }
+            route.input.borrow().release(Key::GamePadEast);
+            tick();
+            assert_eq!(saved().money(), 0);
+            assert_eq!(&*calls.0.borrow(), &[entry, welcome]);
+            assert_eq!(saved().stats().character(0).unwrap().current().hp, 3);
+            key(Key::GamePadEast);
+            let mut dark = false;
+            for _ in 0..360 {
+                tick();
+                dark |= route.director.sce_vm().state().curtain() >= 0.99;
+                if calls.0.borrow().last() == Some(&goodbye) { break; }
+            }
+            assert!(dark);
+            assert_eq!(&*calls.0.borrow(), &[entry, welcome, goodbye]);
+            tick();
+            key(Key::GamePadEast);
+            route.settle();
+            let result = saved();
+            assert_eq!(result.money(), 0);
+            assert_eq!(result.get_global(i16::MIN), Some(story));
+            for id in [0, 1] {
+                let now = result.stats().character(id).unwrap().current();
+                let max = result.stats().attributes(id, &data).unwrap();
+                assert_eq!((now.hp, now.qi, now.mp), (max.hp, 2, max.mp));
+            }
+            assert_eq!(result.stats().character(2).unwrap().current(),
+                before.stats().character(2).unwrap().current());
+            assert!(route.director.sce_vm().global_state().adv_input_enabled());
+            result.try_save(1).unwrap();
+            let restored = PersistentState::try_load(slot.app(), 1).unwrap();
+            assert_eq!(restored.battle_fields(), result.battle_fields());
         }
     });
 }
