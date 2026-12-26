@@ -67,6 +67,8 @@ pub struct MenuState(
     magic_category: int = 0, magic_index: int = 0, sword_element: int = 0, book_category: int = 0,
     book_first: int = 0, book_selection: int = 0, book_line: int = 0,
     forge_page: int = 0, casting_spell: int = 0,
+    pad_back: bool = false, pad_confirm: bool = false, exit_yes: bool = false,
+    exit_pad: bool = false,
 ) {
     // Original 0x402a90: release-idle >100ms resets the cycle, not press duration.
     pub fn tick(self: &Self, now: int, down: bool) -> bool {
@@ -96,7 +98,19 @@ pub struct MenuState(
     }
 
     pub fn read_save_controls(self: &Self, input: &scripting_services.IInputService) {
-        if self.tab == 7 { self.browser.read_controls(input); }
+        if self.tab == 7 && !self.exit_confirmation {
+            self.pad_back = false; self.pad_confirm = false;
+            self.browser.read_controls(input);
+            return;
+        }
+        self.pad_back = save_load.pad_back(input);
+        self.pad_confirm = !self.pad_back && save_load.pad_confirm(input);
+        if self.exit_confirmation {
+            if input.key_pressed(49) || input.key_pressed(50) {
+                self.exit_pad = true;
+                self.exit_yes = input.key_pressed(49) && !input.key_pressed(50);
+            }
+        }
     }
 
     pub fn on_open(self: &Self, gameplay: &openpal3.IPal3MenuState) {
@@ -169,6 +183,16 @@ pub struct MenuState(
         let c = &Canvas(ui, atlas, rect.x, rect.y, s);
         let nx = (mx - rect.x) / s;
         let ny = (my - rect.y) / s;
+        if self.pad_back && self.tab != 7 {
+            self.held = -1;
+            if self.using_item != 0 || self.casting_spell != 0 {
+                self.cancel_item(); self.feedback = "";
+            } else if self.tab == 5 && gameplay.sword_value(7, false) != 0 {
+                if gameplay.sword_value(7, false) == 1 { gameplay.forge_cancel(); }
+                else { gameplay.forge_confirm(false); }
+                self.feedback = "";
+            } else { return false; }
+        }
         if ui.mouse_clicked(1) || (self.using_item != 0 && !has_item_target(gameplay, self.using_item)) {
             self.cancel_item(); self.held = -1; self.feedback = "";
         }
@@ -314,6 +338,7 @@ pub struct MenuState(
             };
             c.blit(ROOT + "System/ExitGame" + quit_variant + ".tga", 696.0, 456.0, 73.0, 75.0);
             if !modal && self.browser.confirmation == 0 && self.button(21, quit_over, press, release) {
+                self.exit_yes = false; self.exit_pad = false;
                 self.exit_confirmation = true;
             }
             self.audio.paint(ui, atlas, gameplay, mx, my, press, release, down,
@@ -343,16 +368,21 @@ pub struct MenuState(
         }
         if self.exit_confirmation {
             let prompt = &save_load.Canvas(ui, atlas, rect.x, rect.y, s);
-            save_load.paint_confirmation(prompt, nx, ny, down,
+            if press { self.exit_pad = false; }
+            let focus = self.exit_pad;
+            let px = if focus { if self.exit_yes { 310.0 } else { 475.0 } } else { nx };
+            save_load.paint_confirmation(prompt, px, if focus { 287.0 } else { ny }, down,
                 "退出游戏并返回主菜单？\n未保存的进度将丢失。");
-            if exiting && self.button(22, save_load.confirmation_yes(nx, ny), press, release) {
+            if exiting && !self.pad_back && ((self.pad_confirm && self.exit_yes)
+                || self.button(22, save_load.confirmation_yes(nx, ny), press, release)) {
                 self.audio.finish(gameplay);
                 if !gameplay.request_return_to_menu() {
                     self.exit_confirmation = false;
                     self.browser.feedback = "无法返回主菜单";
                 }
             }
-            if exiting && self.button(23, save_load.confirmation_no(nx, ny), press, release) {
+            if exiting && (self.pad_back || (self.pad_confirm && !self.exit_yes)
+                || self.button(23, save_load.confirmation_no(nx, ny), press, release)) {
                 self.exit_confirmation = false;
             }
         }
@@ -662,7 +692,7 @@ pub struct MenuState(
                 c.shade(18.0, 159.0, 642.0, 183.0);
                 self.forge_values(c, game, 185.0, true);
                 c.text(31.0, 232.0, "净化将消耗一颗龙精石和全部已选材料，是否确认？", true);
-                if self.menu_control(c, nx, ny, press, release, 626, 31.0, 280.0, 110.0, "确认净化") {
+                if self.pad_confirm || self.menu_control(c, nx, ny, press, release, 626, 31.0, 280.0, 110.0, "确认净化") {
                     let ok = game.forge_confirm(true);
                     game.play_item_menu_sound(ok);
                     self.feedback = if ok { "净化完成" } else { "装备或背包已变化，请重选" };
@@ -971,7 +1001,7 @@ pub struct MenuState(
             label = if enabled { if self.from_bag { "点击装备" } else { "点击卸下" } } else { "当前无法更换" };
         } else if self.using_item != 0 {
             enabled = true;
-            label = if self.native_targeting { "双击队员使用（右键取消）" } else { "点击队员使用（点击此处取消）" };
+            label = if self.native_targeting { "双击队员使用（×或右键取消）" } else { "点击队员使用（点击此处取消）" };
         } else {
             enabled = has_item_target(game, self.item);
             if enabled { label = if scope == 2 { "点击对全队使用" } else { "点击使用" }; }

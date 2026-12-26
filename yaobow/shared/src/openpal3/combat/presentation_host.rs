@@ -2399,7 +2399,10 @@ impl BattlePresentationHost {
         self.commands.restore_session(session);
     }
 
-    pub(super) fn poll_shortcuts(&mut self, ui: &imgui::Ui) {
+    pub(super) fn poll_shortcuts(&mut self, ui: &imgui::Ui, cancel_pressed: bool) {
+        if cancel_pressed {
+            self.ui.back(&self.commands);
+        }
         let levels = [imgui::Key::F5, imgui::Key::R, imgui::Key::F].map(|key| ui.is_key_down(key));
         self.ui.poll_shortcuts(
             &mut self.commands,

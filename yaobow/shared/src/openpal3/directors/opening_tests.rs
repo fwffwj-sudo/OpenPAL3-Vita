@@ -249,6 +249,41 @@ fn enter_dialogue(assets: &Rc<AssetManager>, ui: &Rc<UiManager>, dt: f32) -> (Ro
     panic!("Q01/1001 did not reach +609");
 }
 
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_dialogue_choice_waits_for_circle_after_cross() {
+    use crate::scripting::sce::{SceCommand, commands::SceCommandDlgSel};
+
+    with_scene_assets(|assets, ui| {
+        let dt = 1. / 30.;
+        let (route, _) = enter_dialogue(assets, ui, dt);
+        let choice = RefCell::new(SceCommandDlgSel::new(vec!["是".into(), "否".into()]));
+        let frame = |key| {
+            if let Some(key) = key {
+                route.input.borrow().tap(key);
+            }
+            let done = std::cell::Cell::new(false);
+            ui.update(dt, |frame| {
+                done.set(choice.borrow_mut().update(
+                    route.manager.clone(),
+                    frame,
+                    route.director.sce_vm_mut().state_mut(),
+                    dt,
+                ));
+            });
+            route.input.borrow().end_frame();
+            done.get()
+        };
+        assert!(!frame(Some(Key::GamePadEast)));
+        assert!(!frame(None));
+        assert!(!frame(Some(Key::GamePadDPadDown)));
+        assert!(!frame(Some(Key::GamePadSouth)));
+        assert!(frame(Some(Key::GamePadEast)));
+        let mut vm = route.director.sce_vm_mut();
+        assert_eq!(vm.state_mut().context_mut().current_proc_context_mut().get_dlgsel(), 1);
+    });
+}
+
 fn check_pair(route: &Route, images: &Images, hz: usize, tick: usize, marks: bool) {
     let vm = route.director.sce_vm();
     let slots = vm.state().emote_progress();
@@ -322,7 +357,7 @@ fn check_next_shot(route: &Route, panel: &Panel, hz: usize, early: bool) {
     let resume = if hz == 30 { 13 } else { 25 };
     let press = if early { 2 } else { 2 * hz };
     for age in 1..=hold.max(press) {
-        tick_story(route, dt, (age == press).then_some(Key::GamePadSouth));
+        tick_story(route, dt, (age == press).then_some(Key::GamePadEast));
         let waits = usize::from(age < hold) + usize::from(age < press);
         assert_eq!(
             route.director.sce_vm().task_progress(),
@@ -461,6 +496,8 @@ fn shipped_opening_emotes_share_a_frame_but_not_a_wait() {
                     check_line(&panel, true, dt);
                     assert_eq!(route.director.sce_vm().task_progress(), [(1001, 711, 1, 1)]);
                     tick_story(&route, dt, Some(Key::GamePadSouth));
+                    check_line(&panel, true, dt);
+                    tick_story(&route, dt, Some(Key::GamePadEast));
                     check_line(&panel, false, dt);
                     assert_eq!(route.director.sce_vm().task_progress(), [(1001, 711, 1, 0)]);
                     check_shot(&route, false);

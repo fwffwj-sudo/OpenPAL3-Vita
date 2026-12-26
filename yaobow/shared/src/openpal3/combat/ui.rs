@@ -279,11 +279,7 @@ impl BattleUi {
             self.cancel();
         }
         if ui.is_key_pressed_no_repeat(imgui::Key::Escape) {
-            if matches!(self.selection, Selection::Formation { .. }) {
-                self.close_formation(commands);
-            } else {
-                self.cancel();
-            }
+            self.back(commands);
         }
         if let Some(actor) = self.source.and_then(|slot| commands.battle().actor(slot)) {
             if (self.selection == Selection::Recovery && actor.item_sealed())
@@ -680,6 +676,14 @@ impl BattleUi {
         movement
     }
 
+    pub(super) fn back(&mut self, commands: &BattleCommands) {
+        if matches!(self.selection, Selection::Formation { .. }) {
+            self.close_formation(commands);
+        } else {
+            self.cancel();
+        }
+    }
+
     fn close_formation(&mut self, commands: &BattleCommands) {
         let (Some(source), Selection::Formation { before, .. }) = (self.source, self.selection)
         else {
@@ -864,7 +868,7 @@ mod tests {
         let mut ui = BattleUi::default();
         assert!(ui.select_source(&commands, 0));
         assert!(ui.choose_defend());
-        ui.cancel();
+        ui.back(&commands);
         assert_eq!(ui.apply_pending(&mut commands).unwrap(), None);
         assert!(commands.ready_actors().any(|slot| slot == 0));
     }

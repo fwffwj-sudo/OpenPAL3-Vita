@@ -57,13 +57,13 @@ mod comdef {
 
 struct TestHost(
     Option<ComRc<shared::openpal3::comdef::IPal3Service>>,
-    std::rc::Rc<std::cell::Cell<bool>>,
+    std::rc::Rc<std::cell::Cell<u64>>,
 );
-struct TestInput(std::rc::Rc<std::cell::Cell<bool>>);
+struct TestInput(std::rc::Rc<std::cell::Cell<u64>>);
 radiance_scripting::ComObject_InputService!(crate::TestInput);
 impl radiance_scripting::comdef::services::IInputServiceImpl for TestInput {
     fn key_pressed(&self, key: i32) -> bool {
-        key == 38 && self.0.get()
+        self.0.get() & (1 << key) != 0
     }
     fn key_down(&self, _: i32) -> bool {
         false
@@ -723,12 +723,12 @@ fn dream_routes_unlocked_movies_defers_player_creation_and_restores_cover_audio(
         pub fn thumb(index: int) -> string { dream.thumbnail(index) }
     "#).unwrap();
     let calls = std::rc::Rc::new(MovieCalls::default());
-    let escape = std::rc::Rc::new(std::cell::Cell::new(false));
+    let keys = std::rc::Rc::new(std::cell::Cell::new(0));
     let host_id = host.intern(ComRc::<
         yaobow_lib::comdef::yaobow_services::IYaobowHostContext,
     >::from_object(TestHost(
         Some(ComRc::from_object(TestPal3Service(calls.clone()))),
-        escape.clone(),
+        keys.clone(),
     )));
     let host_box = host
         .foreign_box("yaobow.comdef.yaobow_services.IYaobowHostContext", host_id)
@@ -779,6 +779,19 @@ fn dream_routes_unlocked_movies_defers_player_creation_and_restores_cover_audio(
             .unwrap()
     };
     let update = || host.call_void("update", vec![d.clone()]).unwrap();
+    let tap = |key: u32| {
+        keys.set(1 << key);
+        frame();
+        keys.set(0);
+    };
+    tap(50);
+    tap(43);
+    assert_eq!(value("mode"), Data::Int(1));
+    tap(43);
+    tap(44);
+    assert_eq!(value("mode"), Data::Int(1));
+    tap(44);
+    assert_eq!(value("mode"), Data::Int(0));
     host.call_void("open", vec![d.clone()]).unwrap();
     assert_eq!(value("mode"), Data::Int(2));
     assert_eq!(*calls.audio.borrow(), ["pause"]);
@@ -830,9 +843,9 @@ fn dream_routes_unlocked_movies_defers_player_creation_and_restores_cover_audio(
     frame();
     assert!(recorder.calls.borrow().iter().any(|c| matches!(c,
         UiCall::ImageRect { texture_com_id, x0,y0,x1,y1,.. } if *texture_com_id == -9876 && (*x0,*y0,*x1,*y1) == (480.,60.,1120.,540.))));
-    escape.set(true);
+    keys.set(1 << 38);
     frame();
-    escape.set(false);
+    keys.set(0);
     assert_eq!(value("movie"), Data::Int(0));
     assert_eq!(
         value("mode"),
@@ -885,6 +898,10 @@ fn save_browser_pages_to_slot_36_and_confirms_every_save_and_load() {
         import radiance;
         import shared.openpal3;
         import yaobow.openpal3.save_load;
+        import scripting_services;
+        pub fn controls(browser: &save_load.Browser, input: &scripting_services.IInputService) {
+            browser.read_controls(input);
+        }
         pub fn make(slots: &openpal3.IPal3SaveSlots) -> &save_load.Browser {
             let browser = save_load.make_browser();
             browser.begin(slots, false);
@@ -918,6 +935,12 @@ fn save_browser_pages_to_slot_36_and_confirms_every_save_and_load() {
     let browser = host
         .call_returning_data("make", vec![slots.clone()])
         .unwrap();
+    let keys = std::rc::Rc::new(std::cell::Cell::new(0));
+    let input_id = host.intern(ComRc::<radiance_scripting::comdef::services::IInputService>::from_object(
+        TestInput(keys.clone()),
+    ));
+    let input = host.foreign_box("radiance_scripting.comdef.services.IInputService", input_id).unwrap();
+    let _roots = [&browser, &slots, &ui, &atlas, &input].map(|v| host.root(v.clone()));
     let frame = |standalone: bool, x: f64, y: f64, press: bool, release: bool, down: bool| {
         recorder.calls.borrow_mut().clear();
         host.call_returning_data(
@@ -940,6 +963,53 @@ fn save_browser_pages_to_slot_36_and_confirms_every_save_and_load() {
         assert_eq!(frame(standalone, x, y, true, false, true), Data::Int(0));
         frame(standalone, x, y, false, true, false)
     };
+    let tap = |standalone, mask, expected_action, expected_prompt| {
+        keys.set(mask);
+        host.call_void("controls", vec![browser.clone(), input.clone()]).unwrap();
+        keys.set(0);
+        assert_eq!(frame(standalone, 0., 0., false, false, false), Data::Int(expected_action));
+        assert_eq!(host.call_returning_data("confirmation", vec![browser.clone()]).unwrap(),
+            Data::Int(expected_prompt));
+    };
+    let (circle, cross, left, right, down) = (1 << 43, 1 << 44, 1 << 49, 1 << 50, 1 << 48);
+    tap(true, circle, 0, 1);
+    assert!(recorder.calls.borrow().iter().any(|call| matches!(
+        call, UiCall::TextAt { s, .. } if s.contains("○确定  ×返回")
+    )));
+    tap(true, circle, 0, 0); // default No
+    assert!(recorder.calls.borrow().iter().any(|call| matches!(
+        call, UiCall::TextAt { s, .. } if s.contains("○确定  ×取消")
+    )));
+    tap(true, circle, 0, 1);
+    tap(true, left, 0, 1);
+    tap(true, cross, 0, 0);
+    tap(true, cross, -1, 0);
+    tap(true, circle, 0, 1);
+    tap(true, left, 0, 1);
+    tap(true, circle, 1, 0);
+    tap(true, down, 0, 0);
+    tap(true, circle, 0, 0); // damaged
+    tap(true, down, 0, 0);
+    tap(true, circle, 0, 0); // empty
+    host.call_void("saving", vec![browser.clone(), slots.clone()]).unwrap();
+    tap(false, circle, 0, 1);
+    tap(false, left, 0, 1);
+    tap(false, circle | cross, 0, 0);
+    tap(false, circle, 0, 1);
+    tap(false, left, 0, 1);
+    tap(false, circle, 1, 0); // overwrite
+    tap(false, down, 0, 0);
+    tap(false, down, 0, 0);
+    tap(false, circle, 0, 3);
+    tap(false, left, 0, 3);
+    tap(false, circle, 3, 0); // new save
+    tap(false, right, 0, 0);
+    tap(false, circle, 0, 0); // empty in load mode
+    tap(false, cross, -1, 0);
+    tap(true, 1 << 47, 0, 0);
+    tap(true, 1 << 47, 0, 0);
+    tap(true, 1 << 0, 0, 1); // Space
+    tap(true, 1 << 38, 0, 0); // Escape
     frame(true, 0.0, 0.0, false, false, false);
     assert!(
         recorder.calls.borrow().iter().any(|call| matches!(call,

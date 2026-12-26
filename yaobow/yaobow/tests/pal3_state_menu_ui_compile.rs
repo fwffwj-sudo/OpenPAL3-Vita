@@ -7,6 +7,7 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use crosscom::ComRc;
+use radiance::input::{Axis, AxisState, InputEngine, Key, KeyState, SyntheticInputBridge};
 use p7::interpreter::context::Data;
 use radiance_scripting::{
     ScriptHost,
@@ -650,6 +651,25 @@ fn system_audio_persists_on_release_not_during_drag() {
     std::fs::remove_file(path).unwrap();
 }
 
+struct IdleInput;
+
+impl InputEngine for IdleInput {
+    fn get_key_state(&self, _: Key) -> KeyState {
+        KeyState::default()
+    }
+    fn get_axis_state(&self, _: Axis) -> AxisState {
+        AxisState::default()
+    }
+}
+
+fn menu_pad(host: &ScriptHost) -> (Rc<RefCell<SyntheticInputBridge>>, Data) {
+    let pad = Rc::new(RefCell::new(SyntheticInputBridge::new(Rc::new(RefCell::new(IdleInput)))));
+    let service = radiance_scripting::services::input::InputService::create(pad.clone());
+    let id = host.intern(service);
+    let input = host.foreign_box("radiance_scripting.comdef.services.IInputService", id).unwrap();
+    (pad, input)
+}
+
 #[test]
 fn system_menu_keeps_slider_capture_and_requires_confirmation_to_return_to_menu() {
     let host = ScriptHost::new();
@@ -657,12 +677,14 @@ fn system_menu_keeps_slider_capture_and_requires_confirmation_to_return_to_menu(
     host.load_source(
         r#"
         import radiance;
+        import scripting_services;
         import shared.openpal3;
         import yaobow.openpal3.state_menu;
         pub fn make() -> &state_menu.MenuState { state_menu.make_menu() }
         pub fn frame(menu: &state_menu.MenuState, ui: &radiance.IUiHost,
             atlas: &openpal3.IPal3UiAtlas, game: &openpal3.IPal3MenuState,
-            x: float, y: float, press: bool, release: bool, down: bool) -> bool {
+            input: &scripting_services.IInputService, x: float, y: float, press: bool, release: bool, down: bool) -> bool {
+            menu.read_save_controls(input);
             menu.paint(ui, atlas, game, x, y, press, release, down)
         }
         "#,
@@ -677,6 +699,7 @@ fn system_menu_keeps_slider_capture_and_requires_confirmation_to_return_to_menu(
         Some(Rc::new(menu_data())),
         Arc::new(Pal3AudioMix::new(0.25, 0.75)),
     );
+    let (pad, input) = menu_pad(&host);
     let ui_id = host.intern(ui);
     let atlas_id = host.intern(ComRc::<IPal3UiAtlas>::from_object(TestAtlas));
     let game_id = host.intern(service.clone());
@@ -687,7 +710,9 @@ fn system_menu_keeps_slider_capture_and_requires_confirmation_to_return_to_menu(
             .unwrap(),
         host.foreign_box("shared.openpal3.comdef.IPal3MenuState", game_id)
             .unwrap(),
+        input,
     ];
+    let _roots: Vec<_> = inputs.iter().map(|v| host.root(v.clone())).collect();
     let frame = |x, y, press: bool, release: bool, down: bool| {
         recorder.calls.borrow_mut().clear();
         let mut args = inputs.clone();
@@ -709,7 +734,26 @@ fn system_menu_keeps_slider_capture_and_requires_confirmation_to_return_to_menu(
             .inner::<Pal3MenuState>()
             .take_requested_return_to_menu()
     };
+    let tap = |key| {
+        pad.borrow().tap(key);
+        let stay = frame(0., 0., false, false, false);
+        pad.borrow().end_frame();
+        stay
+    };
+    assert_eq!(tap(Key::GamePadSouth), Data::Int(0));
     click(1100.0, 570.0);
+    click(1130.0, 490.0);
+    assert_eq!(tap(Key::GamePadEast), Data::Int(1));
+    assert!(!requested_exit(), "default No");
+    click(1130.0, 490.0);
+    tap(Key::GamePadDPadLeft);
+    assert_eq!(tap(Key::GamePadSouth), Data::Int(1));
+    assert!(!requested_exit(), "cancel only dismisses the prompt");
+    click(1130.0, 490.0);
+    tap(Key::GamePadDPadLeft);
+    tap(Key::GamePadEast);
+    assert!(requested_exit());
+    tap(Key::GamePadSouth);
     frame(1108.0, 134.25, true, false, true);
     frame(1108.0, 270.75, false, false, true);
     assert_eq!(
@@ -1155,6 +1199,7 @@ fn native_inventory_second_click_targets_reuses_and_cancels_without_consuming_in
     host.load_source(
         r#"
         import radiance;
+        import scripting_services;
         import shared.openpal3;
         import yaobow.openpal3.state_menu;
         pub fn make() -> &state_menu.MenuState { state_menu.make_menu() }
@@ -1164,7 +1209,8 @@ fn native_inventory_second_click_targets_reuses_and_cancels_without_consuming_in
         pub fn clock(menu: &state_menu.MenuState, now: int) -> bool { menu.tick(now, false) }
         pub fn frame(menu: &state_menu.MenuState, ui: &radiance.IUiHost,
             atlas: &openpal3.IPal3UiAtlas, game: &openpal3.IPal3MenuState,
-            x: float, y: float, press: bool, release: bool, down: bool) -> bool {
+            input: &scripting_services.IInputService, x: float, y: float, press: bool, release: bool, down: bool) -> bool {
+            menu.read_save_controls(input);
             menu.paint(ui, atlas, game, x, y, press, release, down)
         }
     "#,
@@ -1188,6 +1234,7 @@ fn native_inventory_second_click_targets_reuses_and_cancels_without_consuming_in
         state.add_item(42, 5, &data);
         state.add_item(43, 2, &data);
     }
+    let (pad, input) = menu_pad(&host);
     let ui_id = host.intern(ui);
     let atlas_id = host.intern(ComRc::<IPal3UiAtlas>::from_object(TestAtlas));
     let service = Pal3MenuState::create(state.clone(), Some(data.clone()));
@@ -1200,6 +1247,7 @@ fn native_inventory_second_click_targets_reuses_and_cancels_without_consuming_in
         .foreign_box("shared.openpal3.comdef.IPal3MenuState", game_id)
         .unwrap();
     let menu = host.call_returning_data("make", vec![]).unwrap();
+    let _root = host.root(input.clone());
     let frame = |x: f64, y: f64, press: bool, release: bool, down: bool| {
         recorder.calls.borrow_mut().clear();
         host.call_returning_data(
@@ -1209,6 +1257,7 @@ fn native_inventory_second_click_targets_reuses_and_cancels_without_consuming_in
                 ui.clone(),
                 atlas.clone(),
                 game.clone(),
+                input.clone(),
                 Data::Float(200. + x * 1.5),
                 Data::Float(y * 1.5),
                 Data::Int(press as i64),
@@ -1231,7 +1280,7 @@ fn native_inventory_second_click_targets_reuses_and_cancels_without_consuming_in
     let armed = || {
         recorder.calls.borrow().iter().any(|call| {
             matches!(
-                call, UiCall::TextAt { s, .. } if s == "双击队员使用（右键取消）"
+                call, UiCall::TextAt { s, .. } if s == "双击队员使用（×或右键取消）"
             )
         })
     };
@@ -1345,6 +1394,14 @@ fn native_inventory_second_click_targets_reuses_and_cancels_without_consuming_in
     assert!(!armed());
     second_click(740., 100.);
     assert_eq!(hp(), 52, "right-click cancellation prevents subsequent use");
+    second_click(300., 208.);
+    assert!(armed());
+    pad.borrow().tap(Key::GamePadSouth);
+    frame(0., 0., false, false, false);
+    pad.borrow().end_frame();
+    frame(0., 0., false, false, false);
+    assert!(!armed());
+    assert_eq!(state.borrow().inventory().quantity(42), 3);
     second_click(300., 208.);
     assert!(armed());
     for _ in 0..3 {

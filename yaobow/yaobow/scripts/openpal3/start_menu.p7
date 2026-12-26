@@ -257,6 +257,7 @@ pub struct[radiance.IUiLayer, radiance.IDirector] Pal3StartMenuDirector(
     pub taiji: &TaijiMotion = &TaijiMotion(),
     pub credits: &CreditsRoll = &CreditsRoll(),
     pub credits_dismissing: bool = false,
+    pub pad_focus: int = 0,
     pub gallery: &dream.Gallery = &dream.Gallery(),
 ) {
     pub fn activate(self: &Self) -> int {
@@ -361,7 +362,7 @@ pub struct[radiance.IUiLayer, radiance.IDirector] Pal3StartMenuDirector(
         if self.intro != null {
             let v = self.intro!;
             let stopped = v.state() == VIDEO_STATE_STOPPED;
-            let esc = self.host.input().key_pressed(KEY_ESCAPE);
+            let esc = self.host.input().key_pressed(KEY_ESCAPE) || save_load.pad_back(self.host.input());
             if stopped || esc {
                 v.stop();
                 self.intro = null;
@@ -374,7 +375,7 @@ pub struct[radiance.IUiLayer, radiance.IDirector] Pal3StartMenuDirector(
         }
 
         if self.mode == MODE_DREAM && self.atlas != null {
-            let action = self.gallery.paint(ui, self.atlas!, self.host.input().key_pressed(KEY_ESCAPE));
+            let action = self.gallery.paint(ui, self.atlas!, self.host.input().key_pressed(KEY_ESCAPE) || save_load.pad_back(self.host.input()));
             if action == -1 {
                 self.go_main();
                 self.credits_dismissing = true;
@@ -398,9 +399,21 @@ pub struct[radiance.IUiLayer, radiance.IDirector] Pal3StartMenuDirector(
 
         let credits_was_active = self.credits.active;
         if self.intro == null && self.mode == MODE_MAIN {
-            self.credits.advance(anim_dt, ui.mouse_clicked(0) || ui.mouse_clicked(1));
+            self.credits.advance(anim_dt, ui.mouse_clicked(0) || ui.mouse_clicked(1) || save_load.pad_back(self.host.input()));
         }
         if credits_was_active && !self.credits.active { self.credits_dismissing = true; }
+
+        // Require visible focus before accepting a pad action on the cover.
+        if self.intro == null && !credits_was_active && self.atlas != null && !self.closing {
+            let input = self.host.input();
+            if ui.mouse_down(0) || save_load.pad_back(input) { self.pad_focus = 0; }
+            else if input.key_pressed(47) || input.key_pressed(49) { self.pad_focus = WID_XINDEGUSHI; }
+            else if input.key_pressed(48) || input.key_pressed(50) { self.pad_focus = WID_JIUDEHUIYI; }
+            else if self.pad_focus != 0 && save_load.pad_confirm(input) {
+                self.dispatch_click(self.pad_focus);
+                return 0;
+            }
+        }
 
         // Fullscreen imgui window with no background. The cover uses a
         // specialized element so stable atlas data and input state are not
@@ -645,7 +658,7 @@ fn paint_cover_button(
         (if fallback { 176.0 } else { art.normal.w }) * scale,
         (if fallback { 48.0 } else { art.normal.h }) * scale,
     );
-    let hovered = rect.contains(mouse_x, mouse_y);
+    let hovered = if menu.pad_focus != 0 { menu.pad_focus == wid } else { rect.contains(mouse_x, mouse_y) };
     let press = ctx.pressed(ui);
     let mut image = art.normal;
     if press == wid && held && hovered {

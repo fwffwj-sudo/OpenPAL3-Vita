@@ -167,7 +167,7 @@ fn sword_route(assets: &Rc<AssetManager>, ui: &Rc<UiManager>, pick: Key, win: bo
                 .combat_trial
                 .play_story_frame(!win, &mut swapped)
             {
-                input.borrow().tap(Key::GamePadSouth);
+                input.borrow().tap(Key::GamePadEast);
             }
             ui.update(dt, |_| {
                 // Keep fast-forward for field staging. Run the normal director

@@ -301,6 +301,7 @@ impl StoryBattleTrial {
         delta: f32,
         item_page_step: i32,
         confirm_pressed: bool,
+        cancel_pressed: bool,
     ) -> bool {
         if self.game_over {
             return true;
@@ -362,6 +363,7 @@ impl StoryBattleTrial {
             delta,
             item_page_step,
             confirm_pressed,
+            cancel_pressed,
         );
         match result {
             Ok(Some(action)) => {
@@ -597,6 +599,7 @@ impl ActiveTrial {
         delta: f32,
         item_page_step: i32,
         confirm_pressed: bool,
+        cancel_pressed: bool,
     ) -> Result<Option<BattleReturn>> {
         let delta = crate::openpal3::asset_manager::pal3_actor_frame_delta(delta);
         let scene = scenes.scene().context("Battle scene was removed")?;
@@ -608,7 +611,7 @@ impl ActiveTrial {
             || self.host.prepare_pearl_movies(delta),
             state,
             ui,
-            confirm_pressed || ui.is_key_pressed_no_repeat(imgui::Key::Escape),
+            cancel_pressed || ui.is_key_pressed_no_repeat(imgui::Key::Escape),
         )?
         else {
             return Ok(None);
@@ -629,7 +632,7 @@ impl ActiveTrial {
         let mut first_scan = false;
         if self.result.is_none() {
             scene.set_active(true);
-            self.host.poll_shortcuts(ui);
+            self.host.poll_shortcuts(ui, cancel_pressed);
             let first_form: [bool; ACTOR_SLOTS] = std::array::from_fn(|slot| {
                 slot >= 5
                     && self
@@ -1368,6 +1371,8 @@ impl ActiveTrial {
                 } else {
                     "继续"
                 };
+                #[cfg(target_os = "vita")]
+                let label = format!("{label} ○");
                 ui.button_with_size(label, [136., 36.])
             })
             .unwrap_or(false)
@@ -2163,7 +2168,7 @@ mod tests {
                     }
                 }
             }
-            let handled = driver.update(&mut state, &scenes, context.frame(), dt, 0, press);
+            let handled = driver.update(&mut state, &scenes, context.frame(), dt, 0, press, false);
             context.render();
             assert!(
                 driver.blocked.is_none(),
@@ -2253,7 +2258,7 @@ mod tests {
         }
         let settled = persistent.borrow().battle_fields();
         assert_eq!(
-            driver.update(&mut state, &scenes, context.frame(), dt, 0, false),
+            driver.update(&mut state, &scenes, context.frame(), dt, 0, false, false),
             !returned
         );
         context.render();
@@ -2328,7 +2333,7 @@ mod tests {
         state.request_story_battle([0, 0, 0, 0, 0, 7359]).unwrap();
         let mut driver = StoryBattleTrial::default();
         for _ in 0..600 {
-            driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false);
+            driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false, false);
             context.render();
             assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
             let host = &driver.active.as_ref().unwrap().host;
@@ -2375,7 +2380,7 @@ mod tests {
         }
         let expected_rng = (final_rng.0 + after_labels.draws(), after_labels.state());
         for frame in 0..240 {
-            driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false);
+            driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false, false);
             context.render();
             assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
             let host = &driver.active.as_ref().unwrap().host;
@@ -2458,7 +2463,7 @@ mod tests {
             .unwrap();
         let mut driver = StoryBattleTrial::default();
         for _ in 0..600 {
-            driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false);
+            driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false, false);
             context.render();
             assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
             let host = &driver.active.as_ref().unwrap().host;
@@ -2503,7 +2508,7 @@ mod tests {
         }
         assert!(timeline.advance_to(time, [false; ACTOR_SLOTS]));
         for _ in 0..3 {
-            driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false);
+            driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false, false);
             context.render();
             assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
         }
@@ -2600,7 +2605,7 @@ mod tests {
             .unwrap();
         let mut driver = StoryBattleTrial::default();
         let mut step = |driver: &mut StoryBattleTrial, state: &mut GlobalState| {
-            driver.update(state, &scenes, context.frame(), 1. / 30., 0, false);
+            driver.update(state, &scenes, context.frame(), 1. / 30., 0, false, false);
             context.render();
             assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
         };
@@ -2696,7 +2701,7 @@ mod tests {
             .unwrap();
         state.request_story_battle([7394, 0, 0, 0, 0, 0]).unwrap();
         let mut driver = StoryBattleTrial::default();
-        driver.update(&mut state, &scenes, context.frame(), 0., 0, false);
+        driver.update(&mut state, &scenes, context.frame(), 0., 0, false, false);
         context.render();
         assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
         for _ in 0..600 {
@@ -2705,7 +2710,7 @@ mod tests {
                 break;
             }
             active.host.arena().scene.set_active(true);
-            driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false);
+            driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false, false);
             context.render();
             assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
             scenes.scene().unwrap().update(1. / 60.);
@@ -2734,7 +2739,7 @@ mod tests {
             };
             active.host.arena().scene.set_active(true);
             let confirm = active.result_panel.interactive();
-            driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, confirm);
+            driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, confirm, false);
             context.render();
             assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
             scenes.scene().unwrap().update(1. / 60.);
@@ -2822,7 +2827,7 @@ mod tests {
             }
             assert!(active(&saved.borrow()));
             assert_eq!(saved.borrow().money(), money);
-            assert!(driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, confirm));
+            assert!(driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, confirm, false));
             context.render();
             assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
             if driver.active.is_none() {
@@ -2985,7 +2990,7 @@ mod tests {
                 })
                 .unwrap();
             let mut driver = StoryBattleTrial::default();
-            assert!(driver.update(&mut state, &scenes, context.frame(), 0., 0, false));
+            assert!(driver.update(&mut state, &scenes, context.frame(), 0., 0, false, false));
             context.render();
             assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
             assert!(!adventure.is_active());
@@ -3131,7 +3136,7 @@ mod tests {
                         attacks += 1;
                     }
                 }
-                driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false);
+                driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false, false);
                 context.render();
                 assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
                 scenes.scene().unwrap().update(1. / 60.);
@@ -3147,7 +3152,7 @@ mod tests {
                         animation.inner::<radiance::components::mesh::AnimatedMeshComponent>();
                     if role.active_animation_name() == "z01" && !mesh.is_to_end() {
                         for _ in 0..3 {
-                            driver.update(&mut state, &scenes, context.frame(), 0., 0, false);
+                            driver.update(&mut state, &scenes, context.frame(), 0., 0, false, false);
                             context.render();
                             scenes.scene().unwrap().update(10.);
                         }
@@ -3238,7 +3243,7 @@ mod tests {
                     .clone();
                 let snapshot = active.result.as_ref().unwrap().1.report().clone();
                 for _ in 0..360 {
-                    driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false);
+                    driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false, false);
                     context.render();
                     scenes.scene().unwrap().update(1. / 60.);
                     assert!(
@@ -3353,14 +3358,14 @@ mod tests {
                     if driver.active.as_ref().unwrap().result_panel.interactive() {
                         break;
                     }
-                    driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false);
+                    driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false, false);
                     context.render();
                 }
                 let active = driver.active.as_ref().unwrap();
                 assert!(active.result_panel.interactive());
                 let waiting = active.animated_ending && active.terminal.outcome().is_none();
                 context.io_mut().add_key_event(imgui::Key::Enter, true);
-                driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false);
+                driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false, false);
                 context.render();
                 context.io_mut().add_key_event(imgui::Key::Enter, false);
                 if waiting && outcome == BattleOutcome::Victory {
@@ -3380,7 +3385,7 @@ mod tests {
                 assert!(active.terminal.outcome().is_none());
                 assert!(state.story_battle().suspended());
                 assert_eq!(persistent.borrow().battle_fields(), before);
-                driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false);
+                driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false, false);
                 context.render();
             }
             assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
@@ -3409,7 +3414,7 @@ mod tests {
                 );
             }
             assert_eq!(
-                driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false),
+                driver.update(&mut state, &scenes, context.frame(), 1. / 60., 0, false, false),
                 !returned
             );
             context.render();

@@ -460,15 +460,16 @@ enum SaveLoadPhase {
 
 impl AdventureDirectorProps {
     fn update_combat_trial(&mut self, delta_sec: f32) -> bool {
-        let (item_page_step, confirm_pressed) = if delta_sec > 0. {
+        let (item_page_step, confirm_pressed, cancel_pressed) = if delta_sec > 0. {
             let input = self.input_engine.borrow();
             (
                 i32::from(input.get_key_state(Key::GamePadDPadDown).pressed())
                     - i32::from(input.get_key_state(Key::GamePadDPadUp).pressed()),
+                input.get_key_state(Key::GamePadEast).pressed(),
                 input.get_key_state(Key::GamePadSouth).pressed(),
             )
         } else {
-            (0, false)
+            (0, false, false)
         };
         let active = self.combat_trial.update(
             self.sce_vm.global_state_mut(),
@@ -476,7 +477,8 @@ impl AdventureDirectorProps {
             self.ui.ui(),
             delta_sec,
             item_page_step,
-            confirm_pressed,
+            confirm_pressed && !cancel_pressed,
+            cancel_pressed,
         );
         if self.combat_trial.take_return_to_title() {
             self.sce_vm.state().request_menu_exit();
@@ -1095,7 +1097,6 @@ impl AdventureDirectorProps {
             let input = self.input_engine.borrow();
             input.get_key_state(Key::F).pressed()
                 || input.get_key_state(Key::GamePadEast).pressed()
-                || (cfg!(target_os = "vita") && input.get_key_state(Key::GamePadSouth).pressed())
         };
         if interact_pressed {
             let trigger_proc_id = {

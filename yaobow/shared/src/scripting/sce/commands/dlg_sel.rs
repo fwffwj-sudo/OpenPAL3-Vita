@@ -15,7 +15,7 @@ const NUMBER_KEYS: [Key; 10] = [
     Key::Num9,
     Key::Num0,
 ];
-const CONFIRM_KEYS: [Key; 2] = [Key::GamePadEast, Key::GamePadSouth];
+const RELEASE_KEYS: [Key; 2] = [Key::GamePadEast, Key::GamePadSouth];
 
 #[derive(Debug, Clone)]
 pub struct SceCommandDlgSel {
@@ -39,7 +39,7 @@ impl SceCommand for SceCommandDlgSel {
         if !ready {
             self.input_ready = !ui.is_mouse_down(MouseButton::Left)
                 && !ui.is_mouse_released(MouseButton::Left)
-                && CONFIRM_KEYS
+                && RELEASE_KEYS
                     .iter()
                     .all(|&key| input.get_key_state(key).is_up());
         }
@@ -73,15 +73,17 @@ impl SceCommand for SceCommandDlgSel {
                     }
                 }
                 #[cfg(target_os = "vita")]
-                ui.text("方向键选择，○／× 确认，也可轻点选项");
+                ui.text("方向键选择，○确定，也可轻点选项");
             });
 
         let numbered = NUMBER_KEYS
             .iter()
             .take(self.list.len())
             .position(|&key| pressed(key));
-        let confirmed = (ready && CONFIRM_KEYS.into_iter().any(pressed) && !self.list.is_empty())
-            .then_some(self.highlighted);
+        // PAL3 has no generic cancel branch. Never invent a script result for ×.
+        let confirm = pressed(Key::GamePadEast)
+            || (state.asset_mgr().game() != crate::GameType::PAL3 && pressed(Key::GamePadSouth));
+        let confirmed = (ready && confirm && !self.list.is_empty()).then_some(self.highlighted);
         drop(input);
         let selection = clicked
             .or(numbered)
