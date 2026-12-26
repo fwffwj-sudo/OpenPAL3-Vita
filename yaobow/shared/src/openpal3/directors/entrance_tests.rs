@@ -270,22 +270,69 @@ fn shipped_rare_exits_ice_runout_hides_the_blocking_snowball() {
     });
 }
 
+// Use the 12-unit movement grid. Re-plan after each event because
+// falling bridges and consumed triggers change the legal route.
+fn walk_to_region(route: &Route, layer: usize, proc_id: u32, strip: Option<(i32, i32)>) -> (Vec3, f32, f32) {
+    use std::collections::{HashMap, VecDeque};
+    let comp = route.manager.scn_scene().unwrap();
+    let scene = comp.inner::<ScnScene>();
+    let current = || route.director.sce_vm().global_state().persistent_state().nav_layer();
+    let position = || route.director.controlled_role_position().unwrap();
+    assert!(!route.director.sce_vm().global_state().pass_through_wall());
+    assert_eq!(current(), layer);
+    let start = scene.nav().cell_at(layer, &position()).unwrap();
+    let leaving = scene.test_nav_trigger(layer, &position());
+    let mut via = HashMap::from([(start, start)]);
+    let mut queue = VecDeque::from([start]);
+    let goal = 'find: loop {
+        let Some((x, z)) = queue.pop_front() else {
+            panic!("no route from {start:?} on L{layer} to {proc_id} / {strip:?}");
+        };
+        let y = scene.nav().get(layer, x, z).unwrap().height;
+        for (dx, dz) in STEPS {
+            let next = (x + dx, z + dz);
+            if via.contains_key(&next) { continue; }
+            let Some(tile) = scene.nav().get(layer, next.0, next.1) else { continue };
+            if tile.distance_to_border == 0 || (tile.height - y).abs() > 45. { continue; }
+            let center = layer_cell(scene, layer, next.0, next.1);
+            let event = scene.test_nav_trigger(layer, &center);
+            let seam = scene.test_nav_layer_trigger(layer, &center);
+            via.insert(next, (x, z));
+            if (event == Some(proc_id) && proc_id != 0) || (seam && strip == Some(next)) {
+                break 'find next;
+            }
+            if !seam && (event.is_none() || event == leaving) {
+                queue.push_back(next);
+            }
+        }
+    };
+    let mut path = vec![goal];
+    while *path.last().unwrap() != start {
+        path.push(via[path.last().unwrap()]);
+    }
+    eprintln!("{} L{layer} {start:?} -> {goal:?} ({proc_id}), {} cells", scene.sub_name(), path.len() - 1);
+    let mut last = (position(), 0., 0.);
+    for &(x, z) in path.iter().rev().skip(1) {
+        let d = Vec3::sub(&layer_cell(scene, layer, x, z), &position());
+        last = (position(), d.x, d.z);
+        route.step_toward(d.x, d.z, d.x.hypot(d.z));
+        if (x, z) != goal {
+            assert_eq!(current(), layer, "early layer change at {x} {z}");
+            assert_eq!(scene.nav().cell_at(layer, &position()), Some((x, z)), "to {goal:?}");
+        }
+    }
+    if strip.is_some() { assert_ne!(current(), layer, "strip {goal:?}"); }
+    last
+}
+
 #[test]
 #[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
 fn shipped_ice_party_snowball_routes_and_boss() {
     with_scene_assets(|assets, ui| {
         let slot = TestSlot::new();
         let (route, calls) = walk_into(assets, ui, &slot, "M22", "1", (52, 26), 1001, 130200);
-        // Stay in one live playthrough. Place the player at each approach
-        // to isolate the route from roaming enemies, then cross on foot.
-        let step = |pid: u32, edge: (i32, i32)| {
-            let comp = route.manager.scn_scene().unwrap();
-            let scene = comp.inner::<ScnScene>();
-            let (at, dx, dz) = approach(scene, pid, edge);
-            assert!(route.director.teleport_controlled_role(at));
-            route.step_toward(dx as f32, dz as f32, 12.);
-            (at, dx, dz)
-        };
+        // No repositioning between the ski slope and the world map.
+        // Desktop director tests omit roaming encounters.
         let play = |pid, story, room: &str| {
             for tick in 0..6000 {
                 if tick % 4 == 1 && !route.director.is_loading() {
@@ -316,14 +363,18 @@ fn shipped_ice_party_snowball_routes_and_boss() {
             }
         };
         play(1001, 130600, "3");
-        step(1006, (202, 47));
+        walk_to_region(&route, 0, 1006, None);
         play(1006, 130700, "3");
-        step(1007, (264, 74));
+        walk_to_region(&route, 0, 1007, None);
         play(1007, 130900, "3");
-        step(103, (55, 18));
+        walk_to_region(&route, 0, 0, Some((255, 98)));
+        walk_to_region(&route, 1, 502, None);
+        play(502, 130900, "3");
+        walk_to_region(&route, 1, 0, Some((143, 4)));
+        walk_to_region(&route, 0, 103, None);
         play(103, 130900, "4");
-        for (pid, edge) in [(500, (93, 40)), (501, (65, 43))] {
-            let (at, dx, dz) = step(pid, edge);
+        for pid in [500, 501] {
+            let (at, dx, dz) = walk_to_region(&route, 0, pid, None);
             play(pid, 130900, "4");
             let comp = route.manager.scn_scene().unwrap();
             let scene = comp.inner::<ScnScene>();
@@ -337,8 +388,10 @@ fn shipped_ice_party_snowball_routes_and_boss() {
             assert_eq!(scene.test_nav_trigger(0, &landing), Some(pid));
             scene.restore_mechanisms(&save);
             assert!(scene.test_nav_trigger(0, &landing).is_none());
-            assert!(route.director.teleport_controlled_role(at));
-            route.step_toward(dx as f32, dz as f32, 12.);
+            route.step_toward(-dx, -dz, 12.);
+            let back = route.director.controlled_role_position().unwrap();
+            assert_eq!(scene.nav().cell_at(0, &back), scene.nav().cell_at(0, &at));
+            route.step_toward(dx, dz, 12.);
             route.tick(1. / 30.);
             let pos = route.director.controlled_role_position().unwrap();
             assert_eq!(scene.nav().cell_at(0, &pos), scene.nav().cell_at(0, &landing));
@@ -350,18 +403,22 @@ fn shipped_ice_party_snowball_routes_and_boss() {
             let mut state = vm.global_state_mut().persistent_state_mut();
             prepare_story_party(&mut state, assets, 75);
         }
-        step(105, (9, 204));
+        walk_to_region(&route, 0, 105, None);
         play(105, 130900, "5");
         if !calls.0.borrow().contains(&1008) {
-            step(1008, (37, 54));
+            walk_to_region(&route, 0, 1008, None);
         }
         play(1008, 130900, "5");
         route.play_story_battles(131000, &[[0, 0, 0, 0, 0, 721]]);
-        step(1009, (20, 38));
+        walk_to_region(&route, 0, 1009, None);
         route.play_story_battles(131001, &[
             [0, 0, 0, 0, 0, 726], [0, 0, 0, 0, 0, 727],
         ]);
         assert_eq!(calls.0.borrow().iter().filter(|&&n| n == 1009).count(), 1);
+        walk_to_region(&route, 0, 107, None);
+        for _ in 0..4 { route.tick(1. / 30.); }
+        assert!(route.director.sce_vm().world_map_open());
+        assert_eq!(calls.0.borrow().iter().filter(|&&n| n == 107).count(), 1);
     });
 }
 
