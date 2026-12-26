@@ -523,3 +523,58 @@ fn shipped_quest_objects_have_interaction_routes() {
     assert!(failed.is_empty(), "{failed:?}");
     assert_eq!(count, 18);
 }
+
+#[test]
+#[ignore = "requires original PAL3_ASSET_PATH"]
+fn shipped_save_points_have_one_visible_marker_and_a_reachable_stand() {
+    let assets = crate::openpal3::ui_art::fixture::shipped();
+    let path = std::env::var("PAL3_ASSET_PATH").unwrap();
+    let mut counts = (0, 0);
+    for item in std::fs::read_dir(Path::new(&path).join("scene")).unwrap() {
+        let item = item.unwrap().path();
+        if !item.extension().is_some_and(|e| e.eq_ignore_ascii_case("cpk")) { continue; }
+        let name = item.file_stem().unwrap().to_str().unwrap();
+        for file in assets.vfs().entries(format!("/scene/{name}")).unwrap() {
+            let file = file.unwrap();
+            let path = Path::new(&file.name);
+            if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("scn")) { continue; }
+            let block = path.file_stem().unwrap().to_str().unwrap();
+            let core = assets.load_scn_deferred(name, block);
+            let comp = core.get_component(IScnSceneComponent::uuid()).unwrap()
+                .query_interface::<IScnSceneComponent>().unwrap();
+            let scene = comp.inner::<ScnScene>();
+            let markers = scene.scn_file.nodes.iter()
+                .filter(|n| n.node_type == 42 && n.active != 0).count();
+            if markers == 0 { continue; }
+            counts.0 += 1;
+            scene.load_objects_for_test();
+            scene.restore_mechanisms(&PersistentState::new("point".into()));
+            let player = radiance::scene::CoreEntity::create("ROLE_0".into(), true);
+            let mut found = 0;
+            for layer in 0..scene.nav().layer_count() {
+                scene.set_mechanism_player(Some((player.clone(), layer)));
+                scene.on_updating(0.);
+                for pos in scene.save_points(layer) {
+                    let info = format!("{name}/{block} L{layer} {pos:?}");
+                    let (x, z) = scene.nav.cell_at(layer, &pos).unwrap();
+                    assert!((-1..=1).any(|dx| (-1..=1).any(|dz| {
+                        scene.walk_cell_center(layer, (x + dx, z + dz)).is_some_and(|p| {
+                            ScnScene::within_save_point(p, pos)
+                                && crate::openpal3::save_marker::on_disc(pos, p)
+                                && scene.allows_saving(layer, p)
+                        })
+                    })), "no stand at {info}");
+                    let marks = scene.save_markers.borrow();
+                    assert_eq!(marks.iter().filter(|m| m.matches(layer, pos)
+                        && m.root.visible()
+                        && Vec3::sub(&m.root.transform().borrow().position(), &pos).norm() <= 0.1
+                    ).count(), 1, "no marker at {info}");
+                    found += 1;
+                }
+            }
+            assert_eq!(found, markers, "{name}/{block}");
+            counts.1 += found;
+        }
+    }
+    assert_eq!(counts, (63, 94));
+}

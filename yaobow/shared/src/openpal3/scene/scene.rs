@@ -69,6 +69,7 @@ pub struct ScnScene {
     last_pressure_plate: Cell<Option<u16>>,
     platform_camera: Cell<Option<(u16, Vec3)>>,
     flowers: flowers::FlowerState,
+    save_points: Vec<(u16, usize, Vec3)>,
     save_markers: RefCell<Vec<crate::openpal3::save_marker::SaveMarker>>,
     mechanism_procs: RefCell<Vec<u32>>,
     pickup_rewards: RefCell<Vec<(i32, i32)>>,
@@ -167,6 +168,27 @@ impl ScnScene {
                     ))
             }));
         }
+        // Resolve fixed type 42 anchors once for the renderer, hit tests
+        // and save permission. M11/2 packs a flag above the layer byte,
+        // M08/1b has zero instead of the floor height. A blocked centre
+        // can still support the stone; the surrounding disc is walkable.
+        let save_points = scn_file.nodes.iter()
+            .filter(|n| n.node_type == 42 && n.active != 0)
+            .filter_map(|n| {
+                let mut point = n.position;
+                let mut layer = usize::from(n.nav_layer);
+                if nav.native {
+                    layer &= 0xff;
+                    let floor = nav.point_at(layer, &point)?;
+                    if floor.height.is_finite()
+                        && (point.y == 0. || (floor.height - point.y).abs() <= 45.)
+                    {
+                        point.y = floor.height;
+                    }
+                }
+                Some((n.index, layer, point))
+            })
+            .collect();
         Self {
             scene,
             asset_mgr: asset_mgr.clone(),
@@ -185,6 +207,7 @@ impl ScnScene {
             last_pressure_plate: Cell::new(None),
             platform_camera: Cell::new(None),
             flowers: flowers::FlowerState::default(),
+            save_points,
             save_markers: RefCell::default(),
             mechanism_procs: RefCell::new(vec![]),
             pickup_rewards: RefCell::new(vec![]),
@@ -2683,11 +2706,7 @@ impl ScnScene {
     }
 
     pub(crate) fn save_points(&self, layer: usize) -> impl Iterator<Item = Vec3> + '_ {
-        // PAL3 SCN type 42 (+2) places a fixed save point on the authored navigation layer.
-        self.scn_file.nodes.iter().filter_map(move |node| {
-            (node.node_type == 42 && node.active != 0 && usize::from(node.nav_layer) == layer)
-                .then_some(node.position)
-        })
+        self.save_points.iter().filter_map(move |&(_, z, p)| (z == layer).then_some(p))
     }
 
     pub(crate) fn allows_saving(&self, layer: usize, position: Vec3) -> bool {
@@ -3760,14 +3779,12 @@ impl ScnScene {
         }
 
         if self.nav.native && obj.node_type == 42 {
-            let layer = usize::from(obj.nav_layer);
-            if obj.active == 0 || layer >= self.nav.layer_count()
-                || self.save_markers.borrow().iter().any(|m| m.matches(layer, obj.position))
-            {
+            let &(_, layer, point) = self.save_points.iter().find(|(id, _, _)| *id == obj.index)?;
+            if self.save_markers.borrow().iter().any(|m| m.matches(layer, point)) {
                 return None;
             }
             let marker = crate::openpal3::save_marker::SaveMarker::create(
-                &self.asset_mgr, self, layer, obj.position, obj.index,
+                &self.asset_mgr, layer, point, obj.index,
             )?;
             let root = marker.root.clone();
             self.save_markers.borrow_mut().push(marker);

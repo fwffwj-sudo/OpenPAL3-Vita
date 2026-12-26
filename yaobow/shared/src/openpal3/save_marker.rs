@@ -1,6 +1,6 @@
 //! PAL3 type 42 (+2). Draw the effect with the scene's camera and depth buffer.
 //! Only the save action belongs to the menu. No screen-space marker survives it.
-use super::{asset_manager::AssetManager, loaders::pol, scene::ScnScene};
+use super::{asset_manager::AssetManager, loaders::pol};
 use common::store_ext::StoreExt2;
 use crosscom::ComRc;
 use radiance::{
@@ -35,20 +35,12 @@ impl SaveMarker {
 
     pub(crate) fn create(
         assets: &AssetManager,
-        scene: &ScnScene,
         layer: usize,
         point: Vec3,
         index: u16,
     ) -> Option<Self> {
         let root = CoreEntity::create(format!("PAL3_SAVE_{index}"), false);
-        let mut center = point;
-        if let Some((x, z)) = scene.nav().cell_at(layer, &point)
-            && let Some(cell) = scene.nav().get(layer, x, z)
-            && (cell.height - point.y).abs() <= 45.
-        {
-            center.y = cell.height;
-        }
-        root.transform().borrow_mut().set_position(&center);
+        root.transform().borrow_mut().set_position(&point);
         let read = |name: &str| {
             let bytes = assets
                 .vfs()
@@ -189,7 +181,7 @@ fn save_ring_hits_stay_within_the_ground_disc() {
 #[test]
 #[ignore = "local PAL3_ASSET_PATH"]
 fn shipped_save_ring_animates_in_world_space_and_respects_terrain_and_layer() {
-    use super::comdef::IScnSceneComponent;
+    use super::{comdef::IScnSceneComponent, scene::ScnScene};
     use radiance::comdef::{IComponentImpl, ISceneExt};
     use radiance::rendering::DepthMode;
 

@@ -1073,3 +1073,25 @@ fn shipped_quest_vine_spirit_drop_starts_the_next_story_fight() {
         assert_eq!(calls.0.borrow().iter().filter(|&&n| n == 1005).count(), 1);
     });
 }
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
+fn shipped_pointer_save_points_with_packed_layer_or_missing_height() {
+    with_scene_assets(|assets, ui| {
+        for (map, block, stand) in [("M08", "1b", (70, 31)), ("M11", "2", (195, 345))] {
+            let slot = TestSlot::new();
+            let route = from_cell(&slot, assets, ui, map, block, stand, Entrances::default());
+            let position = route.director.controlled_role_position().unwrap();
+            let hud = route.director.sce_vm().state().status_renderer();
+            assert!(route.director.can_save_here(), "{map}/{block} {position:?}");
+            click(&route, project(&route, position));
+            assert!(hud.is_menu_open(), "{map} pointer");
+            hud.set_menu_open(false);
+            route.tick(DT);
+            route.input.borrow().tap(Key::GamePadWest);
+            route.tick(DT);
+            route.input.borrow().end_frame();
+            assert!(hud.is_menu_open(), "{map} square");
+        }
+    });
+}
