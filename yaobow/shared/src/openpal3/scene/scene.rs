@@ -555,7 +555,9 @@ impl ScnScene {
             }
             return;
         }
-        if mechanism.kind == 30 {
+        // M24/506 starts the vertical hammers. Until then they seal
+        // the corridor. Once moving, their 3D hitboxes take over.
+        if mechanism.kind == 30 || (mechanism.kind == 28 && mechanism.mode() == 1) {
             self.nav.set_box_active(mechanism.id, mechanism.active && mechanism.state.switched == 0);
         }
         if mechanism.kind == 23 && let Some(pass) = mechanism.state.floor_passable {
@@ -4096,7 +4098,7 @@ impl ScnScene {
             }
             if self.nav.native
                 && (matches!(obj.node_type, 13 | 26 | 30 | 41)
-                    || (obj.node_type == 23 && obj.ladder_nav_coord1.0 == 1))
+                    || (matches!(obj.node_type, 23 | 28) && obj.ladder_nav_coord1.0 == 1))
                 && let Some(bounds) = Self::object_bounds(p)
             {
                 self.nav.register_box(obj, p, bounds);

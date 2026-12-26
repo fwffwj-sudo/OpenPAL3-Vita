@@ -120,7 +120,7 @@ impl MechanismFloor {
 }
 
 impl Nav {
-    // 42ad40 -> 42a010. Type 26 uses the model as-is. Types 13, 30 and 41 add
+    // 42ad40 -> 42a010. Type 26 uses the model as-is. Types 13, 28, 30 and 41 add
     // 1.5 cells to both full dimensions. Type 23 doors add 2.5 cells.
     pub(super) fn register_box(
         &self,
@@ -133,7 +133,7 @@ impl Nav {
             return;
         };
         let extra = match node.node_type {
-            13 | 30 | 41 => 9.,
+            13 | 28 | 30 | 41 => 9.,
             23 => 15.,
             _ => 0.,
         };
@@ -168,7 +168,7 @@ impl Nav {
             }
         }
         self.set_box_active(node.index, node.active != 0
-            && (node.node_type != 23 || node.switch_state == 0));
+            && (!matches!(node.node_type, 23 | 28) || node.switch_state == 0));
     }
 
     pub(super) fn set_box_active(&self, id: u16, active: bool) {

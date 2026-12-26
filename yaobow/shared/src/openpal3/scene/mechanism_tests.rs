@@ -5835,9 +5835,6 @@ fn shipped_hazard_geometry_hits_grounded_actor_and_rejects_distant_actor() {
             for &other in ids {
                 scene.set_mechanism_active(other, other == id);
             }
-            if block == "2" {
-                scene.trigger_mechanism(id);
-            }
             let mut position = scene
                 .get_root_object(id as i32)
                 .unwrap()
@@ -5845,6 +5842,12 @@ fn shipped_hazard_geometry_hits_grounded_actor_and_rejects_distant_actor() {
                 .borrow()
                 .position();
             let coord = scene.scene_coord_to_nav_coord(0, &position);
+            let blocked = || scene.nav().box_at(0, coord.0 as i32, coord.1 as i32);
+            assert_eq!(blocked(), block == "2", "stationary m24/{block} #{id}");
+            if block == "2" {
+                scene.trigger_mechanism(id);
+                assert!(!blocked(), "running hammer #{id}");
+            }
             position.y = scene.get_height(0, coord);
             actor.transform().borrow_mut().set_position(&position);
             let mut hit = false;
@@ -5860,6 +5863,12 @@ fn shipped_hazard_geometry_hits_grounded_actor_and_rejects_distant_actor() {
             position.x += 10000.;
             actor.transform().borrow_mut().set_position(&position);
             assert_eq!(scene.update_hazard_damage(0., &mut 2.), None);
+            if block == "2" {
+                scene.trigger_mechanism(id);
+                assert!(blocked(), "stopped hammer #{id}");
+                scene.set_mechanism_active(id, false);
+                assert!(!blocked());
+            }
         }
     }
 }
