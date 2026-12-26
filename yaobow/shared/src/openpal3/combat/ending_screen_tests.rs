@@ -117,14 +117,14 @@ fn run_m02(w: u32, h: u32, skip: bool, role: u8) {
     let mut party_slid = false;
     driver.staged = w == 960;
     if w == 960 && skip {
-        // A discarded preparation must restore both scene flags and must
+        // A discarded preparation must restore field updates and must
         // leave the pending encounter and money intact for the retry.
         let mut cancelled = StoryBattleTrial { staged: true, ..Default::default() };
         let pending = state.story_battle().current().unwrap().id;
         assert!(cancelled.update(&mut state, &scenes, ctx.frame(), 0., TrialInput::default()));
         ctx.render();
         assert_eq!(cancelled.loading_progress(), Some(0.));
-        assert!(!adventure.visible() && !adventure.is_active());
+        assert!(adventure.visible() && !adventure.is_active());
         drop(cancelled);
         assert!(adventure.visible() && adventure.is_active());
         assert_eq!(state.story_battle().current().unwrap().id, pending);
@@ -163,7 +163,7 @@ fn run_m02(w: u32, h: u32, skip: bool, role: u8) {
         let draw = ctx.render();
         if let Some(now) = driver.loading_progress() {
             assert!(w == 960 && !entered && now >= progress && now < 1.);
-            assert!(!adventure.is_active() && !adventure.visible());
+            assert!(!adventure.is_active() && adventure.visible());
             assert!(std::ptr::eq(&*scenes.scene().unwrap(), &*adventure));
             progress = now;
             continue;

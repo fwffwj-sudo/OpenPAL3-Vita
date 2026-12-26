@@ -493,9 +493,6 @@ impl AdventureDirectorProps {
             delta_sec,
             pad,
         );
-        if let Some(progress) = self.combat_trial.loading_progress() {
-            self.sce_vm.state().render_loading(progress, delta_sec);
-        }
         if self.combat_trial.take_return_to_title() {
             self.sce_vm.state().request_menu_exit();
         }

@@ -57,7 +57,6 @@ pub(super) struct Entry {
     id: BattleId,
     scene: ComRc<IScene>,
     was_active: bool,
-    was_visible: bool,
     progress: Progress,
     task: Task,
     ready: Option<ActiveTrial>,
@@ -70,7 +69,6 @@ impl Drop for Entry {
     fn drop(&mut self) {
         // Also covers failed loads, cancelled map encounters and title returns.
         self.scene.set_active(self.was_active);
-        self.scene.inner::<radiance::scene::CoreScene>().set_visible(self.was_visible);
     }
 }
 
@@ -145,7 +143,6 @@ impl StoryBattleTrial {
             let entry = Box::new(Entry {
                 id: request.id,
                 was_active: scene.is_active(),
-                was_visible: scene.visible(),
                 scene,
                 progress,
                 task,
@@ -156,11 +153,11 @@ impl StoryBattleTrial {
             });
             if staged {
                 entry.scene.set_active(false);
-                entry.scene.inner::<radiance::scene::CoreScene>().set_visible(false);
             }
             self.loading = Some(entry);
             if staged {
-                // Present the existing PAL3 loading screen before arena I/O.
+                // Present the encounter frame before arena I/O. Keep drawing the
+                // frozen field until the battle scene is ready to replace it.
                 return Ok(None);
             }
         }
