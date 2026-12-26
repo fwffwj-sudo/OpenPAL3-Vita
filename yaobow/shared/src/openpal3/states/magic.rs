@@ -25,6 +25,22 @@ pub(crate) enum MagicGain {
     Rank { spell: u32, level: u8 },
 }
 
+/// The last successful 0x4f6c60 result within one 0x4fa930 call. Coordinates
+/// are shared by the actors in that pass, never stored between victories.
+#[derive(Default)]
+pub(crate) struct MagicCatalogCursor(Option<usize>);
+
+impl MagicCatalogCursor {
+    fn locate(&mut self, slots: &[u32; 48], spell: u32) -> bool {
+        if let Some(position) = slots.iter().position(|&id| id == spell && id != 0) {
+            self.0 = Some(position);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MagicState {
     learned: [BTreeMap<u32, SpellProgress>; 5],
@@ -78,6 +94,37 @@ impl MagicState {
         }
     }
 
+    /// 0x489ed0 stores the menu's 16-bit count through the one-byte field
+    /// catalog. 0x489ba0 promotes just the selected spell, once per use.
+    pub(crate) fn record_field_cast(
+        &mut self,
+        role: i32,
+        id: u32,
+        level: i32,
+        data: &StatsData,
+    ) -> Option<u32> {
+        let definition = data.magic(id)?;
+        if !matches!(definition.kind, 1..=3) {
+            return None;
+        }
+        let progress = self.learned.get_mut(role as usize)?.get_mut(&id)?;
+        let uses = u16::from(progress.uses) + 1;
+        progress.uses = uses as u8;
+        if progress.level >= 3
+            || uses < u16::from(definition.proficiency_uses[progress.level as usize])
+        {
+            return None;
+        }
+        progress.level += 1;
+        let next = definition.successor;
+        (progress.level == 3
+            && level >= i32::from(definition.learning_level)
+            && definition.successor_rank < 4
+            && next != 0
+            && self.learn_new(role, next, data))
+        .then_some(next)
+    }
+
     pub fn learn(&mut self, role: i32, id: u32, data: &StatsData) -> bool {
         let Some(definition) = data.magic(id) else {
             return false;
@@ -122,21 +169,34 @@ impl MagicState {
         level: i32,
         data: &StatsData,
     ) -> Vec<MagicGain> {
+        self.victory_gains(role, level, data, true, &mut MagicCatalogCursor::default())
+    }
+
+    pub(crate) fn victory_gains(
+        &mut self,
+        role: i32,
+        level: i32,
+        data: &StatsData,
+        leveled_up: bool,
+        cursor: &mut MagicCatalogCursor,
+    ) -> Vec<MagicGain> {
         let Some(index) = usize::try_from(role).ok().filter(|&r| r < 5) else {
             return vec![];
         };
         let mut learned = vec![];
-        for definition in data.magics() {
-            if definition.kind == 0
-                && definition.usable_by[index]
-                && definition.learning_level != 0
-                && level >= i32::from(definition.learning_level)
-                && self.learn_new(role, definition.id, data)
-            {
-                learned.push(MagicGain::Learned(definition.id));
+        if leveled_up {
+            for definition in data.magics() {
+                if definition.kind == 0
+                    && definition.usable_by[index]
+                    && definition.learning_level != 0
+                    && level >= i32::from(definition.learning_level)
+                    && self.learn_new(role, definition.id, data)
+                {
+                    learned.push(MagicGain::Learned(definition.id));
+                }
             }
         }
-        learned.extend(self.refresh_spell_learning_gains(role, level, data));
+        learned.extend(self.refresh_catalog(role, level, data, cursor));
         learned
     }
 
@@ -152,6 +212,16 @@ impl MagicState {
         level: i32,
         data: &StatsData,
     ) -> Vec<MagicGain> {
+        self.victory_gains(role, level, data, false, &mut MagicCatalogCursor::default())
+    }
+
+    fn refresh_catalog(
+        &mut self,
+        role: i32,
+        level: i32,
+        data: &StatsData,
+        cursor: &mut MagicCatalogCursor,
+    ) -> Vec<MagicGain> {
         let Some(index) = usize::try_from(role).ok().filter(|&r| r < 5) else {
             return vec![];
         };
@@ -161,21 +231,27 @@ impl MagicState {
                 && definition.elements.iter().any(|&element| element)
         };
         let mut catalog: Vec<_> = data.magics().filter(|d| in_catalog(d)).collect();
-        catalog.sort_by_key(|d| {
-            let group = if d.elements.iter().filter(|&&element| element).count() > 1 {
+        let group = |d: &fileformats::pal3::gdb::MagicDefinition| {
+            if d.elements.iter().filter(|&&element| element).count() > 1 {
                 5
             } else {
                 [0, 1, 3, 2, 4]
                     .iter()
                     .position(|&element| d.elements[element])
                     .unwrap()
-            };
-            (group, d.id)
-        });
-        let available = |id| data.magic(id).is_some_and(&in_catalog);
-        // The original successor path ignores a failed catalog lookup and can
-        // use unset slots (e.g. role 0's 313 -> unavailable 314). Reject it
-        // rather than granting an unrelated spell from undefined slot data.
+            }
+        };
+        catalog.sort_by_key(|d| (group(d), d.id));
+        // 0x40ec20 packs each elemental row independently before sorting.
+        let mut counts = [0usize; 6];
+        let mut slots = [0u32; 48];
+        for definition in &catalog {
+            let row = group(definition);
+            if counts[row] < 8 {
+                slots[row * 8 + counts[row]] = definition.id;
+                counts[row] += 1;
+            }
+        }
         let mut learned = vec![];
         loop {
             for definition in &catalog {
@@ -209,11 +285,11 @@ impl MagicState {
                         && recipe.other_spell != 0
                         && rank >= u16::from(recipe.source_rank)
                         && level >= i32::from(recipe.character_level)
-                        && available(recipe.other_spell)
-                        && available(recipe.spell)
+                        && cursor.locate(&slots, recipe.other_spell)
                         && self
                             .progress(role, recipe.other_spell)
                             .is_some_and(|p| u16::from(p.level) + 1 >= u16::from(recipe.other_rank))
+                        && cursor.locate(&slots, recipe.spell)
                     {
                         if self.learn_new(role, recipe.spell, data) {
                             learned.push(MagicGain::Learned(recipe.spell));
@@ -230,13 +306,20 @@ impl MagicState {
                     continue;
                 };
                 if definition.successor != 0
-                    && available(definition.successor)
                     && rank >= u16::from(definition.successor_rank)
                     && level >= i32::from(definition.learning_level)
-                    && self.learn_new(role, definition.successor, data)
                 {
-                    learned.push(MagicGain::Learned(definition.successor));
-                    successor_learned = true;
+                    // 0x4fb257 ignores failure. A prior successful lookup can
+                    // select a different spell, e.g. 319 for Jing Tian's 313.
+                    // Never use uninitialized coordinates or a vacant slot.
+                    cursor.locate(&slots, definition.successor);
+                    if let Some(id) = cursor.0.map(|position| slots[position])
+                        && id != 0
+                        && self.learn_new(role, id, data)
+                    {
+                        learned.push(MagicGain::Learned(id));
+                        successor_learned = true;
+                    }
                 }
             }
             // The original repeats only after a newly learned successor;

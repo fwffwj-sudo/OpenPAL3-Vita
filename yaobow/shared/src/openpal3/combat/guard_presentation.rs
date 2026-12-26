@@ -11,7 +11,7 @@ use super::{
     actor_animation::ActorAnimation,
     actor_tasks::{ActorTaskCallback, ActorTaskMode, ActorTaskQueue},
     arena::rest_yaw,
-    battle::{AttackReport, BattleState},
+    battle::BattleState,
     commands::{ActionId, BattleCommands},
     melee_presentation::Phase,
     movement::apply_heading,
@@ -46,14 +46,26 @@ pub struct GuardPresentation {
     cancelled: bool,
 }
 
+impl GuardPose {
+    pub(super) fn adopt_effect_clip(&mut self) -> Result<()> {
+        self.animation.adopt_effect_clip()
+    }
+}
+
 impl GuardPresentation {
+    pub(super) fn adopt_action_playback(&mut self) -> Result<()> {
+        self.playback = Self::playback(&self.entity)?;
+        self.tasks.adopt_effect_clip()
+    }
+
     pub fn preflight(battle: &BattleState, source: usize, entity: &ComRc<IEntity>) -> Result<()> {
         let actor = battle.actor(source).context("Missing guard actor")?;
-        if !matches!(source, 0 | 4)
+        // 0x515760 admits all five party slots. Poison does not prevent
+        // the queued z14 task from following a pending damage reaction.
+        if source >= 5
             || actor.vitals.removed
             || actor.unsupported_equipment
             || actor.unsupported_turn_effects
-            || actor.poison.active.contains(&true)
         {
             bail!("Unsupported guard actor");
         }
@@ -220,12 +232,13 @@ impl GuardPresentation {
                             finished
                         }
                     }
-                    Phase::Reaction(reaction) => {
+                    Phase::Reaction(reaction, dodge) => {
                         if !*initialized {
-                            *reaction = Some(HitReaction::start(
+                            *reaction = Some(HitReaction::start_for(
                                 commands.battle(),
                                 self.source,
                                 self.entity.clone(),
+                                *dodge,
                             )?);
                             *initialized = true;
                         }
@@ -247,7 +260,7 @@ impl GuardPresentation {
         if event
             .abandoned
             .iter()
-            .any(|phase| !matches!(phase, Phase::Reaction(_)))
+            .any(|phase| !matches!(phase, Phase::Reaction(..)))
         {
             bail!("Unexpected abandoned guard task");
         }
@@ -257,22 +270,20 @@ impl GuardPresentation {
         Ok(report)
     }
 
-    pub(super) fn receive_hit(
-        &mut self,
-        commands: &BattleCommands,
-        hit: &AttackReport,
-    ) -> Result<()> {
-        if hit.recipient != Some(self.source) {
-            bail!("Mismatched guard hit recipient");
-        }
-        self.receive_damage(commands)
+    #[cfg(test)]
+    pub(super) fn receive_damage(&mut self, commands: &BattleCommands) -> Result<()> {
+        self.receive_reaction(commands, false)
     }
 
-    pub(super) fn receive_damage(&mut self, commands: &BattleCommands) -> Result<()> {
+    pub(super) fn receive_reaction(
+        &mut self,
+        commands: &BattleCommands,
+        dodge: bool,
+    ) -> Result<()> {
         self.validate(commands)?;
         HitReaction::preflight(commands.battle(), self.source, &self.entity)?;
         self.tasks
-            .inject(ActorTaskMode::Interrupt, Phase::Reaction(None))
+            .inject(ActorTaskMode::Interrupt, Phase::Reaction(None, dodge))
             .map_err(|error| anyhow::anyhow!("Cannot interrupt guard pose: {error:?}"))?;
         Ok(())
     }

@@ -6,7 +6,10 @@ use std::{
 use crate::{
     openpal3::{
         asset_manager::AssetManager,
-        combat::trial::{self, StoryBattleTrial},
+        combat::{
+            CombatRng,
+            trial::{self, StoryBattleTrial},
+        },
         directors::SceneManagerExtensions,
         loaders::stats::StatsData,
         scene::{FieldJump, LadderTestResult, RoleAnimationRepeatMode, RoleController, ScnScene},
@@ -155,6 +158,7 @@ impl AdventureDirector {
                 sce_vm,
                 ui,
                 combat_trial: StoryBattleTrial::default(),
+                encounter_rng: CombatRng::new(if cfg!(test) { 6 } else { rand::random() }),
                 field_jump: None,
                 camera_rotation: 0.,
                 layer_switch_triggered: false,
@@ -234,6 +238,7 @@ impl AdventureDirector {
                 sce_vm,
                 ui,
                 combat_trial: StoryBattleTrial::default(),
+                encounter_rng: CombatRng::new(if cfg!(test) { 6 } else { rand::random() }),
                 field_jump: None,
                 camera_rotation: 0.,
                 layer_switch_triggered: false,
@@ -423,6 +428,8 @@ struct AdventureDirectorProps {
     sce_vm: SceVm,
     ui: Rc<UiManager>,
     combat_trial: StoryBattleTrial,
+    // Shared over field updates and encounters, separate from the battle RNG.
+    encounter_rng: CombatRng,
     field_jump: Option<FieldJump>,
     camera_rotation: f32,
     layer_switch_triggered: bool,
@@ -862,6 +869,10 @@ impl AdventureDirectorProps {
             return None;
         }
 
+        self.sce_vm
+            .global_state_mut()
+            .persistent_state_mut()
+            .advance_encounter_items(delta_sec);
         self.test_save();
 
         let moving_direction = get_moving_direction(
@@ -873,7 +884,7 @@ impl AdventureDirectorProps {
         self.camera_rotation =
             get_camera_rotation(self.input_engine.clone(), self.camera_rotation, delta_sec);
 
-        let (position, nav_layer, player_forward) = {
+        let (position, nav_layer, player_forward, leader) = {
             let role = self
                 .scene_manager
                 .get_resolved_role(self.sce_vm.state(), -1)
@@ -886,6 +897,7 @@ impl AdventureDirectorProps {
                 transform.position(),
                 r.inner::<RoleController>().nav_layer(),
                 Vec3::new(-matrix[0][2], 0., -matrix[2][2]),
+                role.clone(),
             )
         };
 
@@ -939,10 +951,38 @@ impl AdventureDirectorProps {
             && self.sce_vm.state().asset_mgr().game() == crate::GameType::PAL3
             && (beta_encounters || self.sce_vm.global_state().story_battle().trial_enabled());
         let scene = scene_rc.inner::<crate::openpal3::scene::ScnScene>();
-        scene.step_patrols(delta_sec, encounters_enabled.then_some((nav_layer, position)));
+        scene.step_patrols(delta_sec, encounters_enabled);
+        let items = self
+            .sce_vm
+            .global_state()
+            .persistent_state()
+            .encounter_items();
+        if items.show_count()
+            && let Some(root) = self.scene_manager.scene()
+        {
+            let camera = root.camera();
+            let projection = Mat44::multiplied(
+                camera.projection_matrix(),
+                &Mat44::inversed(&camera.transform().matrix()),
+            );
+            let ui = self.ui.ui();
+            let draw = ui.get_background_draw_list();
+            let size = ui.io().display_size;
+            for (point, count) in scene.enemy_counts() {
+                if let Some([x, y]) =
+                    crate::scripting::sce::project_world_point(&projection, point, size)
+                {
+                    draw.add_text(
+                        [x, y - 0.05 * size[1]],
+                        [0.78, 0.78, 0.78, 1.],
+                        count.to_string(),
+                    );
+                }
+            }
+        }
         if encounters_enabled {
             if let Some((role, enemies, opening)) =
-                scene.detect_encounter(nav_layer, &position, &player_forward)
+                scene.step_encounters(&leader, items, &mut self.encounter_rng, delta_sec)
                 && self
                     .sce_vm
                     .global_state_mut()
@@ -950,7 +990,7 @@ impl AdventureDirectorProps {
                     .is_ok()
             {
                 log::info!(
-                    "PAL3 map encounter {}/{} role {role}, enemies={enemies:?}, opening={opening:?}",
+                    "PAL3 map encounter {}/{} role {role}, enemies={enemies:?}, candidate={opening:?}",
                     scene.name(),
                     scene.sub_name()
                 );

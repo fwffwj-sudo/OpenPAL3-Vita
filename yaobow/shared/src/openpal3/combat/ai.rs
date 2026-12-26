@@ -2,8 +2,13 @@ use crate::openpal3::loaders::stats::StatsData;
 use fileformats::pal3::gdb::RoleDefinition;
 
 use super::{
-    CombatRng, automatic::Control, battle::PhysicalActor,
-    magic::{POISON_CHOICES, POISON_SELECTOR, SpellStatus, condition_packet, enemy_hp_recovery, poison_spell},
+    CombatRng,
+    automatic::Control,
+    battle::{PhysicalActor, enemy_effects},
+    magic::{
+        POISON_CHOICES, POISON_SELECTOR, SpellStatus, condition_packet, enemy_hp_recovery,
+        poison_spell,
+    },
     timeline::ACTOR_SLOTS,
 };
 
@@ -31,13 +36,20 @@ impl EnemyAiProfile {
     pub(super) fn validate_trial_spells(&self, data: &StatsData) -> Result<(), AiError> {
         for &id in self.spells.iter().filter(|&&id| id != 0) {
             let spell = data.magic(id).ok_or(AiError::UnknownSpell)?;
-            if id == POISON_SELECTOR && (!poison_spell(spell)
-                || !POISON_CHOICES.iter().all(|&choice| data.magic(choice).is_some_and(poison_spell)))
+            if id == POISON_SELECTOR
+                && (!poison_spell(spell)
+                    || !POISON_CHOICES
+                        .iter()
+                        .all(|&choice| data.magic(choice).is_some_and(poison_spell)))
             {
                 return Err(AiError::UnsupportedSpellKind);
             }
             let offensive = spell.kind == 2 && matches!(spell.target_mode, 3 | 4);
-            if !offensive && !enemy_hp_recovery(spell) && !condition_packet(spell) {
+            if !offensive
+                && !enemy_hp_recovery(spell)
+                && !condition_packet(spell)
+                && !enemy_effects::is_call(spell)
+            {
                 return Err(AiError::UnsupportedSpellKind);
             }
             if spell.prerequisite != -1 {
@@ -99,7 +111,25 @@ pub fn choose_noncasting_physical_with_rest(
     rng: &mut CombatRng,
     at_rest: [bool; ACTOR_SLOTS],
 ) -> Result<Option<usize>, AiError> {
-    choose_action(actors, source, profile, rng, at_rest, None, None).map(|choice| {
+    choose_noncasting(
+        actors,
+        source,
+        profile,
+        rng,
+        at_rest,
+        initial_skip_mask(actors),
+    )
+}
+
+pub(super) fn choose_noncasting(
+    actors: &[Option<PhysicalActor>; ACTOR_SLOTS],
+    source: usize,
+    profile: &EnemyAiProfile,
+    rng: &mut CombatRng,
+    at_rest: [bool; ACTOR_SLOTS],
+    skip: [bool; ACTOR_SLOTS],
+) -> Result<Option<usize>, AiError> {
+    choose_action(actors, source, profile, rng, at_rest, None, None, skip).map(|choice| {
         choice.map(|action| match action {
             EnemyAction::Physical { target } => target,
             EnemyAction::Spell { .. } => unreachable!("non-casting profile"),
@@ -107,7 +137,8 @@ pub fn choose_noncasting_physical_with_rest(
     })
 }
 
-/// Native offensive trees and the trial's single-target HP recovery decision.
+/// Native enemy proposal, including healing, cleansing, support and special
+/// orders. Admission and the eventual target effects are separate callbacks.
 pub fn choose_offensive_action(
     actors: &[Option<PhysicalActor>; ACTOR_SLOTS],
     source: usize,
@@ -116,7 +147,29 @@ pub fn choose_offensive_action(
     at_rest: [bool; ACTOR_SLOTS],
     data: &StatsData,
 ) -> Result<Option<EnemyAction>, AiError> {
-    choose_action(actors, source, profile, rng, at_rest, Some(data), None)
+    choose_action(
+        actors,
+        source,
+        profile,
+        rng,
+        at_rest,
+        Some(data),
+        None,
+        initial_skip_mask(actors),
+    )
+}
+
+/// 0x4ed250 sets actor 3's +247 when any starting enemy is 魔披风.
+/// Snapshot once. Killing or replacing that enemy does not clear the byte.
+pub(super) fn initial_skip_mask(
+    actors: &[Option<PhysicalActor>; ACTOR_SLOTS],
+) -> [bool; ACTOR_SLOTS] {
+    let mut skip = [false; ACTOR_SLOTS];
+    skip[3] = actors[5..]
+        .iter()
+        .flatten()
+        .any(|actor| actor.role_id == Some(708));
+    skip
 }
 
 // 0x4d94f0 stores priorities before the next slot scan. A lethal tick
@@ -131,12 +184,21 @@ impl EnemyPriorities {
     pub(super) fn capture(actors: &[Option<PhysicalActor>; ACTOR_SLOTS]) -> Self {
         let slot_zero_enabled = actors[0].as_ref().is_some_and(|a| a.vitals.enabled);
         Self {
-            wounded: actors.each_ref().map(|unit| unit.as_ref().is_some_and(|a| {
-                !a.vitals.removed && a.vitals.current.hp < a.vitals.maximum.hp / 2
-            })),
-            harmful: actors.each_ref().map(|unit| unit.as_ref().is_some_and(PhysicalActor::has_negative_status)),
-            control: actors.each_ref().map(|unit| unit.as_ref().filter(|_| slot_zero_enabled)
-                .and_then(PhysicalActor::first_harmful_control)),
+            wounded: actors.each_ref().map(|unit| {
+                unit.as_ref().is_some_and(|a| {
+                    // 0x4d94f0 counts occupied slots, even after +598 is set.
+                    a.vitals.current.hp < a.vitals.maximum.hp / 2
+                })
+            }),
+            harmful: actors.each_ref().map(|unit| {
+                unit.as_ref()
+                    .is_some_and(PhysicalActor::has_negative_status)
+            }),
+            control: actors.each_ref().map(|unit| {
+                unit.as_ref()
+                    .filter(|_| slot_zero_enabled)
+                    .and_then(PhysicalActor::first_harmful_control)
+            }),
         }
     }
 }
@@ -149,6 +211,7 @@ pub(super) fn choose_action(
     at_rest: [bool; ACTOR_SLOTS],
     data: Option<&StatsData>,
     priorities: Option<&EnemyPriorities>,
+    skip: [bool; ACTOR_SLOTS],
 ) -> Result<Option<EnemyAction>, AiError> {
     let actor = actors
         .get(source)
@@ -190,7 +253,8 @@ pub(super) fn choose_action(
         }
         if actor.vitals.removed
             || (actor.vitals.invulnerable && !actor.fire_hidden())
-            || (slot < 5 && actor.has_physical_barrier())
+            // 0x4d9740 checks 21 AND 20 together. A normal barrier is
+            // exclusive with mirror and only blocks at the hit callback.
             || actor.reflect
             || actor.cannot_evade
             || actor.double_damage
@@ -237,26 +301,34 @@ pub(super) fn choose_action(
     let berserk = control == Some(Control::Berserk);
     let magic_blocked = actor.silenced() || berserk;
     let group_heal = priorities.wounded[5..].iter().filter(|&&low| low).count() >= 2;
-    let cleanse = profile.spells.iter().filter_map(|&id| data?.magic(id)).find_map(|spell| {
-        let status = SpellStatus::from_magic(spell)?;
-        (!magic_blocked && spell.mp_cost <= mp && status.clears().is_some())
-            .then_some((spell.id, status))
-    });
+    let cleanse = profile
+        .spells
+        .iter()
+        .filter_map(|&id| data?.magic(id))
+        .find_map(|spell| {
+            let status = SpellStatus::from_magic(spell)?;
+            (!magic_blocked && spell.mp_cost <= mp && status.clears().is_some())
+                .then_some((spell.id, status))
+        });
     let recovery = |mode, missing: i32| {
-        if magic_blocked { return None }
-        profile.spells.iter().filter_map(|&id| data?.magic(id))
-            // 0x4f4da0 ranks kind 3 even when its base HP effect is zero.
-            .filter(|spell| spell.target_mode == mode && spell.mp_cost <= mp
-                && (enemy_hp_recovery(spell) || Some(spell.id) == cleanse.map(|(id, _)| id)))
-            .min_by_key(|spell| (i32::from(spell.resource_amounts[0]) - missing).unsigned_abs())
-            .map(|spell| spell.id)
+        if magic_blocked {
+            return None;
+        }
+        select_recovery_spell(profile, data?, mp, mode, missing, cleanse.map(|(id, _)| id))
     };
-    // 0x4db160 precedes even the first ordinary random draw. Silence is
+    // 0x4db160 precedes ordinary draws, berserk checks and target counts.
+    // Confusion routes to 0x4d8580 before the special order. Silence is
     // checked by the preparation task after this special order is queued.
-    if control.is_none() && profile.role_id == 739 && healthy && mp == actor.vitals.maximum.mp
-        && profile.spells[3] == 7709 && !living_party.is_empty()
+    if control != Some(Control::Confused)
+        && profile.role_id == 739
+        && healthy
+        && mp == actor.vitals.maximum.mp
+        && profile.spells[3] == 7709
     {
-        return Ok(Some(EnemyAction::Spell { spell_id: 7709, target: None }));
+        return Ok(Some(EnemyAction::Spell {
+            spell_id: 7709,
+            target: None,
+        }));
     }
     let select = |area: bool, hp: i32| {
         // 0x4f7500 filters sealed casters during ordinary selection.
@@ -278,7 +350,10 @@ pub(super) fn choose_action(
         } else {
             chosen
         };
-        Some(EnemyAction::Spell { spell_id, target: Some(slot) })
+        Some(EnemyAction::Spell {
+            spell_id,
+            target: Some(slot),
+        })
     };
     if control == Some(Control::Confused) {
         // 0x4d8580 samples a present slot before choosing an operation.
@@ -286,19 +361,34 @@ pub(super) fn choose_action(
         let mut slot = source;
         for _ in 0..512 {
             slot = rng.next_u15() as usize % ACTOR_SLOTS;
-            if slot != source && actors[slot].is_some() { break }
+            if slot != source && actors[slot].is_some() {
+                break;
+            }
         }
-        let Some(target) = &actors[slot] else { return Ok(None) };
+        let Some(target) = &actors[slot] else {
+            return Ok(None);
+        };
         let enabled = target.vitals.enabled;
-        let single_order = |spell_id| EnemyAction::Spell { spell_id, target: Some(slot) };
-        let group_order = |spell_id| EnemyAction::Spell { spell_id, target: None };
+        let single_order = |spell_id| EnemyAction::Spell {
+            spell_id,
+            target: Some(slot),
+        };
+        let group_order = |spell_id| EnemyAction::Spell {
+            spell_id,
+            target: None,
+        };
         return Ok(match rng.next_u15() % 8 {
             1 => recovery(2, 0).map(group_order),
-            2 if enabled => recovery(1, target.vitals.maximum.hp - target.vitals.current.hp).map(single_order),
+            2 if enabled => {
+                recovery(1, target.vitals.maximum.hp - target.vitals.current.hp).map(single_order)
+            }
             4 if average_hp != 0 => select(true, average_hp).map(group_order),
             5 if enabled => single(slot, target.vitals.current.hp, rng),
-            0 | 3 | 6 | 7 if enabled && source != slot && at_rest[slot] && !target.fire_hidden() =>
-                Some(EnemyAction::Physical { target: slot }),
+            0 | 3 | 6 | 7
+                if enabled && source != slot && at_rest[slot] && !target.fire_hidden() =>
+            {
+                Some(EnemyAction::Physical { target: slot })
+            }
             _ => None,
         });
     }
@@ -306,7 +396,7 @@ pub(super) fn choose_action(
     // than choosing uniformly among living party members.
     let mut start = ACTOR_SLOTS;
     for (slot, actor) in actors.iter().enumerate() {
-        if rng.next_u15() % 3 == 1 && actor.as_ref().is_some_and(|actor| !actor.vitals.removed) {
+        if rng.next_u15() % 3 == 1 && actor.is_some() {
             start = slot;
             break;
         }
@@ -316,7 +406,11 @@ pub(super) fn choose_action(
     }
     for (slot, actor) in actors.iter().enumerate().skip(start) {
         let Some(actor) = actor else { continue };
-        if !actor.vitals.enabled || actor.vitals.removed {
+        // 0x4d71e0 / 0x4d7820 / 0x4d7ef0 test +247 only during the scan,
+        // after the start roll. This leaves area masks and confusion intact.
+        // 0x4ed010 checks +241 and +242. Finishing an escape sets +598
+        // but keeps these bytes, so single-target proposals can still occur.
+        if !actor.vitals.enabled || skip[slot] {
             continue;
         }
         // The critical tree tries an ordinary hit before any spell attempt.
@@ -332,17 +426,29 @@ pub(super) fn choose_action(
         // support rolls. Mild injuries stay in the same band as full HP.
         let wounded = slot >= 5 && priorities.wounded[slot];
         if group_heal && let Some(spell_id) = recovery(2, 0) {
-            return Ok(Some(EnemyAction::Spell { spell_id, target: None }));
+            return Ok(Some(EnemyAction::Spell {
+                spell_id,
+                target: None,
+            }));
         }
-        if wounded && let Some(spell_id) =
-            recovery(1, actor.vitals.maximum.hp - actor.vitals.current.hp)
+        if wounded
+            && let Some(spell_id) = recovery(1, actor.vitals.maximum.hp - actor.vitals.current.hp)
         {
-            return Ok(Some(EnemyAction::Spell { spell_id, target: Some(slot) }));
+            return Ok(Some(EnemyAction::Spell {
+                spell_id,
+                target: Some(slot),
+            }));
         }
         // 0x4d8090 -> 0x4d80a4. On reaching its own slot the critical
         // caster can use group healing even if it is the only injured unit.
-        if critical && slot == source && let Some(spell_id) = recovery(2, 0) {
-            return Ok(Some(EnemyAction::Spell { spell_id, target: None }));
+        if critical
+            && slot == source
+            && let Some(spell_id) = recovery(2, 0)
+        {
+            return Ok(Some(EnemyAction::Spell {
+                spell_id,
+                target: None,
+            }));
         }
         if slot >= 5 && priorities.harmful[slot] {
             // 0x4dadd0 asks for the first harmful flag. 0x4f3dc0 tests
@@ -350,9 +456,14 @@ pub(super) fn choose_action(
             if rng.next_u15() % 1024 < 512
                 && let Some(control) = priorities.control[slot]
                 && let Some((spell_id, status)) = cleanse
-                && status.clears().is_some_and(|range| range.contains(&control))
+                && status
+                    .clears()
+                    .is_some_and(|range| range.contains(&control))
             {
-                return Ok(Some(EnemyAction::Spell { spell_id, target: Some(slot) }));
+                return Ok(Some(EnemyAction::Spell {
+                    spell_id,
+                    target: Some(slot),
+                }));
             }
         }
         if party_needs_area_action {
@@ -395,26 +506,81 @@ pub(super) fn choose_action(
         // The scanned ally (including self) remains the target.
         if slot >= 5 && healthy && rng.next_u15() % 1024 < 307 {
             // 0x4d9e20 checks HP after both chance rolls, before 0x4f5330.
-            if rng.next_u15() % 1024 < 307 && !magic_blocked && actor.vitals.current.hp > 0
+            if rng.next_u15() % 1024 < 307
+                && !magic_blocked
+                && actor.vitals.current.hp > 0
                 && let Some(data) = data
-                && let Some(index) = select_support_slot(profile, data, mp, rng)
+                && let Some(index) = select_support_slot(profile, data, mp, rng, actors)
             {
                 // A filtered spell must not donate its chance to a different
                 // spell. In particular 7389 has both 213 and 244.
                 let spell_id = profile.spells[index];
                 return Ok((spell_id != 0).then_some(EnemyAction::Spell {
-                    spell_id, target: Some(slot),
+                    spell_id,
+                    target: Some(slot),
                 }));
             }
         }
         // The second 19 check draws even on the caster's own slot.
         if (slot < 5 || (berserk && rng.next_u15() % 10 >= 8))
-            && source != slot && at_rest[slot] && !actor.fire_hidden()
+            && source != slot
+            && at_rest[slot]
+            && !actor.fire_hidden()
         {
             return Ok(Some(EnemyAction::Physical { target: slot }));
         }
     }
     Ok(None)
+}
+
+/// 0x4f4da0 ranks kind 3 even when its base HP effect is zero.
+fn select_recovery_spell(
+    profile: &EnemyAiProfile,
+    data: &StatsData,
+    mp: i32,
+    mode: u8,
+    missing: i32,
+    cleanse: Option<u32>,
+) -> Option<u32> {
+    profile
+        .spells
+        .iter()
+        .filter_map(|&id| data.magic(id))
+        .filter(|spell| {
+            spell.target_mode == mode
+                && spell.mp_cost <= mp
+                && (enemy_hp_recovery(spell) || Some(spell.id) == cleanse)
+        })
+        .min_by_key(|spell| (i32::from(spell.resource_amounts[0]) - missing).unsigned_abs())
+        .map(|spell| spell.id)
+}
+
+/// The five selector calls used in 4d9920, 4d9ba0 and 4d9e20.
+#[cfg(test)]
+pub(super) fn probe_selectors(
+    profile: &EnemyAiProfile,
+    data: &StatsData,
+    actors: &[Option<PhysicalActor>; ACTOR_SLOTS],
+    mp: i32,
+    amount: i32,
+) -> [u32; 5] {
+    let cleanse = profile
+        .spells
+        .iter()
+        .filter_map(|&id| data.magic(id))
+        .find_map(|spell| {
+            let status = SpellStatus::from_magic(spell)?;
+            (spell.mp_cost <= mp && status.clears().is_some()).then_some(spell.id)
+        });
+    let mut rng = CombatRng::new(1);
+    [
+        select_recovery_spell(profile, data, mp, 1, amount, cleanse).unwrap_or(0),
+        select_recovery_spell(profile, data, mp, 2, amount, cleanse).unwrap_or(0),
+        select_offensive_spell(profile, data, mp, false, amount).unwrap_or(0),
+        select_offensive_spell(profile, data, mp, true, amount).unwrap_or(0),
+        select_support_slot(profile, data, mp, &mut rng, actors)
+            .map_or(0, |index| profile.spells[index]),
+    ]
 }
 
 /// 0x4d9e20 calls 0x4f5330 with area=false. Retain authored order and
@@ -424,6 +590,7 @@ fn select_support_slot(
     data: &StatsData,
     mp: i32,
     rng: &mut CombatRng,
+    actors: &[Option<PhysicalActor>; ACTOR_SLOTS],
 ) -> Option<usize> {
     let mut candidates = [0; 4];
     let mut count = 0;
@@ -437,6 +604,8 @@ fn select_support_slot(
         if let Some(spell) = data.magic(id)
             && spell.kind == 1 && spell.target_mode == 1 && spell.mp_cost <= mp
             && spell.prerequisite == -1 && spell.qi_cost == 0
+            // 0x4f7500 excludes 7710 before the support selection roll.
+            && (id != enemy_effects::CALL_ALLIES || enemy_effects::can_call(actors))
         {
             candidates[count] = index;
             count += 1;
@@ -506,6 +675,82 @@ mod tests {
             role_id: 701,
             spells: [0; 4],
             uses_items: false,
+        }
+    }
+
+    #[test]
+    fn tianyaohuang_call_requires_free_slots_before_the_support_selection_draw() {
+        use crate::openpal3::loaders::stats::test_data_with_magic;
+        use fileformats::pal3::gdb::MagicDefinition;
+
+        let profile = EnemyAiProfile {
+            role_id: 720,
+            spells: [252, 7710, 0, 0],
+            uses_items: false,
+        };
+        let data = test_data_with_magic(&[
+            MagicDefinition {
+                id: 252,
+                kind: 2,
+                target_mode: 4,
+                mp_cost: 35,
+                prerequisite: -1,
+                base_effect: -90,
+                ..Default::default()
+            },
+            MagicDefinition {
+                id: 7710,
+                kind: 1,
+                target_mode: 1,
+                special_effect: 29,
+                mp_cost: 20,
+                prerequisite: -1,
+                ..Default::default()
+            },
+        ]);
+        // Cube 1.04, seed 12. Both initial physical proposals fail at distance 14.
+        let call = Some(EnemyAction::Spell {
+            spell_id: 7710,
+            target: Some(10),
+        });
+        for (hp, mp, ally, expected, draws, state) in [
+            (8000, 300, None, call, 16, 1_793_743_260),
+            (4000, 20, None, call, 16, 1_793_743_260),
+            (8000, 19, None, None, 15, 1_618_711_309),
+            (3999, 300, None, None, 13, 2_453_231_291),
+            (8000, 300, Some(true), None, 16, 1_793_743_260),
+            (8000, 300, Some(false), call, 16, 1_793_743_260),
+        ] {
+            let mut actors = std::array::from_fn(|_| None);
+            for (slot, hp) in [(0, 300), (1, 240)] {
+                let mut member = actor();
+                member.vitals.current.hp = hp;
+                member.vitals.maximum.hp = hp;
+                actors[slot] = Some(member);
+            }
+            if let Some(enabled) = ally {
+                let mut unit = actor();
+                unit.vitals.enabled = enabled;
+                if !enabled {
+                    unit.vitals.current.hp = 0;
+                }
+                actors[8] = Some(unit);
+            }
+            let mut caster = actor();
+            caster.role_id = Some(720);
+            caster.boss_model = true;
+            caster.vitals.maximum.hp = 8000;
+            caster.vitals.maximum.mp = 300;
+            caster.vitals.current.hp = hp;
+            caster.vitals.current.mp = mp;
+            actors[10] = Some(caster);
+            let mut rng = CombatRng::new(12);
+            let rest = std::array::from_fn(|slot| slot >= 5);
+            assert_eq!(
+                choose_offensive_action(&actors, 10, &profile, &mut rng, rest, &data),
+                Ok(expected)
+            );
+            assert_eq!((rng.draws(), rng.state()), (draws, state));
         }
     }
 

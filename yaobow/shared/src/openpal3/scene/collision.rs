@@ -31,6 +31,19 @@ impl OrientedBox {
         Self { center, axes, half }
     }
 
+    /// World centre, whole edge lengths and local axes of the model.
+    pub(super) fn projection(&self) -> ([f32; 3], [f32; 3], [[f32; 3]; 3]) {
+        let axes = std::array::from_fn(|i| {
+            let axis = &self.axes[i];
+            [axis.x, axis.y, axis.z]
+        });
+        (
+            [self.center.x, self.center.y, self.center.z],
+            self.half.map(|h| h * 2.),
+            axes,
+        )
+    }
+
     pub(super) fn blocks_walk(&self, from: &Vec3, to: &Vec3) -> bool {
         let relative = Vec3::sub(from, &self.center);
         let movement = Vec3::sub(to, from);

@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Context, Result, bail};
 use fileformats::pal3::gdb::{
-    ItemDefinition, MagicDefinition, RoleDefinition, read_items, read_magic, read_roles,
+    CombinedActionDefinition, ItemDefinition, MagicDefinition, RoleDefinition, read_combined_actions,
+    read_items, read_magic, read_roles,
 };
 use ini::Ini;
 
@@ -11,6 +12,7 @@ pub struct StatsData {
     items: HashMap<u32, ItemDefinition>,
     magic: BTreeMap<u32, MagicDefinition>,
     combat_roles: BTreeMap<u32, RoleDefinition>,
+    combined_actions: Vec<CombinedActionDefinition>,
 }
 
 impl StatsData {
@@ -49,6 +51,7 @@ impl StatsData {
             items,
             magic,
             combat_roles,
+            combined_actions: read_combined_actions(database)?,
         })
     }
 
@@ -77,6 +80,11 @@ impl StatsData {
 
     pub fn magics(&self) -> impl Iterator<Item = &MagicDefinition> {
         self.magic.values()
+    }
+
+    // 0x4eea70 uses the first matching record in disk order.
+    pub(crate) fn combined_actions(&self) -> &[CombinedActionDefinition] {
+        &self.combined_actions
     }
 
     pub fn combat_role(&self, id: u32) -> Option<&RoleDefinition> {
@@ -142,6 +150,7 @@ pub(crate) fn test_data() -> StatsData {
         items,
         magic: BTreeMap::new(),
         combat_roles: BTreeMap::new(),
+        combined_actions: vec![],
     }
 }
 

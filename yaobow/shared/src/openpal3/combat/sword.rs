@@ -14,6 +14,11 @@ impl MagicSwordCharge {
         }
     }
 
+    /// The command button tests the single-precision threshold at 0x56fc58.
+    pub(super) fn can_release(self) -> bool {
+        self.spell_id != 0 && self.charge.is_finite() && self.charge > 199.9
+    }
+
     /// Native 0x50e9a1..0x50ea62: selected spell, zero-rate repair, unsigned
     /// gain, one f32 store and an upper-only cap. It precedes hit resolution.
     pub fn advance_marker(&mut self) {

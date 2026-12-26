@@ -47,6 +47,18 @@ impl SpellVisualAnchors {
         target: Option<usize>,
         spell: &MagicDefinition,
     ) -> Result<Option<PositionedEffect>, PlaybackError> {
+        self.position_for_packet(stage, source, target, spell.kind == 2)
+    }
+
+    // 0x508930 only asks for the action's offensive flag when +0c is -1.
+    // Each command family calls a different table accessor in that case.
+    pub(super) fn position_for_packet(
+        &self,
+        stage: EffectStage,
+        source: usize,
+        target: Option<usize>,
+        offensive: bool,
+    ) -> Result<Option<PositionedEffect>, PlaybackError> {
         if stage.effect_id == -1 {
             return Ok(None);
         }
@@ -58,7 +70,7 @@ impl SpellVisualAnchors {
         }
         let source_party = source < 5;
         // 0x4f6a20 tests magic kind==2, not its target-mode byte.
-        let target_party = target.map_or(source_party != (spell.kind == 2), |slot| slot < 5);
+        let target_party = target.map_or(source_party != offensive, |slot| slot < 5);
         let side = |party| {
             if party {
                 self.party_lineup
@@ -102,6 +114,7 @@ pub(super) enum Phase {
 }
 
 pub(super) struct CallbackTrack {
+    pub(super) slot: usize,
     active: bool,
     aborted: bool,
     phases: [Phase; 3],
@@ -111,9 +124,10 @@ pub(super) struct CallbackTrack {
 }
 
 impl CallbackTrack {
-    /// 0x4c2589 finishes the movie task directly. The manager observes
+    /// 0x4c2589 (movie) and 0x4c0c10 (Action) can finish the current
+    /// phase before the authored duration. The manager observes
     /// completion on its next positive clock step, just like other tracks.
-    pub(super) fn finish_movie(&mut self) {
+    pub(super) fn finish_request(&mut self) {
         self.phases[2] = Phase::Finished;
     }
 }
@@ -198,6 +212,7 @@ impl CallbackPlayback {
             .position(|track| track.as_ref().is_none_or(|track| !track.active))
             .ok_or(PlaybackError::QueueFull)?;
         self.tracks[slot] = Some(CallbackTrack {
+            slot,
             active: true,
             aborted: false,
             phases: [Phase::Playing, Phase::Waiting, Phase::Waiting],
@@ -244,6 +259,54 @@ impl CallbackPlayback {
         now: f32,
         mut run: impl FnMut(&mut CallbackTrack, f32),
     ) -> Result<(), PlaybackError> {
+        self.scan(now, |track, at| {
+            run(track, at);
+            false
+        })
+    }
+
+    // 0x4d53e0 uses the common delay gate in controller time but plays
+    // against +0x68, independent of the time scale it writes to +0x6c.
+    pub(super) fn advance_time(
+        &mut self,
+        now: f32,
+        raw: f32,
+        raw_dt: f32,
+        scale: &mut f32,
+    ) -> Result<(), PlaybackError> {
+        self.scan(now, |track, _| {
+            let words = &track.track.words;
+            let value = |index: usize| f32::from_bits(words[index]);
+            let reset = words[22] & 0xff00 != 0;
+            if !track.consumed[0] {
+                track.starts[2] = raw;
+                if words[22] & 0xff0000 != 0 {
+                    *scale = value(0);
+                }
+                track.consumed[0] = true;
+            }
+            let elapsed = f64::from(raw) - f64::from(track.starts[2]);
+            for (delay, slope) in [(1, 2), (3, 8)] {
+                if f64::from(value(delay)) < elapsed {
+                    *scale = raw_dt.mul_add(value(slope), *scale).clamp(0., 20.);
+                }
+            }
+            if track.aborted || elapsed >= f64::from(value(19)) {
+                if reset {
+                    *scale = 1.;
+                }
+                track.phases[2] = Phase::Finished;
+            }
+            true
+        })
+    }
+
+    // A callback returning true owns its own completion gate.
+    fn scan(
+        &mut self,
+        now: f32,
+        mut run: impl FnMut(&mut CallbackTrack, f32) -> bool,
+    ) -> Result<(), PlaybackError> {
         if !now.is_finite() || now < self.time {
             return Err(PlaybackError::InvalidClock);
         }
@@ -270,6 +333,7 @@ impl CallbackPlayback {
                             track.active = false;
                             break;
                         }
+                        continue;
                     }
                     Phase::Waiting => {
                         let wait = if index == 2 { delay } else { 0.0 };
@@ -285,17 +349,11 @@ impl CallbackPlayback {
                         }
                         track.phases[index] = Phase::Playing;
                         track.starts[index] = now;
-                        if index == 2 {
-                            run(track, now);
-                        }
-                        finish_phase(track, index, now, duration);
                     }
-                    Phase::Playing => {
-                        if index == 2 {
-                            run(track, now);
-                        }
-                        finish_phase(track, index, now, duration);
-                    }
+                    Phase::Playing => {}
+                }
+                if index != 2 || !run(track, now) {
+                    finish_phase(track, index, now, duration);
                 }
             }
         }

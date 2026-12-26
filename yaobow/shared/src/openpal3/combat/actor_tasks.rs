@@ -72,6 +72,11 @@ impl<T> ActorTaskQueue<T> {
         &self.tasks
     }
 
+    pub(super) fn running_mut(&mut self) -> Option<&mut T> {
+        let task = self.tasks.iter_mut().find(|task| !task.finished)?;
+        task.initialized.then_some(&mut task.payload)
+    }
+
     /// Native 0x50a6f0 tests the allocated count, including finished tasks
     /// which have not reached the separate cleanup scan.
     pub fn is_idle(&self) -> bool {

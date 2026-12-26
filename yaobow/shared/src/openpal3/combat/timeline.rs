@@ -11,13 +11,12 @@ pub enum Opening {
 }
 
 impl Opening {
-    pub(crate) fn from_contact(party_facing_enemy: f32, enemy_facing_party: f32) -> Self {
-        if party_facing_enemy >= 0.5 && enemy_facing_party <= -0.5 {
-            Self::PartyReady
-        } else if enemy_facing_party >= 0.5 && party_facing_enemy <= -0.5 {
-            Self::EnemiesReady
-        } else {
-            Self::Normal
+    /// Facing selects a candidate. 0x4edc60 still rolls for the initiative bonus.
+    pub(crate) fn from_contact(party_faces_enemy: bool, enemy_faces_party: bool) -> Self {
+        match (party_faces_enemy, enemy_faces_party) {
+            (true, false) => Self::PartyReady,
+            (false, true) => Self::EnemiesReady,
+            _ => Self::Normal,
         }
     }
 }
@@ -52,7 +51,43 @@ impl InitiativeMeter {
     }
 }
 
+/// PAL3patch +0xa170 maintains two independent mirrors per actor slot.
+/// A write to the *same* public integer leaves its unreported fraction alive.
+#[derive(Debug, Default, Clone, Copy)]
+struct MeterAccumulator {
+    whole: i32,
+    precise: f64,
+}
+
+impl MeterAccumulator {
+    fn current(self, external: i32) -> f64 {
+        if external == self.whole {
+            self.precise
+        } else {
+            f64::from(external)
+        }
+    }
+
+    fn advance(&mut self, external: i32, elapsed: f32, rate: u8, preparing: bool) -> i32 {
+        self.precise = self.current(external) + f64::from(elapsed) * 50.0 * f64::from(rate);
+        // floor(), then x87 FISTP dword. Invalid conversion gives 0x80000000.
+        let rounded = self.precise.floor();
+        self.whole = if (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&rounded) {
+            rounded as i32
+        } else {
+            i32::MIN
+        };
+        // The action branch clamps > 11500, readiness clamps >= 11500.
+        if self.whole > READY_THRESHOLD || (!preparing && self.whole == READY_THRESHOLD) {
+            self.whole = READY_THRESHOLD;
+            self.precise = f64::from(READY_THRESHOLD);
+        }
+        self.whole
+    }
+}
+
 pub struct InitiativeTimeline {
+    fractional: Option<[[MeterAccumulator; 2]; ACTOR_SLOTS]>,
     meters: [Option<InitiativeMeter>; ACTOR_SLOTS],
     ready_since: [Option<f64>; ACTOR_SLOTS],
     time: f32,
@@ -88,12 +123,19 @@ impl InitiativeTimeline {
             Some(InitiativeMeter::new(speed, ready))
         });
         Self {
+            fractional: None,
             meters,
             ready_since: meters.map(|m| m.filter(|m| m.ready >= READY_THRESHOLD).map(|_| 0.)),
             time: 0.0,
             running: false,
             paused: false,
         }
+    }
+
+    /// The installed Cube build has fixattacksequen=1. Standalone 1.04
+    /// traces can still use the original per-tick truncation from new().
+    pub(super) fn enable_patch_precision(&mut self) {
+        self.fractional.get_or_insert_with(Default::default);
     }
 
     pub fn meter(&self, slot: usize) -> Option<&InitiativeMeter> {
@@ -196,7 +238,7 @@ impl InitiativeTimeline {
         self.ready_since[slot] = None;
     }
 
-    /// Native 0x4db5c0/0x4dba60 truncate meter progress on every tick.
+    /// 0x4db5c0 feeds a single-precision difference of the sampled clocks.
     /// Paused, held and disabled actors do not accumulate elapsed time.
     /// The battle dispatcher must use a consistent tick cadence, not merge ticks.
     pub fn advance_to(&mut self, now: f32, enabled: [bool; ACTOR_SLOTS]) -> bool {
@@ -226,17 +268,29 @@ impl InitiativeTimeline {
                 0.0
             };
             if meter.preparing {
-                meter.action =
-                    advance_meter(meter.action, elapsed, meter.action_rate).min(READY_THRESHOLD);
+                meter.action = match &mut self.fractional {
+                    Some(cache) => cache[slot][1].advance(meter.action, elapsed, meter.action_rate, true),
+                    None => advance_meter(meter.action, elapsed, meter.action_rate).min(READY_THRESHOLD),
+                };
             } else if advance_readiness {
                 let old = meter.ready;
-                meter.ready = advance_meter(old, elapsed, meter.ready_rate);
+                let exact = match &mut self.fractional {
+                    Some(cache) => {
+                        let previous = cache[slot][0].current(old);
+                        meter.ready = cache[slot][0].advance(old, elapsed, meter.ready_rate, false);
+                        previous
+                    }
+                    None => {
+                        meter.ready = advance_meter(old, elapsed, meter.ready_rate);
+                        f64::from(old)
+                    }
+                };
                 if meter.ready >= READY_THRESHOLD {
                     if old < READY_THRESHOLD {
                         meter.ready_crossings = meter.ready_crossings.wrapping_add(1);
                         self.ready_since[slot] = Some(
                             f64::from(start)
-                                + (f64::from(READY_THRESHOLD) - f64::from(old))
+                                + (f64::from(READY_THRESHOLD) - exact)
                                     / (50. * f64::from(meter.ready_rate)),
                         );
                     }
@@ -286,20 +340,23 @@ fn advance_meter(progress: i32, elapsed: f32, rate: u8) -> i32 {
 }
 
 #[cfg(test)]
+#[path = "meter_tests.rs"]
+mod meter_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn rear_contact_gives_only_the_attacking_side_a_ready_meter() {
+    fn successful_rear_contact_gives_only_the_attacking_side_a_ready_meter() {
         let mut speeds = [None; ACTOR_SLOTS];
         speeds[0] = Some(3);
         speeds[5] = Some(3);
         for (party_facing, enemy_facing, opening, first) in [
-            (0.9, -0.9, Opening::PartyReady, Some(0)),
-            (-0.9, 0.9, Opening::EnemiesReady, Some(5)),
-            (1., 1., Opening::Normal, None),
-            (0.9, -0.2, Opening::Normal, None),
-            (0., 0., Opening::Normal, None),
+            (true, false, Opening::PartyReady, Some(0)),
+            (false, true, Opening::EnemiesReady, Some(5)),
+            (true, true, Opening::Normal, None),
+            (false, false, Opening::Normal, None),
         ] {
             let actual = Opening::from_contact(party_facing, enemy_facing);
             assert_eq!(actual, opening);

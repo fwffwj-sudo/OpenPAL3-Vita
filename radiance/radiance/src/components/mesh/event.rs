@@ -40,6 +40,11 @@ impl AnimationEventManager {
         self.events = events;
     }
 
+    /// Authored keys in file order, independent of playback and capture.
+    pub fn events(&self) -> &[AnimationEvent] {
+        &self.events
+    }
+
     pub fn add_event(&mut self, event: AnimationEvent) {
         self.events.push(event);
         self.events_fired.push(false);
@@ -125,6 +130,22 @@ mod tests {
         assert_eq!(manager.take_events()[0].name, "pause");
         manager.tick_to(1.);
         assert!(manager.take_events().is_empty());
+    }
+
+    #[test]
+    fn inspecting_authored_keys_does_not_advance_or_drain_the_stream() {
+        let mut manager = AnimationEventManager::new();
+        manager.set_events(vec![
+            AnimationEvent::new("first".into(), 0.1),
+            AnimationEvent::new("second".into(), 0.9),
+        ]);
+        manager.set_capture_events(true);
+        manager.tick_to(0.2);
+        assert_eq!(manager.events().len(), 2);
+        assert_eq!(manager.events()[1].tick, 0.9);
+        assert_eq!(manager.take_events()[0].name, "first");
+        manager.tick_to(1.);
+        assert_eq!(manager.take_events()[0].name, "second");
     }
 
     #[test]

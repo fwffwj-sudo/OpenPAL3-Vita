@@ -11,6 +11,10 @@ use super::{
 };
 use crate::openpal3::loaders::stats::StatsData;
 
+/// 0x4fc700 searches 256 slots. A diagnostic at 246 does not stop allocation.
+pub(super) const GROUP_CAPACITY: usize = 256;
+const GROUP_TASKS: usize = 32;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Waiting,
@@ -39,7 +43,7 @@ impl EndingGroup {
     pub fn new(start: f32, delays: &[f32]) -> Result<Self> {
         if !start.is_finite()
             || delays.is_empty()
-            || delays.len() > 32
+            || delays.len() > GROUP_TASKS
             || delays.iter().any(|delay| !delay.is_finite())
         {
             bail!("Invalid ending group");
@@ -64,6 +68,10 @@ impl EndingGroup {
 
     pub fn active(&self) -> bool {
         self.active
+    }
+
+    pub(super) fn cancel(&mut self) {
+        self.cancelled = true;
     }
 
     /// The callback receives (index, activation time, cancellation), returning
@@ -252,7 +260,7 @@ struct VictoryTask {
 }
 
 /// Ordinary native group23, using an already staged victory report.
-/// Construction preflights every notice before any callback is dispatched.
+/// Construction preflights admitted notices before dispatch.
 /// It neither commits settlement nor publishes the aggregate battle outcome.
 pub struct VictoryPresentation {
     group: EndingGroup,
@@ -272,24 +280,23 @@ impl VictoryPresentation {
         rewards: &RewardLabels,
         data: &StatsData,
     ) -> Result<Self> {
-        let count =
-            6 + report.gains.len() + report.items.len() + usize::from(report.money_gained > 0);
-        if count > 32 || report.money_gained < 0 {
-            bail!("Unsupported victory task count or money reward");
+        if report.money_gained < 0 {
+            bail!("Unsupported victory money reward");
         }
-        let group = EndingGroup::new(start, &vec![-1.; count])?;
+        // 0x4fc7d0 rejects each append after task 32. Both callers continue
+        // granting rewards, and the closing tasks have no reserved slots.
         let panel = ExpPanel::new(report.result_cards, gains, start)?;
         let mut callbacks = vec![
             VictoryCallback::Music(EndingMusicKind::FadeOut, 0.5, None),
             VictoryCallback::Ui(EndingUiKind::Banner(Ending::Victory), 3., None),
             VictoryCallback::Admission,
         ];
-        for &gain in &report.gains {
+        for &gain in report.gains.iter().take(GROUP_TASKS - callbacks.len()) {
             callbacks.push(VictoryCallback::Gain(GainNotice::new(
                 gain, gains, data, start,
             )?));
         }
-        if report.money_gained > 0 {
+        if report.money_gained > 0 && callbacks.len() < GROUP_TASKS {
             callbacks.push(VictoryCallback::Reward(RewardNotice::new(
                 Reward::Money(report.money_gained),
                 rewards,
@@ -297,7 +304,7 @@ impl VictoryPresentation {
                 start,
             )?));
         }
-        for &(id, count) in &report.items {
+        for &(id, count) in report.items.iter().take(GROUP_TASKS - callbacks.len()) {
             callbacks.push(VictoryCallback::Reward(RewardNotice::new(
                 Reward::Item { id, count },
                 rewards,
@@ -310,6 +317,8 @@ impl VictoryPresentation {
             VictoryCallback::Music(EndingMusicKind::Restore, 0.2, None),
             VictoryCallback::Ui(EndingUiKind::FadeOut, 1., None),
         ]);
+        callbacks.truncate(GROUP_TASKS);
+        let group = EndingGroup::new(start, &vec![-1.; callbacks.len()])?;
         Ok(Self {
             group,
             panel,
@@ -450,6 +459,7 @@ mod tests {
             levels: [2, 0, 0, 0, 0],
             money_gained: 0,
             items: Vec::new(),
+            handbook_roles: Vec::new(),
             learned_spells: Vec::new(),
             gains: Vec::new(),
             result_cards: [
@@ -553,7 +563,7 @@ mod tests {
     }
 
     #[test]
-    fn victory_group_preflights_all_notices_and_rejects_native_capacity_overflow() {
+    fn victory_group_preflights_admitted_notices_and_keeps_first_32_tasks() {
         let (gains, rewards) = labels();
         let mut report = report();
         report.items.push((0, 1));
@@ -561,10 +571,235 @@ mod tests {
         report.items.clear();
         report.gains.push(Gain::Level { role: 5, level: 2 });
         assert!(VictoryPresentation::new(0., &report, &gains, &rewards, &test_data()).is_err());
-        report.gains = vec![Gain::Level { role: 0, level: 2 }; 27];
-        assert!(VictoryPresentation::new(0., &report, &gains, &rewards, &test_data()).is_err());
-        report.gains.truncate(26);
-        assert!(VictoryPresentation::new(0., &report, &gains, &rewards, &test_data()).is_ok());
+        for count in 26..=30 {
+            report.gains = vec![Gain::Level { role: 0, level: 2 }; count];
+            let before = report.clone();
+            let mut ending =
+                VictoryPresentation::new(0., &report, &gains, &rewards, &test_data()).unwrap();
+            assert_eq!(ending.tasks.len(), 32);
+            assert_eq!(ending.group.tasks.len(), 32);
+            match count {
+                26 => assert!(matches!(
+                    ending.tasks[31].callback,
+                    VictoryCallback::Ui(EndingUiKind::FadeOut, ..)
+                )),
+                27 => assert!(matches!(
+                    ending.tasks[31].callback,
+                    VictoryCallback::Music(EndingMusicKind::Restore, ..)
+                )),
+                28 => assert!(matches!(
+                    ending.tasks[31].callback,
+                    VictoryCallback::Ui(EndingUiKind::Wait, ..)
+                )),
+                _ => assert!(ending.gain_notice(31).is_some()),
+            }
+            let mut music = EndingMusicState::default();
+            for frame in 0..40 {
+                ending
+                    .advance_to(
+                        frame as f32,
+                        EndingUiInput {
+                            pressed: true,
+                            ..Default::default()
+                        },
+                        true,
+                        true,
+                        &mut music,
+                    )
+                    .unwrap();
+            }
+            assert!(!ending.active());
+            assert_eq!(report, before);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires original assets and PAL3_ENDING_QUEUE_TRACE"]
+    fn victory_group_overflow_preserves_settlement_and_native_task_order() {
+        use crate::openpal3::{
+            combat::{
+                battle::{BattleState, PhysicalActor},
+                lifecycle::BattleOutcome,
+                settlement::{BattleSettlement, DeathCredit},
+                timeline::Opening,
+            },
+            states::{persistent_state::PersistentState, stats::Attributes},
+        };
+        use common::store_ext::StoreExt2;
+        use serde::Deserialize;
+
+        #[derive(Deserialize)]
+        struct Trace {
+            cases: Vec<Case>,
+            catalog: Vec<Vec<(usize, u32)>>,
+        }
+        #[derive(Deserialize)]
+        struct Case {
+            wanted: usize,
+            promoted: usize,
+            bag: Vec<(u32, i32)>,
+            money: i32,
+            requests: Vec<(String, i32, i32, i32)>,
+            tasks: Vec<(String, i32, i32, i32)>,
+            players: Vec<[i32; 9]>,
+        }
+
+        let path = std::env::var("PAL3_ENDING_QUEUE_TRACE").unwrap();
+        let trace: Trace = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let vfs = packfs::init_virtual_fs(std::env::var("PAL3_ASSET_PATH").unwrap(), None);
+        let language = vfs
+            .read_to_end_from_gbk("/basedata/basedata/datascript/lang.txt")
+            .unwrap();
+        let gains = GainLabels::parse(&language).unwrap();
+        let rewards = RewardLabels::parse(&language).unwrap();
+        let database = vfs
+            .read_to_end("/basedata/basedata/cbdata/PAL3_Softstar.gdb")
+            .unwrap();
+        let combat = vfs
+            .read_to_end_from_gbk("/basedata/basedata/datascript/combat.ini")
+            .unwrap();
+        let data = StatsData::load(&database, &combat).unwrap();
+        assert_eq!(trace.cases.len(), 8);
+        for case in trace.cases {
+            let mut world = serde_json::to_value(PersistentState::new("OpenPAL3".into())).unwrap();
+            let mut actors = std::array::from_fn(|_| None);
+            let mut wanted = case.wanted;
+            for (role, spells) in trace.catalog.iter().enumerate() {
+                world["party"]["members"][role] = true.into();
+                world["stats"]["characters"][role]["level"] = 1.into();
+                world["stats"]["characters"][role]["experience"] = 0.into();
+                actors[role] = Some(PhysicalActor::new(
+                    1,
+                    Attributes {
+                        hp: 120,
+                        qi: 25,
+                        mp: 40,
+                        ..Default::default()
+                    },
+                    Resources {
+                        hp: 20,
+                        qi: 4,
+                        mp: 5,
+                    },
+                ));
+                let learned = &mut world["magic"]["learned"][role];
+                for skill in data.magics().filter(|d| d.kind == 0 && d.usable_by[role]) {
+                    learned[skill.id.to_string()] = serde_json::json!({"level": 0, "uses": 0});
+                }
+                for &(_, id) in spells {
+                    let uses = if wanted > 0 { 255 } else { 0 };
+                    learned[id.to_string()] = serde_json::json!({"level": 0, "uses": uses});
+                    wanted = wanted.saturating_sub(1);
+                }
+            }
+            assert_eq!(wanted, 0);
+            let mut state: PersistentState = serde_json::from_value(world).unwrap();
+            for actor in &mut actors[5..] {
+                let mut enemy = PhysicalActor::new(
+                    data.combat_role(7370).unwrap().level,
+                    Attributes {
+                        hp: 100,
+                        ..Default::default()
+                    },
+                    Resources {
+                        hp: 0,
+                        qi: 0,
+                        mp: 0,
+                    },
+                );
+                enemy.role_id = Some(7370);
+                enemy.vitals.enabled = false;
+                enemy.death_credit = Some(DeathCredit {
+                    source: 0,
+                    time: 1.,
+                });
+                enemy.extra_drop = 6512;
+                *actor = Some(enemy);
+            }
+            let battle = BattleState::new(actors, Opening::PartyReady, 1, 500);
+            let plan =
+                BattleSettlement::prepare(&battle, &state, &data, BattleOutcome::Victory, true)
+                    .unwrap();
+            let ending =
+                VictoryPresentation::new(0., plan.report(), &gains, &rewards, &data).unwrap();
+            let report = plan.commit(&mut state).unwrap();
+            assert_eq!(state.money(), case.money);
+            assert_eq!(
+                state
+                    .inventory()
+                    .stacks()
+                    .iter()
+                    .map(|s| (s.id, s.count))
+                    .collect::<Vec<_>>(),
+                case.bag
+            );
+            for (role, expected) in case.players.iter().enumerate() {
+                let saved = state.stats().character(role as i32).unwrap();
+                let Resources { hp, qi, mp } = saved.current();
+                assert_eq!(
+                    [saved.experience(), saved.level(), hp, qi, mp],
+                    expected[1..6]
+                );
+            }
+            let mut promoted = 0;
+            let mut expected_gains = Vec::new();
+            let mut items = Vec::new();
+            for (address, a, b, c) in &case.requests {
+                match address.as_str() {
+                    "0x5025c0" => expected_gains.push(Gain::Level {
+                        role: *a,
+                        level: *b,
+                    }),
+                    "0x502cc0" => {
+                        let spell = *b as u32;
+                        let level = *c as u8;
+                        let progress = state.magic().progress(*a, spell).unwrap();
+                        assert_eq!((progress.uses, progress.level + 1), (255, level));
+                        promoted += 1;
+                        expected_gains.push(Gain::SpellLevel {
+                            role: *a,
+                            spell,
+                            level,
+                        });
+                    }
+                    "0x5027e0" => items.push((*b as u32, *c)),
+                    _ => {}
+                }
+            }
+            assert_eq!(promoted, case.promoted);
+            assert_eq!(report.gains, expected_gains);
+            assert_eq!(report.items, items);
+            assert_eq!(ending.tasks.len(), case.tasks.len());
+            for (index, task) in ending.tasks.iter().enumerate() {
+                let addr = match &task.callback {
+                    VictoryCallback::Music(EndingMusicKind::FadeOut, ..) => "0x502300",
+                    VictoryCallback::Ui(EndingUiKind::Banner(Ending::Victory), ..) => "0x501e60",
+                    VictoryCallback::Admission => "0x502430",
+                    VictoryCallback::Gain(_) => match report.gains[index - 3] {
+                        Gain::Level { .. } => "0x5025c0",
+                        Gain::SpellLevel { .. } => "0x502cc0",
+                        _ => unreachable!(),
+                    },
+                    VictoryCallback::Reward(_) => "0x5027e0",
+                    VictoryCallback::Ui(EndingUiKind::Wait, ..) => "0x4fce00",
+                    VictoryCallback::Music(EndingMusicKind::Restore, ..) => "0x5021c0",
+                    VictoryCallback::Ui(EndingUiKind::FadeOut, ..) => "0x502000",
+                    _ => unreachable!(),
+                };
+                assert_eq!(addr, case.tasks[index].0);
+            }
+        }
+    }
+
+    // The PC passes f32 to gbengine. JSON's f64 parser may differ by a
+    // decimal digit, so compare all 32 payload bits at the actual ABI.
+    fn native_gain_bits(events: &mut [serde_json::Value]) {
+        for event in events {
+            if event[0] == "gain" {
+                let value = event[1].as_f64().unwrap() as f32;
+                event[1] = value.to_bits().into();
+            }
+        }
     }
 
     #[test]
@@ -572,7 +807,7 @@ mod tests {
     fn victory_group_matches_original_composed_callbacks_and_retirement() {
         use crate::openpal3::loaders::stats::test_data_with_combat_items;
         use common::store_ext::StoreExt2;
-        use fileformats::pal3::gdb::{ItemDefinition, read_magic};
+        use fileformats::pal3::gdb::{ItemDefinition, read_items, read_magic};
         let oracle: serde_json::Value = serde_json::from_slice(
             &std::fs::read(std::env::var("PAL3_VICTORY_GROUP_ORACLE").unwrap()).unwrap(),
         )
@@ -586,15 +821,15 @@ mod tests {
         let database = vfs
             .read_to_end("/basedata/basedata/cbdata/PAL3_Softstar.gdb")
             .unwrap();
-        let data = test_data_with_combat_items(
-            &[],
-            &read_magic(&database).unwrap(),
-            &[ItemDefinition {
-                id: 1234,
-                name: "Herb".into(),
-                ..Default::default()
-            }],
-        );
+        let mut items = read_items(&database).unwrap();
+        // The initial callback fixture used one synthetic item. Full PC
+        // traces below use unmodified role and item records instead.
+        items.push(ItemDefinition {
+            id: 1234,
+            name: "Herb".into(),
+            ..Default::default()
+        });
+        let data = test_data_with_combat_items(&[], &read_magic(&database).unwrap(), &items);
         let mut frames = 0;
         for case in oracle["cases"].as_array().unwrap() {
             let mut report = report();
@@ -623,7 +858,18 @@ mod tests {
                     }
                 })
                 .collect();
-            if case["loot"].as_bool().unwrap() {
+            if let Some(items) = case["items"].as_array() {
+                report.money_gained = case["money"].as_i64().unwrap() as i32;
+                report.items = items
+                    .iter()
+                    .map(|item| {
+                        (
+                            item[0].as_u64().unwrap() as u32,
+                            item[1].as_i64().unwrap() as i32,
+                        )
+                    })
+                    .collect();
+            } else if case["loot"].as_bool().unwrap() {
                 report.money_gained = 12;
                 report.items = vec![(1234, 1), (1234, 2)];
             }
@@ -665,9 +911,12 @@ mod tests {
                                 ending.tasks[index].callback,
                                 VictoryCallback::Music(..)
                             ));
+                            native_gain_bits(&mut expected);
                             for command in step.commands() {
                                 events.push(match *command {
-                                    MusicCommand::Gain(gain) => serde_json::json!(["gain", gain]),
+                                    MusicCommand::Gain(gain) => {
+                                        serde_json::json!(["gain", gain.to_bits()])
+                                    }
                                     MusicCommand::StopStream(index) => {
                                         serde_json::json!(["stop", index])
                                     }
@@ -990,15 +1239,19 @@ mod tests {
                     match event {
                         EndingEvent::Music(step) => {
                             assert!([0, 3].contains(&native["index"].as_u64().unwrap()));
+                            let mut expected = native["events"].as_array().unwrap().clone();
+                            native_gain_bits(&mut expected);
                             for command in step.commands() {
                                 events.push(match *command {
-                                    MusicCommand::Gain(gain) => serde_json::json!(["gain", gain]),
+                                    MusicCommand::Gain(gain) => {
+                                        serde_json::json!(["gain", gain.to_bits()])
+                                    }
                                     MusicCommand::StopStream(index) => {
                                         serde_json::json!(["stop", index])
                                     }
                                 });
                             }
-                            assert_eq!(serde_json::json!(events), native["events"]);
+                            assert_eq!(events, expected);
                         }
                         EndingEvent::Ui(step) => {
                             assert!([1, 2].contains(&native["index"].as_u64().unwrap()));

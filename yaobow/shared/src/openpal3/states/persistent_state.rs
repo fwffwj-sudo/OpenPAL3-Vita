@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::openpal3::combat::{encounter_items::EncounterItems, learning};
 use crate::openpal3::loaders::stats::StatsData;
 use crate::openpal3::scene::MechanismState;
 use crate::ydirs;
@@ -49,6 +50,8 @@ pub struct PersistentState {
     #[serde(default)]
     huaying_favor: i32,
     play_seconds: f64,
+    #[serde(default, skip_serializing_if = "EncounterItems::inactive")]
+    encounter_items: EncounterItems,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     thumbnail_png: Option<Vec<u8>>,
     stats: StatsState,
@@ -93,6 +96,7 @@ impl PersistentState {
             favor: [initial_favor; 5],
             huaying_favor: initial_favor,
             play_seconds: 0.0,
+            encounter_items: EncounterItems::default(),
             thumbnail_png: None,
             stats: StatsState::default(),
             inventory: InventoryState::default(),
@@ -394,7 +398,9 @@ impl PersistentState {
         if self.inventory.pearl_uses.remaining(id).is_some() {
             return self.inventory.pearl_uses.spend(id);
         }
-        if self.inventory.quantity(id) <= 0 {
+        // 0x514fe0 spends a committed throw via 0x40cf60. This
+        // looks up a row even after its quantity became nonpositive.
+        if !self.inventory.contains(id) {
             return false;
         }
         self.inventory.remove_one(id);
@@ -497,7 +503,9 @@ impl PersistentState {
         let Some(item) = data.item(id as u32) else {
             return false;
         };
-        item.category == [7, 8, 9, 10, 10, 11][slot as usize]
+        // 0x494d70 lists cloth before headgear. 0x494880 writes them
+        // to persistent slots 1 and 0 respectively.
+        item.category == [8, 7, 9, 10, 10, 11][slot as usize]
             && item.usable_by[role as usize]
             && self.inventory.quantity(item.id) > 0
             && current != Some(item.id)
@@ -524,30 +532,28 @@ impl PersistentState {
         true
     }
 
-    // PAL3 0x49cacd..0x49cd43 checks the taught spell's role mask.
-    // All five book items themselves have an empty usable_by mask.
-    pub(crate) fn book_spell(&self, item: &ItemDefinition) -> Option<u32> {
-        if self.app_name != PAL3_APP_NAME || item.category != 3 || item.use_scope != 1 {
-            return None;
-        }
-        match item.use_kind {
-            7 => Some(306),
-            8 => Some(311),
-            9 => Some(301),
-            10 => Some(316),
-            11 => Some(321),
-            _ => None,
-        }
+    pub(crate) fn encounter_items(&self) -> EncounterItems {
+        self.encounter_items
+    }
+
+    pub(crate) fn advance_encounter_items(&mut self, elapsed: f32) {
+        self.encounter_items.advance(elapsed);
     }
 
     pub fn item_use_scope(&self, id: i32, data: &StatsData) -> i32 {
         let Some(item) = data.item(id as u32) else {
             return 0;
         };
+        if learning::book_spell(id, data).is_some() {
+            return i32::from(self.app_name == PAL3_APP_NAME);
+        }
+        if EncounterItems::accepts(item) {
+            return 2;
+        }
         if !matches!(item.category, 1 | 3)
             || item.use_context & 2 == 0
             || !matches!(item.use_scope, 1 | 2)
-            || (!matches!(item.use_kind, 0 | 12..=15) && self.book_spell(item).is_none())
+            || !matches!(item.use_kind, 0 | 12..=15)
             || item.conditions[27..].iter().any(|&effect| effect != 0)
         {
             return 0;
@@ -563,15 +569,11 @@ impl PersistentState {
         let Some(item) = data.item(id as u32) else {
             return false;
         };
-        if let Some(spell) = self.book_spell(item) {
-            return scope == 1
-                && self.party.contains(role)
-                && self.magic.progress(role, spell).is_none()
-                && data.magic(spell).is_some_and(|definition| {
-                    definition.kind == 2 && definition.usable_by[role as usize]
-                });
-        }
         match scope {
+            2 if EncounterItems::accepts(item) => role == -1,
+            1 if learning::book_spell(id, data).is_some() => {
+                learning::can_read_book(self, role, id, data)
+            }
             1 => self.party.contains(role) && self.stats.item_applies(role, item, data),
             2 if role == -1 => self
                 .party
@@ -586,10 +588,12 @@ impl PersistentState {
             return false;
         }
         let item = data.item(id as u32).unwrap();
-        if let Some(spell) = self.book_spell(item) {
-            if !self.magic.learn(role, spell, data) {
-                return false;
-            }
+        if learning::book_spell(id, data).is_some() {
+            // Learning owns the single consumption after a successful append.
+            return learning::read_book(self, role, id, data).is_some();
+        }
+        if EncounterItems::accepts(item) {
+            self.encounter_items.activate(item.id);
         } else if item.use_scope == 2 {
             for role in self.party.members() {
                 if self.stats.item_applies(role, item, data) {
@@ -945,12 +949,13 @@ mod gameplay_tests {
             (0, 6, 8146),
             (0, 0, 8146),
             (0, 3, -1),
-            (0, 0, 7000),
+            (0, 1, 7000),
+            (1, 0, 7000),
         ] {
             assert!(!state.equip_item(role, slot, id, &data));
         }
         assert_eq!(serde_json::to_string(&state).unwrap(), before);
-        assert!(state.equip_item(1, 0, 7000, &data));
+        assert!(state.equip_item(1, 1, 7000, &data));
         state.stats.restore_resource(0, Resource::Hp, &data);
         let max = state.stats.attributes(0, &data).unwrap().hp;
         assert!(state.equip_item(0, 3, 0, &data));
@@ -1059,7 +1064,7 @@ mod gameplay_tests {
             (0, 6201),
             (0, 6214),
             (0, 6231),
-            (-1, 6402),
+            (0, 6402),
             (0, 6410),
             (-1, 6201),
             (1, 6201),
@@ -1069,6 +1074,9 @@ mod gameplay_tests {
             assert!(!state.use_item(role, id, &data));
         }
         assert_eq!(serde_json::to_string(&state).unwrap(), before);
+        assert!(state.use_item(-1, 6402, &data));
+        assert!(state.encounter_items().repellent());
+        assert_eq!(state.inventory().quantity(6402), 2);
         state.party.set_in_team(1, true);
         state.stats.set_resource(0, Resource::Hp, 0, &data);
         state.stats.set_resource(1, Resource::Hp, 0, &data);

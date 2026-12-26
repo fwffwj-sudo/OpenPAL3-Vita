@@ -294,6 +294,24 @@ interface IPal3MenuState: IUnknown {
     int huaying_status();
     // Script unlocks for the Sword (5) and JusticeBook (6) toolbar pages.
     bool menu_page_enabled(int page);
+    // Field teaching result for the inventory confirmation. Zero for non-books.
+    int book_skill(int id);
+    // 0 attack, 1 spell, 2 charge rate, 3 element, 4 count, 5 stones,
+    // 6 points, 7 phase (0 idle/1 selecting/2 preview), 8 equipped, 9 side.
+    // Fields 10..19 are the two marked faces for each element.
+    int sword_value(int field, bool preview);
+    // Row -1 returns the number of rows. Fields 0 id, 1 quantity, 2 points.
+    int forge_row(bool reserved, int row, int field);
+    bool forge_select(int element, int side);
+    bool forge_add(int id);
+    bool forge_remove(int row);
+    bool forge_preview();
+    bool forge_confirm(bool accepted);
+    void forge_cancel();
+    // 0 scope, 1 eligible mask, 2 qi, 3 mp, 4 estimated coins, 5 suggested mask.
+    int field_spell_value(int role, int id, int field);
+    // -1 rejected, 0 successful, positive ID for a new spell.
+    int cast_field_spell(int role, int id, int target);
 }
 
 [uuid(367cc58a-61c5-447e-bd05-d855e637bfeb)]

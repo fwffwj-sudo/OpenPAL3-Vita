@@ -1,15 +1,26 @@
+use crate::openpal3::states::magic::MagicState;
 use crate::openpal3::states::stats::{Attributes, Resources};
+
+#[path = "battle_items.rs"]
+mod battle_items;
+#[path = "enemy_effects.rs"]
+pub(super) mod enemy_effects;
+#[path = "equipment.rs"]
+pub(super) mod equipment;
+#[path = "feedback.rs"]
+pub(super) mod feedback;
+#[path = "party_effects.rs"]
+pub(super) mod party_effects;
+#[path = "protection.rs"]
+pub(super) mod protection;
 
 use super::{
     CombatRng,
-    ai::{
-        AiError, EnemyAction, EnemyAiProfile,
-        choose_noncasting_physical_with_rest, EnemyPriorities,
-    },
+    ai::{AiError, EnemyAction, EnemyAiProfile, EnemyPriorities, choose_noncasting},
     loot::{BattleBag, StackLoss, StealPool, TheftReport, enemy_money_attempt},
     magic::{
-        SpellError, SpellReport, SpellStatus, SpellTargetReport, SpellTargets,
-        condition_packet, enemy_hp_recovery, enemy_spell_delta, party_hp_effect, party_spell_delta,
+        SpellError, SpellReport, SpellStatus, SpellTargetReport, SpellTargets, condition_packet,
+        enemy_hp_recovery, enemy_spell_delta, party_hp_effect, party_spell_delta,
     },
     modified_attribute, native_integer, physical_base_delta,
     poison::{PoisonState, PoisonTick},
@@ -119,6 +130,8 @@ pub struct PhysicalActor {
     pub death_credit: Option<DeathCredit>,
     pub experience_bonus_percent: f32,
     pub money_bonus_percent: f32,
+    pub(super) item_heal_bonus_percent: f32,
+    pub(super) equipment: equipment::EquipmentEffects,
     pub extra_drop: u32,
     pub level: i32,
     pub attributes: Attributes,
@@ -126,6 +139,7 @@ pub struct PhysicalActor {
     pub vitals: CombatVitals,
     pub normal_attack: u32,
     pub(super) normal_attack_poison: Option<[bool; 5]>,
+    pub(super) enemy_cues: super::enemy_cues::EnemyCues,
     pub qi_gain: i32,
     pub hit_divisor: i32,
     pub weapon_subtype: u8,
@@ -133,9 +147,17 @@ pub struct PhysicalActor {
     pub magic_sword_charge: Option<MagicSwordCharge>,
     pub poison: PoisonState,
     pub poison_immune: bool,
+    /// Native condition 24 is latched by 0x4f7880, even across ordinary heals.
+    pub(super) low_hp_latched: bool,
+    /// 0x4f3e20 may set 25 while the slot remains enabled. Conversely,
+    /// ordinary lethal damage clears it until 0x4f7880 normalizes the slot.
+    pub(super) death_condition: bool,
+    pub(super) leech_turns: Option<u8>,
     /// Native actor +0x244, set by the model name independently of immunity.
     pub(super) boss_model: bool,
     pub(super) turn_escape_chance: f32,
+    /// Native +597 is set before the movement callback sets +598 (removed).
+    pub(super) escaping: bool,
     pub unsupported_turn_effects: bool,
     pub reduced_pattern: bool,
     pub double_damage: bool,
@@ -147,6 +169,8 @@ pub struct PhysicalActor {
     pub unsupported_weapon_on_hit: bool,
     pub steal_chance_percent: i32,
     pub steal_pool: StealPool,
+    pub(super) corpse_drop: super::loot::CorpseDrop,
+    pub(super) skill_hit_bonus_percent: f32,
     /// Native packed formation/element flags, not the GDB stat affinities.
     pub element_table: [u32; 5],
 }
@@ -158,6 +182,8 @@ impl PhysicalActor {
             death_credit: None,
             experience_bonus_percent: 0.0,
             money_bonus_percent: 0.0,
+            item_heal_bonus_percent: 0.0,
+            equipment: Default::default(),
             extra_drop: 0,
             level,
             attributes,
@@ -172,6 +198,7 @@ impl PhysicalActor {
             ),
             normal_attack: 0,
             normal_attack_poison: None,
+            enemy_cues: Default::default(),
             qi_gain: 0,
             hit_divisor: 1,
             weapon_subtype: 0,
@@ -179,8 +206,12 @@ impl PhysicalActor {
             magic_sword_charge: None,
             poison: PoisonState::default(),
             poison_immune: false,
+            low_hp_latched: false,
+            death_condition: false,
+            leech_turns: None,
             boss_model: false,
             turn_escape_chance: 0.,
+            escaping: false,
             unsupported_turn_effects: false,
             reduced_pattern: false,
             double_damage: false,
@@ -192,6 +223,8 @@ impl PhysicalActor {
             unsupported_weapon_on_hit: false,
             steal_chance_percent: 0,
             steal_pool: StealPool::default(),
+            corpse_drop: Default::default(),
+            skill_hit_bonus_percent: 0.,
             element_table: [0; 5],
         }
     }
@@ -222,6 +255,10 @@ impl PhysicalActor {
             TimedStatus::Berserk => Some(super::automatic::Control::Berserk),
             _ => None,
         }
+    }
+
+    pub(super) fn immobilized(&self) -> bool {
+        self.status() == Some(TimedStatus::Immobilized)
     }
 
     pub(super) fn cannot_act(&self) -> bool {
@@ -366,6 +403,7 @@ pub(super) enum AttackPattern {
     Column,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(super) struct RecoveryEffect {
     pub amounts: [i32; 3],
@@ -375,45 +413,41 @@ pub(super) struct RecoveryEffect {
     pub revive: bool,
 }
 
-impl RecoveryEffect {
-    fn clears_status(self, actor: &PhysicalActor) -> bool {
-        actor.status().is_some_and(|status| {
-            self.clear_control.get(status as usize - 14) == Some(&true)
-        })
-    }
-
-    fn deltas(self, maximum: Resources) -> [i32; 3] {
-        let maxima = [maximum.hp, maximum.qi, maximum.mp];
-        std::array::from_fn(|index| {
-            let amount = self.amounts[index];
-            if self.percent_of_maximum[index] {
-                let percentage = f64::from(amount) * f64::from(0.01f32);
-                native_integer((percentage * f64::from(maxima[index])) as f32)
-            } else {
-                amount
-            }
-        })
-    }
-}
-
 /// Headless ordinary physical combat state. Command scheduling, enemy decisions,
 /// special/on-hit effects and SCE/world lifecycle are separate integration layers.
 pub struct BattleState {
+    pub(super) feedback: feedback::Feedback,
+    pub(super) revival_requests: [bool; ACTOR_SLOTS],
     pub(super) zhonglou_second_form: Option<Box<(PhysicalActor, AttackPattern)>>,
-    pub(super) zhonglou_changed: bool,
+    pub(super) zhonglou_changed: u16,
     summon_templates: Vec<PhysicalActor>,
     actors: [Option<PhysicalActor>; ACTOR_SLOTS],
     formation_slots: [Option<u8>; ACTOR_SLOTS],
     pub(super) party_group_active: bool,
+    /// Active 0x515200 jobs queried by 0x515ac0, distinct from 0x5155d0.
+    pub(super) escape_preparation: [bool; 5],
+    /// Native +225. Ghost water overrides control resets, but not HP damage.
+    pub(super) escape_forced: bool,
     attack_patterns: [AttackPattern; ACTOR_SLOTS],
     arena_element: Option<usize>,
     timeline: InitiativeTimeline,
     rng: CombatRng,
     money: i32,
     pub(super) item_bag: BattleBag,
+    party_magic: Option<MagicState>,
+    pub(super) sword_cultivation: i32,
+    pub(super) combinations: Vec<fileformats::pal3::gdb::CombinedActionDefinition>,
     must_fail: bool,
     pending_deaths: [bool; ACTOR_SLOTS],
     enemy_priorities: Option<EnemyPriorities>,
+    support_priorities: Option<super::party_support::SupportPriorities>,
+    pending_support: Option<super::party_support::SupportKey>,
+    pub(super) attack_priorities: super::automatic::AttackPriorities,
+    pending_attack: Option<super::automatic::AttackKey>,
+    pub(super) tactics: [super::tactics::Tactics; 5],
+    pub(super) enemy_ai_skip: [bool; ACTOR_SLOTS],
+    pub(super) protection: protection::ProtectionState,
+    pub(super) protection_favor: [i32; 5],
 }
 
 impl BattleState {
@@ -433,46 +467,143 @@ impl BattleState {
         money: i32,
     ) -> Self {
         let speeds = std::array::from_fn(|slot| {
-            actors[slot].as_ref().map(|actor| actor.effective_attributes().speed)
+            actors[slot]
+                .as_ref()
+                .map(|actor| actor.effective_attributes().speed)
         });
         let timeline = InitiativeTimeline::new(speeds, opening, &mut rng);
         // 0x4f8bb0 reads the role definition again, including the full steal
         // pool. Snapshot each summonable species before any combat mutations.
-        let summon_templates = [7378, 7395].into_iter().filter_map(|id| {
-            let base = actors[5..].iter().flatten().find(|a| a.role_id == Some(id))?;
-            let mut summon = PhysicalActor::new(base.level, base.attributes, base.vitals.maximum);
-            summon.role_id = base.role_id;
-            summon.normal_attack = base.normal_attack;
-            summon.normal_attack_poison = base.normal_attack_poison;
-            summon.poison_immune = base.poison_immune;
-            summon.boss_model = base.boss_model;
-            summon.turn_escape_chance = base.turn_escape_chance;
-            summon.steal_pool = base.steal_pool;
-            summon.element_table = base.element_table;
-            // No opening barrier, ordinary qi gain, or random opening meter.
-            Some(summon)
-        }).collect();
+        let summon_templates = [7378, 7395]
+            .into_iter()
+            .filter_map(|id| {
+                let base = actors[5..]
+                    .iter()
+                    .flatten()
+                    .find(|a| a.role_id == Some(id))?;
+                Some(base.replacement())
+            })
+            .collect();
         Self {
             zhonglou_second_form: None,
-            zhonglou_changed: false,
+            zhonglou_changed: 0,
             summon_templates,
+            enemy_ai_skip: super::ai::initial_skip_mask(&actors),
+            protection: Default::default(),
+            protection_favor: [0; 5],
             actors,
             formation_slots: [None; ACTOR_SLOTS],
             party_group_active: false,
+            escape_preparation: [false; 5],
+            escape_forced: false,
             attack_patterns: [AttackPattern::Single; ACTOR_SLOTS],
             arena_element: None,
             timeline,
             rng,
             money,
+            feedback: Default::default(),
+            revival_requests: [false; ACTOR_SLOTS],
             item_bag: BattleBag::default(),
+            party_magic: None,
+            sword_cultivation: 0,
+            combinations: Vec::new(),
             must_fail: false,
             pending_deaths: [false; ACTOR_SLOTS],
             enemy_priorities: None,
+            support_priorities: None,
+            pending_support: None,
+            attack_priorities: Default::default(),
+            pending_attack: None,
+            // Standalone combat records are zeroed. BattleSetup copies the
+            // world's six strategy bytes before the first selection scan.
+            tactics: [super::tactics::Tactics {
+                support_first: false,
+                ..Default::default()
+            }; 5],
+        }
+    }
+
+    pub(super) fn start_sword_release(&mut self, allies: bool) -> Option<(u32, SpellTargets)> {
+        let charge = self.actors[0].as_mut()?.magic_sword_charge.as_mut()?;
+        charge.charge = 0.;
+        let id = charge.spell_id;
+        let mask = std::array::from_fn(|i| {
+            (i < 5) == allies && self.actor(i).is_some_and(|a| !a.vitals.removed)
+        });
+        Some((id, SpellTargets::Group(mask)))
+    }
+
+    pub(super) fn set_party_magic(&mut self, magic: MagicState) {
+        self.party_magic = Some(magic);
+    }
+
+    pub(super) fn party_magic(&self) -> Option<&MagicState> {
+        self.party_magic.as_ref()
+    }
+
+    pub(super) fn record_party_cast(&mut self, source: usize, spell: u32) {
+        if let Some(magic) = self.party_magic.as_mut() {
+            magic.record_cast(source, spell);
+        }
+    }
+
+    fn roll_corpse_drop(&mut self, target: usize, spell: u32) {
+        if target < 5 {
+            return;
+        }
+        // 0x4fa8b0 checks occupancy, unlike rear-row protection which checks HP.
+        let center = (0..5).any(|i| self.actors[i].is_some() && self.formation_slots[i] == Some(6));
+        let Some(actor) = self.actors[target].as_mut() else {
+            return;
+        };
+        if let Some(item) =
+            actor
+                .corpse_drop
+                .roll(spell, actor.vitals.current.hp, center, &mut self.rng)
+        {
+            actor.extra_drop = item;
         }
     }
 
     pub fn actor(&self, slot: usize) -> Option<&PhysicalActor> {
         self.actors.get(slot)?.as_ref()
+    }
+
+    pub(super) fn formation_slot(&self, slot: usize) -> Option<u8> {
+        self.formation_slots.get(slot).copied().flatten()
+    }
+
+    pub(super) fn party_formation(&self) -> [Option<u8>; 5] {
+        std::array::from_fn(|slot| self.actor(slot).and(self.formation_slot(slot)))
+    }
+
+    /// 0x4f0750 checks the enabled byte and four control flags. A sealed,
+    /// hidden or defending role is still eligible, including as a swap target.
+    pub(super) fn movable_party_member(&self, slot: usize) -> bool {
+        slot < 5
+            && self.actor(slot).is_some_and(|actor| {
+                actor.vitals.enabled && !actor.cannot_act() && actor.automatic_control().is_none()
+            })
+            && matches!(self.formation_slot(slot), Some(1..=6))
+    }
+
+    /// 0x4de56b commits each drop to +470 before allocating visual group 27.
+    /// Do not swap actor slots, task owners, target masks, or their meters.
+    pub(super) fn move_party_member(&mut self, slot: usize, to: u8) -> bool {
+        if !self.movable_party_member(slot)
+            || !(1..=6).contains(&to)
+            || self.formation_slots[slot] == Some(to)
+        {
+            return false;
+        }
+        if let Some(other) = self.party_formation().iter().position(|p| *p == Some(to)) {
+            if !self.movable_party_member(other) {
+                return false;
+            }
+            self.formation_slots[other] = self.formation_slots[slot];
+        }
+        self.formation_slots[slot] = Some(to);
+        true
     }
 
     pub(super) fn set_formation(
@@ -495,88 +626,109 @@ impl BattleState {
         (slot < 5).then_some(slot)
     }
 
-    fn attack_targets(&self, source: usize, target: usize) -> Vec<usize> {
-        let mut targets = vec![target];
-        let pattern = self.attack_patterns[source];
-        let sector = |slot: usize| {
-            let index = usize::from(self.formation_slots[slot]?.checked_sub(1)?);
-            let (row, column) = if slot < 5 && index == 5 {
-                (1, 1)
-            } else if slot < 5 {
-                // 0x4fa6a0 / 0x4fa760 rotate the ring [1, 2, 4, 3, 5].
-                let rank = *[0, 1, 3, 2, 4].get(index)?;
-                let start = [4, 0, 2, 1, 3][self.arena_element.unwrap_or(0)];
-                [(2, 1), (1, 0), (0, 0), (0, 2), (1, 2)][(rank + 5 - start) % 5]
+    // 0x4ef980 captures slots, not actor identities or positions. Keep a
+    // compact mask because the native command array contains 1024 entries.
+    pub(super) fn single_weapon(&self, source: usize) -> bool {
+        self.attack_patterns[source] == AttackPattern::Single
+    }
+
+    pub(super) fn attack_mask(&self, source: usize, target: usize) -> u16 {
+        self.attack_targets(source, target)
+            .into_iter()
+            .fold(0, |bits, slot| bits | (1 << slot))
+    }
+
+    fn attack_sector(&self, slot: usize) -> Option<(usize, usize)> {
+        let index = usize::from(self.formation_slots[slot]?.checked_sub(1)?);
+        if slot >= 5 {
+            [(1, 0), (2, 1), (1, 2), (0, 0), (0, 2), (1, 1)]
+                .get(index)
+                .copied()
+        } else if index == 5 {
+            Some((1, 1))
+        } else {
+            // 0x4fa6a0 / 0x4fa760 rotate the ring [1, 2, 4, 3, 5].
+            let rank = *[0, 1, 3, 2, 4].get(index)?;
+            let start = [4, 0, 2, 1, 3][self.arena_element.unwrap_or(0)];
+            Some([(2, 1), (1, 0), (0, 0), (0, 2), (1, 2)][(rank + 5 - start) % 5])
+        }
+    }
+
+    /// 0x4efaf0 chooses one rest position or a midpoint from the stored
+    /// packet. Dead and moved targets keep their bits during this lookup.
+    pub(super) fn attack_contact_slots(&self, mask: u16) -> Option<(usize, Option<usize>)> {
+        let has = |i: usize| mask & (1 << i) != 0;
+        let mut slots = (0..ACTOR_SLOTS).filter(|&i| has(i));
+        let first = slots.next()?;
+        let Some(second) = slots.next() else {
+            return Some((first, None));
+        };
+        if first >= 5 {
+            // The enemy-side cases at 0x4efb6c use absolute slot numbers,
+            // including the virtual middle of a row missing its center.
+            return Some(if has(8) && has(9) {
+                (8, Some(9))
+            } else if has(5) && has(7) {
+                (10, None)
+            } else if has(6) && !has(10) {
+                (6, None)
+            } else if has(5) && has(10) {
+                (5, Some(10))
+            } else if has(7) && has(10) {
+                (10, Some(7))
+            } else if has(5) && has(8) {
+                (8, None)
+            } else if has(7) && has(9) {
+                (9, None)
+            } else if has(6) && has(10) {
+                (10, None)
             } else {
-                [(1, 0), (2, 1), (1, 2), (0, 0), (0, 2), (1, 1)].get(index).copied()?
+                (first, None)
+            });
+        }
+        let row = self.attack_sector(first)?.0;
+        if second < 5 && row == self.attack_sector(second)?.0 {
+            let Some(third) = slots.next() else {
+                return Some((first, Some(second)));
             };
+            for i in [first, second, third] {
+                if self.formation_slots[i] == Some(6) {
+                    return Some((i, None));
+                }
+            }
+        }
+        // 0x4efd35 compares the first position to board+5088,5090,5098.
+        let front = row == 0 || self.formation_slots[first] == Some(6);
+        Some((if front { first } else { second }, None))
+    }
+
+    fn attack_targets(&self, source: usize, target: usize) -> Vec<usize> {
+        let pattern = self.attack_patterns[source];
+        if pattern == AttackPattern::Single {
+            // 0x4ef980 keeps packet+0xc and disables the group mask.
+            return vec![target];
+        }
+        let sector = |slot: usize| {
+            let (row, column) = self.attack_sector(slot)?;
             match pattern {
                 AttackPattern::Row => Some(row),
                 AttackPattern::Column => Some(column),
                 AttackPattern::Single => None,
             }
         };
-        if let Some(primary) = sector(target) {
-            targets.extend((0..ACTOR_SLOTS).filter(|&slot| {
-                slot != target
-                    && (slot < 5) == (target < 5)
-                    && sector(slot) == Some(primary)
+        // Row and column packets instead clear +0xc. The chosen slot still
+        // supplies the sector but must pass the same gates as its neighbors.
+        // 0x4f0a10 visits the captured mask in ascending slot order.
+        let primary = sector(target);
+        (0..ACTOR_SLOTS)
+            .filter(|&slot| {
+                (slot < 5) == (target < 5)
+                    && (slot == target || (primary.is_some() && sector(slot) == primary))
                     && self.actor(slot).is_some_and(|actor| {
-                        actor.vitals.enabled && !actor.vitals.removed && actor.vitals.current.hp > 0
+                        actor.vitals.enabled && !actor.vitals.removed && !actor.escaping
                     })
-            }));
-            // 0x4f0a10 scans the mask in slot order, even when the selected
-            // target occupies the last slot in the column.
-            targets.sort_unstable();
-        }
-        targets
-    }
-
-    pub(super) fn can_receive_recovery(&self, target: usize, effect: RecoveryEffect) -> bool {
-        self.actor(target).is_some_and(|actor| {
-            let v = &actor.vitals;
-            let [hp, qi, mp] = effect.deltas(v.maximum);
-            if effect.revive {
-                return !v.enabled && !v.removed && !v.invulnerable && v.current.hp == 0 && v.maximum.hp > 0
-                    && effect.amounts[0] > 0;
-            }
-            v.enabled
-                && !v.removed
-                && !v.invulnerable
-                && v.current.hp > 0
-                && ((hp > 0 && v.current.hp < v.maximum.hp)
-                    || (qi > 0 && v.current.qi < v.maximum.qi)
-                    || (mp > 0 && v.current.mp < v.maximum.mp)
-                    || effect.clears_status(actor)
-                    || actor.poison.active.iter().zip(effect.clear_poison).any(|(&active, clear)| active && clear))
-        })
-    }
-
-    pub(super) fn apply_recovery(&mut self, target: usize, effect: RecoveryEffect) {
-        let actor = self.actors[target].as_mut().unwrap();
-        if effect.clears_status(actor) {
-            actor.turn_effects.status = None;
-        }
-        let vitals = &mut actor.vitals;
-        let [mut hp, qi, mp] = effect.deltas(vitals.maximum);
-        if effect.revive {
-            vitals.enabled = true;
-            actor.death_credit = None;
-            self.pending_deaths[target] = false;
-            self.timeline.hold_actor(target, false);
-            self.timeline.reset_progress(target);
-            hp = hp.max(1);
-        }
-        if hp > 0 {
-            vitals.change_hp(hp, &mut self.money);
-        }
-        vitals.change_qi(qi);
-        vitals.change_mp(mp);
-        for (index, clear) in effect.clear_poison.into_iter().enumerate() {
-            if clear {
-                actor.poison.set(index, false, vitals.invulnerable, actor.poison_immune);
-            }
-        }
+            })
+            .collect()
     }
 
     pub fn timeline(&self) -> &InitiativeTimeline {
@@ -585,6 +737,16 @@ impl BattleState {
     pub fn timeline_mut(&mut self) -> &mut InitiativeTimeline {
         &mut self.timeline
     }
+    #[cfg(test)]
+    pub(super) fn actor_mut_for_test(&mut self, slot: usize) -> &mut PhysicalActor {
+        self.actors[slot].as_mut().unwrap()
+    }
+
+    #[cfg(test)]
+    pub(super) fn seed_decision_for_test(&mut self, seed: u32) {
+        self.rng = CombatRng::new(seed);
+    }
+
     pub fn rng(&self) -> &CombatRng {
         &self.rng
     }
@@ -607,7 +769,8 @@ impl BattleState {
 
     pub(super) fn clear_victory_invulnerability(&mut self) {
         for actor in self.actors[..5].iter_mut().flatten() {
-            if actor.fire_hidden() {
+            // 0x4f8af0 clears 14, 17 and 23 before group 24 starts.
+            if actor.fire_hidden() || actor.cannot_act() {
                 actor.turn_effects.status = None;
             }
             actor.vitals.invulnerable = false;
@@ -628,6 +791,12 @@ impl BattleState {
             let disabled = actor.vitals.enabled && current.hp == 0;
             if current.hp == 0 {
                 actor.vitals.enabled = false;
+                actor.low_hp_latched = false;
+                actor.death_condition = true;
+            } else if current.hp < actor.vitals.maximum.hp / 10 {
+                // 0x4f7880 sets 24 on entry into this band. Healing alone
+                // does not remove it, including at subsequent normalizations.
+                actor.low_hp_latched = true;
             }
             disabled
         })
@@ -684,7 +853,14 @@ impl BattleState {
         at_rest: [bool; ACTOR_SLOTS],
     ) -> Result<Option<usize>, AiError> {
         let eligible = self.physical_candidates(source, at_rest);
-        choose_noncasting_physical_with_rest(&self.actors, source, profile, &mut self.rng, eligible)
+        choose_noncasting(
+            &self.actors,
+            source,
+            profile,
+            &mut self.rng,
+            eligible,
+            self.enemy_ai_skip,
+        )
     }
 
     // 0x4f7fc0 precedes both the manual prompt and each automatic retry.
@@ -700,15 +876,105 @@ impl BattleState {
         data: &crate::openpal3::loaders::stats::StatsData,
         timed: impl Fn(u32) -> bool,
     ) -> Option<super::automatic::Order> {
-        let control = self.actor(source)?.automatic_control()?;
+        let flags = *self.tactics.get(source)?;
+        let control = self.actor(source)?.automatic_control();
+        if !flags.automatic && control.is_none() {
+            return None;
+        }
         self.begin_party_decision();
-        super::automatic::choose(
-            &self.actors, source, control, rest, &mut self.rng, magic, data, &self.item_bag, timed,
-        )
+        self.choose_party_action(source, rest, magic, data, timed, false)
     }
 
+    /// 0x4d86d0 starts after the readiness draw. A direct 0x4d8af0 entry
+    /// bypasses both support and the controller's source HP check.
+    pub(super) fn choose_party_action(
+        &mut self,
+        source: usize,
+        rest: [bool; ACTOR_SLOTS],
+        magic: &crate::openpal3::states::magic::MagicState,
+        data: &crate::openpal3::loaders::stats::StatsData,
+        timed: impl Fn(u32) -> bool,
+        direct: bool,
+    ) -> Option<super::automatic::Order> {
+        self.pending_support = None;
+        self.pending_attack = None;
+        let flags = *self.tactics.get(source)?;
+        let actor = self.actor(source)?;
+        if !direct && (!actor.vitals.enabled || actor.vitals.current.hp == 0) {
+            return None;
+        }
+        let control = actor.automatic_control();
+        let magic = self.party_magic.as_ref().unwrap_or(magic);
+        let available = |id| {
+            timed(id)
+                && data
+                    .magic(id)
+                    .is_none_or(|spell| self.party_extra_available(source, spell))
+        };
+        let mut rng = self.rng;
+        let support = (!direct && flags.support_first)
+            .then(|| {
+                super::party_support::choose_tagged(
+                    &self.actors,
+                    source,
+                    &mut rng,
+                    magic,
+                    data,
+                    &self.item_bag,
+                    available,
+                    flags,
+                    self.support_priorities.as_ref(),
+                )
+            })
+            .flatten();
+        let (order, support_key) = if let Some((order, key)) = support {
+            (Some(order), key)
+        } else {
+            let choice = super::automatic::select(
+                &self.actors,
+                source,
+                control,
+                rest,
+                &mut rng,
+                magic,
+                data,
+                &self.item_bag,
+                available,
+                flags,
+                &self.attack_priorities,
+            );
+            self.pending_attack = choice.and_then(|(_, key)| key);
+            (choice.map(|(order, _)| order), None)
+        };
+        self.pending_support = support_key;
+        self.rng = rng;
+        order
+    }
+
+    pub(super) fn register_party_order(&mut self, id: u64) {
+        if let Some(key) = self.pending_support.take() {
+            self.support_priorities
+                .get_or_insert_with(|| {
+                    super::party_support::SupportPriorities::capture(&self.actors)
+                })
+                .register(key, id);
+        }
+        if let Some(key) = self.pending_attack.take() {
+            self.attack_priorities.register(key, id);
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn refresh_enemy_priorities(&mut self) {
+        self.refresh_priorities(|_| false);
+    }
+
+    pub(super) fn refresh_priorities(&mut self, active: impl Fn(u64) -> bool) {
         self.enemy_priorities = Some(EnemyPriorities::capture(&self.actors));
+        self.support_priorities
+            .get_or_insert_with(|| super::party_support::SupportPriorities::capture(&self.actors))
+            .refresh(&self.actors, &active);
+        self.attack_priorities.refresh(&self.actors, active);
     }
 
     pub fn choose_enemy_offensive_action(
@@ -720,12 +986,19 @@ impl BattleState {
     ) -> Result<Option<EnemyAction>, AiError> {
         let eligible = self.physical_candidates(source, at_rest);
         super::ai::choose_action(
-            &self.actors, source, profile, &mut self.rng, eligible, Some(data), self.enemy_priorities.as_ref(),
+            &self.actors,
+            source,
+            profile,
+            &mut self.rng,
+            eligible,
+            Some(data),
+            self.enemy_priorities.as_ref(),
+            self.enemy_ai_skip,
         )
     }
 
     /// Resolves effects after preparation, not player-command submission.
-    /// Read effective stats at the hit marker. Weapon on-hit effects are not supported.
+    /// Read effective stats at the hit marker and apply equipment effects to the actual recipient.
     pub fn resolve_physical(
         &mut self,
         source: usize,
@@ -759,24 +1032,51 @@ impl BattleState {
 
     /// An already-started native marker can dispatch multiple effects without
     /// yielding to death presentation. HP zero is not completed actor removal.
-    pub(super) fn resolve_physical_batch(
+    #[cfg(test)]
+    fn resolve_physical_batch(
         &mut self,
         source: usize,
         target: usize,
         automatic: bool,
         count: usize,
         at_rest: [bool; ACTOR_SLOTS],
+        allocate_notice: impl FnMut() -> bool,
+    ) -> Result<Vec<AttackReport>, AttackError> {
+        let mask = self.attack_mask(source, target);
+        self.resolve_captured_hits(
+            source,
+            target,
+            automatic,
+            mask,
+            count,
+            at_rest,
+            allocate_notice,
+        )
+    }
+
+    pub(super) fn resolve_captured_hits(
+        &mut self,
+        source: usize,
+        target: usize,
+        automatic: bool,
+        mask: u16,
+        count: usize,
+        at_rest: [bool; ACTOR_SLOTS],
         mut allocate_notice: impl FnMut() -> bool,
     ) -> Result<Vec<AttackReport>, AttackError> {
         self.validate_effect_pair(source, target, automatic)?;
         let mut reports = Vec::new();
-        let targets = self.attack_targets(source, target);
         for _ in 0..count {
             // One critical roll per packet, then independent evasion, damage
             // and status rolls for each target.
             let critical = self.roll_critical(source);
-            for &target in &targets {
+            for target in (0..ACTOR_SLOTS).filter(|i| mask & (1 << i) != 0) {
                 if !at_rest[target] && self.actor(target).unwrap().vitals.enabled {
+                    if self.actor(target).unwrap().has_physical_barrier() {
+                        self.feedback.barrier(target);
+                    } else {
+                        self.feedback.miss(target);
+                    }
                     reports.push(AttackReport {
                         outcome: AttackOutcome::Miss,
                         evaded: true,
@@ -785,7 +1085,12 @@ impl BattleState {
                     });
                     continue;
                 }
-                reports.push(self.resolve_physical_effect(source, target, critical, &mut allocate_notice)?);
+                reports.push(self.resolve_physical_effect(
+                    source,
+                    target,
+                    critical,
+                    &mut allocate_notice,
+                )?);
             }
         }
         Ok(reports)
@@ -813,6 +1118,9 @@ impl BattleState {
         let mut report = AttackReport::blocked(target);
         report.critical = critical;
         if !defender.vitals.enabled || defender.has_physical_barrier() {
+            if defender.has_physical_barrier() {
+                self.feedback.barrier(target);
+            }
             return Ok(report);
         }
         // Native enemies do not make the party's speed-based evasion roll.
@@ -831,37 +1139,10 @@ impl BattleState {
         let mut delta = if defender.vitals.invulnerable {
             0
         } else {
-            let mut delta = physical_base_delta(
-                attacker.level,
-                attack_stats.attack,
-                defense_stats.defense,
-                Some(&mut self.rng),
-            );
-            if attacker.reduced_pattern {
-                let offset = (self.rng.next_u15() % 5) as i32;
-                let percent = if self.rng.next_u15() % 1024 >= 512 {
-                    100 + offset
-                } else {
-                    100 - offset
-                };
-                delta = delta.wrapping_mul(percent - 45) / 100;
-            }
-            let adjustment = elemental_adjustment(&attacker.element_table, &defender.element_table);
-            delta = native_integer(
-                (f64::from(delta) * (1.0 - f64::from(0.05f32) * f64::from(adjustment))) as f32,
-            );
-            if source < 5 && attacker.hit_divisor > 1 {
-                delta /= attacker.hit_divisor;
-            }
-            if attacker.double_damage || attacker.status() == Some(TimedStatus::Berserk) {
-                delta = delta.wrapping_mul(2);
-            }
-            if delta >= 0 {
-                delta = (self.rng.next_u15() % 5 + 1) as i32;
-            }
-            delta
+            physical_contribution(&attacker, &defender, source < 5, &mut self.rng)
         };
         if evaded || delta >= 0 {
+            self.feedback.dodge(target);
             report.outcome = AttackOutcome::Miss;
             return Ok(report);
         }
@@ -875,18 +1156,38 @@ impl BattleState {
             delta = delta.wrapping_add(bonus);
         }
         // This draw occurs on every ordinary hit, even without a counter ability.
-        let reflected = defender.reflects_physical()
-            || (self.rng.next_u15() % 1024 < 41 && defender.counter);
+        let reflected =
+            defender.reflects_physical() || (self.rng.next_u15() % 1024 < 41 && defender.counter);
         report.reflected = reflected;
-        let recipient = if reflected { source } else { target };
+        // 0x4f0a10 keeps the selected defender for evasion, damage,
+        // counters and the Qi credit. A successful group 18 intercepts
+        // the HP packet, weapon effects, theft and secondary status roll.
+        let guarded = !reflected && target < 5 && self.protects_hit(source, target);
+        let recipient = if reflected {
+            source
+        } else if guarded {
+            0
+        } else {
+            target
+        };
+        let recipient_before = self.actor(recipient).unwrap();
+        let old_mp = recipient_before.vitals.current.mp;
+        let luck = recipient_before.effective_attributes().luck;
         report.recipient = Some(recipient);
-        (report.hp_change, report.hp_delta) = self.apply_hp_packet(
+        (report.hp_change, report.hp_delta) = self.apply_hp_packet_with_reaction(
             recipient,
             delta,
             if reflected { target } else { source } as i32,
+            !reflected,
         );
         if !reflected {
-            report.charge_interrupted = report.hp_change < 0 && self.recoil_charge(target, false);
+            if guarded {
+                self.protection_favor[target] = (self.protection_favor[target] + 1).min(999);
+            } else {
+                report.charge_interrupted =
+                    super::magic::hp_return_negative(report.hp_change, report.hp_delta)
+                        && self.recoil_charge(target, false);
+            }
             if target < 5 {
                 let actor = self.actors[target].as_mut().unwrap();
                 actor.vitals.change_qi(attacker.qi_gain);
@@ -896,25 +1197,25 @@ impl BattleState {
                 // (0x4f1fa0 case 30 returns without applying a status).
                 // It uses target luck, not the case-3
                 // party-level/minimum-luck formula.
-                let chance = attack_stats
-                    .luck
-                    .wrapping_sub(defense_stats.luck)
-                    .wrapping_add(5);
+                let chance = attack_stats.luck.wrapping_sub(luck).wrapping_add(5);
                 // 0x4f1cc0 runs after lethal cleanup. A fresh poison can
                 // survive normalization and appear on the victory card.
                 if self.roll_percent(chance) {
                     match attacker.normal_attack {
-                        912 => self.drain_on_hit(source, target),
+                        912 => self.drain_on_hit(source, recipient),
                         913 => enemy_money_attempt(self.money, &mut self.rng),
                         914 => report.stack_loss = self.item_bag.take(&mut self.rng),
-                        915 => { self.random_poison_on_hit(target); }
+                        915 => {
+                            self.random_poison_on_hit(recipient);
+                        }
                         id => {
                             if let Some(status) = TimedStatus::from_attack(id) {
-                                self.apply_control(target, status);
+                                self.apply_control(recipient, status);
                             } else if let Some(poison) = attacker.normal_attack_poison {
                                 for (index, apply) in poison.into_iter().enumerate() {
                                     if apply {
-                                        self.set_poison(target, index, true).expect("validated on-hit target");
+                                        self.set_poison(recipient, index, true)
+                                            .expect("validated on-hit target");
                                     }
                                 }
                             }
@@ -922,11 +1223,18 @@ impl BattleState {
                     }
                 }
             }
+            self.apply_weapon_on_hit(source, recipient);
             let after = self.actor(target).unwrap().vitals.current;
             report.qi_change = after.qi.wrapping_sub(defender.vitals.current.qi);
-            report.mp_change = after.mp.wrapping_sub(defender.vitals.current.mp);
+            report.mp_change = self
+                .actor(recipient)
+                .unwrap()
+                .vitals
+                .current
+                .mp
+                .wrapping_sub(old_mp);
             if self.roll_percent(attacker.steal_chance_percent) {
-                let theft = self.actors[target]
+                let theft = self.actors[recipient]
                     .as_mut()
                     .unwrap()
                     .steal_pool
@@ -944,10 +1252,10 @@ impl BattleState {
         let available = self.actor(target).unwrap().vitals.current;
         let mp = available.mp.clamp(0, 10);
         let qi = available.qi.clamp(0, 10);
-        self.actors[target].as_mut().unwrap().vitals.change_mp(-mp);
-        self.actors[source].as_mut().unwrap().vitals.change_mp(mp);
-        self.actors[target].as_mut().unwrap().vitals.change_qi(-qi);
-        self.actors[source].as_mut().unwrap().vitals.change_qi(qi);
+        self.display_drain(target, -mp, true);
+        self.display_drain(source, mp, true);
+        self.display_drain(target, -qi, false);
+        self.display_drain(source, qi, false);
     }
 
     fn random_poison_on_hit(&mut self, target: usize) -> bool {
@@ -959,23 +1267,35 @@ impl BattleState {
             return false;
         }
         let index = (self.rng.next_u15() % 5) as usize;
-        actor.poison.set(index, true, actor.vitals.invulnerable, actor.poison_immune)
+        self.set_poison(target, index, true)
+            .expect("checked poison target")
     }
 
     fn apply_control(&mut self, target: usize, status: TimedStatus) {
         if self.actors[target].as_ref().unwrap().vitals.invulnerable {
             return;
         }
+        let vital = &self.actors[target].as_ref().unwrap().vitals;
+        self.feedback
+            .clear_exclusive(target, status as usize, vital.enabled);
+        self.feedback
+            .condition(target, status as usize, vital.current.hp);
         let turns = match status {
             TimedStatus::Immobilized => 4,
             TimedStatus::Asleep => 2 + (self.rng.next_u15() % 7) as u16,
-            TimedStatus::Silenced | TimedStatus::ItemSealed
-            | TimedStatus::Confused | TimedStatus::Berserk => 32767,
+            TimedStatus::Silenced
+            | TimedStatus::ItemSealed
+            | TimedStatus::Confused
+            | TimedStatus::Berserk => 32767,
             _ => unreachable!("barriers are not control effects"),
         };
         self.actors[target].as_mut().unwrap().turn_effects.status = Some((status, turns));
         if (status.stops_action() || matches!(status, TimedStatus::Confused | TimedStatus::Berserk))
-            && self.timeline.meter(target).is_some_and(|meter| meter.preparing)
+            && !self.escape_forced
+            && self
+                .timeline
+                .meter(target)
+                .is_some_and(|meter| meter.preparing)
         {
             self.timeline.reset_progress(target);
         }
@@ -990,12 +1310,19 @@ impl BattleState {
     ) -> Result<(), AttackError> {
         let attacker = self.actor(source).ok_or(AttackError::InvalidActor)?;
         let defender = self.actor(target).ok_or(AttackError::InvalidTarget)?;
-        if !attacker.vitals.enabled || attacker.vitals.removed || attacker.vitals.current.hp <= 0
+        if !attacker.vitals.enabled
+            || attacker.vitals.removed
+            || attacker.vitals.current.hp <= 0
             || attacker.cannot_act()
         {
             return Err(AttackError::InvalidActor);
         }
-        if defender.vitals.removed || (defender.vitals.current.hp <= 0 && !target_was_dying)
+        // Native confusion/berserk can still pick an enabled departed ally.
+        // A single packet keeps its target. Rows/columns capture a filtered
+        // mask, which can be empty even though the anchor was selectable.
+        let same_side_enemy = automatic && source >= 5 && target >= 5;
+        if (defender.vitals.removed && !same_side_enemy)
+            || (defender.vitals.current.hp <= 0 && !target_was_dying)
         {
             return Err(AttackError::InvalidTarget);
         }
@@ -1045,13 +1372,19 @@ impl BattleState {
         }
         let spell = data.magic(spell_id).ok_or(SpellError::UnknownSpell)?;
         let recovering = enemy_hp_recovery(spell);
-        let condition = condition_packet(spell);
+        let condition = condition_packet(spell) || enemy_effects::is_call(spell);
+        if admission && enemy_effects::is_call(spell) && !enemy_effects::can_call(&self.actors) {
+            return Err(SpellError::InvalidTarget);
+        }
         if !recovering && !condition {
             if spell.kind != 2 || !matches!(spell.target_mode, 3 | 4) {
                 return Err(SpellError::UnsupportedKind);
             }
-            if spell.special_effect != 0 || spell.conditions[5..].iter().any(|&value| value != 0)
-                || spell.conditions[..5].iter().any(|&value| !matches!(value, 0..=2))
+            if spell.special_effect != 0
+                || spell.conditions[5..].iter().any(|&value| value != 0)
+                || spell.conditions[..5]
+                    .iter()
+                    .any(|&value| !matches!(value, 0..=2))
             {
                 return Err(SpellError::UnsupportedConditions);
             }
@@ -1087,14 +1420,23 @@ impl BattleState {
             let actor = self.actor(target).ok_or(SpellError::InvalidTarget)?;
             // 0x4d9920 may still issue a single-target cure before
             // normalization. This does not revive a disabled actor.
-            let pending_cure = spell.kind == 3 && spell.target_mode == 1
-                && !actor.vitals.removed && self.pending_death(target);
+            let pending_cure = spell.kind == 3
+                && spell.target_mode == 1
+                && !actor.vitals.removed
+                && self.pending_death(target);
+            // 0x4f0830 excludes +598 from group masks. 0x4d9920 and
+            // 0x4d9e20 keep enabled single targets even after departure.
+            // The later movement and HP gates decide the actual result.
+            let rejected = match targets {
+                SpellTargets::Group(_) => actor.vitals.removed,
+                SpellTargets::Single(_) if recovering => !actor.vitals.enabled,
+                SpellTargets::Single(_) if condition || random_target => {
+                    !actor.vitals.enabled || (actor.vitals.current.hp <= 0 && !pending_cure)
+                }
+                _ => false,
+            };
             if (!random_target && matches!(spell.target_mode, 1 | 2) != (target >= 5))
-                || (recovering && admission && !random_target && !pending_cure
-                    && !self.can_receive_enemy_healing(target))
-                || ((condition || random_target) && admission && (actor.vitals.removed
-                    || (matches!(targets, SpellTargets::Single(_))
-                        && !actor.can_receive_status_order() && !pending_cure)))
+                || (admission && rejected)
             {
                 return Err(SpellError::InvalidTarget);
             }
@@ -1103,17 +1445,6 @@ impl BattleState {
             }
         }
         Ok(selected)
-    }
-
-    pub(super) fn can_receive_enemy_healing(&self, target: usize) -> bool {
-        self.actor(target).is_some_and(|actor| {
-            let vitals = &actor.vitals;
-            vitals.enabled
-                && !vitals.removed
-                && (!vitals.invulnerable || actor.fire_hidden())
-                && vitals.current.hp > 0
-                && vitals.current.hp < vitals.maximum.hp
-        })
     }
 
     /// Once the presentation callback has admitted a packet, costs are not
@@ -1131,6 +1462,9 @@ impl BattleState {
         let selected =
             self.validate_enemy_spell(source, profile, spell_id, targets, data, false, confused)?;
         let spell = data.magic(spell_id).unwrap();
+        if enemy_effects::is_call(spell) {
+            return self.resolve_call(source, spell, targets, at_rest, data);
+        }
         if condition_packet(spell) {
             return self.resolve_condition_spell(source, spell, targets, at_rest);
         }
@@ -1138,41 +1472,11 @@ impl BattleState {
         let level = self.actor(source).unwrap().level;
         let mut report = SpellReport::default();
         for target in selected {
-            // 0x4f11a2 skips this target before accuracy and effect rolls,
-            // including allied healing. The caster still pays once below.
-            if self.actor(target).is_some_and(PhysicalActor::has_magic_barrier) {
-                continue;
-            }
-            if recovering {
-                // A locked single-target heal still rolls its amount after
-                // death. The HP mutation itself rejects disabled recipients.
-                let single = matches!(targets, SpellTargets::Single(_));
-                let recipient = self.actor(target).unwrap();
-                let accepted = self.can_receive_enemy_healing(target)
-                    || (confused && single && recipient.can_receive_status_order());
-                let fallen = single && !recipient.vitals.enabled
-                    && !recipient.vitals.removed && recipient.vitals.current.hp == 0;
-                let (hp_change, hp_delta) = if accepted || fallen {
-                    let delta = enemy_spell_delta(level, spell.resource_amounts[0], &mut self.rng);
-                    self.apply_hp_packet(target, delta, source as i32)
-                } else {
-                    (0, 0)
-                };
-                report.targets.push(SpellTargetReport {
-                    target,
-                    missed: !accepted,
-                    hp_change,
-                    hp_delta,
-                    poison_changed: false,
-                    status_applied: None,
-                    charge_restarted: false,
-                });
-                continue;
-            }
-            // Group spells such as 7709 repeat the movement check for
-            // each selected slot before drawing any damage variance.
+            // 0x4f1070 checks distance, then barrier 22, before each roll.
+            // This applies to friendly healing and offensive spells alike.
             let missed = !spell.allow_moving_target && !at_rest[target];
             if missed {
+                self.feedback.miss(target);
                 report.targets.push(SpellTargetReport {
                     target,
                     missed: true,
@@ -1185,32 +1489,48 @@ impl BattleState {
                 continue;
             }
             let actor = self.actors[target].as_mut().unwrap();
+            if actor.has_magic_barrier() {
+                continue;
+            }
+            let unavailable = !actor.vitals.enabled || actor.vitals.removed;
             let mut poison_changed = false;
             for (index, &request) in spell.conditions[..5].iter().enumerate() {
                 if request != 0 {
-                    poison_changed |= actor.poison.set(
+                    let changed = actor.poison.set(
                         index,
                         request == 1,
                         actor.vitals.invulnerable,
                         actor.poison_immune,
                     );
+                    if changed && request == 1 {
+                        self.feedback
+                            .condition(target, index + 1, actor.vitals.current.hp);
+                    }
+                    poison_changed |= changed;
                 }
             }
             let (hp_change, hp_delta) = if spell.resource_amounts[0] != 0 {
-                let delta = enemy_spell_delta(level, spell.resource_amounts[0], &mut self.rng);
+                // Roll before HP validation, including full, fallen and hidden
+                // slots. 0x4eef20 scales the rolled value for 241 afterwards.
+                let mut delta = enemy_spell_delta(level, spell.resource_amounts[0], &mut self.rng);
+                if spell.resource_modes[0] == 1 {
+                    delta = actor.vitals.maximum.hp.wrapping_mul(delta) / 100;
+                }
                 self.apply_hp_packet(target, delta, source as i32)
             } else {
                 (0, 0)
             };
             report.targets.push(SpellTargetReport {
                 target,
-                missed: false,
+                missed: recovering && unavailable,
                 hp_change,
                 hp_delta,
                 poison_changed,
                 status_applied: None,
-                charge_restarted: hp_change < 0 && self.recoil_charge(target, true),
+                charge_restarted: super::magic::hp_return_negative(hp_change, hp_delta)
+                    && self.interrupt_magic_charge(target, spell),
             });
+            self.roll_corpse_drop(target, spell.id);
         }
         let caster = self.actors[source].as_mut().unwrap();
         let before = caster.vitals.current;
@@ -1218,6 +1538,7 @@ impl BattleState {
         caster.vitals.change_mp(spell.mp_cost.wrapping_neg());
         report.qi_change = caster.vitals.current.qi.wrapping_sub(before.qi);
         report.mp_change = caster.vitals.current.mp.wrapping_sub(before.mp);
+        report.self_burst = self.finish_enemy_spell(source, spell_id);
         Ok(report)
     }
 
@@ -1235,25 +1556,43 @@ impl BattleState {
             .get_mut(slot)
             .and_then(Option::as_mut)
             .ok_or(SpellError::InvalidActor)?;
-        Ok(actor.poison.set(
+        let changed = actor.poison.set(
             index,
             enabled,
             actor.vitals.invulnerable,
             actor.poison_immune,
-        ))
+        );
+        if changed && enabled {
+            self.feedback
+                .condition(slot, index + 1, actor.vitals.current.hp);
+        }
+        Ok(changed)
     }
 
     pub(super) fn party_spell_target_mask(
         &self,
         spell: &fileformats::pal3::gdb::MagicDefinition,
     ) -> [bool; ACTOR_SLOTS] {
+        if let Some(mask) = self.party_extra_targets(spell) {
+            return mask;
+        }
         if condition_packet(spell) {
             return std::array::from_fn(|slot| {
                 (slot < 5) == (spell.target_mode == 1)
-                    && self.actor(slot).is_some_and(PhysicalActor::can_receive_status_order)
+                    && self
+                        .actor(slot)
+                        .is_some_and(PhysicalActor::can_receive_status_order)
             });
         }
-        let Some(hp) = party_hp_effect(spell) else { return [false; ACTOR_SLOTS] };
+        let Some(hp) = party_hp_effect(spell) else {
+            return [false; ACTOR_SLOTS];
+        };
+        // 0x4f0830 snapshots every occupied, non-departed slot for area spells.
+        if spell.kind == 2 && spell.target_mode == 4 {
+            return std::array::from_fn(|i| {
+                i >= 5 && self.actor(i).is_some_and(|a| !a.vitals.removed)
+            });
+        }
         std::array::from_fn(|slot| {
             (slot < 5) == (hp > 0)
                 && self.actor(slot).is_some_and(|actor| {
@@ -1266,54 +1605,6 @@ impl BattleState {
                         && (hp < 0 || vitals.current.hp < vitals.maximum.hp)
                 })
         })
-    }
-
-    /// 0x4f1a30 / 0x4f2750 use the captured slots. Poison precedes HP,
-    /// with no spell variance or barrier test. The group already paid.
-    pub(super) fn resolve_attack_item(
-        &mut self,
-        source: usize,
-        item: &fileformats::pal3::gdb::ItemDefinition,
-        targets: SpellTargets,
-        at_rest: [bool; ACTOR_SLOTS],
-    ) -> SpellReport {
-        let mask = match targets {
-            SpellTargets::Single(slot) => std::array::from_fn(|i| i == slot),
-            SpellTargets::Group(mask) => mask,
-        };
-        let mut report = SpellReport::default();
-        for (target, selected) in mask.into_iter().enumerate() {
-            if !selected {
-                continue;
-            }
-            let Some(actor) = self.actor(target) else { continue };
-            let missed = matches!(targets, SpellTargets::Single(_)) && !at_rest[target];
-            let mut poison_changed = false;
-            let (hp_change, hp_delta) = if missed {
-                (0, 0)
-            } else {
-                let mut delta = i32::from(item.amounts[0]);
-                if item.modes[0] == 1 {
-                    delta = actor.vitals.maximum.hp.wrapping_mul(delta) / 100;
-                }
-                // 6125 first rolls a poison only if no poison is active.
-                if item.use_kind == 1 {
-                    poison_changed = self.random_poison_on_hit(target);
-                }
-                for (index, &value) in item.conditions[..5].iter().enumerate() {
-                    if value == 1 {
-                        poison_changed |= self.set_poison(target, index, true).unwrap();
-                    }
-                }
-                self.apply_hp_packet(target, delta, source as i32)
-            };
-            report.targets.push(SpellTargetReport {
-                target, missed, hp_change, hp_delta, poison_changed,
-                status_applied: None,
-                charge_restarted: hp_change < 0 && self.recoil_charge(target, true),
-            });
-        }
-        report
     }
 
     /// 0x4f1070 checks movement before the magic barrier. The later packet
@@ -1365,16 +1656,36 @@ impl BattleState {
         for target in selected {
             let recipient = self.actors[target].as_mut().unwrap();
             let missed = !at_rest[target] && !spell.allow_moving_target;
+            if missed {
+                self.feedback.miss(target);
+            }
             if !missed && recipient.has_magic_barrier() {
                 continue;
             }
-            let applied = status.filter(|&status| !missed
-                && (!recipient.vitals.invulnerable || status == SpellStatus::Hidden)
-                && (status.clears().is_none() || recipient.can_cleanse(status)));
+            let applied = status.filter(|&status| {
+                !missed
+                    && (!recipient.vitals.invulnerable || status == SpellStatus::Hidden)
+                    && (status.clears().is_none() || recipient.can_cleanse(status))
+            });
             let mut poison_changed = false;
             let mut hp_change = 0;
             if let Some(status) = applied {
                 // 0x4f3e20 refreshes the timer and overwrites the opposite.
+                let condition = match status {
+                    SpellStatus::AttackDown => 7,
+                    SpellStatus::DefenseDown => 9,
+                    SpellStatus::SpeedDown => 13,
+                    SpellStatus::LuckDown => 11,
+                    SpellStatus::Mirror => 20,
+                    SpellStatus::PhysicalBarrier => 21,
+                    SpellStatus::MagicBarrier => 22,
+                    SpellStatus::Hidden => 23,
+                    _ => 0,
+                };
+                self.feedback
+                    .clear_exclusive(target, condition, recipient.vitals.enabled);
+                self.feedback
+                    .condition(target, condition, recipient.vitals.current.hp);
                 let effects = &mut recipient.turn_effects;
                 match status {
                     SpellStatus::AttackUp => effects.attributes[0] = 5,
@@ -1383,26 +1694,41 @@ impl BattleState {
                     SpellStatus::DefenseDown => effects.attributes[1] = -5,
                     SpellStatus::LuckUp => effects.attributes[2] = 5,
                     SpellStatus::LuckDown => effects.attributes[2] = -5,
-                    SpellStatus::SpeedUp | SpellStatus::SpeedDown | SpellStatus::AllAttributesUp => {
+                    SpellStatus::SpeedUp
+                    | SpellStatus::SpeedDown
+                    | SpellStatus::AllAttributesUp => {
                         // 0x4f4165 and 0x4f41a9 reset both rates, keeping progress.
                         if status == SpellStatus::AllAttributesUp {
                             effects.attributes = [5; 4];
                         } else {
-                            effects.attributes[3] = if status == SpellStatus::SpeedUp { 5 } else { -5 };
+                            effects.attributes[3] = if status == SpellStatus::SpeedUp {
+                                5
+                            } else {
+                                -5
+                            };
                         }
-                        self.timeline.set_speed(target, recipient.effective_attributes().speed);
+                        self.timeline
+                            .set_speed(target, recipient.effective_attributes().speed);
                     }
                     SpellStatus::Mirror => {
-                        effects.status = Some((TimedStatus::Mirror, if target < 5 { 3 } else { 5 }));
+                        effects.status =
+                            Some((TimedStatus::Mirror, if target < 5 { 3 } else { 5 }));
                     }
-                    SpellStatus::PhysicalBarrier => effects.status = Some((TimedStatus::PhysicalBarrier, 4)),
-                    SpellStatus::MagicBarrier => effects.status = Some((TimedStatus::MagicBarrier, 4)),
-                    SpellStatus::Cleanse | SpellStatus::ClearMind | SpellStatus::ClearControl => effects.status = None,
+                    SpellStatus::PhysicalBarrier => {
+                        effects.status = Some((TimedStatus::PhysicalBarrier, 4))
+                    }
+                    SpellStatus::MagicBarrier => {
+                        effects.status = Some((TimedStatus::MagicBarrier, 4))
+                    }
+                    SpellStatus::Cleanse | SpellStatus::ClearMind | SpellStatus::ClearControl => {
+                        effects.status = None
+                    }
                     SpellStatus::InstantDeath => {
                         // 0x4f3e20 writes HP directly. No damage, wake-up, kill
                         // credit or death task. 0x4f7880 disables the actor later.
                         hp_change = -recipient.vitals.current.hp;
                         recipient.vitals.current.hp = 0;
+                        recipient.death_condition = true;
                     }
                     SpellStatus::Silenced => self.apply_control(target, TimedStatus::Silenced),
                     SpellStatus::ItemSealed => self.apply_control(target, TimedStatus::ItemSealed),
@@ -1426,8 +1752,13 @@ impl BattleState {
                 }
             }
             report.targets.push(SpellTargetReport {
-                target, missed, hp_change, hp_delta: 0, poison_changed,
-                status_applied: applied, charge_restarted: false,
+                target,
+                missed,
+                hp_change,
+                hp_delta: 0,
+                poison_changed,
+                status_applied: applied,
+                charge_restarted: false,
             });
         }
         let vitals = &mut self.actors[source].as_mut().unwrap().vitals;
@@ -1445,6 +1776,29 @@ impl BattleState {
         at_rest: [bool; ACTOR_SLOTS],
         automatic: bool,
     ) -> Result<SpellReport, SpellError> {
+        self.resolve_party_spell_with_notice(source, spell, targets, at_rest, automatic, true)
+    }
+
+    /// The 4101 skill consumes both theft pools even if group 28 is full.
+    pub(super) fn resolve_party_spell_with_notice(
+        &mut self,
+        source: usize,
+        spell: &fileformats::pal3::gdb::MagicDefinition,
+        targets: SpellTargets,
+        at_rest: [bool; ACTOR_SLOTS],
+        automatic: bool,
+        theft_notice_available: bool,
+    ) -> Result<SpellReport, SpellError> {
+        if let Some(report) = self.resolve_party_extra(
+            source,
+            spell,
+            targets,
+            at_rest,
+            automatic,
+            theft_notice_available,
+        ) {
+            return report;
+        }
         if condition_packet(spell) {
             return self.resolve_condition_spell(source, spell, targets, at_rest);
         }
@@ -1461,16 +1815,29 @@ impl BattleState {
             if !chosen {
                 continue;
             }
-            // Kind 0 uses the separate 0x104 skill path.
-            if spell.kind != 0 && self.actor(target).is_some_and(PhysicalActor::has_magic_barrier) {
+            let Some(recipient) = self.actor(target) else {
+                continue;
+            };
+            // 0x4f1070 rechecks movement before barrier 22 for each selected slot.
+            // A captured slot can be disabled or replaced by the time the marker fires.
+            let magic_miss = spell.kind != 0 && !spell.allow_moving_target && !at_rest[target];
+            if !magic_miss && spell.kind != 0 && recipient.has_magic_barrier() {
                 continue;
             }
-            let friendly = automatic && target < 5 && hp < 0 && spell.target_mode == 3
+            let friendly = automatic
+                && target < 5
+                && hp < 0
+                && spell.target_mode == 3
                 && self.actor(target).is_some_and(|a| {
                     a.vitals.enabled && !a.vitals.removed && a.vitals.current.hp > 0
                 });
-            let hit = (eligible[target] || friendly)
-                && (spell.target_mode != 3 || spell.allow_moving_target || at_rest[target]);
+            let hit = if spell.kind == 2 {
+                !magic_miss
+            } else {
+                (eligible[target] || friendly)
+                    && !magic_miss
+                    && (spell.target_mode != 3 || spell.allow_moving_target || at_rest[target])
+            };
             let (hp_change, hp_delta) = if hit {
                 let delta = if spell.kind == 2 && hp < 0 {
                     party_spell_delta(level, hp, spell.elements, element, &mut self.rng)
@@ -1479,12 +1846,23 @@ impl BattleState {
                 } else if friendly && spell.kind == 0 {
                     // 0x4eef20: single-target skills on a party member are
                     // percentages of maximum HP, with no damage roll.
-                    self.actor(target).unwrap().vitals.maximum.hp.wrapping_mul(hp) / 100
+                    self.actor(target)
+                        .unwrap()
+                        .vitals
+                        .maximum
+                        .hp
+                        .wrapping_mul(hp)
+                        / 100
                 } else {
                     hp
                 };
-                self.apply_hp_packet(target, delta, source as i32)
+                let changes = self.apply_hp_packet(target, delta, source as i32);
+                self.roll_corpse_drop(target, spell.id);
+                changes
             } else {
+                if magic_miss || spell.kind == 0 {
+                    self.feedback.miss(target);
+                }
                 (0, 0)
             };
             report.targets.push(SpellTargetReport {
@@ -1494,7 +1872,12 @@ impl BattleState {
                 hp_delta,
                 poison_changed: false,
                 status_applied: None,
-                charge_restarted: hp_change < 0 && self.recoil_charge(target, true),
+                charge_restarted: super::magic::hp_return_negative(hp_change, hp_delta)
+                    && if spell.kind == 0 {
+                        self.recoil_charge(target, true)
+                    } else {
+                        self.interrupt_magic_charge(target, spell)
+                    },
             });
         }
         let vitals = &mut self.actors[source].as_mut().unwrap().vitals;
@@ -1508,16 +1891,23 @@ impl BattleState {
 
     /// 0x4f48c0 processes poison before attribute timers. A lethal tick
     /// clears the effects before this turn can expire a speed modifier.
-    pub(super) fn process_turn_effects(&mut self, slot: usize) -> Result<Vec<PoisonTick>, SpellError> {
+    pub(super) fn process_turn_effects(
+        &mut self,
+        slot: usize,
+    ) -> Result<Vec<PoisonTick>, SpellError> {
         let poison = self.process_poison_turn(slot)?;
         let actor = self.actors[slot].as_mut().unwrap();
         let hidden = actor.fire_hidden();
         if actor.turn_effects.advance() {
-            self.timeline.set_speed(slot, actor.effective_attributes().speed);
+            self.timeline
+                .set_speed(slot, actor.effective_attributes().speed);
         }
         if hidden && !actor.fire_hidden() {
+            self.feedback.opacity(slot, false, actor.vitals.enabled);
             actor.vitals.invulnerable = false;
         }
+        self.apply_party_leech(slot);
+        self.apply_equipment_regen(slot);
         Ok(poison)
     }
 
@@ -1543,14 +1933,20 @@ impl BattleState {
             return None;
         }
         let slot = (5..ACTOR_SLOTS).find(|&i| {
-            self.actor(i).is_none_or(|a| role == 7378 && !a.vitals.enabled)
+            self.actor(i)
+                .is_none_or(|a| role == 7378 && !a.vitals.enabled)
         })?;
-        let summon = self.summon_templates.iter().find(|a| a.role_id == Some(role))?.clone();
+        let summon = self
+            .summon_templates
+            .iter()
+            .find(|a| a.role_id == Some(role))?
+            .clone();
         self.timeline.replace_actor(slot, summon.attributes.speed);
         self.actors[slot] = Some(summon);
         self.formation_slots[slot] = Some((slot - 4) as u8);
         self.attack_patterns[slot] = AttackPattern::Single;
         self.pending_deaths[slot] = false;
+        self.enemy_ai_skip[slot] = false;
         Some(slot)
     }
 
@@ -1601,27 +1997,42 @@ impl BattleState {
         Ok(ticks)
     }
 
+    #[cfg(test)]
     pub(super) fn try_enemy_escape(&mut self, slot: usize) -> bool {
-        let Some(actor) = self.actor(slot) else {
-            return false;
+        self.roll_enemy_departure(slot);
+        self.finish_enemy_departure(slot)
+    }
+
+    pub(super) fn roll_enemy_departure(&mut self, slot: usize) {
+        let Some(actor) = self.actors[slot].as_mut() else {
+            return;
         };
         let chance = actor.turn_escape_chance;
-        if slot < 5
-            || self.must_fail
-            || !actor.vitals.enabled
+        if slot < 5 || actor.vitals.removed || !(0. < chance && chance <= 100.) {
+            return;
+        }
+        // 0x4ecb20 runs the roll even on a lethal poison tick and even
+        // with an incoming hit. The roll alone never vacates the slot.
+        let threshold = native_integer((f64::from(chance) * f64::from(10.24f32)) as f32);
+        if ((self.rng.next_u15() % 1024) as i32) < threshold {
+            actor.escaping = true;
+        }
+    }
+
+    pub(super) fn finish_enemy_departure(&mut self, slot: usize) -> bool {
+        let Some(actor) = self.actors[slot].as_mut() else {
+            return false;
+        };
+        if !actor.escaping
             || actor.vitals.removed
+            || !actor.vitals.enabled
             || actor.vitals.current.hp <= 0
-            || !(0. < chance && chance <= 100.)
         {
             return false;
         }
-        let threshold = native_integer((f64::from(chance) * f64::from(10.24f32)) as f32);
-        if (self.rng.next_u15() % 1024) as i32 >= threshold {
-            return false;
-        }
-        // An enemy that leaves alive is still enabled for reward accounting.
-        self.actors[slot].as_mut().unwrap().vitals.removed = true;
+        actor.vitals.removed = true;
         self.timeline.reset_progress(slot);
+        self.timeline.hold_actor(slot, true);
         true
     }
 
@@ -1662,7 +2073,12 @@ impl BattleState {
         Some(escaped)
     }
 
-    fn validate_effect_pair(&self, source: usize, target: usize, automatic: bool) -> Result<(), AttackError> {
+    pub(super) fn validate_effect_pair(
+        &self,
+        source: usize,
+        target: usize,
+        automatic: bool,
+    ) -> Result<(), AttackError> {
         let attacker = self.actor(source).ok_or(AttackError::InvalidActor)?;
         let defender = self.actor(target).ok_or(AttackError::InvalidTarget)?;
         if source == target || ((source < 5) == (target < 5) && !automatic) {
@@ -1690,14 +2106,34 @@ impl BattleState {
         self.apply_hp_packet(slot, delta, source).0
     }
 
+    /// 0x4f1070 checks preparation *after* the HP change. Lethal cleanup
+    /// already reset the meter. A completed charge is immune to this setback.
+    fn interrupt_magic_charge(
+        &mut self,
+        target: usize,
+        spell: &fileformats::pal3::gdb::MagicDefinition,
+    ) -> bool {
+        if !self
+            .timeline
+            .meter(target)
+            .is_some_and(|m| m.preparing && m.action < READY_THRESHOLD)
+        {
+            return false;
+        }
+        let ready = READY_THRESHOLD - i32::from(spell.interrupt_eighths) * READY_THRESHOLD / 8;
+        self.timeline.set_progress(target, ready, 0, false)
+    }
+
     fn recoil_charge(&mut self, target: usize, spell_hit: bool) -> bool {
-        if !self.timeline.meter(target).is_some_and(|meter| {
-            meter.preparing && meter.action < READY_THRESHOLD
-        }) {
+        if !self
+            .timeline
+            .meter(target)
+            .is_some_and(|meter| meter.preparing && meter.action < READY_THRESHOLD)
+        {
             return false;
         }
         if spell_hit {
-            // A damaging spell restarts the preparation leg.
+            // 0x104 skills and attack items restart the preparation leg.
             self.timeline.set_progress(target, 0, 0, true)
         } else {
             // Native 0x4db8b0 cancels the selection and restores half readiness.
@@ -1705,26 +2141,51 @@ impl BattleState {
         }
     }
 
-    fn apply_hp_packet(&mut self, slot: usize, delta: i32, source: i32) -> (i32, i32) {
+    pub(super) fn apply_hp_packet(&mut self, slot: usize, delta: i32, source: i32) -> (i32, i32) {
+        self.apply_hp_packet_with_reaction(slot, delta, source, true)
+    }
+
+    fn apply_hp_packet_with_reaction(
+        &mut self,
+        slot: usize,
+        delta: i32,
+        source: i32,
+        react: bool,
+    ) -> (i32, i32) {
         let actor = self.actors[slot].as_mut().unwrap();
         let before = actor.vitals.current.hp;
+        let cash = self.money;
+        let headroom = actor.vitals.maximum.hp.wrapping_sub(before);
         let mutation = actor
             .vitals
             .mutate_hp(delta, &mut self.money, self.must_fail && slot == 10);
         let after = actor.vitals.current.hp;
+        self.feedback.money(slot, self.money.wrapping_sub(cash));
+        if !mutation.applied {
+            // Disabled, removed, hidden and fully shielded targets return
+            // zero even if an inconsistent disabled record just lost HP.
+            return (0, 0);
+        }
+        // 0x4f2c70 clears both bars for a negative packet while a 0x515200
+        // order exists. This precedes ordinary spell and physical recoil.
+        if mutation.display_delta < 0 && self.escape_preparation.get(slot) == Some(&true) {
+            self.timeline.reset_progress(slot);
+        }
         // 0x4f2c70 wakes a sleeping target before 0x4f1cc0 can put it back to sleep.
-        if mutation.applied && delta < 0 && actor.status() == Some(TimedStatus::Asleep) {
+        if delta < 0 && actor.status() == Some(TimedStatus::Asleep) {
             actor.turn_effects.status = None;
         }
-        if mutation.applied && after == 0 {
+        if after == 0 {
             // 0x4f2c70 runs this after the must-fail refill and before death
             // credit. Report only the first form's remaining HP to the hit.
-            if slot == 10 && actor.role_id == Some(738) {
-                if let Some(next) = self.zhonglou_second_form.take() {
-                    let (replacement, pattern) = *next;
-                    self.timeline.replace_actor(slot, replacement.effective_attributes().speed);
-                    self.zhonglou_changed = true;
+            if slot >= 5 && actor.role_id == Some(738) {
+                if let Some(next) = self.zhonglou_second_form.as_deref() {
+                    let (replacement, pattern) = next.clone();
+                    self.timeline
+                        .replace_actor(slot, replacement.effective_attributes().speed);
+                    self.zhonglou_changed |= 1 << slot;
                     self.attack_patterns[slot] = pattern;
+                    self.enemy_ai_skip[slot] = false;
                     *actor = replacement;
                     return (-before, -before);
                 }
@@ -1736,14 +2197,59 @@ impl BattleState {
             });
             actor.poison.clear_on_death();
             actor.poison_immune = false;
+            actor.low_hp_latched = false;
+            actor.death_condition = false;
             actor.turn_effects = TurnEffects::default();
             actor.double_damage = false;
             actor.reflect = false;
             actor.cannot_evade = false;
             self.timeline.reset_progress(slot);
+            // 0x5136d0 runs inside 0x4f2c70, before enabled is cleared.
+            self.clear_protect_on_death(slot);
         }
+        self.feedback
+            .hp(slot, mutation.display_delta, headroom, react);
         (after.wrapping_sub(before), mutation.display_delta)
     }
+}
+
+/// 0x4ef7e0 signed contribution, before the caller decides whether to
+/// discard non-negative hits (ordinary attack) or sum them (combined action).
+fn physical_contribution(
+    attacker: &PhysicalActor,
+    defender: &PhysicalActor,
+    party: bool,
+    rng: &mut CombatRng,
+) -> i32 {
+    let mut delta = physical_base_delta(
+        attacker.level,
+        attacker.effective_attributes().attack,
+        defender.effective_attributes().defense,
+        Some(rng),
+    );
+    if attacker.reduced_pattern {
+        let offset = (rng.next_u15() % 5) as i32;
+        let percent = if rng.next_u15() % 1024 >= 512 {
+            100 + offset
+        } else {
+            100 - offset
+        };
+        delta = delta.wrapping_mul(percent - 45) / 100;
+    }
+    let adjustment = elemental_adjustment(&attacker.element_table, &defender.element_table);
+    delta = native_integer(
+        (f64::from(delta) * (1.0 - f64::from(0.05f32) * f64::from(adjustment))) as f32,
+    );
+    if party && attacker.hit_divisor > 1 {
+        delta /= attacker.hit_divisor;
+    }
+    if attacker.double_damage || attacker.status() == Some(TimedStatus::Berserk) {
+        delta = delta.wrapping_mul(2);
+    }
+    if delta >= 0 {
+        delta = (rng.next_u15() % 5 + 1) as i32;
+    }
+    delta
 }
 
 fn elemental_adjustment(source: &[u32; 5], target: &[u32; 5]) -> i32 {
@@ -1757,6 +2263,14 @@ fn elemental_adjustment(source: &[u32; 5], target: &[u32; 5]) -> i32 {
     let weaker = [2, 4, 5, 3, 1][element] - 1;
     i32::from(target[counter] != 0) - i32::from(target[weaker] != 0)
 }
+
+#[cfg(test)]
+#[path = "technique_tests.rs"]
+pub(super) mod technique_tests;
+
+#[cfg(test)]
+#[path = "slot_tests.rs"]
+mod slot_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2474,28 +2988,90 @@ mod tests {
     fn fire_hide_rejects_hp_after_variance_but_blocks_sleep_before_its_draw() {
         let data = status_spells();
         let (_, attacks) = control_spells();
-        let profile = EnemyAiProfile { role_id: 7389, spells: [213, 230, 0, 0], uses_items: false };
+        let profile = EnemyAiProfile {
+            role_id: 7389,
+            spells: [213, 230, 0, 0],
+            uses_items: false,
+        };
         let mut b = status_battle();
         let target = SpellTargets::Single(8);
         b.actors[8].as_mut().unwrap().vitals.current.hp = 5000;
-        b.resolve_enemy_spell(9, &profile, 213, target, [true; 11], &data).unwrap();
+        b.resolve_enemy_spell(9, &profile, 213, target, [true; 11], &data)
+            .unwrap();
         for id in [301, 4205, 230] {
             b.rng = CombatRng::new(1);
             let hit = if id == 230 {
                 b.resolve_enemy_spell(9, &profile, id, target, [true; 11], &data)
             } else {
-                b.resolve_party_spell_packet(0, attacks.magic(id).unwrap(), target, [true; 11], false)
-            }.unwrap();
+                b.resolve_party_spell_packet(
+                    0,
+                    attacks.magic(id).unwrap(),
+                    target,
+                    [true; 11],
+                    false,
+                )
+            }
+            .unwrap();
             assert_eq!((b.rng.draws(), b.rng.state()), (2, 3357800067));
             assert!(!hit.targets[0].missed);
             assert_eq!(hit.targets[0].hp_change, 0);
         }
         let rng = b.rng;
-        let hit = b.resolve_party_spell_packet(0, data.magic(255).unwrap(), target, [true; 11], false).unwrap();
+        let hit = b
+            .resolve_party_spell_packet(0, data.magic(255).unwrap(), target, [true; 11], false)
+            .unwrap();
         assert_eq!(hit.targets[0].status_applied, None);
         assert_eq!(b.rng, rng);
         assert_eq!(b.actor(8).unwrap().vitals.current.hp, 5000);
-        assert_eq!(b.actor(8).unwrap().turn_effects.status, Some((TimedStatus::Hidden, 5)));
+        assert_eq!(
+            b.actor(8).unwrap().turn_effects.status,
+            Some((TimedStatus::Hidden, 5))
+        );
+    }
+
+    #[test]
+    fn formation_drops_preserve_actors_and_only_a_changed_exit_spends_the_operators_turn() {
+        use crate::openpal3::combat::commands::BattleCommands;
+        let mut b = BattleState::new(
+            std::array::from_fn(|i| (i <= 5).then(actor)),
+            Opening::PartyReady,
+            1,
+            0,
+        );
+        b.formation_slots[..5].copy_from_slice(&[3, 5, 1, 2, 4].map(Some));
+        let before = b.party_formation();
+        for status in [
+            TimedStatus::Immobilized,
+            TimedStatus::Asleep,
+            TimedStatus::Confused,
+            TimedStatus::Berserk,
+        ] {
+            b.actors[2].as_mut().unwrap().turn_effects.status = Some((status, 1));
+            assert!(!b.move_party_member(2, 3));
+            assert!(!b.move_party_member(0, 1));
+        }
+        b.actors[2].as_mut().unwrap().turn_effects.status = Some((TimedStatus::Silenced, 1));
+        b.actors[1].as_mut().unwrap().vitals.enabled = false;
+        assert!(!b.move_party_member(2, 5));
+        b.actors[1].as_mut().unwrap().vitals.enabled = true;
+        let mut commands = BattleCommands::new(b);
+        assert!(commands.move_party_member(4, 2, 5));
+        assert_eq!(
+            commands.battle().party_formation(),
+            [3, 1, 5, 2, 4].map(Some)
+        );
+        assert!(commands.move_party_member(4, 2, 1));
+        assert_eq!(commands.confirm_formation(4, before), Ok(None));
+        assert!(commands.is_ready(4));
+        assert!(commands.move_party_member(4, 2, 6));
+        assert!(commands.confirm_formation(4, before).unwrap().is_some());
+        assert!(commands.advance_to(0.).unwrap().is_empty());
+        assert_eq!(
+            commands.battle().party_formation(),
+            [3, 5, 6, 2, 4].map(Some)
+        );
+        assert!(commands.is_ready(2) && !commands.is_ready(4));
+        assert_eq!(commands.battle().rng().draws(), 0);
     }
 
     #[test]

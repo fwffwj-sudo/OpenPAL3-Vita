@@ -4,6 +4,7 @@ const MAGIC: &[u8] = b"__PAL(Softstar_Ltd: Cool_J)_GameDataBase_OutFile__";
 const ROLE_SIZE: usize = 852;
 const ITEM_SIZE: usize = 800;
 const MAGIC_SIZE: usize = 760;
+const COMBINED_ACTION_SIZE: usize = 632;
 
 #[derive(Debug, Default, Clone)]
 pub struct RoleDefinition {
@@ -19,16 +20,24 @@ pub struct RoleDefinition {
     pub attack_elements: [i32; 5],
     pub experience: i32,
     pub normal_attack: u32,
+    /// Raw field encounter parameters consumed by PC 0x417040.
+    pub pursuit: [u8; 4],
     pub spells: [u32; 4],
     pub spell_levels: [u8; 4],
     /// Native conditions 1..23 installed at battle entry.
     pub initial_conditions: [bool; 23],
     pub status_immune: bool,
     pub turn_escape_chance: f32,
+    pub corpse_item: u32,
+    pub corpse_spell: u32,
+    pub corpse_chance: i16,
     pub stealable_money: i16,
     pub stealable_item: u32,
     pub stealable_item_count: i16,
     pub qi_gain: i32,
+    /// Enemy attack and hit sound indices. Native 0x553514 truncates these floats.
+    pub melee_sound: f32,
+    pub reaction_sound: f32,
     pub money: i16,
     pub reward_item: u32,
     pub reward_item_count: i16,
@@ -74,15 +83,21 @@ pub fn read_roles(bytes: &[u8]) -> io::Result<Vec<RoleDefinition>> {
                 attack_elements: std::array::from_fn(|i| integer(0x244 + i * 4)),
                 experience: integer(0x2e4),
                 normal_attack: integer(0x2ec) as u32,
+                pursuit: record[0x2f1..0x2f5].try_into().unwrap(),
                 spells: std::array::from_fn(|i| integer(0x2f8 + i * 4) as u32),
                 spell_levels: record[0x308..0x30c].try_into().unwrap(),
                 initial_conditions: std::array::from_fn(|i| record[0x2ac + i] != 0),
                 status_immune: record[0x2c5] != 0,
                 turn_escape_chance: f32::from_le_bytes(record[0x2d4..0x2d8].try_into().unwrap()),
+                corpse_item: integer(0x340) as u32,
+                corpse_spell: integer(0x344) as u32,
+                corpse_chance: i16::from_le_bytes(record[0x348..0x34a].try_into().unwrap()),
                 stealable_money: i16::from_le_bytes(record[0x34a..0x34c].try_into().unwrap()),
                 stealable_item: integer(0x34c) as u32,
                 stealable_item_count: i16::from_le_bytes(record[0x350..0x352].try_into().unwrap()),
                 qi_gain: integer(0x30c),
+                melee_sound: f32::from_le_bytes(record[0x310..0x314].try_into().unwrap()),
+                reaction_sound: f32::from_le_bytes(record[0x314..0x318].try_into().unwrap()),
                 // Native settlement 0x4fb3f0 sign-extends this field.
                 money: i16::from_le_bytes(record[0x352..0x354].try_into().unwrap()),
                 reward_item: integer(0x338) as u32,
@@ -105,6 +120,8 @@ pub struct MagicDefinition {
     pub mp_cost: i32,
     pub prerequisite: i32,
     pub prerequisite_value: i32,
+    /// 0x4f1070 uses eighths of the ready bar on a spell interruption.
+    pub interrupt_eighths: u8,
     pub resource_amounts: [i16; 12],
     pub resource_modes: [u8; 12],
     /// Native set/clear condition requests 1..25.
@@ -114,7 +131,7 @@ pub struct MagicDefinition {
     pub elements: [bool; 5],
     pub name: String,
     pub description: String,
-    /// Unlike the item block, these flags are already in gameplay role order.
+    /// Gameplay order: Jingtian, Xuejian, Longkui, Zixuan, Changqing.
     pub usable_by: [bool; 5],
     /// Cumulative uses required for the three proficiency increases.
     pub proficiency_uses: [u8; 3],
@@ -169,6 +186,7 @@ pub fn read_magic(bytes: &[u8]) -> io::Result<Vec<MagicDefinition>> {
                 mp_cost: i32::from_le_bytes(record[0x2b4..0x2b8].try_into().unwrap()),
                 prerequisite: i32::from_le_bytes(record[0x2b8..0x2bc].try_into().unwrap()),
                 prerequisite_value: i32::from_le_bytes(record[0x2c0..0x2c4].try_into().unwrap()),
+                interrupt_eighths: record[0x2c4],
                 resource_amounts: std::array::from_fn(|i| {
                     i16::from_le_bytes(record[0x250 + i * 2..0x252 + i * 2].try_into().unwrap())
                 }),
@@ -204,6 +222,66 @@ pub fn read_magic(bytes: &[u8]) -> io::Result<Vec<MagicDefinition>> {
         .collect()
 }
 
+/// Original PAL3 combination rules, in lookup order. The first entry in
+/// `roles` is the leader. An action of zero means a normal attack.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CombinedActionDefinition {
+    pub id: u32,
+    pub name: String,
+    pub roles: [u32; 4],
+    pub formations: [u8; 4],
+    pub action: u32,
+    pub weapons: [u8; 4],
+    /// Zero-based selectors, not one-based condition numbers. 26 means any poison.
+    pub conditions: [i32; 4],
+    pub target_mode: u8,
+    /// HP, Qi and MP. 0x4eef20 uses only the sign of each nonzero entry.
+    pub amounts: [i16; 3],
+}
+
+/// 0x4791e0 indexes 632-byte records. PAL3A has a different stride and layout.
+pub fn read_combined_actions(bytes: &[u8]) -> io::Result<Vec<CombinedActionDefinition>> {
+    let invalid = || io::Error::new(ErrorKind::InvalidData, "Invalid PAL3 GDB combined action block");
+    if bytes.len() < 0xa0 || !bytes.starts_with(MAGIC) {
+        return Err(invalid());
+    }
+    let offset = u32::from_le_bytes(bytes[0x98..0x9c].try_into().unwrap()) as usize;
+    let count = u32::from_le_bytes(bytes[0x9c..0xa0].try_into().unwrap()) as usize;
+    if count == 0 && offset == 0 {
+        return Ok(vec![]);
+    }
+    let end = offset
+        .checked_add(count.checked_mul(COMBINED_ACTION_SIZE).ok_or_else(invalid)?)
+        .ok_or_else(invalid)?;
+    if offset < 0xa0 {
+        return Err(invalid());
+    }
+    bytes
+        .get(offset..end)
+        .ok_or_else(invalid)?
+        .chunks_exact(COMBINED_ACTION_SIZE)
+        .map(|record| {
+            let integer =
+                |offset| u32::from_le_bytes(record[offset..offset + 4].try_into().unwrap());
+            let name = &record[..0x20];
+            let end = name.iter().position(|&byte| byte == 0).unwrap_or(name.len());
+            Ok(CombinedActionDefinition {
+                id: integer(0x20),
+                name: crate::utils::to_gbk_string(&name[..end]).map_err(|_| invalid())?,
+                roles: std::array::from_fn(|i| integer(0x24 + i * 4)),
+                formations: record[0x34..0x38].try_into().unwrap(),
+                action: integer(0x38),
+                weapons: record[0x3c..0x40].try_into().unwrap(),
+                conditions: std::array::from_fn(|i| integer(0x40 + i * 4) as i32),
+                target_mode: record[0x250],
+                amounts: std::array::from_fn(|i| {
+                    i16::from_le_bytes(record[0x25e + i * 2..0x260 + i * 2].try_into().unwrap())
+                }),
+            })
+        })
+        .collect()
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct ItemDefinition {
     pub id: u32,
@@ -215,6 +293,8 @@ pub struct ItemDefinition {
     pub category: u8,
     pub subtype: u8,
     pub usable_by: [bool; 5],
+    /// 0x4aa320 accepts positive item costs up to the sword's 300-point limit.
+    pub forge_points: i32,
     pub use_kind: u8,
     /// 1: single character; 2: party/world.
     pub use_scope: u8,
@@ -263,8 +343,10 @@ pub fn read_items(bytes: &[u8]) -> io::Result<Vec<ItemDefinition>> {
                 price: i32::from_le_bytes(record[0x260..0x264].try_into().unwrap()),
                 category: record[0x264],
                 subtype: record[0x265],
-                // Disk order puts Changqing before Longkui and Zixuan.
-                usable_by: [0x266, 0x267, 0x269, 0x26a, 0x268].map(|i| record[i] != 0),
+                // PAL3 1.04 0x494823 compares the byte at 0x266 + role
+                // as unsigned against 1. Some items (e.g. 83006) store 2.
+                usable_by: std::array::from_fn(|role| record[0x266 + role] != 0),
+                forge_points: i32::from_le_bytes(record[0x270..0x274].try_into().unwrap()),
                 use_kind: record[0x274],
                 use_scope: record[0x275],
                 use_context: record[0x276],
@@ -291,6 +373,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn combined_actions_preserve_record_order_and_signed_selectors() {
+        let mut bytes = vec![0; 0xa0 + 2 * 632];
+        bytes[..MAGIC.len()].copy_from_slice(MAGIC);
+        bytes[0x98..0x9c].copy_from_slice(&0xa0u32.to_le_bytes());
+        bytes[0x9c..0xa0].copy_from_slice(&2u32.to_le_bytes());
+        let first = &mut bytes[0xa0..];
+        first[..6].copy_from_slice(&[0xb2, 0xe2, 0xca, 0xd4, 0, 0xff]);
+        first[0x20..0x24].copy_from_slice(&510u32.to_le_bytes());
+        first[0x24..0x28].copy_from_slice(&107u32.to_le_bytes());
+        first[0x30..0x34].copy_from_slice(&102u32.to_le_bytes());
+        first[0x34..0x38].copy_from_slice(&[1, 6, 7, 8]);
+        first[0x38..0x3c].copy_from_slice(&4103u32.to_le_bytes());
+        first[0x3c..0x40].copy_from_slice(&[2, 6, 7, 3]);
+        first[0x44..0x48].copy_from_slice(&(-1i32).to_le_bytes());
+        first[0x4c..0x50].copy_from_slice(&26i32.to_le_bytes());
+        first[0x250] = 2;
+        first[0x25e..0x260].copy_from_slice(&(-1200i16).to_le_bytes());
+        first[0x262..0x264].copy_from_slice(&500i16.to_le_bytes());
+        first[632 + 0x20..632 + 0x24].copy_from_slice(&501u32.to_le_bytes());
+        let rows = read_combined_actions(&bytes).unwrap();
+        assert_eq!((rows.len(), rows[0].id, rows[1].id), (2, 510, 501));
+        let rule = &rows[0];
+        assert_eq!(rule.name, "测试");
+        assert_eq!(rule.roles, [107, 0, 0, 102]);
+        assert_eq!(rule.formations, [1, 6, 7, 8]);
+        assert_eq!(rule.action, 4103);
+        assert_eq!(rule.weapons, [2, 6, 7, 3]);
+        assert_eq!(rule.conditions, [0, -1, 0, 26]);
+        assert_eq!(rule.target_mode, 2);
+        assert_eq!(rule.amounts, [-1200, 0, 500]);
+        bytes.pop();
+        assert!(read_combined_actions(&bytes).is_err());
+    }
+
+    #[test]
+    fn combined_actions_validate_header_and_bounds_before_allocating() {
+        let mut bytes = [0; 0xa0];
+        assert!(read_combined_actions(&bytes).is_err());
+        bytes[..MAGIC.len()].copy_from_slice(MAGIC);
+        assert!(read_combined_actions(&bytes[..0x9f]).is_err());
+        assert!(read_combined_actions(&bytes).unwrap().is_empty());
+        bytes[0x98..0x9c].copy_from_slice(&1u32.to_le_bytes());
+        assert!(read_combined_actions(&bytes).is_err());
+        bytes[0x98..0x9c].copy_from_slice(&0xa0u32.to_le_bytes());
+        bytes[0x9c..0xa0].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(read_combined_actions(&bytes).is_err());
+    }
+
+    #[test]
     fn reads_role_combat_metadata_and_signed_values_in_native_order() {
         let mut bytes = vec![0; 0xa0 + ROLE_SIZE];
         bytes[..MAGIC.len()].copy_from_slice(MAGIC);
@@ -313,6 +444,7 @@ mod tests {
         }
         record[0x2e4..0x2e8].copy_from_slice(&36i32.to_le_bytes());
         record[0x2ec..0x2f0].copy_from_slice(&924u32.to_le_bytes());
+        record[0x2f1..0x2f5].copy_from_slice(&[7, 2, 1, 3]);
         for (i, value) in [210u32, 206, 0, 0].iter().enumerate() {
             record[0x2f8 + i * 4..0x2fc + i * 4].copy_from_slice(&value.to_le_bytes());
         }
@@ -321,7 +453,12 @@ mod tests {
         record[0x2ac + 22] = 1;
         record[0x2c5] = 1;
         record[0x30c..0x310].copy_from_slice(&8i32.to_le_bytes());
+        record[0x310..0x314].copy_from_slice(&132f32.to_le_bytes());
+        record[0x314..0x318].copy_from_slice(&36f32.to_le_bytes());
         record[0x350..0x352].copy_from_slice(&123i16.to_le_bytes());
+        record[0x340..0x344].copy_from_slice(&6523u32.to_le_bytes());
+        record[0x344..0x348].copy_from_slice(&310u32.to_le_bytes());
+        record[0x348..0x34a].copy_from_slice(&(-1i16).to_le_bytes());
         record[0x34a..0x34c].copy_from_slice(&(-12i16).to_le_bytes());
         record[0x34c..0x350].copy_from_slice(&6119u32.to_le_bytes());
         record[0x352..0x354].copy_from_slice(&(-30i16).to_le_bytes());
@@ -335,6 +472,7 @@ mod tests {
         );
         assert_eq!(role.attributes, attributes);
         assert_eq!(role.attack_elements, [5, 4, 3, 2, 1]);
+        assert_eq!((role.melee_sound, role.reaction_sound), (132.0, 36.0));
         assert_eq!(
             (
                 role.experience,
@@ -344,6 +482,7 @@ mod tests {
             ),
             (36, 924, 8, -30)
         );
+        assert_eq!(role.pursuit, [7, 2, 1, 3]);
         assert_eq!(role.spells, [210, 206, 0, 0]);
         assert_eq!(role.spell_levels, [1, 3, 0, 0]);
         assert_eq!(
@@ -351,6 +490,7 @@ mod tests {
             std::array::from_fn(|i| matches!(i, 5 | 22))
         );
         assert!(role.status_immune);
+        assert_eq!((role.corpse_item, role.corpse_spell, role.corpse_chance), (6523, 310, -1));
         assert_eq!(
             (
                 role.stealable_money,
@@ -476,6 +616,24 @@ mod tests {
     }
 
     #[test]
+    fn item_permissions_follow_the_combat_slot_for_each_character() {
+        let mut bytes = vec![0; 0xa0 + ITEM_SIZE * 5];
+        bytes[..MAGIC.len()].copy_from_slice(MAGIC);
+        bytes[0x90..0x94].copy_from_slice(&0xa0u32.to_le_bytes());
+        bytes[0x94..0x98].copy_from_slice(&5u32.to_le_bytes());
+        for (slot, flag) in [2, 1, 1, 1, 255].into_iter().enumerate() {
+            let start = 0xa0 + ITEM_SIZE * slot;
+            bytes[start..start + 4].copy_from_slice(&(slot as u32 + 1).to_le_bytes());
+            bytes[start + 0x266 + slot] = flag;
+        }
+        let items = read_items(&bytes).unwrap();
+        assert_eq!(items.len(), 5);
+        for (slot, item) in items.iter().enumerate() {
+            assert_eq!(item.usable_by, std::array::from_fn(|role| role == slot));
+        }
+    }
+
+    #[test]
     fn reads_item_stat_modes_signed_amounts_and_element_flags() {
         let mut bytes = vec![0; 0xa0 + ITEM_SIZE * 2];
         bytes[..MAGIC.len()].copy_from_slice(MAGIC);
@@ -494,6 +652,9 @@ mod tests {
         bytes[0xa0 + 0x264] = 11;
         bytes[0xa0 + 0x265] = 2;
         bytes[0xa0 + 0x268] = 1;
+        bytes[0xa0 + 0x270..0xa0 + 0x274].copy_from_slice(&99i32.to_le_bytes());
+        bytes[0xa0 + ITEM_SIZE + 0x270..0xa0 + ITEM_SIZE + 0x274]
+            .copy_from_slice(&(-1i32).to_le_bytes());
         bytes[0xa0 + 0x274] = 15;
         bytes[0xa0 + 0x275] = 2;
         bytes[0xa0 + 0x276] = 3;
@@ -515,12 +676,14 @@ mod tests {
         assert_eq!(items[0].price, 1234);
         assert_eq!(items[0].category, 11);
         assert_eq!(items[0].subtype, 2);
+        assert_eq!(items[0].forge_points, 99);
+        assert_eq!(items[1].forge_points, -1);
         assert_eq!(items[0].use_kind, 15);
         assert_eq!(items[0].use_scope, 2);
         assert_eq!(items[0].use_context, 3);
         assert_eq!(items[0].conditions[2], 2);
         assert_eq!(items[0].conditions[30], -1);
-        assert_eq!(items[0].usable_by, [false, false, false, false, true]);
+        assert_eq!(items[0].usable_by, [false, false, true, false, false]);
         assert_eq!(items[0].modes[0], 1);
         assert_eq!(items[0].amounts[3], -7);
         assert_eq!(items[0].elements, [false, false, true, false, false]);

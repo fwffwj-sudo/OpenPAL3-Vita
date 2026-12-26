@@ -1,15 +1,39 @@
 use imgui::{Condition, ProgressBar, StyleColor, Ui};
 
+pub use super::tactics::TacticsMenu;
 use super::{
     commands::{ActionId, AttackMarkers, BattleCommands, CommandError},
+    tactics::{TacticOption, TacticsKeys},
     timeline::{ACTOR_SLOTS, InitiativeMeter, READY_THRESHOLD},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BattleUiCommand {
-    Attack { source: usize, target: usize },
-    Defend { source: usize },
-    Escape { source: usize },
+    Attack {
+        source: usize,
+        target: usize,
+    },
+    Defend {
+        source: usize,
+    },
+    Protect {
+        source: usize,
+        target: Option<usize>,
+    },
+    Sword {
+        source: usize,
+    },
+    Escape {
+        source: usize,
+    },
+    Formation {
+        source: usize,
+        before: [Option<u8>; 5],
+    },
+    Tactics {
+        source: usize,
+        menu: TacticsMenu,
+    },
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -17,8 +41,18 @@ enum Selection {
     #[default]
     Command,
     AttackTarget,
+    Protection {
+        target: Option<usize>,
+    },
+    Formation {
+        before: [Option<u8>; 5],
+        held: Option<usize>,
+    },
+    Tactics(TacticsMenu),
     Recovery,
-    PartyAction { skill: bool },
+    PartyAction {
+        skill: bool,
+    },
 }
 
 #[derive(Default)]
@@ -27,11 +61,36 @@ pub struct BattleUi {
     selection: Selection,
     pending: Option<BattleUiCommand>,
     prompted_source: Option<usize>,
+    keys: TacticsKeys,
+    closing_scans: u8,
 }
 
 impl BattleUi {
     pub fn is_open(&self) -> bool {
-        self.source.is_some()
+        self.source.is_some() || self.closing_scans > 0
+    }
+
+    pub(super) fn poll_shortcuts(
+        &mut self,
+        commands: &mut BattleCommands,
+        levels: [bool; 3],
+        blocked: bool,
+    ) {
+        self.closing_scans = self.closing_scans.saturating_sub(1);
+        let input = self.keys.sample(levels, blocked);
+        commands.shortcuts(input);
+        if self.source.is_some() && (input.quick || input.repeat) {
+            // 0x513b49 checks these bytes before the confirmed menu command.
+            // 0x4df2f0 occupies an earlier queue cell than a submenu task,
+            // so unwinding a submenu takes one additional scan.
+            self.closing_scans = if self.selection == Selection::Command {
+                1
+            } else {
+                2
+            };
+            self.cancel();
+            self.prompted_source = None;
+        }
     }
 
     pub(super) fn selected_source(&self) -> Option<usize> {
@@ -57,6 +116,8 @@ impl BattleUi {
 
     pub fn select_source(&mut self, commands: &BattleCommands, source: usize) -> bool {
         if self.pending.is_some()
+            || matches!(self.selection, Selection::Formation { .. })
+            || self.closing_scans > 0
             || source >= 5
             || !commands.ready_actors().any(|actor| actor == source)
         {
@@ -102,6 +163,17 @@ impl BattleUi {
         true
     }
 
+    pub(super) fn begin_tactics(&mut self, commands: &BattleCommands) -> bool {
+        let Some(source) = self.source else {
+            return false;
+        };
+        if self.pending.is_some() || !commands.ready_actors().any(|i| i == source) {
+            return false;
+        }
+        self.selection = Selection::Tactics(TacticsMenu::new(commands.battle().tactics[source]));
+        true
+    }
+
     pub fn choose_defend(&mut self) -> bool {
         let Some(source) = self.source else {
             return false;
@@ -134,6 +206,10 @@ impl BattleUi {
         let source = match command {
             BattleUiCommand::Attack { source, .. }
             | BattleUiCommand::Defend { source }
+            | BattleUiCommand::Protect { source, .. }
+            | BattleUiCommand::Sword { source }
+            | BattleUiCommand::Formation { source, .. }
+            | BattleUiCommand::Tactics { source, .. }
             | BattleUiCommand::Escape { source } => source,
         };
         if source >= 5 || !commands.ready_actors().any(|actor| actor == source) {
@@ -144,30 +220,42 @@ impl BattleUi {
                 commands.queue_attack_with_markers(source, target, AttackMarkers::NATIVE)
             }
             BattleUiCommand::Defend { source } => commands.queue_defend(source),
-            BattleUiCommand::Escape { .. } => Err(CommandError::NotActive),
+            BattleUiCommand::Protect { source, target } => commands.queue_protect(source, target),
+            BattleUiCommand::Escape { source } => commands.queue_escape(source),
+            BattleUiCommand::Formation { source, before } => {
+                return commands.confirm_formation(source, before);
+            }
+            BattleUiCommand::Tactics { source, menu } => {
+                return commands.confirm_tactics(source, menu);
+            }
+            BattleUiCommand::Sword { .. } => Err(CommandError::NotActive),
         }
         .map(Some)
     }
 
     pub(super) fn take_pending(&mut self) -> Option<BattleUiCommand> {
         let command = self.pending.take()?;
-        self.source = None;
+        if !matches!(command,BattleUiCommand::Tactics {menu,..} if !menu.confirm().1) {
+            self.source = None;
+        }
         self.selection = Selection::Command;
         Some(command)
     }
 
-    pub(super) fn take_escape_source(&mut self) -> Option<usize> {
-        let Some(BattleUiCommand::Escape { source }) = self.pending else {
-            return None;
-        };
-        self.cancel();
-        Some(source)
-    }
-
     /// Functional host controls; native atlas composition is a separate layer.
     pub fn draw(&mut self, ui: &Ui, commands: &BattleCommands, names: &[String; ACTOR_SLOTS]) {
-        self.draw_with_actor_idle(ui, commands, names, [true; ACTOR_SLOTS],
-            &[None; ACTOR_SLOTS], true, false, false, false);
+        self.draw_with_actor_idle(
+            ui,
+            commands,
+            names,
+            [true; ACTOR_SLOTS],
+            &[None; ACTOR_SLOTS],
+            true,
+            false,
+            false,
+            false,
+            false,
+        );
     }
 
     pub(super) fn draw_with_actor_idle(
@@ -181,19 +269,26 @@ impl BattleUi {
         recovery_supported: bool,
         escape_supported: bool,
         resolving_action: bool,
-    ) {
+        formation_supported: bool,
+    ) -> Option<(usize, usize, u8)> {
+        let mut movement = None;
         if self
             .source
             .is_some_and(|source| !commands.ready_actors().any(|actor| actor == source))
         {
             self.cancel();
         }
-        if ui.is_key_pressed(imgui::Key::Escape) {
-            self.cancel();
+        if ui.is_key_pressed_no_repeat(imgui::Key::Escape) {
+            if matches!(self.selection, Selection::Formation { .. }) {
+                self.close_formation(commands);
+            } else {
+                self.cancel();
+            }
         }
         if let Some(actor) = self.source.and_then(|slot| commands.battle().actor(slot)) {
             if (self.selection == Selection::Recovery && actor.item_sealed())
-                || (matches!(self.selection, Selection::PartyAction { skill: false }) && actor.silenced())
+                || (matches!(self.selection, Selection::PartyAction { skill: false })
+                    && actor.silenced())
             {
                 self.selection = Selection::Command;
             }
@@ -203,7 +298,7 @@ impl BattleUi {
         } else {
             commands.first_ready(actor_idle)
         };
-        if recovery_supported {
+        if recovery_supported && self.closing_scans == 0 {
             let active_party = next.filter(|&slot| slot < 5 && !resolving_action);
             if active_party != self.prompted_source {
                 self.prompted_source = active_party;
@@ -238,7 +333,12 @@ impl BattleUi {
                         ui.text_disabled(format!("{name}  已击败"));
                     }
                     draw_resource(
-                        ui, "精", actor.vitals.current.hp, actor.vitals.maximum.hp, 142., HEALTH,
+                        ui,
+                        "精",
+                        actor.vitals.current.hp,
+                        actor.vitals.maximum.hp,
+                        142.,
+                        HEALTH,
                     );
                 }
             });
@@ -256,11 +356,13 @@ impl BattleUi {
                     let Some(actor) = commands.battle().actor(slot) else {
                         continue;
                     };
-                    let enabled = !resolving_action
-                        && actor_idle[slot]
-                        && next == Some(slot);
+                    let enabled = !resolving_action && actor_idle[slot] && next == Some(slot);
                     {
-                        let _disabled = ui.begin_disabled(!enabled || self.pending.is_some());
+                        let _disabled = ui.begin_disabled(
+                            !enabled
+                                || self.pending.is_some()
+                                || matches!(self.selection, Selection::Formation { .. }),
+                        );
                         let label = if self.source == Some(slot) {
                             format!("{name} 已选##battle-role-{slot}")
                         } else {
@@ -275,6 +377,8 @@ impl BattleUi {
                         ui.text_disabled("倒下");
                     } else if let Some(label) = actor.control_label() {
                         ui.text(label);
+                    } else if commands.battle().tactics[slot].automatic {
+                        ui.text("自动");
                     } else if enabled {
                         ui.text("可行动");
                     }
@@ -282,9 +386,23 @@ impl BattleUi {
                     let maximum = actor.vitals.maximum;
                     draw_resource(ui, "精", current.hp, maximum.hp, 106., HEALTH);
                     ui.same_line();
-                    draw_resource(ui, "气", current.qi, maximum.qi, 106., [0.48, 0.33, 0.13, 1.]);
+                    draw_resource(
+                        ui,
+                        "气",
+                        current.qi,
+                        maximum.qi,
+                        106.,
+                        [0.48, 0.33, 0.13, 1.],
+                    );
                     ui.same_line();
-                    draw_resource(ui, "神", current.mp, maximum.mp, 106., [0.19, 0.35, 0.61, 1.]);
+                    draw_resource(
+                        ui,
+                        "神",
+                        current.mp,
+                        maximum.mp,
+                        106.,
+                        [0.19, 0.35, 0.61, 1.],
+                    );
                 }
             });
         ui.window("PAL3 battle commands")
@@ -297,6 +415,9 @@ impl BattleUi {
             .position_pivot([1., 1.])
             .build(|| {
                 let Some(source) = self.source else {
+                    if self.closing_scans > 0 {
+                        return;
+                    }
                     ui.text(if resolving_action {
                         "行动结算中"
                     } else if next.is_some_and(|slot| slot < 5) {
@@ -304,6 +425,9 @@ impl BattleUi {
                     } else {
                         "等待行动"
                     });
+                    if recovery_supported && commands.battle().tactics.iter().any(|t| t.automatic) {
+                        ui.text_disabled("F5 取消自动");
+                    }
                     return;
                 };
                 ui.text(&names[source]);
@@ -311,10 +435,12 @@ impl BattleUi {
                     ui.text("选择攻击目标");
                     let mut targets = Self::attack_targets(commands, source);
                     if let Some(origin) = positions[source] {
-                        let distance = |slot: usize| positions[slot].map_or(f32::INFINITY, |p| {
-                            (p.x - origin.x).hypot(p.z - origin.z)
-                        });
-                        targets.sort_by(|&a, &b| distance(a).total_cmp(&distance(b)).then(a.cmp(&b)));
+                        let distance = |slot: usize| {
+                            positions[slot]
+                                .map_or(f32::INFINITY, |p| (p.x - origin.x).hypot(p.z - origin.z))
+                        };
+                        targets
+                            .sort_by(|&a, &b| distance(a).total_cmp(&distance(b)).then(a.cmp(&b)));
                     }
                     for (index, target) in targets.into_iter().enumerate() {
                         if index % 2 == 1 {
@@ -325,10 +451,113 @@ impl BattleUi {
                             self.choose_target(commands, target);
                         }
                     }
+                } else if let Selection::Formation { before, mut held } = self.selection {
+                    let battle = commands.battle();
+                    let places = battle.party_formation();
+                    if let Some(pick) = held {
+                        ui.text(format!("{}  选择去处或再选本人放下", names[pick]));
+                    } else {
+                        ui.text("选择要移动的队员");
+                    }
+                    for (i, label) in ["水", "火", "风", "雷", "土", "中"].into_iter().enumerate()
+                    {
+                        let to = i as u8 + 1;
+                        let occupant = places.iter().position(|p| *p == Some(to));
+                        let enabled = occupant
+                            .map_or(held.is_some(), |slot| battle.movable_party_member(slot));
+                        let name = occupant.map_or("空位", |slot| names[slot].as_str());
+                        let mark = if held.is_some() && occupant == held {
+                            "●"
+                        } else {
+                            ""
+                        };
+                        if i % 2 != 0 {
+                            ui.same_line();
+                        }
+                        let _disabled = ui.begin_disabled(self.pending.is_some() || !enabled);
+                        if ui.button_with_size(
+                            format!("{label}  {name}{mark}##place-{to}"),
+                            [146., 0.],
+                        ) {
+                            if let Some(slot) = held.take() {
+                                if occupant != Some(slot) {
+                                    movement = Some((source, slot, to));
+                                }
+                            } else {
+                                held = occupant;
+                            }
+                        }
+                    }
+                    self.selection = Selection::Formation { before, held };
+                    let label = if before == places {
+                        "返回##formation"
+                    } else {
+                        "确定换阵##formation"
+                    };
+                    if ui.button(label) {
+                        self.close_formation(commands);
+                    }
+                    return;
+                } else if let Selection::Tactics(mut menu) = self.selection {
+                    ui.text("战术");
+                    let draft = menu.draft();
+                    for (index, (option, label, mut checked)) in [
+                        (TacticOption::Automatic, "自动", draft.automatic),
+                        (TacticOption::Attack, "攻击", draft.attack),
+                        (TacticOption::Item, "道具", draft.item),
+                        (TacticOption::Skill, "特技", draft.skill),
+                        (TacticOption::Magic, "仙术", draft.magic),
+                        (TacticOption::Aggressive, "优先进攻", !draft.support_first),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        if index % 2 == 1 {
+                            ui.same_line();
+                        }
+                        let _disabled = ui.begin_disabled(
+                            self.pending.is_some()
+                                || (!draft.automatic
+                                    && option != TacticOption::Automatic
+                                    && !(option == TacticOption::Attack && draft.attack)),
+                        );
+                        if ui.checkbox(format!("{label}##tactic-{index}"), &mut checked) {
+                            menu.toggle(option);
+                        }
+                    }
+                    self.selection = Selection::Tactics(menu);
+                    if ui.button("确定##tactics") {
+                        self.pending = Some(BattleUiCommand::Tactics { source, menu });
+                    }
+                    ui.same_line();
+                } else if let Selection::Protection { mut target } = self.selection {
+                    ui.text("选择援护对象");
+                    for slot in 1..=3 {
+                        let Some(actor) = commands.battle().actor(slot) else {
+                            continue;
+                        };
+                        let _disabled = ui.begin_disabled(!actor.vitals.enabled);
+                        let mut selected = target == Some(slot);
+                        if ui.checkbox(format!("{}##protect-{slot}", names[slot]), &mut selected) {
+                            target = selected.then_some(slot);
+                        }
+                    }
+                    self.selection = Selection::Protection { target };
+                    if ui.button("确定##protect") {
+                        if target != commands.battle().protect_target() {
+                            self.pending = Some(BattleUiCommand::Protect { source, target });
+                        }
+                        self.selection = Selection::Command;
+                    }
+                    ui.same_line();
                 } else if self.selection == Selection::Recovery {
                     ui.text("选择道具和目标");
                 } else if let Selection::PartyAction { skill } = self.selection {
-                    ui.text(if skill { "选择特技和目标" } else { "选择仙术和目标" });
+                    ui.text(if skill {
+                        "选择特技和目标"
+                    } else {
+                        "选择仙术和目标"
+                    });
                 } else {
                     {
                         let _disabled = ui.begin_disabled(
@@ -341,7 +570,10 @@ impl BattleUi {
                     }
                     if recovery_supported {
                         ui.same_line();
-                        let sealed = commands.battle().actor(source).is_some_and(|actor| actor.item_sealed());
+                        let sealed = commands
+                            .battle()
+                            .actor(source)
+                            .is_some_and(|actor| actor.item_sealed());
                         let _disabled = ui.begin_disabled(self.pending.is_some() || sealed);
                         if ui.button("道具") {
                             self.selection = Selection::Recovery;
@@ -359,30 +591,83 @@ impl BattleUi {
                                 imgui::ItemHoveredFlags::ALLOW_WHEN_DISABLED,
                             )
                         {
-                            ui.tooltip_text("尚未实现，不能使用");
+                            ui.tooltip_text("当前角色无法执行防御动作");
                         }
                     }
                     if escape_supported {
                         ui.same_line();
-                        let _disabled = ui.begin_disabled(self.pending.is_some());
+                        let sealed = commands
+                            .battle()
+                            .actor(source)
+                            .is_some_and(|actor| actor.item_sealed());
+                        let _disabled = ui.begin_disabled(self.pending.is_some() || sealed);
                         if ui.button("逃跑") {
                             self.choose_escape();
                         }
                     }
                     if recovery_supported {
                         {
-                            let silenced = commands.battle().actor(source).is_some_and(|actor| actor.silenced());
+                            let silenced = commands
+                                .battle()
+                                .actor(source)
+                                .is_some_and(|actor| actor.silenced());
                             let _disabled = ui.begin_disabled(self.pending.is_some() || silenced);
                             if ui.button("仙术") {
                                 self.selection = Selection::PartyAction { skill: false };
                             }
                         }
                         ui.same_line();
-                        let _disabled = ui.begin_disabled(self.pending.is_some());
-                        if ui.button("特技") {
-                            self.selection = Selection::PartyAction { skill: true };
+                        {
+                            let _disabled = ui.begin_disabled(self.pending.is_some());
+                            if ui.button("特技") {
+                                self.selection = Selection::PartyAction { skill: true };
+                            }
+                        }
+                        ui.same_line();
+                        if ui.button("战术") && self.pending.is_none() {
+                            self.begin_tactics(commands);
+                        }
+                        ui.same_line();
+                        {
+                            let _disabled =
+                                ui.begin_disabled(self.pending.is_some() || !formation_supported);
+                            if ui.button("换阵") {
+                                self.selection = Selection::Formation {
+                                    before: commands.battle().party_formation(),
+                                    held: None,
+                                };
+                            }
+                        }
+                        if commands.battle().can_open_protect(source) {
+                            ui.same_line();
+                            let target = commands.battle().protect_target();
+                            let label = target.map_or_else(
+                                || "援护".to_owned(),
+                                |i| format!("援护·{}", names[i]),
+                            );
+                            let _disabled = ui.begin_disabled(self.pending.is_some());
+                            if ui.button(label) {
+                                self.selection = Selection::Protection { target };
+                            }
+                        }
+                        if source == 0
+                            && let Some(charge) = commands
+                                .battle()
+                                .actor(0)
+                                .and_then(|a| a.magic_sword_charge)
+                            && charge.spell_id != 0
+                        {
+                            ui.same_line();
+                            let _disabled =
+                                ui.begin_disabled(self.pending.is_some() || !charge.can_release());
+                            if ui.button(format!("魔剑技 {:.0}/200##sword", charge.charge)) {
+                                self.pending = Some(BattleUiCommand::Sword { source });
+                            }
                         }
                     }
+                }
+                if recovery_supported && self.selection == Selection::Command {
+                    ui.text_disabled("R 重复   F 攻击   F5 取消自动");
                 }
                 if ui.button("取消") {
                     if self.selection == Selection::Command {
@@ -392,25 +677,61 @@ impl BattleUi {
                     }
                 }
             });
+        movement
     }
 
-    fn draw_timeline(&self, ui: &Ui, commands: &BattleCommands, names: &[String; ACTOR_SLOTS],
-                     next: Option<usize>) {
+    fn close_formation(&mut self, commands: &BattleCommands) {
+        let (Some(source), Selection::Formation { before, .. }) = (self.source, self.selection)
+        else {
+            return;
+        };
+        // Normal exit is the native portrait event. Interrupts instead
+        // discard only the menu, keeping the drops that already happened.
+        if before != commands.battle().party_formation() {
+            self.pending = Some(BattleUiCommand::Formation { source, before });
+        }
+        self.selection = Selection::Command;
+    }
+
+    fn draw_timeline(
+        &self,
+        ui: &Ui,
+        commands: &BattleCommands,
+        names: &[String; ACTOR_SLOTS],
+        next: Option<usize>,
+    ) {
         let width = ui.io().display_size[0];
         ui.window("行动顺序##pal3-battle-timeline")
             .position([width * 0.5, 12.], Condition::Always)
             .position_pivot([0.5, 0.])
-            .title_bar(false).always_auto_resize(true).movable(false)
+            .title_bar(false)
+            .always_auto_resize(true)
+            .movable(false)
             .build(|| {
-                ui.text(next.map_or("行动顺序".into(), |slot| format!("下一位：{}", names[slot])));
+                ui.text(next.map_or("行动顺序".into(), |slot| {
+                    format!("下一位：{}", names[slot])
+                }));
                 let track = width * 0.39;
                 let [x, y] = ui.cursor_screen_pos();
                 let draw = ui.get_window_draw_list();
-                draw.add_line([x + 10., y + 22.], [x + track - 10., y + 22.], [0.68, 0.68, 0.68, 1.])
-                    .thickness(3.).build();
-                draw.add_line([x + track * 0.5, y + 6.], [x + track * 0.5, y + 38.],
-                              [0.95, 0.8, 0.4, 1.]).thickness(2.).build();
-                for slot in (0..ACTOR_SLOTS).filter(|&slot| Some(slot) != next).chain(next) {
+                draw.add_line(
+                    [x + 10., y + 22.],
+                    [x + track - 10., y + 22.],
+                    [0.68, 0.68, 0.68, 1.],
+                )
+                .thickness(3.)
+                .build();
+                draw.add_line(
+                    [x + track * 0.5, y + 6.],
+                    [x + track * 0.5, y + 38.],
+                    [0.95, 0.8, 0.4, 1.],
+                )
+                .thickness(2.)
+                .build();
+                for slot in (0..ACTOR_SLOTS)
+                    .filter(|&slot| Some(slot) != next)
+                    .chain(next)
+                {
                     if !commands.battle().actor(slot).is_some_and(|actor| {
                         actor.vitals.enabled && !actor.vitals.removed && actor.vitals.current.hp > 0
                     }) {

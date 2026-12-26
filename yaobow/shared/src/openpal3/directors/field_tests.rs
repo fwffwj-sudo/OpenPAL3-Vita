@@ -274,3 +274,5 @@ mod m23_tests;
 mod state_tests;
 #[path = "pharmacy_tests.rs"]
 mod pharmacy_tests;
+#[path = "../combat/story_route.rs"]
+mod story_route;

@@ -76,6 +76,9 @@ pub struct RoleController {
     animations: DashMap<String, ComRc<IAnimatedMeshComponent>>,
     active_anim_name: RefCell<String>,
     playback_id: Cell<u64>,
+    /// Allocated only for a model driven by the PAL3 battle clock.
+    pub(crate) battle_playback:
+        RefCell<Option<Box<crate::openpal3::combat::actor_animation::BattlePlayback>>>,
     model_alpha: Cell<Option<f32>>,
     weapon_meshes: RefCell<Vec<ComRc<IStaticMeshComponent>>>,
     idle_anim_name: String,
@@ -135,6 +138,7 @@ impl RoleController {
             animations,
             active_anim_name: RefCell::new(idle_anim_name.clone()),
             playback_id: Cell::new(0),
+            battle_playback: RefCell::new(None),
             model_alpha: Cell::new(None),
             weapon_meshes: RefCell::new(Vec::new()),
             idle_anim_name,
@@ -162,6 +166,11 @@ impl RoleController {
 
     pub fn is_active(&self) -> bool {
         *self.is_active.borrow()
+    }
+
+    /// 0x4125d0 captures the model box before movement changes the active clip.
+    pub(crate) fn initial_collision_bounds(&self) -> Option<(Vec3, Vec3)> {
+        self.animation_bounds(&self.idle_anim_name)
     }
 
     pub fn collision_bounds(&self) -> Option<(Vec3, Vec3)> {

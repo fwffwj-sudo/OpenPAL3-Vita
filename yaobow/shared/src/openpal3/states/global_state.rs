@@ -135,12 +135,24 @@ impl GlobalState {
         &mut self,
         id: BattleId,
         battle: &BattleState,
+        reward_group_available: bool,
+        defeat: Option<&BattleSettlement>,
     ) -> Result<(), lifecycle::SettlementError<SettlementFailure>> {
         let persistent = &self.persistent_state;
         let data = self.asset_mgr.stats_data();
         self.story_battle.escape_encounter(id, || {
             let mut state = persistent.borrow_mut();
-            let plan = BattleSettlement::prepare_escape(battle, &state, &data, true)?;
+            let plan = match defeat {
+                Some(staged) => staged.prepare_escape_after_defeat(
+                    battle,
+                    &state,
+                    &data,
+                    reward_group_available,
+                )?,
+                None => {
+                    BattleSettlement::prepare_escape(battle, &state, &data, reward_group_available)?
+                }
+            };
             plan.commit(&mut state).map(|_| ())
         })
     }
@@ -457,7 +469,7 @@ impl GlobalState {
     }
 
     pub fn stop_combat_travel_sounds(&mut self) {
-        for name in ["we011", "we011b", "we012"] {
+        for name in ["we011", "we011b", "we012", "we013", "we014"] {
             self.stop_combat_sound(name);
         }
     }

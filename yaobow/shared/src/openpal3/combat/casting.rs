@@ -20,9 +20,17 @@ pub struct CastingAnimation {
     controller: ComRc<IRoleController>,
     name: &'static str,
     animation: Option<ActorAnimation>,
+    keep_playback: bool,
 }
 
 impl CastingAnimation {
+    pub(super) fn adopt_effect_clip(&mut self) -> anyhow::Result<()> {
+        if let Some(animation) = &mut self.animation {
+            animation.adopt_effect_clip()?;
+        }
+        Ok(())
+    }
+
     pub fn new(
         controller: ComRc<IRoleController>,
         name: &'static str,
@@ -34,8 +42,18 @@ impl CastingAnimation {
         if role.auto_play_idle() {
             return Err(ActorAnimationError::AutomaticIdle);
         }
-        if !matches!(name, "z06" | "x1" | "x2" | "x3" | super::weapons::THROW_CLIP)
-            || !role.prepare_anim(name)
+        if !matches!(
+            name,
+            "z06"
+                | "x1"
+                | "x2"
+                | "x3"
+                | super::weapons::THROW_CLIP
+                | super::weapons::MEDICINE_CLIP
+                | super::weapons::SKILL_CLIP
+                | super::weapons::STEAL_CLIP
+                | super::weapons::SWORD_CLIP
+        ) || !role.prepare_anim(name)
         {
             return Err(ActorAnimationError::MissingAnimation);
         }
@@ -43,6 +61,7 @@ impl CastingAnimation {
             controller,
             name,
             animation: None,
+            keep_playback: false,
         })
     }
 
@@ -52,10 +71,26 @@ impl CastingAnimation {
     ) -> Result<Option<Self>, ActorAnimationError> {
         match Self::new(controller, name) {
             Ok(animation) => Ok(Some(animation)),
-            // Some retail roles ship the spell link without an x1/x2/x3 pose.
-            // The timed effect still runs while the caster holds its current pose.
+            // Preload is optional. A failed request still occupies an actor task.
             Err(ActorAnimationError::MissingAnimation) => Ok(None),
             Err(error) => Err(error),
+        }
+    }
+
+    pub(super) fn prepare_task(
+        controller: ComRc<IRoleController>,
+        name: &'static str,
+    ) -> Result<Self, ActorAnimationError> {
+        match Self::new(controller.clone(), name) {
+            Err(ActorAnimationError::MissingAnimation) if matches!(name, "x1" | "x2" | "x3") => {
+                Ok(Self {
+                    controller,
+                    name,
+                    animation: None,
+                    keep_playback: true,
+                })
+            }
+            other => other,
         }
     }
 
@@ -65,13 +100,19 @@ impl CastingAnimation {
         actor_enabled: bool,
     ) -> Result<CastingAnimationStep, ActorAnimationError> {
         if !*initialized {
-            self.animation = Some(ActorAnimation::start(self.controller.clone(), self.name)?);
+            self.animation = Some(if self.keep_playback {
+                let role = self.controller.inner::<RoleController>();
+                super::actor_animation::BattlePlayback::record_failed(role, self.name);
+                ActorAnimation::capture_current(self.controller.clone())?
+            } else {
+                ActorAnimation::start(self.controller.clone(), self.name)?
+            });
             *initialized = true;
             return Ok(CastingAnimationStep {
                 callback: ActorTaskCallback {
                     // 0x50f01e promotes the spell task. The throw callback
                     // 0x50f200 leaves that task in its original mode.
-                    promote_dispatched: self.name != super::weapons::THROW_CLIP,
+                    promote_dispatched: matches!(self.name, "z06" | "x1" | "x2" | "x3"),
                     ..Default::default()
                 },
                 started: true,
@@ -84,6 +125,10 @@ impl CastingAnimation {
             .ok_or(ActorAnimationError::Invalidated)?
             .poll()?
             .finished
+            || (self.keep_playback
+                && !super::actor_animation::BattlePlayback::driven(
+                    self.controller.inner::<RoleController>(),
+                ))
             || !actor_enabled;
         Ok(CastingAnimationStep {
             callback: ActorTaskCallback {
@@ -204,8 +249,10 @@ pub(super) struct SpellPresentation {
     timing: SpellTiming,
     started: bool,
     consumed: [bool; 3],
+    committed: bool,
+    combined: bool,
     ended: bool,
-    elapsed: f32,
+    elapsed: f64,
 }
 
 impl SpellPresentation {
@@ -214,9 +261,29 @@ impl SpellPresentation {
             timing,
             started: false,
             consumed: [false; 3],
+            committed: false,
+            combined: false,
             ended: false,
             elapsed: 0.0,
         }
+    }
+
+    /// 0x4ffa90 and 0x500550 enter their animation without rechecking
+    /// the requirements, unlike 0x500220. All three test +242 at impact.
+    pub(super) fn committed(mut self) -> Self {
+        self.committed = true;
+        self
+    }
+
+    // 0x4ff5c0 has no initial idle test and no +242 gate at the
+    // effect mark. It still waits for idle before releasing the group.
+    pub(super) fn combined(mut self) -> Self {
+        self.combined = true;
+        self.committed()
+    }
+
+    pub(super) fn started(&self) -> bool {
+        self.started
     }
 
     #[cfg(test)]
@@ -232,10 +299,11 @@ impl SpellPresentation {
     /// when both timestamps are zero. Only a live first stage can delay a hit.
     pub(super) fn advance_with_visual(
         &mut self,
-        elapsed: f32,
+        elapsed: impl Into<f64>,
         signals: SpellPresentationSignals,
         wait_for_visual: impl FnOnce(bool) -> bool,
     ) -> Option<SpellPresentationStep> {
+        let elapsed = elapsed.into();
         if !elapsed.is_finite() || elapsed < self.elapsed || self.ended {
             return None;
         }
@@ -245,7 +313,7 @@ impl SpellPresentation {
             self.ended = true;
         } else {
             if !self.started {
-                if !signals.affordable || !signals.actor_enabled {
+                if !self.committed && (!signals.affordable || !signals.actor_enabled) {
                     self.started = true;
                     self.ended = true;
                     return Some(SpellPresentationStep {
@@ -253,24 +321,24 @@ impl SpellPresentation {
                         ..step
                     });
                 }
-                if !signals.actor_idle {
+                if !self.combined && !signals.actor_idle {
                     return Some(step);
                 }
                 self.started = true;
                 step.start_animation = true;
             }
-            if !self.consumed[0] && elapsed >= self.timing.first_visual {
+            if !self.consumed[0] && elapsed >= f64::from(self.timing.first_visual) {
                 self.consumed[0] = true;
                 step.first_visual = true;
             }
-            if !self.consumed[1] && elapsed >= self.timing.second_visual {
+            if !self.consumed[1] && elapsed >= f64::from(self.timing.second_visual) {
                 self.consumed[1] = true;
                 step.second_visual = true;
             }
             let waiting = !self.consumed[2] && wait_for_visual(step.first_visual);
-            if !waiting && !self.consumed[2] && elapsed >= self.timing.effect {
+            if !waiting && !self.consumed[2] && elapsed >= f64::from(self.timing.effect) {
                 self.consumed[2] = true;
-                step.apply_effect = signals.actor_enabled;
+                step.apply_effect = self.combined || signals.actor_enabled;
             }
             self.ended = (signals.actor_idle && self.consumed[2]) || signals.aborted;
         }
@@ -283,6 +351,35 @@ impl SpellPresentation {
 mod tests {
     use super::*;
     use crate::openpal3::combat::{CombatRng, timeline::Opening};
+
+    #[test]
+    fn spell_204_does_not_round_up_the_elapsed_difference_at_sixty_hz() {
+        // Enemy 716/729 at normal speed. F90 publishes the start, F270
+        // is still 2^-23 seconds early even though f32 subtraction gives 3.
+        let time = |frame: u32| (f64::from(frame) * f64::from(1.0f32 / 60.)) as f32;
+        let start = time(90);
+        let mut cast = SpellPresentation::new(SpellTiming {
+            first_visual: 0.,
+            second_visual: 3.,
+            effect: 3.,
+        });
+        let signals = SpellPresentationSignals {
+            group_valid: true,
+            actor_idle: true,
+            aborted: false,
+            actor_enabled: true,
+            affordable: true,
+        };
+        let mut step = |frame| {
+            cast.advance_with_visual(f64::from(time(frame)) - f64::from(start), signals, |_| false).unwrap()
+        };
+        assert!(step(90).first_visual);
+        assert_eq!(time(270) - start, 3.);
+        let early = step(270);
+        assert!(!early.second_visual && !early.apply_effect && !early.ended);
+        let due = step(271);
+        assert!(due.second_visual && due.apply_effect && due.ended);
+    }
 
     #[test]
     #[ignore = "requires original assets via PAL3_ASSET_PATH"]

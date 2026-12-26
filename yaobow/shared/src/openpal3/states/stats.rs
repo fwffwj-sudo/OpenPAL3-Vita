@@ -104,6 +104,18 @@ pub struct CharacterStats {
     equipment: [Option<u32>; 6],
     /// Native poison order: wind, thunder, water, fire, earth.
     poisons: [u8; 5],
+    // PAL3 world record +300..+305. Backups of live orders stay in combat.
+    #[serde(default = "initial_tactics", skip_serializing_if = "uses_initial_tactics")]
+    tactics: [u8; 6],
+}
+
+fn initial_tactics() -> [u8; 6] {
+    // Automatic, attack, magic, skill, items, prefer support.
+    [0, 0, 0, 0, 0, 1]
+}
+
+fn uses_initial_tactics(flags: &[u8; 6]) -> bool {
+    *flags == initial_tactics()
 }
 
 impl CharacterStats {
@@ -135,6 +147,7 @@ impl CharacterStats {
             current: base.resources(),
             equipment,
             poisons: [0; 5],
+            tactics: initial_tactics(),
         }
     }
 
@@ -203,6 +216,15 @@ struct MagicSwordStats {
     element: i32,
     spell_id: u32,
     charge_per_marker: i32,
+    // The native save copies 0xc047a4 as a dword. Preserve the full float
+    // for round trips and equality checks on pending settlement snapshots.
+    charge_bits: u32,
+    cultivation: i32,
+    // Native keeps each face and the completed pair independently. Older
+    // saves use the struct defaults for all three masks.
+    completed: u8,
+    face_one: u8,
+    face_zero: u8,
 }
 
 impl Default for MagicSwordStats {
@@ -213,6 +235,11 @@ impl Default for MagicSwordStats {
             element: 3,
             spell_id: 2224,
             charge_per_marker: 10,
+            charge_bits: 0,
+            cultivation: 0,
+            completed: 0,
+            face_one: 0,
+            face_zero: 0,
         }
     }
 }
@@ -233,11 +260,55 @@ impl Default for StatsState {
 }
 
 impl StatsState {
+    pub(crate) fn sword_state(&self) -> crate::openpal3::combat::forge::ForgeState {
+        use crate::openpal3::combat::{forge::ForgeState, sword::MagicSwordCharge};
+        let sword = &self.magic_sword;
+        ForgeState {
+            attack_bonus: sword.attack_bonus,
+            element: sword.element as u8,
+            charge: MagicSwordCharge {
+                spell_id: sword.spell_id,
+                gain_per_marker: sword.charge_per_marker,
+                charge: self.magic_sword_charge(),
+            },
+            cultivation: sword.cultivation,
+            completed: sword.completed,
+            face_one: sword.face_one,
+            face_zero: sword.face_zero,
+        }
+    }
+
+    pub(crate) fn set_sword_state(&mut self, sword: crate::openpal3::combat::forge::ForgeState) {
+        self.magic_sword = MagicSwordStats {
+            attack_bonus: sword.attack_bonus,
+            element: i32::from(sword.element),
+            spell_id: sword.charge.spell_id,
+            charge_per_marker: sword.charge.gain_per_marker,
+            charge_bits: sword.charge.charge.to_bits(),
+            cultivation: sword.cultivation,
+            completed: sword.completed,
+            face_one: sword.face_one,
+            face_zero: sword.face_zero,
+        };
+    }
+
     pub fn magic_sword_charge_config(&self) -> (u32, i32) {
         (
             self.magic_sword.spell_id,
             self.magic_sword.charge_per_marker,
         )
+    }
+
+    pub(crate) fn magic_sword_charge(&self) -> f32 {
+        f32::from_bits(self.magic_sword.charge_bits)
+    }
+
+    pub(crate) fn set_magic_sword_charge(&mut self, charge: f32) {
+        self.magic_sword.charge_bits = charge.to_bits();
+    }
+
+    pub(crate) fn magic_sword_cultivation(&self) -> i32 {
+        self.magic_sword.cultivation
     }
 
     pub fn hazard_damage(
@@ -552,6 +623,14 @@ impl StatsState {
         character.level = level;
         character.experience = experience;
         Some(delta)
+    }
+
+    pub(crate) fn battle_tactics(&self, role: usize) -> [u8; 6] {
+        self.characters[role].tactics
+    }
+
+    pub(crate) fn set_battle_tactics(&mut self, role: usize, flags: [u8; 6]) {
+        self.characters[role].tactics = flags;
     }
 
     pub(crate) fn set_battle_resources(&mut self, role: usize, resources: Resources) {

@@ -24,7 +24,13 @@ const CLIPS: [&str; 50] = [
 ];
 
 // 0x50f200 selects animation 39 for ordinary thrown items.
+pub(super) const MEDICINE_CLIP: &str = CLIPS[0x26];
 pub(super) const THROW_CLIP: &str = CLIPS[0x27];
+pub(super) const SKILL_CLIP: &str = CLIPS[0x24];
+pub(super) const STEAL_CLIP: &str = CLIPS[0x25];
+pub(super) const SWORD_CLIP: &str = CLIPS[0x28];
+pub(super) const ESCAPE_CLIP: &str = CLIPS[0x30];
+pub(super) const PROTECT_CLIP: &str = CLIPS[0x2a];
 
 fn visibility(slot: usize, clip: &str) -> [bool; 2] {
     if matches!(slot, 1 | 3) {

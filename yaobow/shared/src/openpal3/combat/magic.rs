@@ -36,7 +36,17 @@ pub struct SpellTargetReport {
     pub charge_restarted: bool,
 }
 
+/// 0x4f2fd5 returns -abs(before-after) for a nonpositive packet.
+/// A must-fail refill can increase HP and still interrupt preparation.
+pub(super) fn hp_return_negative(change: i32, delta: i32) -> bool {
+    delta <= 0 && change != 0
+}
+
 impl SpellTargetReport {
+    pub(super) fn hp_return_negative(&self) -> bool {
+        hp_return_negative(self.hp_change, self.hp_delta)
+    }
+
     pub(super) fn triggers_impact(&self) -> bool {
         !self.missed && self.hp_change < 0 && self.status_applied != Some(SpellStatus::InstantDeath)
     }
@@ -202,6 +212,14 @@ pub(super) fn poison_spell(spell: &MagicDefinition) -> bool {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SpellReport {
     pub targets: Vec<SpellTargetReport>,
+    pub consumed_item: Option<u32>,
+    pub stolen_item: Option<(u32, i32)>,
+    /// 4101 reached 0x4f17c0. The item is also exposed in stolen_item for
+    /// the existing bag publisher. Publish it only once.
+    pub theft: Option<super::loot::TheftReport>,
+    pub summons: Vec<(usize, u32)>,
+    /// 0x4f90f0 requested the two 7312 effects, including a resisted self-hit.
+    pub self_burst: bool,
     pub qi_change: i32,
     pub mp_change: i32,
     /// Final positions after all per-target invocations of 0x4f2390.
@@ -214,8 +232,17 @@ pub(super) fn enemy_hp_recovery(spell: &MagicDefinition) -> bool {
         && spell.qi_cost == 0
         && spell.mp_cost >= 0
         && spell.resource_amounts[0] > 0
-        && spell.resource_modes[0] == 0
-        && spell.resource_amounts[1..].iter().all(|&amount| amount == 0)
+        && (spell.resource_modes[0] == 0
+            || (
+                spell.id,
+                spell.target_mode,
+                spell.resource_modes[0],
+                spell.resource_amounts[0],
+            ) == (241, 1, 1, 100))
+        && spell.special_effect == 0
+        && spell.resource_amounts[1..]
+            .iter()
+            .all(|&amount| amount == 0)
         && spell.conditions.iter().all(|&condition| condition == 0)
 }
 
@@ -384,7 +411,11 @@ mod tests {
         spell.mp_cost = 6;
         spell.resource_amounts[0] = 40;
         let data = test_data_with_magic(&[spell]);
-        let profile = EnemyAiProfile { role_id: 7303, spells: [202, 0, 0, 0], uses_items: false };
+        let profile = EnemyAiProfile {
+            role_id: 7303,
+            spells: [202, 0, 0, 0],
+            uses_items: false,
+        };
         let mut actors = std::array::from_fn(|_| None);
         for slot in [0, 5, 6] {
             actors[slot] = Some(actor(3));
@@ -394,20 +425,58 @@ mod tests {
         let mut battle = BattleState::new(actors, Opening::Normal, 1, 0);
         let draws_before_cast = battle.rng().draws();
         assert_eq!(
-            battle.resolve_enemy_spell(5, &profile, 202, SpellTargets::Single(0), [true; ACTOR_SLOTS], &data),
+            battle.resolve_enemy_spell(
+                5,
+                &profile,
+                202,
+                SpellTargets::Single(0),
+                [true; ACTOR_SLOTS],
+                &data
+            ),
             Err(SpellError::InvalidTarget)
         );
-        let report = battle.resolve_enemy_spell(5, &profile, 202, SpellTargets::Single(6), [false; ACTOR_SLOTS], &data).unwrap();
+        let report = battle
+            .resolve_enemy_spell(
+                5,
+                &profile,
+                202,
+                SpellTargets::Single(6),
+                [true; ACTOR_SLOTS],
+                &data,
+            )
+            .unwrap();
         assert_eq!(report.targets[0].hp_change, 5);
         assert_eq!(report.mp_change, -6);
         assert_eq!(battle.actor(6).unwrap().vitals.current.hp, 10000);
         assert_eq!(battle.actor(0).unwrap().vitals.current.hp, 9970);
         assert_eq!(battle.rng().draws(), draws_before_cast + 2);
-        assert_eq!(
-            battle.resolve_enemy_spell(5, &profile, 202, SpellTargets::Single(6), [true; ACTOR_SLOTS], &data),
-            Err(SpellError::InvalidTarget)
-        );
-        assert_eq!(battle.actor(5).unwrap().vitals.current.mp, 94);
+        // An already chosen recipient can be at full HP by the time the
+        // command is issued. Native 0x4d9920 checks enabled, not missing HP.
+        let full = battle
+            .resolve_enemy_spell(
+                5,
+                &profile,
+                202,
+                SpellTargets::Single(6),
+                [true; ACTOR_SLOTS],
+                &data,
+            )
+            .unwrap();
+        assert_eq!(full.targets[0].hp_change, 0);
+        assert_eq!(battle.rng().draws(), draws_before_cast + 4);
+        let moved = battle
+            .resolve_enemy_spell(
+                5,
+                &profile,
+                202,
+                SpellTargets::Single(6),
+                [false; ACTOR_SLOTS],
+                &data,
+            )
+            .unwrap();
+        assert!(moved.targets[0].missed);
+        assert_eq!(battle.rng().draws(), draws_before_cast + 4);
+        assert_eq!(battle.actor(5).unwrap().vitals.current.mp, 82);
 
         let mut actors = std::array::from_fn(|_| None);
         actors[5] = Some(actor(3));
@@ -416,9 +485,17 @@ mod tests {
         fallen.vitals.enabled = false;
         actors[6] = Some(fallen);
         let mut battle = BattleState::new(actors, Opening::Normal, 1, 0);
-        let report = battle.resolve_enemy_spell_packet(
-            5, &profile, 202, SpellTargets::Single(6), [true; ACTOR_SLOTS], &data, false,
-        ).unwrap();
+        let report = battle
+            .resolve_enemy_spell_packet(
+                5,
+                &profile,
+                202,
+                SpellTargets::Single(6),
+                [true; ACTOR_SLOTS],
+                &data,
+                false,
+            )
+            .unwrap();
         assert!(report.targets[0].missed);
         assert_eq!(battle.actor(6).unwrap().vitals.current.hp, 0);
     }

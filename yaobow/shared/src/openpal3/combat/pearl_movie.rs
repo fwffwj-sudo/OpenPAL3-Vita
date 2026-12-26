@@ -83,12 +83,15 @@ impl PearlEffects {
         pool.advance_to(now, |pool, id, now| {
             let effect = pool.payload_mut(id)?;
             effect.clock = now;
-            effect.playback.advance_with(now, |track, _| {
-                movies.push_back(effect.number);
-                // MovieLoop blocks the entire scan. Hold the combat frame
-                // until all these callbacks return, then publish on the next scan.
-                track.finish_movie();
-            }).map_err(|_| InstanceError::InvalidClock)?;
+            effect
+                .playback
+                .advance_with(now, |track, _| {
+                    movies.push_back(effect.number);
+                    // MovieLoop blocks the entire scan. Hold the combat frame
+                    // until all these callbacks return, then publish on the next scan.
+                    track.finish_request();
+                })
+                .map_err(|_| InstanceError::InvalidClock)?;
             Ok(effect.playback.finished())
         }).map_err(|error| anyhow::anyhow!("Cannot advance pearl effect: {error:?}"))?;
         Ok(movies)

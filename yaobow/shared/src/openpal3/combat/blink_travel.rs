@@ -118,7 +118,7 @@ impl BlinkTravel {
             self.initialized = true;
             self.yaw = Some(heading(normalize(remaining)));
             step.travel.start_animation = true; // Native idle clip z04.
-            step.travel.footstep_volume = Some(0.01);
+            step.travel.footstep_volume = (self.slot < 5).then_some(0.01);
             step.travel.start_sound = Some(TravelSound {
                 name: "we014",
                 looping: false,
@@ -170,6 +170,7 @@ pub struct ActorBlinkTravel {
     animation: Option<ActorAnimation>,
     playback_id: u64,
     mesh_playback_id: u64,
+    play_idle: bool,
 }
 
 impl ActorBlinkTravel {
@@ -178,6 +179,31 @@ impl ActorBlinkTravel {
         slot: usize,
         destination: Vec3,
         rest_yaw: f32,
+    ) -> Result<Self> {
+        Self::with_idle(entity, slot, destination, rest_yaw, true)
+    }
+
+    /// 0x50cbde requests z04 even for 720. B20.ini has no such action.
+    /// 0x536ac0 returns without playing a replacement, preserving the
+    /// previously active clip until the next explicit attack/rest task.
+    pub(super) fn for_enemy_720(
+        entity: ComRc<IEntity>,
+        slot: usize,
+        destination: Vec3,
+        rest_yaw: f32,
+    ) -> Result<Self> {
+        if slot < 5 {
+            bail!("Invalid enemy blink slot");
+        }
+        Self::with_idle(entity, slot, destination, rest_yaw, false)
+    }
+
+    fn with_idle(
+        entity: ComRc<IEntity>,
+        slot: usize,
+        destination: Vec3,
+        rest_yaw: f32,
+        play_idle: bool,
     ) -> Result<Self> {
         let motion = BlinkTravel::new(
             slot,
@@ -188,9 +214,10 @@ impl ActorBlinkTravel {
         let controller = RoleController::get_role_controller(entity.clone())
             .ok_or_else(|| anyhow::anyhow!("Missing blink role controller"))?;
         let role = controller.inner::<RoleController>();
-        Self::preflight(role, &motion)?;
+        Self::preflight(role, &motion, play_idle)?;
         Ok(Self {
             entity,
+            play_idle,
             playback_id: role.playback_id(),
             mesh_playback_id: role
                 .active_animation()
@@ -202,12 +229,12 @@ impl ActorBlinkTravel {
         })
     }
 
-    fn preflight(role: &RoleController, motion: &BlinkTravel) -> Result<()> {
+    fn preflight(role: &RoleController, motion: &BlinkTravel, play_idle: bool) -> Result<()> {
         if !role.is_active() || role.auto_play_idle() {
             bail!("Blink requires a battle-owned active role");
         }
         if motion.needs_animation() {
-            if !role.prepare_anim("z04") {
+            if play_idle && !role.prepare_anim("z04") {
                 bail!("Missing blink idle animation z04");
             }
             if !role.supports_model_alpha() {
@@ -260,8 +287,23 @@ impl ActorBlinkTravel {
         if !role.set_model_alpha(alpha) {
             bail!("Cannot apply blink model alpha");
         }
-        if step.travel.start_animation {
-            match ActorAnimation::start_loop(self.controller.clone(), "z04") {
+        if !self.play_idle && step.travel.start_animation {
+            // B20 has no z04. The requested idle still selects 0.65 on
+            // the following model update even while g remains visible.
+            super::actor_animation::BattlePlayback::record_failed(role, "z04");
+        }
+        if self.play_idle && step.travel.start_animation {
+            // 0x50cbe8 calls 0x50a210. Keep the cursor when 4101 or
+            // 4304 blinks out from an already playing party idle.
+            let idle = if role.active_animation_name() == "z04"
+                && role.repeat_mode() == crate::openpal3::scene::RoleAnimationRepeatMode::Loop
+                && super::actor_animation::BattlePlayback::requested(role).is_none()
+            {
+                ActorAnimation::capture_current(self.controller.clone())
+            } else {
+                ActorAnimation::start_loop(self.controller.clone(), "z04")
+            };
+            match idle {
                 Ok(animation) => self.animation = Some(animation),
                 Err(error) => {
                     role.set_model_alpha(previous_alpha);
@@ -281,6 +323,19 @@ impl ActorBlinkTravel {
 
     /// Queue resumption restarts the callback at the current position/alpha,
     /// not at the interrupted task's old animation clock.
+    pub(super) fn adopt_effect_clip(&mut self) -> Result<()> {
+        let role = self.controller.inner::<RoleController>();
+        self.playback_id = role.playback_id();
+        self.mesh_playback_id = role
+            .active_animation()
+            .inner::<AnimatedMeshComponent>()
+            .playback_id();
+        if let Some(animation) = &mut self.animation {
+            animation.adopt_effect_clip()?;
+        }
+        Ok(())
+    }
+
     pub fn reinitialize(&mut self) -> Result<()> {
         let role = self.controller.inner::<RoleController>();
         let motion = BlinkTravel::new(
@@ -289,7 +344,7 @@ impl ActorBlinkTravel {
             reflected(self.motion.destination),
             self.motion.rest_yaw,
         )?;
-        Self::preflight(role, &motion)?;
+        Self::preflight(role, &motion, self.play_idle)?;
         self.animation = None;
         self.motion = motion;
         self.playback_id = role.playback_id();
