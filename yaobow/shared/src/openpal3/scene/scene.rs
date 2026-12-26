@@ -547,6 +547,9 @@ impl ScnScene {
     }
 
     fn apply_mechanism_pose(&self, mechanism: &Mechanism, end: bool) {
+        if mechanism.kind == 23 && let Some(pass) = mechanism.state.floor_passable {
+            self.nav.set_box_active(mechanism.id, mechanism.active && !pass);
+        }
         if matches!(mechanism.kind, 26 | 41) {
             self.nav.set_box_active(
                 mechanism.id,
@@ -4036,7 +4039,8 @@ impl ScnScene {
                 self.register_flower(obj, p);
             }
             if self.nav.native
-                && matches!(obj.node_type, 13 | 26 | 30 | 41)
+                && (matches!(obj.node_type, 13 | 26 | 30 | 41)
+                    || (obj.node_type == 23 && obj.ladder_nav_coord1.0 == 1))
                 && let Some(bounds) = Self::object_bounds(p)
             {
                 self.nav.register_box(obj, p, bounds);

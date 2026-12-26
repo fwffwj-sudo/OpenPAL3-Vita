@@ -338,6 +338,7 @@ impl Mechanism {
         let initial_floor_passable = match node.node_type {
             22 | 34 if node.name == "+3" => Some(node.w24 >> 8 != 0),
             22 => Some(node.ladder_nav_coord2.1 as u8 != 0),
+            23 if node.ladder_nav_coord1.0 == 1 => Some(node.switch_state != 0),
             34 => Some(true),
             _ => None,
         };
@@ -452,6 +453,12 @@ impl Mechanism {
         if self.state.floor_passable.is_none() {
             self.state.floor_passable = match self.kind {
                 22 if self.state.raised => Some(true),
+                // Legacy saves only retained the switch byte. A manual
+                // gate being operated has not finished its CVD yet.
+                23 if self.persistent_switch => Some((self.state.switched != 0)
+                    ^ self.state.interaction.as_ref().is_some_and(|i| {
+                        matches!(i.phase, SwitchPhase::Action { .. } | SwitchPhase::Animating)
+                    })),
                 _ => self.initial_floor_passable,
             };
         }
@@ -685,6 +692,10 @@ impl Mechanism {
             interaction.phase = SwitchPhase::Animating;
         } else {
             self.state.switched = u8::from(self.state.switched == 0);
+            // 424c20: a script or linked switch opens a door immediately.
+            if self.persistent_switch {
+                self.state.floor_passable = Some(self.state.switched != 0);
+            }
         }
     }
 
@@ -911,6 +922,10 @@ impl Mechanism {
             *time += f64::from(delta_sec * 2.);
             if *time >= f64::from(animation_duration) {
                 self.state.animation_time = None;
+                // 426eb0: manual doors admit the player only at clip end.
+                if self.kind == 23 && self.persistent_switch {
+                    self.state.floor_passable = Some(self.state.switched != 0);
+                }
                 return true;
             }
         }

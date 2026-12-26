@@ -68,6 +68,94 @@ fn exits_strip(scene: &ScnScene, layer: usize, start: Vec3) -> bool {
 }
 
 #[test]
+#[ignore = "requires PAL3_ASSET_PATH and the original switch doors"]
+fn shipped_switch_doors_block_while_closed_and_restore_passability() {
+    fn can_reach_mountain_exit(scene: &ScnScene) -> bool {
+        let start = (106, 176); // ladder 3
+        let mut queued = VecDeque::from([start]);
+        let mut seen = HashSet::from([start]);
+        while let Some((x, z)) = queued.pop_front() {
+            let from = scene.walk_cell_center(0, (x, z)).unwrap();
+            if scene.test_nav_trigger(0, &from) == Some(2030) { return true; }
+            for (dx, dz) in SIDES {
+                let next = (x + dx, z + dz);
+                if !seen.contains(&next)
+                    && let Some(to) = scene.walk_cell_center(0, next)
+                    && (to.y - from.y).abs() <= 45.
+                    && scene.nav.cell_at(0, &scene.walk_player(0, from, to)) == Some(next)
+                {
+                    queued.push_back(next);
+                    seen.insert(next);
+                }
+            }
+        }
+        false
+    }
+    let assets = crate::openpal3::ui_art::fixture::shipped();
+    for (map, block, ids) in [
+        ("M06", "2", &[25][..]), ("M09", "3", &[3]), ("M11", "2", &[13]),
+        ("M15", "2", &[6, 10]), ("M17", "3", &[3, 4]), ("M24", "1", &[10, 12, 14]),
+    ] {
+        let root = assets.load_scn_deferred(map, block);
+        let comp = root.get_component(IScnSceneComponent::uuid()).unwrap()
+            .query_interface::<IScnSceneComponent>().unwrap();
+        let scene = comp.inner::<ScnScene>();
+        scene.load_objects_for_test();
+        let mut closed = PersistentState::new("closed".into());
+        scene.snapshot_mechanisms(&mut closed);
+        for &id in ids {
+            scene.restore_mechanisms(&closed);
+            let cells: Vec<_> = scene.nav.box_cells.borrow().iter()
+                .filter_map(|(p, objects)| objects.contains(&id).then_some(*p)).collect();
+            let label = format!("{map}/{block} #{id}");
+            assert!(!cells.is_empty(), "{label}");
+            let check = |blocked| {
+                assert!(cells.iter().all(|&(l,x,z)| scene.nav.box_at(l,x,z) == blocked), "{label}");
+            };
+            check(true);
+            if map == "M11" {
+                assert_eq!(cells.len(), 34);
+                assert!(!can_reach_mountain_exit(scene));
+            }
+            let manual = scene.mechanisms.borrow().iter().find(|m| m.id == id).unwrap().mode() == 0;
+            if manual {
+                // Exercise the same manual transition used after reaching
+                // the interaction point, including a mid-clip save.
+                let mut objects = scene.mechanisms.borrow_mut();
+                let door = objects.iter_mut().find(|m| m.id == id).unwrap();
+                door.begin_switch_action();
+                door.state.animation_time = Some(0.);
+                scene.apply_mechanism_pose(door, false);
+                check(true);
+            } else {
+                scene.trigger_mechanism(id);
+                check(false);
+            }
+            let mut moving = PersistentState::new("moving".into());
+            scene.snapshot_mechanisms(&mut moving);
+            scene.restore_mechanisms(&closed);
+            check(true);
+            scene.restore_mechanisms(&moving);
+            check(manual);
+            scene.update_mechanisms(30.);
+            check(false);
+            if map == "M11" { assert!(can_reach_mountain_exit(scene)); }
+            let mut opened = PersistentState::new("opened".into());
+            scene.snapshot_mechanisms(&mut opened);
+            // Simulate an older save with the switch byte only.
+            let mut states = opened.mechanism_states(map, block).unwrap().clone();
+            states.get_mut(&id).unwrap().floor_passable = None;
+            opened.set_mechanism_states(map, block, states);
+            scene.restore_mechanisms(&closed);
+            check(true);
+            scene.restore_mechanisms(&opened);
+            check(false);
+        }
+        root.unload();
+    }
+}
+
+#[test]
 #[ignore = "requires original PAL3_ASSET_PATH"]
 fn shipped_progress_layer_routes() {
     let assets = crate::openpal3::ui_art::fixture::shipped();
