@@ -2548,7 +2548,8 @@ impl BattlePresentationHost {
         escape_supported: bool,
         pad: &super::trial::TrialInput,
     ) {
-        if self.trial_item_source().is_none()
+        if !self.trial_assets.as_ref().is_some_and(|a| a.ui_art().is_some())
+            && self.trial_item_source().is_none()
             && self.trial_party_action_source().is_none()
             && let Some((data, _)) = &self.trial_casting
             && (self.casts.iter().any(Option::is_some)
@@ -2625,7 +2626,6 @@ impl BattlePresentationHost {
             .selected_source()
             .is_some_and(|source| self.guard_supported(source));
         let formation_supported = !self.party_action_in_progress();
-        self.ui.target_markers(ui, &self.commands, &self.arena, names);
         let movement = self.ui.draw_with_actor_idle(
             ui,
             &self.commands,
@@ -2639,6 +2639,12 @@ impl BattlePresentationHost {
             formation_supported,
             pad,
         );
+        if recovery {
+            let acting = (0..ACTOR_SLOTS).find(|&slot| {
+                self.melees[slot].is_some() || self.casts[slot].is_some() || self.guards[slot].is_some()
+            });
+            self.ui.target_markers(ui, &self.commands, &self.arena, acting, pad);
+        }
         if let Some((source, slot, to)) = movement
             && self.commands.move_party_member(source, slot, to)
         {

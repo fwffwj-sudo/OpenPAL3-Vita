@@ -12,7 +12,7 @@ pub(in crate::openpal3::combat) fn tile(a: &AssetManager, name: &str) -> Option<
 
 // The reference viewport is 1280 by 768. Use its pixel pitch, but anchor
 // directly to the screen edges so wider framebuffers do not shift the HUD.
-fn hud_canvas(ui: &Ui) -> Canvas {
+pub(super) fn hud_canvas(ui: &Ui) -> Canvas {
     let [w, h] = ui.io().display_size;
     let scale = (w / 1280.).min(h / 768.).max(0.001);
     Canvas {
@@ -21,7 +21,7 @@ fn hud_canvas(ui: &Ui) -> Canvas {
     }
 }
 
-const STRIDE: f32 = 212.;
+pub(super) const STRIDE: f32 = 212.;
 const BUTTONS: [(&str, &str, f32, f32); 10] = [
     ("attack", "击", 76., 76.),
     ("magic", "术", 21., 76.),
@@ -360,90 +360,6 @@ impl BattleUi {
             _ => {}
         }
         true
-    }
-}
-
-impl BattleUi {
-    pub(in crate::openpal3::combat) fn target_markers(
-        &mut self,
-        ui: &Ui,
-        commands: &BattleCommands,
-        arena: &super::super::arena::BattleArena,
-        names: &[String; ACTOR_SLOTS],
-    ) {
-        use radiance::{
-            comdef::{IEntityExt, ISceneExt},
-            math::Mat44,
-        };
-        let (Some(source), Selection::AttackTarget, Some(assets)) =
-            (self.source, self.selection, self.assets.as_ref())
-        else {
-            self.target_press = None;
-            return;
-        };
-        if self.pending.is_some() || assets.ui_art().is_none() {
-            self.target_press = None;
-            return;
-        }
-        let camera = arena.scene.camera();
-        let matrix = Mat44::multiplied(
-            camera.projection_matrix(),
-            &Mat44::inversed(&camera.transform().matrix()),
-        );
-        let [mx, my] = ui.io().mouse_pos;
-        let mut closest = None;
-        let mut distance = 32. * Canvas::new(ui).scale;
-        for target in Self::attack_targets(commands, source) {
-            let Some(actor) = arena.actor(target) else {
-                continue;
-            };
-            let mut point = actor.world_transform().position();
-            point.y += 48.;
-            let Some([x, y]) =
-                crate::scripting::sce::project_world_point(&matrix, point, ui.io().display_size)
-            else {
-                continue;
-            };
-            let d = (x - mx).hypot(y - my);
-            if d < distance && !ui.io().want_capture_mouse {
-                distance = d;
-                closest = Some(target);
-            }
-            let Some(unit) = commands.battle().actor(target) else {
-                continue;
-            };
-            let label = format!(
-                "{}  {}/{}",
-                names[target], unit.vitals.current.hp, unit.vitals.maximum.hp
-            );
-            let size = ui.calc_text_size(&label);
-            let draw = ui.get_background_draw_list();
-            if let Some(plate) = tile(assets, "tricknameback") {
-                plate.paint(
-                    &draw,
-                    [x - size[0] / 2. - 10., y - size[1] / 2. - 8.],
-                    [size[0] + 20., size[1] + 16.],
-                );
-            }
-            draw.add_text(
-                [x - size[0] / 2., y - size[1] / 2.],
-                if self.focused_target == Some(target) && !ui.io().mouse_draw_cursor {
-                    [1., 0.8, 0.18, 1.]
-                } else {
-                    [1., 0.95, 0.75, 1.]
-                },
-                label,
-            );
-        }
-        if ui.is_mouse_clicked(imgui::MouseButton::Left) {
-            self.target_press = closest;
-        }
-        if ui.is_mouse_released(imgui::MouseButton::Left)
-            && let Some(target) = self.target_press.take()
-            && closest == Some(target)
-        {
-            self.choose_target(commands, target);
-        }
     }
 }
 

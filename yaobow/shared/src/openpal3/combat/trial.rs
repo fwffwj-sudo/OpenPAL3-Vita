@@ -1000,23 +1000,16 @@ impl ActiveTrial {
                     self.opening_notice_secs -= delta;
                     let _font = radiance::imgui::game_font(radiance::imgui::GameFontSize::LARGE)
                         .map(|font| ui.push_font(font));
-                    ui.window("PAL3 encounter opening")
-                        .title_bar(false)
-                        .movable(false)
-                        .no_inputs()
-                        .always_auto_resize(true)
-                        .position(
-                            [ui.io().display_size[0] * 0.5, 92.],
-                            imgui::Condition::Always,
-                        )
-                        .position_pivot([0.5, 0.])
-                        .build(|| {
-                            ui.text(match self.opening {
-                                Opening::PartyReady => "偷袭成功，我方先手",
-                                Opening::EnemiesReady => "遭到偷袭，敌方先手",
-                                Opening::Normal => "",
-                            })
-                        });
+                    let message = match self.opening {
+                        Opening::PartyReady => "偷袭成功，我方先手",
+                        Opening::EnemiesReady => "遭到偷袭，敌方先手",
+                        Opening::Normal => "",
+                    };
+                    let x = (ui.io().display_size[0] - ui.calc_text_size(message)[0]) * 0.5;
+                    let y = ui.io().display_size[1] * 0.085;
+                    let draw = ui.get_background_draw_list();
+                    draw.add_text([x + 1., y + 1.], [0., 0., 0., 0.85], message);
+                    draw.add_text([x, y], [1., 0.94, 0.65, 1.], message);
                 }
                 let before_models = battle_start.elapsed();
                 if delta > 0. {
@@ -2105,20 +2098,68 @@ mod tests {
         scenes.push_scene(adventure.clone());
         adventure.set_active(true);
         state.set_adv_input_enabled(true);
-        state.request_encounter(250, [7301, 0, 0, 0, 0, 0], Opening::PartyReady).unwrap();
+        state
+            .request_encounter(250, [7301, 7301, 0, 0, 0, 0], Opening::PartyReady)
+            .unwrap();
         let mut ctx = imgui::Context::create();
         ctx.set_ini_filename(None);
         ctx.io_mut().display_size = [960., 544.];
-        ctx.fonts().build_rgba32_texture();
+        let face = crate::load_game_font(
+            crate::GameType::PAL3,
+            &std::env::var("PAL3_ASSET_PATH").unwrap(),
+        );
+        if let Some(face) = face.as_deref() {
+            ctx.fonts().add_font(&[imgui::FontSource::TtfData {
+                data: face,
+                size_pixels: 17.,
+                config: Some(imgui::FontConfig {
+                    glyph_ranges: imgui::FontGlyphRanges::chinese_full(),
+                    ..Default::default()
+                }),
+            }]);
+        }
+        let font = ctx.fonts().build_rgba32_texture();
+        let font = image::RgbaImage::from_raw(font.width, font.height, font.data.to_vec()).unwrap();
+        let mut captures = std::collections::HashSet::new();
+        let pointer = std::cell::Cell::new(([-100., -100.], false));
+        let enemy_pos = std::cell::Cell::new([[0.; 2]; ACTOR_SLOTS]);
         let pad = synthetic_pad();
         let mut driver = StoryBattleTrial::default();
         let mut frame = |driver: &mut StoryBattleTrial, key| {
             if let Some(key) = key {
                 pad.tap(key);
             }
-            driver.update(&mut state, &scenes, ctx.frame(), 1. / 60., TrialInput::read(&pad));
+            ctx.io_mut().mouse_pos = pointer.get().0;
+            ctx.io_mut().mouse_down[0] = pointer.get().1;
+            let ui = ctx.frame();
+            driver.update(&mut state, &scenes, ui, 1. / 60., TrialInput::read(&pad));
+            if let Some(active) = &driver.active {
+                enemy_pos.set(std::array::from_fn(|slot| {
+                    super::super::ui::aim::head(ui, active.host.arena(), slot)
+                        .map(|([x, y], [fx, fy])| [(x + fx) * 0.5, (y + fy) * 0.5])
+                        .unwrap_or_default()
+                }));
+            }
             pad.end_frame();
-            ctx.render();
+            let draw = ctx.render();
+            if let Some(active) = driver
+                .active
+                .as_ref()
+                .filter(|a| a.host.command_ui().is_open())
+            {
+                let page = if active.host.trial_item_source().is_some() {
+                    "items"
+                } else if let Some((_, skill)) = active.host.trial_party_action_source() {
+                    if skill { "skill" } else { "magic" }
+                } else if active.host.command_ui().focused_target.is_some() {
+                    "target"
+                } else {
+                    "command"
+                };
+                if captures.insert(page) {
+                    crate::openpal3::ui_art::fixture::capture(page, draw, &font);
+                }
+            }
             assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
             let active = driver.active.as_ref().unwrap();
             active.host.arena().scene.set_active(true);
@@ -2130,22 +2171,72 @@ mod tests {
                 break;
             }
         }
+        let target = |driver: &StoryBattleTrial| {
+            driver
+                .active
+                .as_ref()
+                .unwrap()
+                .host
+                .command_ui()
+                .focused_target
+        };
+        frame(&mut driver, Some(GamePadEast));
+        frame(&mut driver, None);
+        let enemy = target(&driver).unwrap();
+        frame(&mut driver, Some(GamePadDPadRight));
+        let other = target(&driver).unwrap();
+        assert_ne!(other, enemy);
+        pointer.set((enemy_pos.get()[enemy], false));
+        frame(&mut driver, None);
+        assert_eq!(target(&driver), Some(enemy));
+        pointer.set((enemy_pos.get()[other], true));
+        frame(&mut driver, None);
+        assert_eq!(target(&driver), Some(other));
+        // Release over a different body must not submit either target.
+        pointer.set((enemy_pos.get()[enemy], false));
+        frame(&mut driver, None);
+        assert_eq!(target(&driver), Some(enemy));
+        pointer.set(([-100., -100.], false));
+        frame(&mut driver, Some(GamePadSouth));
+        assert_eq!(target(&driver), None);
         for skill in [false, true] {
             frame(&mut driver, Some(GamePadDPadRight));
             frame(&mut driver, Some(GamePadEast));
-            assert_eq!(driver.active.as_ref().unwrap().host.trial_party_action_source(), Some((0, skill)));
+            assert_eq!(
+                driver
+                    .active
+                    .as_ref()
+                    .unwrap()
+                    .host
+                    .trial_party_action_source(),
+                Some((0, skill))
+            );
             frame(&mut driver, Some(GamePadDPadDown));
             frame(&mut driver, Some(GamePadSouth));
-            assert_eq!(driver.active.as_ref().unwrap().host.trial_party_action_source(), None);
+            assert_eq!(
+                driver
+                    .active
+                    .as_ref()
+                    .unwrap()
+                    .host
+                    .trial_party_action_source(),
+                None
+            );
         }
         frame(&mut driver, Some(GamePadDPadRight));
         frame(&mut driver, Some(GamePadEast));
-        assert_eq!(driver.active.as_ref().unwrap().host.trial_item_source(), Some(0));
+        assert_eq!(
+            driver.active.as_ref().unwrap().host.trial_item_source(),
+            Some(0)
+        );
         frame(&mut driver, Some(GamePadDPadDown));
         assert_eq!(driver.active.as_ref().unwrap().item_page, 1);
         frame(&mut driver, None);
         frame(&mut driver, Some(GamePadEast));
-        assert_eq!(driver.active.as_ref().unwrap().host.trial_item_source(), None);
+        assert_eq!(
+            driver.active.as_ref().unwrap().host.trial_item_source(),
+            None
+        );
         assert_eq!(persistent.borrow().inventory().quantity(6121), 1);
     }
 

@@ -1,3 +1,4 @@
+pub(super) mod aim;
 pub(super) mod native;
 use imgui::{Condition, ProgressBar, StyleColor, Ui};
 
@@ -58,6 +59,7 @@ enum Selection {
 
 #[derive(Default)]
 pub struct BattleUi {
+    pointer: std::cell::OnceCell<Option<aim::Pointer>>,
     target_press: Option<usize>,
     pub(super) assets: Option<std::rc::Rc<crate::openpal3::asset_manager::AssetManager>>,
     source: Option<usize>,
@@ -67,7 +69,7 @@ pub struct BattleUi {
     wheel_press: Option<usize>,
     wheel_focus: usize,
     submenu: crate::openpal3::pad_focus::PadFocus<usize>,
-    focused_target: Option<usize>,
+    pub(super) focused_target: Option<usize>,
     keys: TacticsKeys,
     closing_scans: u8,
 }
@@ -147,6 +149,34 @@ impl BattleUi {
                     .is_ok()
             })
             .collect()
+    }
+
+    fn focus_attack(
+        &mut self,
+        commands: &BattleCommands,
+        source: usize,
+        positions: &[Option<radiance::math::Vec3>; ACTOR_SLOTS],
+        step: i32,
+    ) -> (Vec<usize>, Option<usize>) {
+        let mut targets = Self::attack_targets(commands, source);
+        if let Some(origin) = positions[source] {
+            let distance = |slot: usize| {
+                positions[slot].map_or(f32::INFINITY, |p| (p.x - origin.x).hypot(p.z - origin.z))
+            };
+            targets.sort_by(|&a, &b| distance(a).total_cmp(&distance(b)).then(a.cmp(&b)));
+        }
+        // Keep focus on the actor across changes in distance order.
+        // A gone target must never redirect the same confirm to its replacement.
+        let previous = targets
+            .iter()
+            .position(|&slot| Some(slot) == self.focused_target);
+        self.focused_target = if targets.is_empty() {
+            None
+        } else {
+            let index = (previous.unwrap_or(0) as i32 + step).rem_euclid(targets.len() as i32);
+            Some(targets[index as usize])
+        };
+        (targets, previous)
     }
 
     pub fn begin_attack(&mut self, commands: &BattleCommands) -> bool {
@@ -356,6 +386,38 @@ impl BattleUi {
         {
             return None;
         }
+        if native && recovery_supported {
+            let source = self.source?;
+            if matches!(
+                self.selection,
+                Selection::AttackTarget | Selection::Recovery | Selection::PartyAction { .. }
+            ) {
+                let c = native::hud_canvas(ui);
+                let col = (0..source)
+                    .filter(|&s| commands.battle().actor(s).is_some())
+                    .count();
+                if ui.is_mouse_clicked(imgui::MouseButton::Right)
+                    || (ui.is_mouse_clicked(imgui::MouseButton::Left)
+                        && !ui.io().want_capture_mouse
+                        && c.hit(ui, col as f32 * native::STRIDE, 0., 207., 99.))
+                {
+                    self.back(commands);
+                    return None;
+                }
+                if self.selection == Selection::AttackTarget {
+                    let (_, previous) =
+                        self.focus_attack(commands, source, positions, pad.target_step);
+                    if pad.confirm
+                        && pad.target_step == 0
+                        && previous.is_some()
+                        && let Some(target) = self.focused_target
+                    {
+                        self.choose_target(commands, target);
+                    }
+                }
+                return None;
+            }
+        }
         let page = art
             .as_deref()
             .and_then(|a| native::Page::new(a, ui, self.selection));
@@ -405,25 +467,7 @@ impl BattleUi {
                 }
                 if self.selection == Selection::AttackTarget {
                     ui.text(if cfg!(vita) { "方向键选择目标  ○确定  ×返回" } else { "选择攻击目标" });
-                    let mut targets = Self::attack_targets(commands, source);
-                    if let Some(origin) = positions[source] {
-                        let distance = |slot: usize| {
-                            positions[slot]
-                                .map_or(f32::INFINITY, |p| (p.x - origin.x).hypot(p.z - origin.z))
-                        };
-                        targets
-                            .sort_by(|&a, &b| distance(a).total_cmp(&distance(b)).then(a.cmp(&b)));
-                    }
-                    // Keep focus on the actor across changes in distance order.
-                    // A gone target must never redirect the same confirm to its replacement.
-                    let previous = targets.iter().position(|&slot| Some(slot) == self.focused_target);
-                    self.focused_target = if targets.is_empty() {
-                        None
-                    } else {
-                        let index = (previous.unwrap_or(0) as i32 + pad.target_step)
-                            .rem_euclid(targets.len() as i32);
-                        Some(targets[index as usize])
-                    };
+                    let (targets, previous) = self.focus_attack(commands, source, positions, pad.target_step);
                     for (index, target) in targets.into_iter().enumerate() {
                         if index % 2 == 1 {
                             ui.same_line();
@@ -713,6 +757,9 @@ impl BattleUi {
     }
 
     pub(super) fn back(&mut self, commands: &BattleCommands) {
+        self.target_press = None;
+        self.focused_target = None;
+        self.wheel_press = None;
         if matches!(self.selection, Selection::Formation { .. }) {
             self.close_formation(commands);
         } else if self.selection != Selection::Command && self.pending.is_none() {
