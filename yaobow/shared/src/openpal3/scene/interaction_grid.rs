@@ -120,7 +120,7 @@ impl MechanismFloor {
 }
 
 impl Nav {
-    // 42ad40 -> 42a010. Type 26 uses the model as-is. Types 30 and 41 add
+    // 42ad40 -> 42a010. Type 26 uses the model as-is. Types 13, 30 and 41 add
     // 1.5 cells to both full dimensions, in local coordinates.
     pub(super) fn register_box(
         &self,
@@ -132,7 +132,7 @@ impl Nav {
         let Some(map) = self.nav_file.maps.get(layer) else {
             return;
         };
-        let extra = if matches!(node.node_type, 30 | 41) { 9. } else { 0. };
+        let extra = if matches!(node.node_type, 13 | 30 | 41) { 9. } else { 0. };
         // Shipped chests/containers have |pitch| <= 5 degrees. 42a678
         // selects their top face. Project its four corners after both
         // rotations, including the height term (M05/1 #8, pitch -2).

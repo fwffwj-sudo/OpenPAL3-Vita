@@ -902,7 +902,7 @@ impl AdventureDirectorProps {
             if adv_enabled && !scene.treasure_mouse_active() {
                 if let Some(target) = scene.platform_camera_target() {
                     self.track_field_camera(&target);
-                } else if focused && let Some((role, _)) = &player {
+                } else if focused && !scene.rock_flight_active() && let Some((role, _)) = &player {
                     self.track_field_camera(&role.transform().borrow().position());
                 }
             }
@@ -945,6 +945,14 @@ impl AdventureDirectorProps {
                 }
                 scene.snapshot_mechanisms(&mut persistent);
                 if let Some((entity, layer)) = player.filter(|_| native_pal3) {
+                    // The final ride tick can land on a different NAV layer.
+                    // Capture it together with the new coordinates.
+                    let layer = if follow_rider {
+                        RoleController::get_role_controller(entity.clone())
+                            .map_or(layer, |c| c.inner::<RoleController>().nav_layer())
+                    } else {
+                        layer
+                    };
                     let transform = entity.transform();
                     let pose = transform.borrow();
                     persistent.set_position(pose.position());

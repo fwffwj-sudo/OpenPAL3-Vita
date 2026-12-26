@@ -7,6 +7,8 @@ pub(crate) use field_click::ClickTarget;
 mod flowers;
 #[path = "flytrap.rs"]
 mod flytrap;
+#[path = "flying_rocks.rs"]
+mod flying_rocks;
 #[path = "interaction_grid.rs"]
 mod interaction_grid;
 
@@ -73,6 +75,7 @@ pub struct ScnScene {
     platform_camera: Cell<Option<(u16, Vec3)>>,
     flowers: flowers::FlowerState,
     flytraps: flytrap::Flytraps,
+    flying_rocks: flying_rocks::FlyingRocks,
     pointer_pickup_layers: BTreeMap<u16, usize>,
     save_points: Vec<(u16, usize, Vec3)>,
     save_markers: RefCell<Vec<crate::openpal3::save_marker::SaveMarker>>,
@@ -213,6 +216,7 @@ impl ScnScene {
             platform_camera: Cell::new(None),
             flowers: flowers::FlowerState::default(),
             flytraps: flytrap::Flytraps::default(),
+            flying_rocks: flying_rocks::FlyingRocks::default(),
             pointer_pickup_layers,
             save_points,
             save_markers: RefCell::default(),
@@ -440,6 +444,7 @@ impl ScnScene {
         self.last_nav_event.set(None);
         self.platform_camera.set(None);
         self.flytraps.reset();
+        self.flying_rocks.reset();
         self.restore_flowers(state, skip);
         self.mechanism_procs.borrow_mut().clear();
         self.pickup_rewards.borrow_mut().clear();
@@ -810,7 +815,7 @@ impl ScnScene {
     pub fn set_mechanism_active(&self, id: u16, active: bool) {
         // Type 30 is a separate blocker behind the animated stones. SCE
         // 85 releases it after the plate's script has moved the scenery.
-        if self.nav.native && self.scn_file.nodes.iter().any(|n| n.index == id && n.node_type == 30) {
+        if self.nav.native && self.scn_file.nodes.iter().any(|n| n.index == id && matches!(n.node_type, 13 | 30)) {
             self.nav.set_box_active(id, active);
             if let Some(entity) = self.get_root_object(i32::from(id)) {
                 entity.set_visible(active);
@@ -957,14 +962,14 @@ impl ScnScene {
     }
 
     pub(crate) fn carrying_player(&self) -> bool {
-        self.flytraps.active() || self.flower_ride_active()
+        self.flying_rocks.active() || self.flytraps.active() || self.flower_ride_active()
             || self.mechanisms.borrow().iter().any(|m| {
                 m.active && m.transport().is_some_and(|t| t.rider.is_some() || t.approach.is_some())
             })
     }
 
     pub fn mechanism_input_locked(&self) -> bool {
-        self.flytraps.active() || self.flower_ride_active()
+        self.flying_rocks.active() || self.flytraps.active() || self.flower_ride_active()
             || self.mechanisms.borrow().iter().any(|m| {
                 // 42c1c0 immediately releases waits on inactive objects.
                 if !m.active {
@@ -1478,6 +1483,7 @@ impl ScnScene {
         }
         let mut procs = self.take_mechanism_procs();
         self.advance_flytrap(delta_sec);
+        self.advance_rocks(delta_sec);
         if let Some(pid) = self.advance_flower(delta_sec.max(0.)) {
             procs.push(pid);
         }
@@ -1756,7 +1762,7 @@ impl ScnScene {
             return None;
         }
         let player = self.mechanism_player.borrow();
-        let (player, _) = player.as_ref()?;
+        let (player, layer) = player.as_ref()?;
         let bounds = RoleController::get_role_controller(player.clone())
             .and_then(|c| c.inner::<RoleController>().collision_bounds())
             .or_else(|| Self::mechanism_bounds(player))?;
@@ -1766,6 +1772,10 @@ impl ScnScene {
             player.transform().borrow().matrix(),
             0.6,
         );
+        if self.hit_flying_rock(player, *layer, &actor) {
+            *cooldown = 0.;
+            return Some(0.05);
+        }
         for mechanism in self.mechanisms.borrow().iter() {
             let Some(fraction) = mechanism.hazard_damage() else {
                 continue;
@@ -2754,7 +2764,7 @@ impl ScnScene {
     }
 
     pub(crate) fn allows_saving(&self, layer: usize, position: Vec3) -> bool {
-        !self.flytraps.active() && (self.scene_type() != 2
+        !self.flying_rocks.active() && !self.flytraps.active() && (self.scene_type() != 2
             || self.save_points(layer).any(|point| Self::within_save_point(position, point)))
     }
 
@@ -4026,10 +4036,13 @@ impl ScnScene {
                 self.register_flower(obj, p);
             }
             if self.nav.native
-                && matches!(obj.node_type, 26 | 30 | 41)
+                && matches!(obj.node_type, 13 | 26 | 30 | 41)
                 && let Some(bounds) = Self::object_bounds(p)
             {
                 self.nav.register_box(obj, p, bounds);
+                if obj.node_type == 13 {
+                    self.flying_rocks.register(obj, p, bounds);
+                }
             }
             if self.asset_mgr.game() == crate::GameType::PAL3
                 && obj.node_type == 17
@@ -4049,7 +4062,7 @@ impl ScnScene {
             if self.nav.native
                 && (matches!(
                     obj.node_type,
-                    5 | 7 | 8 | 11 | 15 | 16 | 19 | 22 | 23 | 24 | 26 | 28 | 29 | 30 | 31 | 33 | 34 | 40 | 41
+                    5 | 7 | 8 | 11 | 13 | 15 | 16 | 19 | 22 | 23 | 24 | 26 | 28 | 29 | 30 | 31 | 33 | 34 | 40 | 41
                 ) || (Self::walk_event_kind(self.nav.native, obj.node_type) && obj.sce_proc_id != 0))
             {
                 p.set_visible(obj.active != 0);
