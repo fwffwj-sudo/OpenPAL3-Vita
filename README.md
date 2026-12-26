@@ -1,6 +1,8 @@
 # OpenPAL3 Vita
 
-基于 [OpenPAL3](https://github.com/dontpanic92/OpenPAL3) 的 PlayStation Vita 移植。**[下载 Beta 63 和 SHA-256 校验文件](https://github.com/fwffwj-sudo/OpenPAL3-Vita/releases/tag/beta-63)** · [实体键操作表](docs/reverse/INPUT.md) · [已知问题与进度](docs/PROGRESS.md)
+**本分支仅针对 PlayStation Vita（PS Vita）进行修改、维护和发布。** 移植工作包括手柄操作、界面适配、游戏功能补全、性能优化和实机兼容性修复。其他平台的版本和支持请前往上游 [OpenPAL3](https://github.com/dontpanic92/OpenPAL3)。
+
+**[下载 PS Vita Beta 63 和 SHA-256 校验文件](https://github.com/fwffwj-sudo/OpenPAL3-Vita/releases/tag/beta-63)** · [实体键操作表](docs/reverse/INPUT.md) · [已知问题与进度](docs/PROGRESS.md)
 
 这是公开测试版，尚未在 Vita 上验证完整通关。安装包不含《仙剑奇侠传三》游戏数据。界面在运行时从玩家自备的 PC 版数据中读取图集。
 
@@ -11,6 +13,12 @@
 3. 用左摇杆移动，○ 确定，× 返回，START 开关菜单。按 SELECT 切换手柄光标，用右摇杆移动、方向键微调、○ 点击或按住拖动，L/R 滚动。再按 SELECT 恢复快捷键。
 4. 普通遇敌可直接测试。要测剧情战，在系统页开启“剧情战斗测试”，读档后复查。反馈问题时请在重启前保留 `ux0:/data/pal3-vita-beta.log`，注明版本、地图、操作顺序和出现异常的时刻。
 
+## 与上游的关系
+
+本仓库从 [dontpanic92/OpenPAL3 的 `f220659f`](https://github.com/dontpanic92/OpenPAL3/commit/f220659f792c952e8cf4481028339d1448f69ede) 分出，保留共同的 Git 历史并独立维护。另一个仓库 [OpenPAL3-Vita-Upstream](https://github.com/fwffwj-sudo/OpenPAL3-Vita-Upstream) 是 GitHub 上保留的上游 Fork，Vita 测试包在本仓库发布。
+
+项目沿用上游的多平台工程结构，部分 Vita 功能需要修改共享代码。Windows 用于开发、交叉编译和回归测试。本分支不提供其他平台的发行包或兼容性保证。
+
 ## 开发与验证
 
 `vita-pal3-beta` 是测试包对应的发布分支。开发在 `reverse/main` 汇总战斗、地形、机关、商店、剧情、存档、[界面](docs/reverse/UI.md)和[按键](docs/reverse/INPUT.md)。[分支索引](docs/PAL3_REVERSE_PLAN.md) · [逆向进度](docs/PAL3_REVERSE_ROADMAP.md) · [Beta 规划](docs/VITA_BETA_PLAN.md) · [逐版回归](docs/VITA_BETA_B0.md) · [Git 与文档规范](AGENTS.md)
@@ -18,6 +26,8 @@
 在已准备好 [Vita 开发环境](docs/VITA_ALPHA.md#构建)、子模块和锁定依赖的 Windows 上，从 `beta-63` 标签执行 `./Build-Vita-Test.ps1 -Offline -BetaBuild 63`。输出位于 `target/vita-beta-63/`，其中 `build-manifest.json` 记录源码、依赖和包体校验值。
 
 ## 仙三开源版上游项目
+
+以下构建状态、社区和多平台说明来自上游项目。PS Vita 用户请参阅本页顶部的[安装与试用](#安装与试用)。
 
 [![Windows](https://img.shields.io/github/actions/workflow/status/dontpanic92/OpenPAL3/ci-windows.yml?branch=master&style=flat-square&label=Windows&logo=windows)](https://github.com/dontpanic92/OpenPAL3/actions/workflows/ci-windows.yml?query=branch%3Amaster)
 [![Linux](https://img.shields.io/github/actions/workflow/status/dontpanic92/OpenPAL3/ci-linux.yml?branch=master&style=flat-square&label=Linux&logo=linux)](https://github.com/dontpanic92/OpenPAL3/actions/workflows/ci-linux.yml?query=branch%3Amaster)
