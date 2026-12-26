@@ -284,17 +284,31 @@ fn shipped_xiaoyao_inn_payment_is_once_and_ordered() {
             for _ in 0..6 { tick(); }
             route.input.borrow().release(Key::GamePadEast);
             tick();
-            assert_eq!(saved().money(), 0);
+            assert_eq!(saved().money(), 50);
             assert_eq!(&*calls.0.borrow(), &[entry, welcome]);
             assert_eq!(saved().stats().character(0).unwrap().current().hp, 3);
             key(Key::GamePadEast);
-            let mut dark = false;
-            for _ in 0..360 {
+            for _ in 0..120 {
                 tick();
-                dark |= route.director.sce_vm().state().curtain() >= 0.99;
+                if route.director.sce_vm().state().curtain() == 1. { break; }
+            }
+            assert_eq!(route.director.sce_vm().state().curtain(), 1.);
+            tick(); // fade-out ticket retired, black timer starts
+            route.tick(1.);
+            assert_eq!(saved().money(), 50);
+            assert_eq!(saved().stats().character(0).unwrap().current().hp, 3);
+            assert_eq!(&*calls.0.borrow(), &[entry, welcome]);
+            route.tick(0.001);
+            assert_eq!(route.director.sce_vm().state().curtain(), 1.);
+            assert_eq!(saved().money(), 0);
+            assert_eq!(saved().stats().character(0).unwrap().current().hp,
+                before.stats().attributes(0, &data).unwrap().hp);
+            assert_eq!(&*calls.0.borrow(), &[entry, welcome]);
+            for _ in 0..120 {
+                tick();
                 if calls.0.borrow().last() == Some(&goodbye) { break; }
             }
-            assert!(dark);
+            assert_eq!(route.director.sce_vm().state().curtain(), 0.);
             assert_eq!(&*calls.0.borrow(), &[entry, welcome, goodbye]);
             tick();
             key(Key::GamePadEast);

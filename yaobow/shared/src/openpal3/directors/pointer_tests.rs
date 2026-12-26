@@ -389,10 +389,19 @@ fn shipped_pointer_pays_once_across_inn_scripts_and_short_records() {
         ] {
             calls.0.borrow_mut().clear();
             let funds = wallet();
+            let (story, after) = match (area, entry) {
+                ("Q01", 1415) => (11101, 11200),
+                ("Q13", 1407) => (120301, 120302),
+                _ => (10600, 10600),
+            };
             {
                 let mut vm = route.director.sce_vm_mut();
                 vm.state_mut().context_mut().set_sce(Rc::new(assets.load_sce(area)), area.into());
-                vm.state_mut().global_state_mut().persistent_state_mut().add_money(150 - funds);
+                {
+                    let mut saved = vm.state_mut().global_state_mut().persistent_state_mut();
+                    saved.add_money(150 - funds);
+                    saved.set_global(i16::MIN, story);
+                }
                 vm.call_proc(entry);
             }
             route.tick(DT);
@@ -405,7 +414,8 @@ fn shipped_pointer_pays_once_across_inn_scripts_and_short_records() {
             assert_eq!(&*calls.0.borrow(), &[entry]);
             click(&route, [w / 2., y + 0.5 * step]);
             route.tick(DT);
-            assert_eq!(wallet(), 100, "{area}");
+            // The welcome starts before payment, including the short records.
+            assert_eq!(wallet(), 150, "{area}");
             for i in 0..360 {
                 if !route.director.sce_vm().is_busy() { break; }
                 if i % 10 == 0 {
@@ -416,6 +426,8 @@ fn shipped_pointer_pays_once_across_inn_scripts_and_short_records() {
             }
             assert!(!route.director.sce_vm().is_busy(), "{area}");
             assert_eq!(wallet(), 100, "{area}");
+            assert_eq!(route.director.sce_vm().global_state().persistent_state()
+                .get_global(i16::MIN), Some(after), "{area}");
             if welcome == 0 {
                 assert_eq!(&*calls.0.borrow(), &[entry], "{area}");
             } else {
