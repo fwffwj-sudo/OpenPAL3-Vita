@@ -468,6 +468,12 @@ fn shipped_ladder_circle_climbs_both_ways_and_saves_walkable_landings() {
             ("M02", "1", (102, 144), (95, 140), 0),
             ("M02", "1", (48, 76), (40, 77), 0),
             ("M15", "a", (47, 46), (3, 15), 1),
+            ("M15", "c", (13, 76), (28, 106), 1),
+            ("M15", "c1", (12, 46), (29, 16), 1),
+            ("M11", "2", (98, 203), (106, 176), 0),
+            ("M08", "1b", (36, 41), (32, 27), 1),
+            ("M10", "2", (233, 92), (243, 106), 1),
+            ("M18", "1", (151, 48), (147, 42), 0),
         ] {
             let slot = TestSlot::new();
             let mut seed = PersistentState::new(slot.app().into());
@@ -494,7 +500,7 @@ fn shipped_ladder_circle_climbs_both_ways_and_saves_walkable_landings() {
                 route.input.borrow().end_frame();
                 assert!(route.director.props.borrow().ladder.is_some(), "{map} {expected:?}");
                 let mut intermediate = 0;
-                for i in 0..240 {
+                for i in 0..720 {
                     if i == 10 {
                         route.input.borrow().tap(Key::GamePadEast);
                     }
@@ -536,7 +542,10 @@ fn shipped_ladder_circle_climbs_both_ways_and_saves_walkable_landings() {
                 }
                 assert!(walked, "pad input stuck at {map} {expected:?}");
                 let old = scene.nav_coord_to_scene_coord(target, expected.0 as f32, expected.1 as f32);
-                let stuck = matches!(expected, (236, 50) | (102, 144));
+                let stuck = scene.get_distance_to_border_by_scene_coord(target, &old) == 0.;
+                if map == "M02" {
+                    assert_eq!(stuck, matches!(expected, (236, 50) | (102, 144)));
+                }
                 assert_eq!(scene.restore_ladder_landing(target, old).is_some(), stuck);
                 if stuck {
                     let mut props = route.director.props.borrow_mut();

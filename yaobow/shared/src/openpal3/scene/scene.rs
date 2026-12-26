@@ -756,6 +756,9 @@ impl ScnScene {
     }
 
     pub fn set_mechanism_active(&self, id: u16, active: bool) {
+        if self.nav.native && let Some(ladder) = self.ladder_triggers.borrow_mut().iter_mut().find(|l| l.id == id) {
+            ladder.active = active;
+        }
         if let Some(mechanism) = self.mechanisms.borrow_mut().iter_mut().find(|m| m.id == id) {
             mechanism.set_active(active);
             if !active
@@ -3208,13 +3211,32 @@ impl ScnScene {
         ))
     }
 
+    fn ladder_cells(&self, ladder: &LadderTrigger) -> Option<[(usize, (i32, i32)); 2]> {
+        let ends = ladder.ends();
+        if !self.nav.native {
+            return Some(ends);
+        }
+        // The two M08 views contain models from the other view. Their
+        // copied NAV pairs point to unrelated ladders hundreds of units away.
+        if self.name().eq_ignore_ascii_case("M08") && ladder.switch_layer {
+            let [(a, (x, z)), (b, (u, v))] = ends;
+            let low = self.nav.get(a, x, z)?.height;
+            let high = self.nav.get(b, u, v)?.height;
+            if ladder.position.y < low.min(high) - 45. || ladder.position.y > low.max(high) + 45. {
+                return None;
+            }
+        }
+        Some(ends)
+    }
+
     pub(crate) fn restore_ladder_landing(&self, layer: usize, pos: Vec3) -> Option<Vec3> {
         if self.get_distance_to_border_by_scene_coord(layer, &pos) != 0. {
             return None;
         }
         // Only repair the exact old teleport destination on a blocked cell.
         for ladder in self.ladder_triggers.borrow().iter().filter(|l| l.sce_proc_id == 0) {
-            for (l, cell) in ladder.ends() {
+            let Some(ends) = self.ladder_cells(ladder) else { continue };
+            for (l, cell) in ends {
                 if l == layer && let Some(center) = self.ladder_endpoint(l, cell) {
                     let old = self.nav_coord_to_scene_coord(l, cell.0 as f32, cell.1 as f32);
                     if Vec3::sub(&pos, &old).norm2() < 0.01 {
@@ -3231,6 +3253,9 @@ impl ScnScene {
         let mut nearest = None;
         let mut best = f32::INFINITY;
         for ladder in &*self.ladder_triggers.borrow() {
+            if !ladder.active {
+                continue;
+            }
             if ladder.sce_proc_id != 0 {
                 let mut position = ladder.position;
                 position.y = coord.y;
@@ -3240,7 +3265,7 @@ impl ScnScene {
                 continue;
             }
 
-            let [a, b] = ladder.ends();
+            let Some([a, b]) = self.ladder_cells(ladder) else { continue };
             for ((source, start), (target, end)) in [(a, b), (b, a)] {
                 if layer != source || here.0.abs_diff(start.0).saturating_add(here.1.abs_diff(start.1)) > 7 {
                     continue;
@@ -3599,12 +3624,19 @@ impl ScnScene {
             ScnNodeTypes::LADDER | ScnNodeTypes::LADDER2 => {
                 self.ladder_triggers.borrow_mut().push(LadderTrigger {
                     id: obj.index,
-                    layer: obj.nav_layer as usize,
+                    active: !self.nav.native || obj.active != 0,
+                    // In type 40 the object can be anchored on the upper
+                    // floor. The two NAV pairs still refer to layers 0 and 1.
+                    layer: if self.nav.native && obj.node_type == ScnNodeTypes::LADDER2 {
+                        0
+                    } else {
+                        obj.nav_layer as usize
+                    },
                     position: obj.position,
                     nav_coord1: obj.ladder_nav_coord1,
                     nav_coord2: obj.ladder_nav_coord2,
                     switch_layer: obj.ladder_switch_layer != obj.nav_layer as i32
-                        || obj.node_type == ScnNodeTypes::LADDER2, // ?? should be obj.ladder_target_layer?
+                        || obj.node_type == ScnNodeTypes::LADDER2,
                     sce_proc_id: obj.sce_proc_id,
                 })
             }
@@ -4263,6 +4295,7 @@ pub struct SceItemTrigger {
 
 pub struct LadderTrigger {
     id: u16,
+    active: bool,
     layer: usize,
     position: Vec3,
     nav_coord1: (i32, i32),
@@ -4289,3 +4322,7 @@ pub enum LadderTestResult {
 #[cfg(test)]
 #[path = "mechanism_tests/loot_oracle.rs"]
 mod loot_oracle;
+
+#[cfg(test)]
+#[path = "ladder_tests.rs"]
+mod ladder_tests;
