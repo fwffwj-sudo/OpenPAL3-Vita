@@ -19,6 +19,7 @@ use std::{cell::OnceCell, io, rc::Rc};
 
 use crate::GameType;
 
+use super::combat::{ending_gains::GainLabels, ending_rewards::RewardLabels};
 use super::comdef::IScnSceneComponent;
 use super::loaders::nav_loader::NavFile;
 use super::loaders::nav_loader::try_nav_load_from_file;
@@ -55,6 +56,8 @@ pub struct AssetManager {
     scene_names: OnceCell<Rc<SceneNames>>,
     combat_effect_links: OnceCell<Rc<EffectLinks>>,
     combat_effect_catalog: OnceCell<Rc<EffectCatalog>>,
+    combat_cameras: OnceCell<[Option<fileformats::pal3::camera::CameraTrack>; 3]>,
+    combat_labels: OnceCell<(GainLabels, RewardLabels)>,
     #[cfg(target_os = "vita")]
     ground_cache: std::cell::RefCell<Option<CachedGround>>,
 }
@@ -96,6 +99,8 @@ impl AssetManager {
             scene_names: OnceCell::new(),
             combat_effect_links: OnceCell::new(),
             combat_effect_catalog: OnceCell::new(),
+            combat_cameras: OnceCell::new(),
+            combat_labels: OnceCell::new(),
             #[cfg(target_os = "vita")]
             ground_cache: std::cell::RefCell::new(None),
         }
@@ -162,6 +167,37 @@ impl AssetManager {
 
     pub fn vfs_rc(&self) -> Rc<MiniFs> {
         self.vfs.clone()
+    }
+
+    /// Retain the three tiny tracks, not the whole 430 KB table. A missing
+    /// defeat track must not prevent entry or the normal victory sequence.
+    pub(super) fn battle_cameras(&self) -> io::Result<&[Option<fileformats::pal3::camera::CameraTrack>; 3]> {
+        if let Some(tracks) = self.combat_cameras.get() {
+            return Ok(tracks);
+        }
+        let bytes = self.vfs.read_to_end(self.basedata_path.join("cbdata/flexcam.dat"))?;
+        let catalog = fileformats::pal3::camera::CameraCatalog::read(&bytes)?;
+        Ok(self.combat_cameras.get_or_init(|| [0, 3, 10].map(|id| {
+            let group = catalog.group(id).ok()?;
+            match group.as_slice() {
+                [track] => Some(*track),
+                _ => None,
+            }
+        })))
+    }
+
+    pub(super) fn battle_labels(&self) -> anyhow::Result<&(GainLabels, RewardLabels)> {
+        if let Some(labels) = self.combat_labels.get() {
+            return Ok(labels);
+        }
+        anyhow::ensure!(self.game == GameType::PAL3, "Unsupported ending labels");
+        let lang = self.vfs.read_to_end_from_gbk(self.basedata_path.join("datascript/lang.txt"))
+            .map_err(|e| anyhow::anyhow!("Cannot read battle labels: {e}"))?;
+        let labels = (
+            GainLabels::parse(&lang)?,
+            RewardLabels::parse(&lang)?,
+        );
+        Ok(self.combat_labels.get_or_init(|| labels))
     }
 
     pub fn combat_effect_links(&self) -> Rc<EffectLinks> {

@@ -16,13 +16,11 @@ use super::{
     battle::BattleState,
     camera::{Ending, EndingCamera},
     ending_exp::ExpRowsStep,
-    ending_gains::GainLabels,
     ending_group::{
         DefeatPresentation, DefeatStep, EndingEvent, EndingGroup, VictoryEvent, VictoryGroupStep,
         VictoryPresentation,
     },
     ending_music::EndingMusicState,
-    ending_rewards::RewardLabels,
     ending_ui::EndingUiInput,
     lifecycle::TerminalSignals,
     movement::apply_heading,
@@ -457,11 +455,12 @@ impl BattleEndingHost {
                 arena.rest_positions[slot]
             }),
         );
+        let (gains, rewards) = assets.battle_labels()?;
         let tasks = VictoryPresentation::new(
             start,
             report,
-            &GainLabels::load(assets)?,
-            &RewardLabels::load(assets)?,
+            gains,
+            rewards,
             &assets.stats_data(),
         )?;
         let mut survivors = Vec::new();

@@ -55,7 +55,17 @@ fn party_attack_clip(source: usize, weapon_subtype: u8) -> &'static str {
     }
 }
 
-fn party_attack_sound(
+pub(super) fn party_travel_sound(slot: usize) -> Option<&'static str> {
+    match slot {
+        0 => Some("we011"),
+        1 => Some("we012"),
+        3 => Some("we013"),
+        4 => Some("we011b"),
+        _ => None,
+    }
+}
+
+pub(super) fn party_attack_sound(
     source: usize,
     weapon_subtype: u8,
     magic_sword: bool,
@@ -963,13 +973,7 @@ impl MeleePresentation {
     fn phase_travel_sound(&self, phase: &Phase) -> Option<&'static str> {
         match phase {
             Phase::BlinkApproach(_) | Phase::BlinkReturn(_) => Some("we014"),
-            Phase::Approach(_) | Phase::Return(_) => match self.source {
-                0 => Some("we011"),
-                1 => Some("we012"),
-                3 => Some("we013"),
-                4 => Some("we011b"),
-                _ => None,
-            },
+            Phase::Approach(_) | Phase::Return(_) => party_travel_sound(self.source),
             _ => None,
         }
     }

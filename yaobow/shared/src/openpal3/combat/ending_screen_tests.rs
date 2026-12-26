@@ -15,7 +15,39 @@ fn shipped_animated_victory_on_m02() {
 }
 
 fn run_m02(w: u32, h: u32, skip: bool) {
-    let assets = fixture::shipped();
+    use mini_fs::{Entries, MiniFs, Store};
+    use std::{io, path::Path};
+
+    struct TraceReads {
+        inner: MiniFs,
+        paths: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl Store for TraceReads {
+        type File = mini_fs::File;
+
+        fn open_path(&self, path: &Path) -> io::Result<Self::File> {
+            self.paths
+                .borrow_mut()
+                .push(path.to_string_lossy().to_lowercase());
+            self.inner.open_path(&Path::new("/").join(path))
+        }
+
+        fn entries_path(&self, path: &Path) -> io::Result<Entries<'_>> {
+            self.inner.entries_path(&Path::new("/").join(path))
+        }
+    }
+
+    let paths = Rc::new(RefCell::new(Vec::new()));
+    let reads = TraceReads {
+        inner: packfs::init_virtual_fs(std::env::var("PAL3_ASSET_PATH").unwrap(), None),
+        paths: paths.clone(),
+    };
+    let assets = Rc::new(AssetManager::new(
+        Rc::new(UnusedFactory),
+        Rc::new(MiniFs::new(false).mount("/", reads)),
+    ));
+    fixture::install(&assets);
     let mut save = PersistentState::new("OpenPAL3".into());
     save.set_scene_name("M02".into(), "1".into());
     let data = assets.stats_data();
@@ -60,7 +92,8 @@ fn run_m02(w: u32, h: u32, skip: bool) {
     let mut notice_frames = 0;
     let mut retained_frames = 0;
     let mut party_slid = false;
-    for _ in 0..3000 {
+    for frame in 0..3000 {
+        paths.borrow_mut().clear();
         let mut pad = TrialInput::default();
         // Simulate separate press edges. Cancel cannot undo a victory. A tap
         // dismisses only the banner; holding it must not skip the admission.
@@ -85,6 +118,28 @@ fn run_m02(w: u32, h: u32, skip: bool) {
         assert_eq!(saved.borrow().money(), before);
         assert!(driver.update(&mut state, &scenes, ctx.frame(), 1. / 30., pad));
         let draw = ctx.render();
+        let files = paths.borrow();
+        if frame == 0 {
+            for key in [
+                "flexcam.dat",
+                "lang.txt",
+                "wd020.wav",
+                "wa012.wav",
+                "bigwin.tga",
+            ] {
+                assert_eq!(
+                    files.iter().filter(|p| p.ends_with(key)).count(),
+                    1,
+                    "{key}"
+                );
+            }
+        } else {
+            assert!(
+                files.is_empty(),
+                "Unexpected battle I/O, frame {frame}: {files:?}"
+            );
+        }
+        drop(files);
         assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
         let Some(active) = &driver.active else { break };
         let Some((outcome, plan)) = &active.result else {

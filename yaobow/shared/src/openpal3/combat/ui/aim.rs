@@ -13,7 +13,7 @@ use radiance::{
 pub(super) struct Pointer(fileformats::pal3::cvd::CvdMesh);
 
 impl Pointer {
-    fn load(a: &AssetManager) -> Option<Self> {
+    pub(super) fn load(a: &AssetManager) -> Option<Self> {
         let raw = a
             .vfs()
             .read_to_end("/basedata/basedata/ui/combat/pointer/pointer.cvd")

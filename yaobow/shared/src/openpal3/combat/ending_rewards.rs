@@ -38,7 +38,7 @@ impl RewardLabels {
         )
     }
 
-    pub(super) fn parse(text: &str) -> Result<Self> {
+    pub(in crate::openpal3) fn parse(text: &str) -> Result<Self> {
         Ok(Self {
             // Lowercase getitem is a different exploration message.
             get_item: notice_label(text, "GetItem")?,

@@ -95,6 +95,17 @@ pub(crate) struct StoryBattleTrial {
     game_over: bool,
     return_to_title: bool,
     encounter_rejected: bool,
+    timing: BattleTiming,
+}
+
+// CPU time for the trial update, including the audio pump and logging.
+// The general Vita frame timer measures rendering separately.
+#[derive(Default)]
+struct BattleTiming {
+    fight: u128,
+    transition: u128,
+    ending: u128,
+    over_50ms: usize,
 }
 
 struct ActiveTrial {
@@ -368,6 +379,7 @@ impl StoryBattleTrial {
             let Some(request) = state.story_battle().current().copied() else {
                 return false;
             };
+            let preparation = std::time::Instant::now();
             let result = ActiveTrial::prepare(state, scenes, ui, request).and_then(|trial| {
                 state
                     .story_battle_mut()
@@ -387,11 +399,13 @@ impl StoryBattleTrial {
                     trial.prepare_hit_sounds(state);
                     trial.host.restore_session(self.session);
                     log::info!(
-                        "PAL3 combat trial started: {:?}, enemies={:?}, opening={:?}",
+                        "PAL3 combat trial started: {:?}, enemies={:?}, opening={:?}, prepare_ms={}",
                         request.id,
                         request.enemies,
-                        trial.opening
+                        trial.opening,
+                        preparation.elapsed().as_millis(),
                     );
+                    self.timing = BattleTiming::default();
                     self.active = Some(trial);
                 }
                 Err(error)
@@ -405,28 +419,35 @@ impl StoryBattleTrial {
             }
             return true;
         }
+        let start = std::time::Instant::now();
+        let active = self.active.as_mut().unwrap();
+        let ending = active.result.is_some();
         state.update(delta);
-        let result = self.active.as_mut().unwrap().advance(
-            state,
-            scenes,
-            ui,
-            delta,
-            pad,
-        );
-        match result {
+        match active.advance(state, scenes, ui, delta, pad) {
             Ok(Some(action)) => {
                 self.game_over = action == BattleReturn::GameOver;
                 self.return_to_title |= self.game_over;
-                self.session = self
-                    .active
-                    .as_ref()
-                    .unwrap()
-                    .host
-                    .commands()
-                    .party_session();
+                self.session = active.host.commands().party_session();
                 self.active = None;
+                let return_ms = start.elapsed().as_millis();
+                self.timing.over_50ms += usize::from(return_ms >= 50);
+                log::info!(
+                    "PAL3 battle update ms: fight_max={} stage={} ending_max={} return={} frames_ge50={}",
+                    self.timing.fight, self.timing.transition, self.timing.ending,
+                    return_ms, self.timing.over_50ms,
+                );
             }
-            Ok(None) => {}
+            Ok(None) => {
+                let ms = start.elapsed().as_millis();
+                self.timing.over_50ms += usize::from(ms >= 50);
+                if ending {
+                    self.timing.ending = self.timing.ending.max(ms);
+                } else if active.result.is_some() {
+                    self.timing.transition = ms;
+                } else {
+                    self.timing.fight = self.timing.fight.max(ms);
+                }
+            }
             Err(error) => self.stop(state, scenes, error),
         }
         true
@@ -459,19 +480,37 @@ impl ActiveTrial {
     fn prepare_hit_sounds(&self, state: &mut GlobalState) {
         let start = std::time::Instant::now();
         let battle = self.host.commands().battle();
+        let markers = super::commands::AttackMarkers::NATIVE;
         for slot in 5..ACTOR_SLOTS {
             let Some(actor) = battle.actor(slot) else { continue };
-            let marker = super::commands::AttackMarkers::NATIVE.primary;
+            if let Some(name) = super::enemy_cues::enemy_reaction_sound(actor) {
+                state.prepare_combat_hit_sound(name);
+            }
+            let marker = markers.primary;
             if let Some(cue) = super::enemy_cues::enemy_melee_cue(actor, marker) {
                 state.prepare_combat_hit_sound(cue.sound);
             }
         }
         for slot in 0..5 {
-            if battle.actor(slot).is_some()
-                && let Some(name) = super::reaction_presentation::party_reaction_sound(slot, false)
-            {
+            let Some(actor) = battle.actor(slot) else { continue };
+            for marker in [markers.primary, markers.secondary] {
+                if let Some(name) = super::melee_presentation::party_attack_sound(
+                    slot, actor.weapon_subtype, actor.magic_sword, marker, markers,
+                ) {
+                    state.prepare_combat_hit_sound(name);
+                }
+            }
+            for name in [
+                super::reaction_presentation::party_reaction_sound(slot, false),
+                super::melee_presentation::party_travel_sound(slot),
+            ].into_iter().flatten() {
                 state.prepare_combat_hit_sound(name);
             }
+        }
+        // Guard, cleanup, item cue, results and upgrades. Long or looping
+        // samples keep their usual streaming path on the first marker.
+        for name in ["we020", "wd020", "wd206", "wa012", "wa013", "wa014", "wa015"] {
+            state.prepare_combat_hit_sound(name);
         }
         log::info!("PAL3 battle hit sounds prepared in {}ms", start.elapsed().as_millis());
     }
@@ -625,6 +664,25 @@ impl ActiveTrial {
             entry,
         )?);
         host.enable_trial_casting(&assets)?;
+        let warm = std::time::Instant::now();
+        host.prepare_trial_art(&assets);
+        let art_ms = warm.elapsed().as_millis();
+        // Keep failures non-fatal. The original paths can still retry or
+        // fall back if an optional resource is missing at the end of combat.
+        if let Err(err) = assets.battle_labels() {
+            log::warn!("PAL3 battle labels not prepared: {err}");
+        }
+        for slot in 0..5 {
+            if let Some(controller) = host.arena().actor(slot)
+                .and_then(crate::openpal3::scene::RoleController::get_role_controller)
+            {
+                let role = controller.inner::<crate::openpal3::scene::RoleController>();
+                for clip in ["z14", "z142", "z15", "z20"] {
+                    role.prepare_anim(clip);
+                }
+            }
+        }
+        log::info!("PAL3 battle warm ms: art={art_ms} poses_labels={}", warm.elapsed().as_millis() - art_ms);
         host.set_max_rounds(request.settings.max_rounds);
         // Only encounter requests have a map enemy to release. Keep story
         // battles under the same restriction for manual and item escapes.
@@ -737,6 +795,7 @@ impl ActiveTrial {
             let before_audio = battle_start.elapsed();
             step.play_motion_audio(state)?;
             let after_audio = battle_start.elapsed();
+            let mut hit_log = std::time::Duration::ZERO;
             let mut replaced = std::array::from_fn::<_, ACTOR_SLOTS, _>(|slot| {
                 step.turns
                     .as_ref()
@@ -806,6 +865,7 @@ impl ActiveTrial {
                     let battle = self.host.commands().battle();
                     let attacker = battle.actor(*source).unwrap();
                     let defender = battle.actor(target).unwrap();
+                    let logging = std::time::Instant::now();
                     log::info!(
                         "PAL3 melee {source}({:?}) -> {target}: {value:?}, hp_packet={}, hp_delta={}, hp_after_update={}, reflected={}, attack={}, defense={}",
                         attacker.role_id,
@@ -816,6 +876,7 @@ impl ActiveTrial {
                         attacker.effective_attributes().attack,
                         defender.effective_attributes().defense,
                     );
+                    hit_log += logging.elapsed();
                 }
             }
             for (source, cast) in &step.casts {
@@ -917,6 +978,7 @@ impl ActiveTrial {
                     TerminalPhase::Defeat => BattleOutcome::Defeat,
                     _ => bail!("Unsupported trial terminal phase"),
                 };
+                let before_settlement = battle_start.elapsed();
                 let plan = BattleSettlement::prepare(
                     self.host.commands().battle(),
                     &state.persistent_state(),
@@ -937,6 +999,7 @@ impl ActiveTrial {
                     scene.set_active(false);
                     return Ok(None);
                 }
+                let before_ending = battle_start.elapsed();
                 let report = (outcome == BattleOutcome::Victory).then(|| plan.report());
                 self.animated_ending = match self.host.begin_ending(
                     &state.asset_mgr(),
@@ -955,14 +1018,18 @@ impl ActiveTrial {
                 super::weapons::synchronize(&scene);
                 scene.set_active(false);
                 log::info!(
-                    "PAL3 combat trial result staged: {:?}, {outcome:?}, animated={}",
+                    "PAL3 combat trial result staged: {:?}, {outcome:?}, animated={}, before_ms={} settlement_ms={} presentation_ms={}",
                     self.id,
                     self.animated_ending,
+                    before_settlement.as_millis(),
+                    (before_ending - before_settlement).as_millis(),
+                    (battle_start.elapsed() - before_ending).as_millis(),
                 );
                 if !first_scan {
                     return Ok(None);
                 }
             } else {
+                let before_ui = battle_start.elapsed();
                 self.host
                     .queue_ready_trial_orders(state.persistent_state().magic())?;
                 let before = (self.host.trial_item_source(), self.host.trial_party_action_source());
@@ -1025,12 +1092,15 @@ impl ActiveTrial {
                 let elapsed = battle_start.elapsed();
                 if elapsed.as_millis() >= 80 || step.melees.iter().any(|(_, m)| !m.hits.is_empty()) {
                     log::info!(
-                        "PAL3 battle frame ms: host={} audio={} feedback_ui={} models={} total={}",
+                        "PAL3 battle frame ms: host={} audio={} feedback_ui={} models={} total={} hit_log_us={} packet_us={} ui_us={}",
                         before_audio.as_millis(),
                         (after_audio - before_audio).as_millis(),
                         (before_models - after_audio).as_millis(),
                         (elapsed - before_models).as_millis(),
-                        elapsed.as_millis()
+                        elapsed.as_millis(),
+                        hit_log.as_micros(),
+                        (before_ui - after_audio).saturating_sub(hit_log).as_micros(),
+                        (before_models - before_ui).as_micros(),
                     );
                 }
                 scene.set_active(false);

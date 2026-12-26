@@ -1,6 +1,9 @@
 use anyhow::{Context, Result, bail};
+#[cfg(test)]
 use common::store_ext::StoreExt2;
-use fileformats::pal3::camera::{CameraCatalog, CameraTrack};
+use fileformats::pal3::camera::CameraTrack;
+#[cfg(test)]
+use fileformats::pal3::camera::CameraCatalog;
 use radiance::{
     math::{Mat44, Vec3},
     scene::Camera,
@@ -142,18 +145,9 @@ impl EndingCamera {
         if assets.game() != crate::GameType::PAL3 {
             bail!("Ending camera is only verified for PAL3");
         }
-        let bytes = assets
-            .vfs()
-            .read_to_end("/basedata/basedata/cbdata/flexcam.dat")?;
-        let catalog = CameraCatalog::read(&bytes)?;
-        let group = catalog.group(match ending {
-            Ending::Victory => 3,
-            Ending::Defeat => 10,
-        })?;
-        if group.len() != 1 {
-            bail!("Unsupported ending camera group");
-        }
-        Self::new(*group.first().context("Empty ending camera group")?)
+        let track = assets.battle_cameras()?[match ending { Ending::Victory => 1, Ending::Defeat => 2 }]
+            .context("Missing or invalid ending camera group")?;
+        Self::new(track)
     }
 
     fn new(mut track: CameraTrack) -> Result<Self> {
@@ -213,16 +207,9 @@ impl EntryCamera {
         if assets.game() != crate::GameType::PAL3 {
             bail!("Entry camera is only verified for PAL3");
         }
-        let bytes = assets
-            .vfs()
-            .read_to_end("/basedata/basedata/cbdata/flexcam.dat")?;
-        let catalog = CameraCatalog::read(&bytes)?;
-        // Native 0x512f19 starts group zero for the ordinary entry path.
-        let group = catalog.group(0)?;
-        if group.len() != 1 {
-            bail!("Unsupported ordinary entry camera group");
-        }
-        Self::new(*group.first().context("Empty entry camera group")?)
+        let track = assets.battle_cameras()?[0]
+            .context("Missing or invalid entry camera group")?;
+        Self::new(track)
     }
 
     pub fn new(track: CameraTrack) -> Result<Self> {

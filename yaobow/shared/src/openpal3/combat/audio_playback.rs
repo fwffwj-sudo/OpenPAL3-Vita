@@ -563,6 +563,36 @@ mod tests {
         }
     }
 
+    #[test]
+    #[ignore = "requires PAL3_ASSET_PATH and ALSOFT_DRIVERS=null"]
+    fn shipped_warm_m02_sounds_start_only_at_their_markers() {
+        use common::store_ext::StoreExt2;
+        use radiance::audio::{AudioEngine, OpenAlAudioEngine};
+        assert_eq!(std::env::var("ALSOFT_DRIVERS").unwrap(), "null");
+        let vfs = packfs::init_virtual_fs(std::env::var("PAL3_ASSET_PATH").unwrap(), None);
+        let engine = OpenAlAudioEngine::new();
+        engine.set_master_volume(0.);
+        let mut bank = CombatAudioBank::default();
+        for name in [
+            "we039", "wd127", "wd023", "we015", "we011", "wd028", "we016", "we012",
+            "we020", "wd020", "wd206", "wa012", "wa013", "wa014", "wa015",
+        ] {
+            bank.prepare_hit_sound(name, |key| vfs.read_to_end(format!("/snd/{key}.wav")),
+                || engine.create_source()).unwrap();
+            let voice = bank.sources[name].source.clone();
+            assert_ne!(voice.borrow().state(), AudioSourceState::Playing);
+            let looping = name == "we011";
+            for flag in [looping, looping, !looping] {
+                let played = bank.play_with_looping(name, flag, |_| panic!("late read of {name}"),
+                    || panic!("duplicate source for {name}")).unwrap();
+                assert!(Rc::ptr_eq(&voice, &played));
+                assert_eq!(played.borrow().state(), AudioSourceState::Playing);
+                bank.stop(name);
+                assert_eq!(played.borrow().state(), AudioSourceState::Stopped);
+            }
+        }
+    }
+
     fn track(duration: f32) -> EffectTrack {
         let mut words = [0; 31];
         words[0] = 146.0f32.to_bits();

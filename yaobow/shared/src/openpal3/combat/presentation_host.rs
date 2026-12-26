@@ -2761,6 +2761,10 @@ impl BattlePresentationHost {
         })
     }
 
+    pub(super) fn prepare_trial_art(&self, assets: &crate::openpal3::asset_manager::AssetManager) {
+        self.ui.prepare_battle_art(assets, &self.commands);
+    }
+
     /// The native terminal selector supplies the phase, not a caller-chosen
     /// victory. Verified post-attack party returns and enemy reactions
     /// may overlap victory; other physical/casting ownership must drain first.

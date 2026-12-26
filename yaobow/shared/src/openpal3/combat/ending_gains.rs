@@ -47,7 +47,7 @@ impl GainLabels {
         )
     }
 
-    pub(super) fn parse(text: &str) -> Result<Self> {
+    pub(in crate::openpal3) fn parse(text: &str) -> Result<Self> {
         Ok(Self {
             names: [
                 notice_label(text, "Jingtian")?,

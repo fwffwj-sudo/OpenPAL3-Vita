@@ -68,6 +68,49 @@ fn digits(ui: &Ui, a: &AssetManager, c: Canvas, center: f32, y: f32, value: i32,
 }
 
 impl BattleUi {
+    // Prime the same Art cache used by the draw calls. Keep optional
+    // submenus lazy and never synthesize an input frame just to load art.
+    pub(in crate::openpal3::combat) fn prepare_battle_art(&self, a: &AssetManager, commands: &BattleCommands) {
+        let Some(art) = a.ui_art() else { return };
+        for key in [
+            "attacksequen/back", "control/back", "pointer/01", "state/progbar",
+            "state/progbar_hp", "state/progbar_gp", "state/progbar_mp",
+            "result/bigwin", "result/biglose",
+        ] {
+            tile(a, key);
+        }
+        art.loose(a, "gbdata/number");
+        self.pointer.get_or_init(|| super::aim::Pointer::load(a));
+        let data = a.stats_data();
+        let battle = commands.battle();
+        for slot in 0..ACTOR_SLOTS {
+            let Some(actor) = battle.actor(slot) else { continue };
+            let model = super::super::arena::party_battle_model(slot).or_else(|| {
+                actor.role_id.and_then(|id| data.combat_role(id)).map(|def| def.model.as_str())
+            });
+            if let Some(model) = model {
+                tile(a, &format!("attacksequen/{model}"));
+            }
+            if let Some(name) = ROLES.get(slot) {
+                tile(a, &format!("state/{name}"));
+                tile(a, &format!("state/{name}name"));
+                if slot == 0 {
+                    tile(a, "state/statepanel0");
+                    tile(a, "state/swordbar");
+                    tile(a, "state/sword");
+                } else {
+                    tile(a, "state/statepanel");
+                }
+            }
+        }
+        for (key, ..) in BUTTONS {
+            let last = if key == "mj" { 2 } else { 3 };
+            for frame in 0..=last {
+                tile(a, &format!("control/{key}{frame}"));
+            }
+        }
+    }
+
     pub(super) fn native_hud(
         &mut self,
         a: &AssetManager,
