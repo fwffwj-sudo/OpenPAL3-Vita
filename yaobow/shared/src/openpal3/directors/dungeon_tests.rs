@@ -562,6 +562,37 @@ fn shipped_binhua_pre_fix_save_after_finding_xuejian_can_leave() {
 
 #[test]
 #[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
+fn shipped_shushan_terrace_walk_and_legacy_save_stay_on_the_upper_path() {
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let mut seed = PersistentState::new(slot.app().into());
+        seed.set_scene_name("Q08".into(), "q08p".into());
+        seed.set_global(i16::MIN, 100102);
+        seed.set_nav_layer(1);
+        let old = Vec3::new(-1010.8282, 70.538506, -1536.9591);
+        seed.set_position(old);
+        seed.try_save(1).unwrap();
+        let route = Route::load_with_audio(
+            slot.app(), assets, ui, "wg005", Default::default(), Entrances::default(),
+        );
+        let comp = route.manager.scn_scene().unwrap();
+        let scene = comp.inner::<ScnScene>();
+        assert_eq!(scene.nav().cell_at(1, &old), Some((73, 152)));
+        assert_eq!(scene.get_distance_to_border_by_scene_coord(1, &old), 0.);
+        let pos = route.director.controlled_role_position().unwrap();
+        assert_eq!(scene.nav().cell_at(1, &pos), Some((75, 153)));
+        assert_eq!(Vec3::sub(&pos, &scene.player_walk_target(1, 74., 153.)).norm(), 0.);
+        assert_eq!(Vec3::sub(&old, &scene.player_script_position(1, 74., 153.)).norm(), 0.);
+        assert!(scene.restore_script_landing(1, Vec3::new(old.x, old.y - 1., old.z)).is_none());
+        assert!(scene.restore_script_landing(1, pos).is_none());
+        route.step_toward(1., 0., 12.);
+        assert_eq!(scene.nav().cell_at(1, &route.director.controlled_role_position().unwrap()), Some((76, 153)));
+        assert_eq!(route.director.sce_vm().global_state().persistent_state().get_global(i16::MIN), Some(100102));
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
 fn shipped_deyang_vendor_script_and_legacy_save_return_to_the_street() {
     with_scene_assets(|assets, ui| {
         let slot = TestSlot::new();
