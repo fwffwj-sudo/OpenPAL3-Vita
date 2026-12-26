@@ -145,6 +145,10 @@ fn check_arrival(assets: &Rc<AssetManager>, ui: &Rc<UiManager>, hz: usize) {
         last = pc;
         let pc = pc.unwrap();
         waits.push((pc, tick));
+        // Both scripts returned to sequential mode, each with its own fade.
+        if pc == 100 {
+            assert_eq!(vm.task_progress(), [(1001, 84, 1, 1), (1601, 100, 1, 1)]);
+        }
         // The caller's fade and the child's fade run together.
         assert_eq!(count, if pc == 100 { 2 } else { 1 });
         let boat = route
@@ -238,6 +242,7 @@ fn check_departure(assets: &Rc<AssetManager>, ui: &Rc<UiManager>, hz: usize) {
             switched = Some(x);
         }
         if ctx.current_proc_id() == Some(1602) && pc == Some(184) {
+            assert_eq!(vm.state().run_mode(), 1);
             assert!(boat.visible());
             assert_eq!(plays, 1);
             let elapsed = frame - *departure.get_or_insert(frame);
@@ -249,6 +254,7 @@ fn check_departure(assets: &Rc<AssetManager>, ui: &Rc<UiManager>, hz: usize) {
             && ctx.sce_name().eq_ignore_ascii_case("q09")
             && pc >= Some(176)
         {
+            assert_eq!(vm.state().run_mode(), 1);
             assert_eq!(plays, 2);
             let elapsed = frame - *arrival.get_or_insert(frame);
             if last != Some((pc, count)) && count > 0 {

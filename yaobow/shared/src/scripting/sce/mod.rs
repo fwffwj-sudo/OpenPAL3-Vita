@@ -27,6 +27,7 @@ use crate::openpal3::{
 use self::vm::{SceExecutionContext, SceExecutionOptions};
 
 pub mod commands;
+mod emote;
 mod field;
 pub mod vm;
 
@@ -112,7 +113,8 @@ pub struct SceState {
     // ObjNotLoad applies to the next scripted scene restore, never to a save slot.
     skip_object_restore: Vec<u16>,
     field: field::ScriptedField,
-    parallel_start: bool,
+    emotes: emote::EmotionMarks,
+    repeating_sounds: Vec<commands::SceCommandPlaySound>,
     run_mode: i32,
     curtain: f32,
     /// Agent-server fast-forward flag, refreshed once per frame from
@@ -228,7 +230,8 @@ impl SceState {
             context: SceExecutionContext::new(sce, sce_name, options),
             skip_object_restore: Vec::new(),
             field: Default::default(),
-            parallel_start: false,
+            emotes: Default::default(),
+            repeating_sounds: vec![],
             run_mode: 1,
             curtain: 1.,
             fast_forward: false,
@@ -324,6 +327,10 @@ impl SceState {
 
     pub fn get_next_cmd(&mut self) -> Option<Box<dyn SceCommand>> {
         self.context.get_next_cmd(&mut self.global_state)
+    }
+
+    fn submit_proc(&mut self, id: u32) {
+        self.context.submit(id, &mut self.global_state);
     }
 
     pub fn call_proc(&mut self, proc_id: u32) {
@@ -659,6 +666,7 @@ impl SceState {
     ) {
         let menu = self.menu_state.inner::<crate::openpal3::menu_state::Pal3MenuState>();
         let uploader = radiance_scripting::services::sprite::SpriteUploader::new(&cache.borrow());
+        let _ = self.emotes.uploader.set(uploader.clone());
         menu.install_thumbnail_uploader(uploader.clone());
         #[cfg(not(target_os = "vita"))]
         menu.install_preview(crate::openpal3::menu_preview::MenuPreview::new(

@@ -1,20 +1,75 @@
 use crate::{
     openpal3::{
+        comdef::IRoleController,
         directors::SceneManagerExtensions,
-        scene::{RoleAnimationRepeatMode, RoleState},
+        scene::{RoleAnimationRepeatMode, RoleController, RoleState},
     },
     scripting::sce::{SceCommand, SceState},
 };
 
 use crosscom::ComRc;
 use imgui::Ui;
-use radiance::comdef::ISceneManager;
+use radiance::comdef::{IScene, ISceneManager};
+
+// Like upstream 99ff2c94 RoleActionWait, keep the actual recipient of the
+// command. A later change of the controlled actor must not redirect -1.
+#[derive(Clone, Default)]
+pub(super) struct RoleActionWait {
+    target: Option<(ComRc<IScene>, ComRc<IRoleController>)>,
+    issued: bool,
+}
+
+impl std::fmt::Debug for RoleActionWait {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RoleActionWait")
+            .field("attached", &self.target.is_some())
+            .finish()
+    }
+}
+
+impl RoleActionWait {
+    pub(super) fn attach(
+        &mut self,
+        scenes: &ComRc<ISceneManager>,
+        state: &SceState,
+        id: i32,
+    ) -> Option<ComRc<IRoleController>> {
+        self.target = None;
+        self.issued = false;
+        let scene = scenes.scene()?;
+        let entity = scenes.get_resolved_role(state, id)?;
+        let role = RoleController::get_role_controller(entity)?;
+        self.target = Some((scene, role.clone()));
+        Some(role)
+    }
+
+    pub(super) fn poll(&mut self, scenes: &ComRc<ISceneManager>) -> bool {
+        let Some((scene, owner)) = &self.target else {
+            return true;
+        };
+        if !self.issued {
+            self.issued = true;
+            return false;
+        }
+        let role = owner.inner::<RoleController>();
+        !scenes
+            .scene()
+            .is_some_and(|current| std::ptr::eq(&*current, &**scene))
+            || !role.is_active()
+            || matches!(
+                role.state(),
+                RoleState::Idle | RoleState::AnimationFinished | RoleState::AnimationHolding
+            )
+            || role.repeat_mode() == RoleAnimationRepeatMode::Loop
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct SceCommandRoleShowAction {
     role_id: i32,
     action_name: String,
     repeat_mode: i32,
+    wait: RoleActionWait,
 }
 
 impl SceCommand for SceCommandRoleShowAction {
@@ -26,6 +81,15 @@ impl SceCommand for SceCommandRoleShowAction {
             _ => RoleAnimationRepeatMode::Repeat(1),
         };
 
+        if state.asset_mgr().game() == crate::GameType::PAL3 {
+            if self.repeat_mode != 0
+                && let Some(role) = self.wait.attach(&scene_manager, state, self.role_id)
+            {
+                role.inner::<RoleController>()
+                    .play_script_action(&self.action_name, repeat);
+            }
+            return;
+        }
         let _ = scene_manager.resolve_role_mut_do(state, self.role_id, |_, r| {
             r.set_active(true);
             r.play_anim(&self.action_name, repeat);
@@ -39,6 +103,10 @@ impl SceCommand for SceCommandRoleShowAction {
         state: &mut SceState,
         _delta_sec: f32,
     ) -> bool {
+        if state.asset_mgr().game() == crate::GameType::PAL3 {
+            return (self.repeat_mode <= 0 && self.repeat_mode != -2)
+                || self.wait.poll(&scene_manager);
+        }
         // A looping action (`-1`) never ends — it wraps continuously instead of
         // signalling `AnimationFinished` each cycle — so the script must not
         // block on it. Treat it as fire-and-forget and advance immediately.
@@ -63,6 +131,7 @@ impl SceCommandRoleShowAction {
             role_id,
             action_name,
             repeat_mode,
+            wait: RoleActionWait::default(),
         }
     }
 }

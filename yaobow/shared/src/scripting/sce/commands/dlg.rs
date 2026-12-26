@@ -7,12 +7,11 @@ use radiance::{comdef::ISceneManager, input::Key};
 pub struct SceCommandDlg {
     text: String,
     dlg_end: bool,
-    adv_input_enabled: bool,
+    opening: bool,
 }
 
 impl SceCommand for SceCommandDlg {
     fn initialize(&mut self, _scene_manager: ComRc<ISceneManager>, state: &mut SceState) {
-        self.adv_input_enabled = state.global_state_mut().adv_input_enabled();
         state.global_state_mut().set_adv_input_enabled(false);
     }
 
@@ -24,27 +23,37 @@ impl SceCommand for SceCommandDlg {
         delta_sec: f32,
     ) -> bool {
         if self.dlg_end {
-            // state.global_state_mut().set_adv_input_enabled(self.adv_input_enabled);
             state.clear_dialog_avatar();
-
             return true;
         }
 
-        state.render_dialog(self.text.as_ref(), delta_sec);
+        let pal3 = state.asset_mgr().game() == crate::GameType::PAL3;
+        if pal3 && self.opening {
+            // 0x4364BD opens with dt=0. Until the first layout, a confirm
+            // requests text (0x45170D) and cannot close the new page.
+            self.opening = false;
+            state.render_dialog(&self.text, 0.);
+            self.dlg_end = state.fast_forward();
+            return false;
+        }
 
-        // delay set_adv_input to the next frame so that the last kay pressed
-        // won't trigger the sce proc again.
-        //
-        // Under agent fast-forward we don't wait for the player to advance
-        // the box — end it immediately so automated runs don't stall on
-        // dialog. (Still resolves on the next frame, mirroring the keypress
-        // path, so adv-input re-enable stays correctly deferred.)
         let advance = state.input().get_key_state(Key::Space).pressed()
             || state.input().get_key_state(Key::GamePadEast).pressed()
-            || state.input().get_key_state(Key::GamePadSouth).pressed()
-            || ui.is_mouse_released(MouseButton::Left);
-        self.dlg_end = state.fast_forward() || (advance && !state.advance_dialog_page());
-
+            || state.input().get_key_state(Key::GamePadSouth).pressed();
+        if pal3 {
+            // PAL3 polls the UI before the wait list. Use the previous
+            // layout's page count. The VM defers the next fetch itself.
+            let pressed = advance || ui.is_mouse_clicked(MouseButton::Left);
+            if state.fast_forward() || (pressed && !state.advance_dialog_page()) {
+                state.clear_dialog_avatar();
+                return true;
+            }
+            state.render_dialog(&self.text, delta_sec);
+        } else {
+            state.render_dialog(&self.text, delta_sec);
+            let released = advance || ui.is_mouse_released(MouseButton::Left);
+            self.dlg_end = state.fast_forward() || (released && !state.advance_dialog_page());
+        }
         false
     }
 }
@@ -54,7 +63,7 @@ impl SceCommandDlg {
         Self {
             text: text.replace("\\n", "\n"),
             dlg_end: false,
-            adv_input_enabled: false,
+            opening: true,
         }
     }
 }

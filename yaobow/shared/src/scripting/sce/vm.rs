@@ -1,9 +1,8 @@
 use crate::openpal3::asset_manager::AssetManager;
 use crate::openpal3::loaders::sce_loader::SceFile;
 use crate::openpal3::states::global_state::GlobalState;
-use crate::scripting::sce::SceCommandDebug;
 
-use super::{SceCommand, SceState, commands::*};
+use super::{SceCommand, SceState, commands::*, emote::SceCommandRoleEmote};
 use crosscom::ComRc;
 use encoding::{DecoderTrap, Encoding};
 use imgui::*;
@@ -24,7 +23,7 @@ pub trait SceProcHooks {
 
 pub struct SceVm {
     state: SceState,
-    active_commands: Vec<Box<dyn SceCommand>>,
+    loading_snapshot: Option<std::ops::Range<usize>>,
     ui: Rc<UiManager>,
     scene_manager: ComRc<ISceneManager>,
 
@@ -38,17 +37,20 @@ impl SceVm {
     pub(crate) fn restart_warehouse_search(&mut self) {
         // Entry coordinates from Q01 SCE procedure 1013, after the first briefing.
         self.state.global_state_mut().set_adv_input_enabled(false);
-        self.active_commands
-            .push(Box::new(SceCommandLoadScene::new("Q01".into(), "ya".into())));
-        self.active_commands.push(Box::new(SceCommandRoleSetLayer::new(-1, 0)));
-        self.active_commands.push(Box::new(SceCommandRoleSetPos::new(-1, 51, 48)));
+        let waits = &mut self.state.context.task_mut().waits;
+        waits.push(Box::new(SceCommandLoadScene::new(
+            "Q01".into(),
+            "ya".into(),
+        )));
+        waits.push(Box::new(SceCommandRoleSetLayer::new(-1, 0)));
+        waits.push(Box::new(SceCommandRoleSetPos::new(-1, 51, 48)));
     }
 
     pub fn is_busy(&self) -> bool {
         self.state.global_state().story_battle().suspended()
             || !self.state.global_state().adv_input_enabled()
             || self.state.context().is_running()
-            || !self.active_commands.is_empty()
+            || self.state.context().waits().next().is_some()
     }
 
     pub fn new(
@@ -79,7 +81,7 @@ impl SceVm {
 
         Self {
             state,
-            active_commands: vec![],
+            loading_snapshot: None,
             ui,
             scene_manager,
             debug_proc: String::from(""),
@@ -90,9 +92,22 @@ impl SceVm {
     }
 
     pub fn update(&mut self, delta_sec: f32) -> Option<ComRc<IDirector>> {
+        // Restart before the mixer removes stopped sources.
+        self.state
+            .repeating_sounds
+            .retain_mut(|sound| !sound.poll());
         self.state.global_state_mut().update(delta_sec);
         if self.state.global_state().story_battle().suspended() {
             return None;
+        }
+        if self.state.asset_mgr().game() == crate::GameType::PAL3 {
+            if self.state.fast_forward() {
+                self.state.emotes.advance(None, 0.);
+            } else if !self.is_loading() {
+                self.state
+                    .emotes
+                    .advance(self.scene_manager.scene(), delta_sec);
+            }
         }
         self.draw_curtain();
         let next = self.advance_script(delta_sec);
@@ -102,56 +117,105 @@ impl SceVm {
         {
             let fast = self.state.fast_forward();
             let field = &mut self.state.field;
-            field.update(&self.scene_manager, delta_sec, fast, &mut self.state.curtain);
+            field.update(
+                &self.scene_manager,
+                delta_sec,
+                fast,
+                &mut self.state.curtain,
+            );
+            if let Some(scene) = self.scene_manager.scene() {
+                self.state
+                    .emotes
+                    .draw(&scene, &self.ui, &self.state.asset_mgr);
+            }
         }
         next
     }
 
     fn advance_script(&mut self, delta_sec: f32) -> Option<ComRc<IDirector>> {
-        let ui = self.ui.ui();
-        let start_child = std::mem::take(&mut self.state.parallel_start);
-        if !self.active_commands.is_empty() {
-            let state = &mut self.state;
-            if let Some(index) = self.active_commands.iter().position(|cmd| cmd.blocks_script()) {
-                if self.active_commands[index].update(self.scene_manager.clone(), ui, state, delta_sec) {
-                    self.active_commands.remove(index);
-                }
-                return None;
-            }
-            self.active_commands.retain_mut(|cmd| {
-                !cmd.update(self.scene_manager.clone(), ui, state, delta_sec)
-            });
-            if !start_child {
-                return None;
-            }
-        }
-        // A mode-2 call may overlap a wait (M04/1001 launches Q03/1601
-        // during a fade). Only the child's own waits halt its first batch.
-        let inherited = self.active_commands.len();
+        // 0x4323C0 snapshots the registry. A staged 63 suspends that
+        // snapshot, including its end index, until scene I/O is complete.
+        let mut snapshot = self
+            .loading_snapshot
+            .take()
+            .unwrap_or(0..self.state.context.tasks.len());
+        let mut extra = false;
         loop {
-            let Some(mut cmd) = self.state.get_next_cmd() else {
-                if self.active_commands.is_empty() {
-                    self.state.global_state_mut().set_adv_input_enabled(true);
-                    self.state.render_status(delta_sec, self.scene_manager.clone());
+            let mut loaded = false;
+            for index in snapshot.clone() {
+                self.state.context.current = index;
+                let mut waits = std::mem::take(&mut self.state.context.task_mut().waits);
+                loaded |= self.tick_task(&mut waits, delta_sec);
+                let loading = waits.iter().any(|cmd| cmd.loads_scene());
+                self.state.context.task_mut().waits = waits;
+                if loading {
+                    self.loading_snapshot = Some(index..snapshot.end);
+                    return None;
                 }
-                return None;
-            };
-            cmd.initialize(self.scene_manager.clone(), &mut self.state);
-            if !cmd.update(self.scene_manager.clone(), ui, &mut self.state, delta_sec) {
-                let blocks_script = cmd.blocks_script();
-                self.active_commands.push(cmd);
-                if blocks_script {
+                if self.state.global_state().story_battle().suspended() {
                     break;
                 }
             }
-            if self.state.parallel_start
-                || (self.state.run_mode() == 1 && self.active_commands.len() > inherited)
-            {
+            // Keep the battle owner selected until the director hands control back.
+            if self.state.global_state().story_battle().suspended() {
+                return None;
+            }
+            let ctx = &mut self.state.context;
+            ctx.tasks
+                .retain(|t| !t.stack.is_empty() || !t.waits.is_empty());
+            if ctx.tasks.is_empty() {
+                ctx.tasks.push(ScriptTask::default());
+                ctx.current = 0;
+                self.state.global_state_mut().set_adv_input_enabled(true);
+                self.state
+                    .render_status(delta_sec, self.scene_manager.clone());
+                break;
+            }
+            ctx.current = ctx.tasks.len() - 1;
+            // 0x4058E3..0x405905 allows one more dispatch before world update.
+            if !loaded || extra {
+                break;
+            }
+            extra = true;
+            snapshot = 0..self.state.context.tasks.len();
+        }
+        None
+    }
+
+    // Returns true only when a PAL3 scene loader finished this tick.
+    fn tick_task(&mut self, waits: &mut Vec<Box<dyn SceCommand>>, delta_sec: f32) -> bool {
+        let ui = self.ui.ui();
+        let mut loaded = false;
+        if let Some(index) = waits.iter().position(|cmd| cmd.blocks_script()) {
+            if !waits[index].update(self.scene_manager.clone(), ui, &mut self.state, delta_sec) {
+                return false;
+            }
+            loaded = waits.remove(index).loads_scene()
+                && self.state.asset_mgr().game() == crate::GameType::PAL3;
+            if !loaded || (!waits.is_empty() && self.state.run_mode() == 1) {
+                return loaded;
+            }
+        } else if !waits.is_empty() {
+            waits.retain_mut(|cmd| {
+                !cmd.update(self.scene_manager.clone(), ui, &mut self.state, delta_sec)
+            });
+            // 0x4322C0 never fetches on the tick that retires a wait.
+            return false;
+        }
+        while let Some(mut cmd) = self.state.get_next_cmd() {
+            cmd.initialize(self.scene_manager.clone(), &mut self.state);
+            if !cmd.update(self.scene_manager.clone(), ui, &mut self.state, delta_sec) {
+                let blocks = cmd.blocks_script();
+                waits.push(cmd);
+                if blocks {
+                    break;
+                }
+            }
+            if self.state.run_mode() == 1 && !waits.is_empty() {
                 break;
             }
         }
-
-        None
+        loaded
     }
 
     fn draw_curtain(&mut self) {
@@ -164,7 +228,10 @@ impl SceVm {
     }
 
     pub fn render_debug(&mut self, _scene_manager: ComRc<ISceneManager>, ui: &Ui) {
-        ui.text(format!("Active commands: {}", self.active_commands.len()));
+        ui.text(format!(
+            "Active commands: {}",
+            self.state.context().waits().count()
+        ));
 
         imgui::InputText::new(ui, "Sce Proc Id", &mut self.debug_proc).build();
         if ui.button("Execute") {
@@ -177,26 +244,33 @@ impl SceVm {
         imgui::InputText::new(ui, "Target Scn Name", &mut self.debug_scn_name).build();
         imgui::InputText::new(ui, "Target Scn SubName", &mut self.debug_scn_subname).build();
         if ui.button("Load") {
-            self.active_commands.push(Box::new(SceCommandLoadScene::new(
-                self.debug_scn_name.to_string(),
-                self.debug_scn_subname.to_string(),
-            )));
+            self.state
+                .context_mut()
+                .task_mut()
+                .waits
+                .push(Box::new(SceCommandLoadScene::new(
+                    self.debug_scn_name.to_string(),
+                    self.debug_scn_subname.to_string(),
+                )));
         }
 
         imgui::InputText::new(ui, "Main Story", &mut self.debug_main_story).build();
         if ui.button("Set") {
             if let Ok(value) = self.debug_main_story.parse::<i32>() {
-                self.active_commands
+                self.state
+                    .context_mut()
+                    .task_mut()
+                    .waits
                     .push(Box::new(SceCommandLet::new(-32768, value)));
             }
         }
 
         let commands = self
-            .active_commands
-            .iter()
+            .state
+            .context()
+            .waits()
             .fold("".to_string(), |acc, next| {
-                let debug: &dyn SceCommandDebug = next.as_ref();
-                format!("{}\n{}", acc, debug.debug())
+                format!("{}\n{}", acc, next.debug())
             });
         ui.text(format!("{}", commands));
     }
@@ -211,12 +285,41 @@ impl SceVm {
 
     #[cfg(all(test, target_os = "windows"))]
     pub(crate) fn script_progress(&self) -> (Option<usize>, usize, bool) {
-        let pc = self.state.context().proc_stack.last().map(|p| p.program_counter);
-        (pc, self.active_commands.len(), self.state.field.object.is_some())
+        let pc = self
+            .state
+            .context()
+            .task()
+            .stack
+            .last()
+            .map(|p| p.program_counter);
+        (
+            pc,
+            self.state.context().waits().count(),
+            self.state.field.object.is_some(),
+        )
+    }
+
+    #[cfg(all(test, target_os = "windows"))]
+    pub(crate) fn task_progress(&self) -> Vec<(u32, usize, i32, usize)> {
+        self.state
+            .context
+            .tasks
+            .iter()
+            .filter_map(|task| {
+                let p = task.stack.last()?;
+                Some((p.proc_id, p.program_counter, p.run_mode, task.waits.len()))
+            })
+            .collect()
+    }
+
+    #[cfg(all(test, target_os = "windows"))]
+    pub(crate) fn scripted_camera(&self) -> Option<(bool, f32)> {
+        let field = &self.state.field;
+        Some((field.tracking, field.camera?.radius))
     }
 
     pub fn is_loading(&self) -> bool {
-        self.active_commands.iter().any(|cmd| cmd.loads_scene())
+        self.state.context().waits().any(|cmd| cmd.loads_scene())
     }
 
     pub fn state_mut(&mut self) -> &mut SceState {
@@ -285,6 +388,7 @@ macro_rules! nop_command {
 pub struct SceProcContext {
     sce: Rc<SceFile>,
     proc_id: u32,
+    source_name: String,
     pub(super) run_mode: i32,
     program_counter: usize,
     local_vars: HashMap<i16, i32>,
@@ -355,6 +459,7 @@ impl SceProcContext {
         Self {
             sce,
             proc_id,
+            source_name: String::new(),
             run_mode: 1,
             program_counter: 0,
             local_vars: HashMap::new(),
@@ -669,8 +774,7 @@ impl SceProcContext {
                 command!(self, SceCommandRoleStop, role_id: i32)
             }
             72 => {
-                // RoleEmote
-                nop_command!(self, RoleEmote, i32, i32)
+                command!(self, SceCommandRoleEmote, role: i32, id: i32)
             }
             74 => {
                 // Climb
@@ -1539,10 +1643,17 @@ mod mechanism_tests {
     }
 }
 
+#[derive(Default)]
+struct ScriptTask {
+    stack: Vec<SceProcContext>,
+    waits: Vec<Box<dyn SceCommand>>,
+}
+
 pub struct SceExecutionContext {
     sce: Rc<SceFile>,
     sce_name: String,
-    proc_stack: Vec<SceProcContext>,
+    tasks: Vec<ScriptTask>,
+    current: usize,
     options: Option<SceExecutionOptions>,
 }
 
@@ -1551,9 +1662,39 @@ impl SceExecutionContext {
         Self {
             sce,
             sce_name,
-            proc_stack: vec![],
+            tasks: vec![ScriptTask::default()],
+            current: 0,
             options,
         }
+    }
+
+    fn task(&self) -> &ScriptTask {
+        &self.tasks[self.current]
+    }
+
+    fn task_mut(&mut self) -> &mut ScriptTask {
+        &mut self.tasks[self.current]
+    }
+
+    fn waits(&self) -> impl Iterator<Item = &dyn SceCommand> {
+        self.tasks
+            .iter()
+            .flat_map(|task| &task.waits)
+            .map(Box::as_ref)
+    }
+
+    pub(super) fn submit(&mut self, id: u32, global: &mut GlobalState) {
+        if id == 0 || !self.has_proc(id) {
+            warn!("Cannot submit procedure {} in {}", id, self.sce_name);
+            return;
+        }
+        let mut context = SceProcContext::new_from_id(self.sce.clone(), id);
+        context.source_name.clone_from(&self.sce_name);
+        self.tasks.push(ScriptTask {
+            stack: vec![context],
+            waits: vec![],
+        });
+        self.proc_begin(id, global);
     }
 
     pub fn set_sce(&mut self, sce: Rc<SceFile>, sce_name: String) {
@@ -1581,39 +1722,44 @@ impl SceExecutionContext {
     }
 
     pub fn call_proc(&mut self, proc_id: u32, global_state: &mut GlobalState) {
-        self.proc_stack
-            .push(SceProcContext::new_from_id(self.sce.clone(), proc_id));
+        let mut context = SceProcContext::new_from_id(self.sce.clone(), proc_id);
+        context.source_name.clone_from(&self.sce_name);
+        self.task_mut().stack.push(context);
         self.proc_begin(proc_id, global_state);
     }
 
     pub fn try_call_proc_by_name(&mut self, proc_name: &str, global_state: &mut GlobalState) {
         let context = SceProcContext::new_from_name(self.sce.clone(), proc_name);
-        if let Some(c) = context {
+        if let Some(mut c) = context {
+            c.source_name.clone_from(&self.sce_name);
             self.proc_begin(c.proc_id, global_state);
-            self.proc_stack.push(c);
+            self.task_mut().stack.push(c);
         }
     }
 
     pub fn jump_to(&mut self, addr: u32) {
-        self.proc_stack.last_mut().unwrap().jump_to(addr);
+        self.task_mut().stack.last_mut().unwrap().jump_to(addr);
     }
 
     pub fn set_local(&mut self, var: i16, value: i32) {
-        self.proc_stack.last_mut().unwrap().set_local(var, value);
+        self.task_mut()
+            .stack
+            .last_mut()
+            .unwrap()
+            .set_local(var, value);
     }
 
     pub fn get_local(&mut self, var: i16) -> Option<i32> {
-        self.proc_stack.last_mut().unwrap().get_local(var)
+        self.task_mut().stack.last_mut().unwrap().get_local(var)
     }
 
     pub fn current_proc_context_mut(&mut self) -> &mut SceProcContext {
-        self.proc_stack.last_mut().unwrap()
+        self.task_mut().stack.last_mut().unwrap()
     }
 
-    /// Whether any SCE procedure is currently executing (the proc stack is
-    /// non-empty). Read by the agent server for `/v1/state.script_running`.
+    /// Whether any SCE task still has a procedure.
     pub fn is_running(&self) -> bool {
-        !self.proc_stack.is_empty()
+        self.tasks.iter().any(|t| !t.stack.is_empty())
     }
 
     /// Name of the SCE module currently being executed (e.g. `"q01"`,
@@ -1628,36 +1774,40 @@ impl SceExecutionContext {
     /// "currently executing script function" the same way PAL4's
     /// `current_script_fn` does for AngelScript.
     pub fn current_proc_id(&self) -> Option<u32> {
-        self.proc_stack.last().map(|p| p.proc_id())
+        self.task().stack.last().map(|p| p.proc_id())
     }
 
     pub(super) fn current_run_mode(&self) -> i32 {
-        self.proc_stack.last().map_or(1, |p| p.run_mode)
+        self.task().stack.last().map_or(1, |p| p.run_mode)
     }
 
     /// Name of the proc on top of the call stack, when one is running.
     /// Resolved against the loaded `SceFile`'s header table.
     pub fn current_proc_name(&self) -> Option<String> {
-        let proc_id = self.proc_stack.last()?.proc_id();
-        self.sce
+        let context = self.task().stack.last()?;
+        context
+            .sce
             .proc_headers
             .iter()
-            .find(|h| h.id == proc_id)
+            .find(|h| h.id == context.proc_id)
             .map(|h| h.name.clone())
     }
 
     pub fn get_next_cmd(&mut self, global_state: &mut GlobalState) -> Option<Box<dyn SceCommand>> {
-        while let Some(p) = self.proc_stack.last() {
+        while let Some(p) = self.task().stack.last() {
             if p.proc_completed() {
                 debug!("Sce proc {} completed", p.proc_id);
-                self.proc_end(p.proc_id, global_state);
-                self.proc_stack.pop();
+                self.proc_end(p, global_state);
+                self.task_mut().stack.pop();
             } else {
                 break;
             }
         }
 
-        self.proc_stack.last_mut().and_then(|p| p.next_for_execution())
+        self.task_mut()
+            .stack
+            .last_mut()
+            .and_then(|p| p.next_for_execution())
     }
 
     fn proc_begin(&self, proc_id: u32, global_state: &mut GlobalState) {
@@ -1668,10 +1818,10 @@ impl SceExecutionContext {
         }
     }
 
-    fn proc_end(&self, proc_id: u32, global_state: &mut GlobalState) {
+    fn proc_end(&self, proc: &SceProcContext, global_state: &mut GlobalState) {
         if let Some(options) = &self.options {
             for hook in &options.proc_hooks {
-                hook.proc_end(&self.sce_name, proc_id, global_state)
+                hook.proc_end(&proc.source_name, proc.proc_id, global_state)
             }
         }
     }
