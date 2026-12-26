@@ -3318,6 +3318,8 @@ mod tests {
     #[test]
     #[ignore = "requires original assets via PAL3_ASSET_PATH; CPU scenes, not GPU rendering"]
     fn shipped_trial_fights_settles_once_and_restores_the_original_scene() {
+        use radiance::input::Key::{GamePadEast, GamePadSouth};
+
         let _ui = TRIAL_UI.lock().unwrap_or_else(|error| error.into_inner());
         let assets = Rc::new(AssetManager::new(
             Rc::new(UnusedFactory),
@@ -3397,6 +3399,13 @@ mod tests {
             ),
             (7301, BattleOutcome::Defeat, false, true, i32::MAX, None),
         ] {
+            // Keep the first 7301 victory as a direct-command reference. In
+            // the second, drive both the command wheel and settlement by pad.
+            let pad_run = enemy == 7301 && outcome == BattleOutcome::Victory && !restore_input;
+            let pad = synthetic_pad();
+            let mut cancel_once = [GamePadEast, GamePadSouth].into_iter();
+            let mut release = false;
+            let mut choosing_target = false;
             let xue_trial = cast_stage == Some("xue_jian");
             let cast_stage = cast_stage.filter(|stage| *stage != "xue_jian");
             let enemy_slot = if xue_trial { 8 } else { 5 };
@@ -3573,7 +3582,8 @@ mod tests {
                         .current
                         .mp
                         < initial_enemy_mp;
-                    if active.result.is_none()
+                    if !pad_run
+                        && active.result.is_none()
                         && (outcome == BattleOutcome::Victory || xue_trial)
                         && max_rounds == i32::MAX
                         && enemy_acted
@@ -3596,8 +3606,25 @@ mod tests {
                         assert!(active.host.select_attack_target(target));
                         attacks += 1;
                     }
+                    if pad_run && enemy_acted && !active.host.has_pending_presentations()
+                        && active.host.command_ui().selected_source() == Some(source)
+                    {
+                        if !release {
+                            if let Some(key) = cancel_once.next() {
+                                pad.tap(key);
+                            } else {
+                                pad.tap(GamePadEast);
+                                if choosing_target {
+                                    attacks += 1;
+                                }
+                                choosing_target = !choosing_target;
+                            }
+                        }
+                        release = !release;
+                    }
                 }
-                driver.update(&mut state, &scenes, context.frame(), 1. / 60., TrialInput::default());
+                driver.update(&mut state, &scenes, context.frame(), 1. / 60., TrialInput::read(&pad));
+                pad.end_frame();
                 context.render();
                 assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
                 scenes.scene().unwrap().update(1. / 60.);
@@ -3827,11 +3854,14 @@ mod tests {
                 let waiting = active.animated_ending && active.terminal.outcome().is_none();
                 if restore_input {
                     context.io_mut().add_key_event(imgui::Key::Enter, true);
+                } else {
+                    pad.tap(GamePadEast);
                 }
                 driver.update(
                     &mut state, &scenes, context.frame(), 1. / 60.,
-                    TrialInput::confirmation(!restore_input),
+                    TrialInput::read(&pad),
                 );
+                pad.end_frame();
                 context.render();
                 if restore_input {
                     context.io_mut().add_key_event(imgui::Key::Enter, false);
