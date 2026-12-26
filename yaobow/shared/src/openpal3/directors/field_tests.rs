@@ -266,8 +266,22 @@ impl Drop for TestSlot {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
+
+#[derive(Default, Clone)]
+struct Entrances(Rc<RefCell<Vec<u32>>>);
+
+impl SceProcHooks for Entrances {
+    fn proc_begin(&self, _: &str, id: u32, _: &mut GlobalState) {
+        self.0.borrow_mut().push(id);
+    }
+
+    fn proc_end(&self, _: &str, _: u32, _: &mut GlobalState) {}
+}
+
 #[path = "dock_tests.rs"]
 mod dock_tests;
+#[path = "m16_tests.rs"]
+mod m16_tests;
 #[path = "m23_tests.rs"]
 mod m23_tests;
 #[path = "state_tests.rs"]
@@ -276,3 +290,7 @@ mod state_tests;
 mod pharmacy_tests;
 #[path = "../combat/story_route.rs"]
 mod story_route;
+#[path = "restore158_tests.rs"]
+mod restore158_tests;
+#[path = "script_plate_tests.rs"]
+mod script_plate_tests;

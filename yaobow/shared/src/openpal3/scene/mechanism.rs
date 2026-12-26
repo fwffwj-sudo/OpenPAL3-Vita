@@ -7,8 +7,8 @@
 //! Plates/hazards: 0x426273/0x429547; linked CVD/movers: 0x42594a/0x42652b.
 //! Type 24 pickups: 0x425e36/0x4289e8; type 26 chests: 0x425f40/0x428bac.
 //! Boarding: 0x42b450/0x42b510; manual switch action: 0x425c89/0x42924b.
-//! The switch's special water/effect parameters are not implemented yet.
-//! Native mechanism camera cues and sound actions are not reproduced here.
+//! Type 33: 0x426476, 0x42f49d; type 22 waiting: 0x428aba/0x428b58.
+//! The scene dispatches sound requests, linked actions and camera targets.
 
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -27,7 +27,9 @@ pub struct MechanismState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub floor_passable: Option<bool>,
     pub motion: Option<f32>,
-    pub animation_time: Option<f32>,
+    // gbEngine accumulates the scaled f32 delta in a double clock. Older
+    // serialized f32 values are still ordinary JSON numbers.
+    pub animation_time: Option<f64>,
     #[serde(default)]
     pub native: Option<NativeState>,
     #[serde(default)]
@@ -61,7 +63,7 @@ pub enum ChestPhase {
     },
     Opening {
         role: i32,
-        elapsed: f32,
+        elapsed: f64,
     },
     Opened,
 }
@@ -126,7 +128,7 @@ pub struct MechanismAction {
     pub phase: ActionPhase,
     pub player: Option<String>,
     pub position: Vec3,
-    origin: Vec3,
+    pub(super) origin: Vec3,
     target: Vec3,
     elapsed: f32,
     pub animation_complete: bool,
@@ -148,6 +150,9 @@ pub struct PickupState {
 pub struct ApproachInteraction {
     pub player: String,
     pub target: Vec3,
+    // Direct PAL3 object walks retain the original line for the stop test.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_from: Option<Vec3>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -177,10 +182,20 @@ pub enum TransportPhase {
     Segment,
 }
 
+// Every arrival enqueues its own two-second wait and follow command.
+// A second scripted ride can start while the first timer is running.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct PlatformWait {
+    elapsed: f32,
+    pending: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlatformState {
     pub rider: Option<String>,
     pub boarding_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_wait: Option<PlatformWait>,
     #[serde(default)]
     pub pickup: Option<PickupState>,
     #[serde(default)]
@@ -191,6 +206,8 @@ pub struct PlatformState {
 pub struct SwitchInteraction {
     pub player: String,
     pub target: Vec3,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_from: Option<Vec3>,
     pub phase: SwitchPhase,
 }
 
@@ -251,6 +268,8 @@ pub struct Mechanism {
     pub id: u16,
     pub kind: u16,
     pub active: bool,
+    pub(super) accepts_f: bool,
+    pub(super) flower_switch: bool,
     pub layer: u16,
     pub position: radiance::math::Vec3,
     pub state: MechanismState,
@@ -276,19 +295,18 @@ pub enum Activation {
 
 impl Mechanism {
     pub fn from_node(node: &ScnNode) -> Option<Self> {
-        if node.node_type == 33 && node.sce_proc_id == 0 {
-            return None;
-        }
-        if !matches!(
-            node.node_type,
-            5 | 7 | 8 | 19 | 22 | 23 | 24 | 26 | 28 | 29 | 31 | 33 | 34 | 41
-        ) {
-            return None;
+        // Only the 28 M11 stones use type 17, parameter 3 = 2.
+        // They need a saved height but have no interactable trigger.
+        match node.node_type {
+            17 if node.ladder_nav_coord2.0 == 2 => {}
+            5 | 7 | 8 | 19 | 22 | 23 | 24 | 26 | 28 | 29 | 31 | 33 | 34 | 41 => {}
+            _ => return None,
         }
         if node.node_type == 26 && node.nav_layer >> 8 >= 5 {
             return None;
         }
-        let layer = if node.node_type == 26 {
+        // 420cd0 reads one byte. Packed high bytes also occur on 24/41.
+        let layer = if matches!(node.node_type, 23 | 24 | 26 | 41) {
             node.nav_layer & 0xff
         } else {
             node.nav_layer
@@ -300,7 +318,7 @@ impl Mechanism {
             log::warn!("PAL3 path transport {} has no valid path", node.index);
             return None;
         }
-        if node.node_type == 23 && node.ladder_nav_coord2.0 != 0 {
+        if node.node_type == 23 && !matches!(node.ladder_nav_coord2.0, 0 | 1) {
             log::warn!(
                 "PAL3 switch {} has an unsupported special effect parameter",
                 node.index
@@ -339,6 +357,7 @@ impl Mechanism {
                 platform: matches!(node.node_type, 5 | 22 | 24 | 41).then_some(PlatformState {
                     rider: None,
                     boarding_pending: false,
+                    follow_wait: None,
                     pickup: matches!(node.node_type, 24 | 41).then_some(PickupState {
                         claimed: false,
                         interaction: None,
@@ -365,7 +384,7 @@ impl Mechanism {
                     }),
                 }),
                 interaction: None,
-                action: matches!(node.node_type, 19 | 29 | 34).then_some(MechanismAction {
+                action: matches!(node.node_type, 19 | 29 | 33 | 34).then_some(MechanismAction {
                     phase: ActionPhase::Idle,
                     player: None,
                     position: node.position,
@@ -385,6 +404,8 @@ impl Mechanism {
             },
             target: node.w148,
             proc_id: node.sce_proc_id,
+            accepts_f: node.w24 & 2 != 0,
+            flower_switch: node.node_type == 23 && node.ladder_nav_coord2.0 == 1,
             mode: if matches!(node.node_type, 5 | 28) {
                 node.ladder_nav_coord1.0
             } else {
@@ -435,6 +456,13 @@ impl Mechanism {
         }
         if self.state.action.is_none() {
             self.state.action = initial_action;
+            // Older PAL3 saves only stored the final height of a spent plate.
+            if self.kind == 33 && self.state.remaining == 0 {
+                if let Some(action) = self.state.action.as_mut() {
+                    action.position.y = self.state.height;
+                    action.phase = ActionPhase::Complete;
+                }
+            }
         }
         if self.state.hazard.is_none() {
             self.state.hazard = initial_hazard;
@@ -452,6 +480,7 @@ impl Mechanism {
             self.state.platform = Some(PlatformState {
                 rider: None,
                 boarding_pending: false,
+                follow_wait: None,
                 pickup: Some(PickupState {
                     claimed: false,
                     interaction: None,
@@ -472,6 +501,7 @@ impl Mechanism {
             self.state.platform = Some(PlatformState {
                 rider: None,
                 boarding_pending: false,
+                follow_wait: None,
                 pickup: None,
                 transport: Some(TransportState {
                     phase: TransportPhase::Start,
@@ -502,6 +532,9 @@ impl Mechanism {
                 self.layer
             }
         });
+        if matches!(self.kind, 23 | 24 | 26 | 41) {
+            self.layer &= 0xff;
+        }
         self.state.layer = Some(self.layer);
         if let Some(SwitchInteraction {
             phase: SwitchPhase::Action { started },
@@ -527,7 +560,7 @@ impl Mechanism {
         if self.state.remaining == 0 || (!scripted && !self.active) {
             return Activation::Ignored;
         }
-        if matches!(self.kind, 5 | 24 | 26 | 33 | 41) {
+        if matches!(self.kind, 5 | 17 | 24 | 26 | 33 | 41) {
             return Activation::Ignored;
         }
         if self.kind == 28 {
@@ -650,7 +683,7 @@ impl Mechanism {
     }
 
     pub fn animation_time(&self) -> Option<f32> {
-        self.state.animation_time
+        self.state.animation_time.map(|t| t as f32)
     }
 
     pub fn pose_at_end(&self) -> bool {
@@ -670,14 +703,49 @@ impl Mechanism {
         action.phase = ActionPhase::Approach;
     }
 
+    // PAL3 426476 queues approach, a two-second move, the SCE, then the link.
+    // The entry consumes the use, even though no procedure runs yet.
+    pub fn begin_contact_plate(&mut self, player: String, from: Vec3) {
+        self.begin_plate(player);
+        let action = self.state.action.as_mut().unwrap();
+        action.origin = from;
+        if self.kind == 33 && self.state.remaining != u8::MAX {
+            self.state.remaining -= 1;
+        }
+    }
+
     pub fn finish_plate_approach(&mut self) {
         let action = self.state.action.as_mut().unwrap();
+        if self.kind == 33 {
+            action.origin = action.position;
+            action.target = action.position;
+            action.target.y -= 5.;
+            action.elapsed = 0.;
+            action.phase = ActionPhase::Moving;
+            return;
+        }
         action.player = None;
         action.phase = ActionPhase::Animating;
         self.state.animation_time = Some(0.);
     }
 
     pub fn action_locked(&self) -> bool {
+        if !self.active {
+            return false;
+        }
+        if self.kind == 23 {
+            // 425bfe waits on the switch even when activated by a linked
+            // plate, with no manual role interaction.
+            return self.state.animation_time.is_some();
+        }
+        if self.kind == 22 {
+            return self.state.motion.is_some()
+                || self
+                    .state
+                    .platform
+                    .as_ref()
+                    .is_some_and(|p| p.follow_wait.is_some());
+        }
         self.kind != 34
             && self.state.action.as_ref().is_some_and(|action| {
                 matches!(
@@ -685,6 +753,32 @@ impl Mechanism {
                     ActionPhase::Approach | ActionPhase::Animating | ActionPhase::Moving
                 )
             })
+    }
+
+    pub fn finish_platform_wait(&mut self, delta_sec: f32) -> bool {
+        let Some(platform) = self.state.platform.as_mut() else {
+            return false;
+        };
+        let Some(wait) = platform.follow_wait.as_mut() else {
+            return false;
+        };
+        let next = f64::from(wait.elapsed) + f64::from(delta_sec.max(0.));
+        if next < 2. {
+            wait.elapsed = next as f32;
+            return false;
+        }
+        if wait.pending > 1 {
+            wait.pending -= 1;
+            wait.elapsed = 0.;
+        } else {
+            platform.follow_wait = None;
+        }
+        true
+    }
+
+    pub(super) fn switch_sound(&self) -> Option<&str> {
+        // 42c660[23 - 3] selects 42c5f1. Type 23 has no fallback sample.
+        (self.kind == 23 && !self.sound.is_empty()).then_some(&self.sound)
     }
 
     pub fn action_sound(&self, variant: bool) -> &str {
@@ -735,8 +829,8 @@ impl Mechanism {
             match action.phase {
                 ActionPhase::Animating => {
                     let time = self.state.animation_time.get_or_insert(0.);
-                    *time = (*time + delta_sec * 2.).min(animation_duration);
-                    if *time >= animation_duration {
+                    *time += f64::from(delta_sec * 2.);
+                    if *time >= f64::from(animation_duration) {
                         self.state.animation_time = None;
                         action.animation_complete = true;
                         if self.kind == 19 {
@@ -751,19 +845,31 @@ impl Mechanism {
                     }
                 }
                 ActionPhase::Moving => {
-                    let duration = if self.kind == 29 { 2.5 } else { 4. };
-                    action.elapsed = (action.elapsed + delta_sec).min(duration);
-                    let weight =
-                        (1. - (std::f32::consts::PI * action.elapsed / duration).cos()) * 0.5;
-                    action.position = Vec3::lerp(&action.origin, &action.target, weight);
+                    let duration = match self.kind {
+                        29 => 2.5,
+                        33 => 2.,
+                        _ => 4.,
+                    };
+                    // 42f49d stores a rounded copy, but compares the x87 sum.
+                    let sum = f64::from(action.elapsed) + f64::from(delta_sec);
+                    let complete = sum >= f64::from(duration);
+                    action.elapsed = (sum as f32).min(duration);
+                    action.position = super::object_motion::interpolate(
+                        action.origin,
+                        action.target,
+                        action.elapsed / duration,
+                    );
                     self.state.height = action.position.y;
-                    if action.elapsed >= duration {
+                    if complete {
                         action.position = action.target;
-                        action.phase = if self.kind == 29 {
-                            ActionPhase::Complete
-                        } else {
-                            ActionPhase::Idle
-                        };
+                        self.state.height = action.position.y;
+                        action.player = None;
+                        action.phase =
+                            if self.kind == 29 || (self.kind == 33 && self.state.remaining == 0) {
+                                ActionPhase::Complete
+                            } else {
+                                ActionPhase::Idle
+                            };
                         return true;
                     }
                 }
@@ -796,21 +902,24 @@ impl Mechanism {
             return false;
         }
         if let Some(time) = &mut self.state.animation_time {
-            *time = (*time + delta_sec * 2.).min(animation_duration);
-            if *time >= animation_duration {
+            *time += f64::from(delta_sec * 2.);
+            if *time >= f64::from(animation_duration) {
                 self.state.animation_time = None;
                 return true;
             }
         }
         if let Some(target) = self.state.motion {
-            let step = delta_sec * 30.;
-            // The original chooses direction from the phase, not the height.
+            if !self.active {
+                return false;
+            }
+            // 428a71/428b15 compare the unrounded x87 result first.
+            let step = f64::from(delta_sec.max(0.)) * 30.;
+            let next = f64::from(self.state.height) + if self.state.raised { -step } else { step };
+            self.state.height = next as f32;
             let arrived = if self.state.raised {
-                self.state.height -= step;
-                self.state.height <= target
+                next <= f64::from(target)
             } else {
-                self.state.height += step;
-                self.state.height >= target
+                next >= f64::from(target)
             };
             if arrived {
                 self.state.height = target;
@@ -820,6 +929,12 @@ impl Mechanism {
                     self.state.floor_passable = Some(true);
                 }
                 self.state.motion = None;
+                if let Some(platform) = self.state.platform.as_mut() {
+                    let wait = platform
+                        .follow_wait
+                        .get_or_insert_with(PlatformWait::default);
+                    wait.pending = wait.pending.saturating_add(1);
+                }
                 if self.mode != 0 {
                     self.layer = u16::from(self.state.raised);
                     self.state.layer = Some(self.layer);
@@ -831,11 +946,11 @@ impl Mechanism {
     }
 
     pub fn completion_proc(&self) -> Option<u32> {
-        (matches!(self.kind, 22 | 23) && self.proc_id != 0).then_some(self.proc_id)
+        (matches!(self.kind, 22 | 23 | 33) && self.proc_id != 0).then_some(self.proc_id)
     }
 
     pub fn activation_proc(&self) -> Option<u32> {
-        (matches!(self.kind, 24 | 29 | 31 | 33 | 41) && self.proc_id != 0).then_some(self.proc_id)
+        (matches!(self.kind, 24 | 29 | 31 | 41) && self.proc_id != 0).then_some(self.proc_id)
     }
 
     pub(super) fn can_interact_with_gate(&self) -> bool {
@@ -878,11 +993,29 @@ impl Mechanism {
     }
 
     pub fn saved_state(&self) -> MechanismState {
-        self.state.clone()
+        let mut state = self.state.clone();
+        // 42f56e copies the new position to the SCN record only for the last use.
+        if self.kind == 33
+            && state.remaining != 0
+            && state
+                .action
+                .as_ref()
+                .is_some_and(|a| a.phase == ActionPhase::Idle)
+        {
+            state.height = self.position.y;
+            if let Some(action) = &mut state.action {
+                action.position = self.position;
+            }
+        }
+        state
     }
 
     pub fn path(&self) -> Option<&Polyline> {
         self.path.as_ref()
+    }
+
+    pub(super) fn rotation(&self) -> f32 {
+        self.rotation
     }
 
     pub fn mode(&self) -> i32 {
@@ -1004,6 +1137,8 @@ mod tests {
                 chest: None,
             },
             target: 3,
+            accepts_f: false,
+            flower_switch: false,
             proc_id: 500,
             mode: 1,
             persistent_switch: true,
@@ -1048,12 +1183,17 @@ mod tests {
     }
 
     #[test]
-    fn inactive_platform_accepts_script_and_moves_at_native_speed() {
+    fn inactive_platform_accepts_script_but_only_moves_when_active() {
         let mut platform = mechanism(22);
         platform.active = false;
         platform.state.remaining = 255;
         assert_eq!(platform.activate(false), Activation::Ignored);
         assert_eq!(platform.activate(true), Activation::Started);
+        assert!(!platform.action_locked());
+        assert!(!platform.update(2., 0.));
+        assert_eq!(platform.state.height, 10.);
+        platform.set_active(true);
+        assert!(platform.action_locked());
         assert!(!platform.update(0.5, 0.));
         assert_eq!(platform.state.height, 25.);
         assert!(platform.update(1., 0.));

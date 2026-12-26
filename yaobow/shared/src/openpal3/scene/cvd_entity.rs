@@ -26,13 +26,33 @@ pub fn create_entity_from_cvd_model<P: AsRef<Path>>(
     visible: bool,
 ) -> ComRc<IEntity> {
     let entity = CoreEntity::create(name, visible);
-    let mesh_component = CvdModelComponent::new(entity.clone(), component_factory.clone());
+    let cvd = cvd_load_from_file(vfs, path.as_ref()).unwrap();
+    let mut mesh_component = CvdModelComponent::new(entity.clone(), component_factory.clone());
+    // PAL3 GetTotalOBBox retains the source axes of a single mesh. Collect
+    // these before materials drop unreferenced vertices and the pose rotates
+    // the display bounds. See 99ff2c94, script_footprint::from_mesh_bounds.
+    if let [node] = cvd.models.as_slice()
+        && node.children.is_none()
+        && let Some(model) = &node.model
+    {
+        let mut points = model.mesh.frames.iter().flatten().map(|v| v.position);
+        if let Some(first) = points.next() {
+            // convert_vertex maps original (X, Y, Z) to (X, Z, -Y).
+            let (mut left, mut right, mut back, mut front) = (first.x, first.x, first.y, first.y);
+            for v in points {
+                left = left.min(v.x);
+                right = right.max(v.x);
+                back = back.min(v.y);
+                front = front.max(v.y);
+            }
+            mesh_component.source_size = Some((right - left, front - back));
+        }
+    }
     entity.add_component(
         ICvdModel::uuid(),
         crosscom::ComRc::from_object(mesh_component),
     );
 
-    let cvd = cvd_load_from_file(vfs, path.as_ref()).unwrap();
     for (_i, node) in cvd.models.iter().enumerate() {
         entity.attach(new_from_cvd_model_node(
             component_factory.clone(),
@@ -97,6 +117,7 @@ fn new_from_cvd_model_node<P: AsRef<Path>>(
         lighting: Cell::new(CvdLighting::default()),
         lighting_context: RefCell::new(None),
         meshes,
+        source_size: None,
     };
 
     mesh_component.setup_transform(entity.clone(), scale_factor);
@@ -273,6 +294,7 @@ pub struct CvdModelComponent {
     lighting: Cell<CvdLighting>,
     lighting_context: RefCell<Option<CvdLightingContext>>,
     meshes: Vec<CvdMesh>,
+    source_size: Option<(f32, f32)>,
 }
 
 ComObject_CvdModel!(super::CvdModelComponent);
@@ -344,6 +366,7 @@ impl CvdModelComponent {
             lighting: Cell::new(CvdLighting::default()),
             lighting_context: RefCell::new(None),
             meshes: vec![],
+            source_size: None,
         }
     }
 
@@ -605,6 +628,19 @@ pub(super) fn animation_duration(entity: &ComRc<IEntity>) -> f32 {
         .fold(own, f32::max)
 }
 
+#[cfg(test)]
+pub(super) fn sample_clock(entity: &ComRc<IEntity>) -> f32 {
+    // The scene root holds placement. The CVD-local nodes receive the time.
+    entity
+        .children()
+        .iter()
+        .find_map(|node| {
+            let component = node.get_component(ICvdModel::uuid())?;
+            Some(component.inner::<CvdModelComponent>().playback_time.get() as f32)
+        })
+        .expect("expected a CVD child")
+}
+
 pub(super) fn set_animation_time(entity: &ComRc<IEntity>, time: f32) {
     // Keep the scene object's placement; only animate its CVD-local children.
     for child in entity.children() {
@@ -711,6 +747,13 @@ fn argb_color(color: u32) -> [f32; 4] {
         (color & 255) as f32 / 255.,
         (color >> 24) as f32 / 255.,
     ]
+}
+
+pub(super) fn source_size(entity: &ComRc<IEntity>) -> Option<(f32, f32)> {
+    entity
+        .get_component(ICvdModel::uuid())?
+        .inner::<CvdModelComponent>()
+        .source_size
 }
 
 pub(super) fn model_bounds(entity: &ComRc<IEntity>) -> Option<(Vec3, Vec3)> {

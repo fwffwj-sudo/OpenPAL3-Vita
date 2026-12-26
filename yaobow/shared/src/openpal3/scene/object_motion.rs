@@ -5,6 +5,20 @@ use radiance::{
     math::Vec3,
 };
 
+// SCE 90 and the plate movement queue both use PAL3 42f4d2.
+// The normalized time and pi are single precision. Rounding the angle
+// or cosine again before blending loses one ULP on M11's high stones.
+pub(super) fn interpolate(from: Vec3, to: Vec3, progress: f32) -> Vec3 {
+    let angle = f64::from(std::f32::consts::PI) * f64::from(progress);
+    let weight = (1. - angle.cos()) * 0.5;
+    let blend = |a: f32, b: f32| ((1. - weight) * f64::from(a) + weight * f64::from(b)) as f32;
+    Vec3::new(
+        blend(from.x, to.x),
+        blend(from.y, to.y),
+        blend(from.z, to.z),
+    )
+}
+
 pub(super) struct ObjectMotion {
     entity: ComRc<IEntity>,
     movement: Option<Translation>,
@@ -28,6 +42,10 @@ impl ObjectMotion {
         }
     }
 
+    pub(super) fn height(&self) -> f32 {
+        self.entity.transform().borrow().position().y
+    }
+
     pub(super) fn start(&mut self, delta: Vec3, duration: f32) {
         let from = self.entity.transform().borrow().position();
         self.movement = Some(Translation {
@@ -44,18 +62,13 @@ impl ObjectMotion {
         }
         let mut position = self.entity.transform().borrow().position();
         if let Some(path) = &mut self.movement {
-            path.elapsed += dt;
-            if fast || path.elapsed >= path.duration {
+            let elapsed = f64::from(path.elapsed) + f64::from(dt);
+            if fast || elapsed >= f64::from(path.duration) {
                 position = path.to;
                 self.movement = None;
             } else {
-                // 0x42F460..0x42F58F uses half a cosine, not constant speed.
-                let t = path.elapsed / path.duration;
-                let k = 0.5 * (1. - (std::f32::consts::PI * t).cos());
-                position = Vec3::add(
-                    &path.from,
-                    &Vec3::scalar_mul(k, &Vec3::sub(&path.to, &path.from)),
-                );
+                path.elapsed = elapsed as f32;
+                position = interpolate(path.from, path.to, path.elapsed / path.duration);
             }
             if let Some((base_y, _)) = &mut self.floating {
                 *base_y = position.y;

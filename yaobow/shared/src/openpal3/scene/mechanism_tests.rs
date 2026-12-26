@@ -1,3 +1,7 @@
+mod linked_plates;
+mod loot;
+mod plates;
+
 use super::ScnScene;
 use super::mechanism::{ChestPhase, ChestReward, ChestState, Mechanism};
 use crate::openpal3::{
@@ -5236,9 +5240,13 @@ fn shipped_treasure_mouse_search_uses_authored_order_without_claiming_or_moving_
     assert_eq!(mouse.transform().borrow().position().x, 200.);
     assert!(mouse.visible());
     scene.update_treasure_mouse(3.);
+    assert_eq!(core.camera().transform().position().x, eye.x);
+    assert!(mouse.visible());
+    scene.update_treasure_mouse(0.1);
+    assert_eq!(core.camera().transform().position().x, eye.x + 200.);
+    scene.update_treasure_mouse(1.);
     assert!(!mouse.visible());
     assert!(!scene.treasure_mouse_active());
-    assert_eq!(core.camera().transform().position().x, eye.x);
     assert!(scene.take_pickup_rewards().is_empty());
     scene.snapshot_mechanisms(&mut saved);
     assert_eq!(serde_json::to_value(&saved).unwrap(), before);
@@ -5585,11 +5593,11 @@ fn shipped_chest_uses_real_animation_duration_and_broken_model() {
             assert_eq!(duration, super::cvd_entity::animation_duration(&expected));
         }
         if duration > 0. {
-            scene.update_mechanisms(duration * 0.5);
+            scene.update_mechanisms(duration * 0.25);
             assert!(scene.take_chest_rewards().is_empty());
             assert!(scene.take_pickup_rewards().is_empty());
         }
-        scene.update_mechanisms(duration * 0.5 + 0.01);
+        scene.update_mechanisms(duration * 0.25 + 0.01);
         assert_eq!(
             scene.take_pickup_rewards(),
             if attempts == 0 {
@@ -5708,14 +5716,40 @@ fn shipped_plate_bridge_geometry() {
             player.transform().borrow_mut().set_position(&position);
             scene.set_mechanism_player(Some((player, 0)));
             scene.update_mechanisms(0.);
-            assert_eq!(
-                scene.interact_mechanism(0, &position),
-                Some(None),
-                "{name}/{block} plate{plate}"
-            );
-            for _ in 0..600 {
-                scene.update_mechanisms(1. / 60.);
+            assert_eq!(scene.pressure_plate_at(0, &position), Some(plate as u16));
+            assert_eq!(scene.interact_mechanism(0, &position), None);
+            scene.set_mechanism_party_count(2);
+            for _ in 0..2 {
+                assert!(!scene.enter_pressure_plate(0, &position));
+                assert_eq!(scene.take_mechanism_notices(), ["重量不够"]);
             }
+            scene.set_mechanism_party_count(4);
+            assert!(
+                scene.enter_pressure_plate(0, &position),
+                "{name}/{block} #{plate}"
+            );
+            let mut requests = vec![];
+            for frame in 1..=301 {
+                scene.update_mechanisms(1. / 60.);
+                for sound in scene.take_mechanism_sounds() {
+                    requests.push((frame, sound.to_lowercase()));
+                }
+                assert_eq!(
+                    scene.mechanism_input_locked(),
+                    frame < 301,
+                    "frame {frame} {name}/{block}"
+                );
+            }
+            let bridge_sound = if name == "m01" { "wg007" } else { "wg011" };
+            assert_eq!(
+                requests,
+                [
+                    (1, "we026".into()),
+                    (101, "wg005".into()),
+                    (252, bridge_sound.into())
+                ]
+            );
+            assert!(!scene.enter_pressure_plate(0, &position));
             assert!(
                 !scene.mechanism_input_locked(),
                 "{name}/{block} bridge{bridge}"
@@ -6082,8 +6116,9 @@ fn plate_checks_party_and_horizontal_range_then_links_once_and_restores_lowered_
             .y,
         116.
     );
-    // The plate releases its lock only after starting its linked CVD's lock.
-    assert!(restored.mechanism_input_locked());
+    // The linked object follows its source in SCN order. Its zero-duration
+    // test CVD completes in this update, without requiring another tick.
+    assert!(!restored.mechanism_input_locked());
     assert_eq!(restored.take_mechanism_sounds(), vec!["Wg001"]);
     restored.update_mechanisms(0.);
     assert!(!restored.mechanism_input_locked());
@@ -6120,6 +6155,7 @@ fn native_moving_target_uses_raw_yaw_easing_and_persists_full_position() {
     mover.ladder_nav_coord1.0 = 0;
     let mut gate = node(3, 22, u16::MAX);
     gate.sce_proc_id = 507;
+    let reverse = scene(vec![gate.clone(), mover.clone()]);
     let nodes = vec![mover, gate];
     let scene = scene(nodes.clone());
     scene.trigger_mechanism(17);
@@ -6136,7 +6172,9 @@ fn native_moving_target_uses_raw_yaw_easing_and_persists_full_position() {
     scene.snapshot_mechanisms(&mut saved);
     let restored = self::scene(nodes);
     restored.restore_mechanisms(&saved);
-    restored.update_mechanisms(2.);
+    // Native 420150 updates slot 17 before slot 3 in this fixture.
+    // The gate therefore consumes the same two-second step and calls 507.
+    assert_eq!(restored.update_mechanisms(2.), [507]);
     let end = restored
         .get_root_object(17)
         .unwrap()
@@ -6145,7 +6183,13 @@ fn native_moving_target_uses_raw_yaw_easing_and_persists_full_position() {
         .position();
     assert_eq!(end.x, 213.961334);
     assert_eq!(end.z, 237.587448);
-    assert_eq!(restored.update_mechanisms(1.), vec![507]);
+    assert!(restored.update_mechanisms(1.).is_empty());
+    // With 3 before 17, the gate has missed its turn for this frame.
+    reverse.trigger_mechanism(17);
+    assert!(reverse.update_mechanisms(2.).is_empty());
+    assert!(reverse.update_mechanisms(2.).is_empty());
+    assert_eq!(reverse.update_mechanisms(1.), [507]);
+    assert!(reverse.update_mechanisms(1.).is_empty());
     restored.trigger_mechanism(17);
     restored.update_mechanisms(4.);
     let second = restored
@@ -6297,7 +6341,11 @@ fn node(id: u16, kind: u16, target: u16) -> ScnNode {
         remaining_triggers: 255,
         switch_state: 0,
         name: String::new(),
-        w24: 0,
+        w24: if matches!(kind, 23 | 24 | 26 | 41) {
+            2
+        } else {
+            0
+        },
         w26: 0,
         position: Vec3::new(0., 10., 0.),
         rotation: 0.,
@@ -6937,15 +6985,28 @@ fn mechanism_bridge_floor_tracks_rotation_activity_and_save_restore_without_chan
     assert_eq!(scene.get_height(0, (7., 12.)), 10.);
     assert_eq!(scene.nav().get(0, 7, 12).unwrap().distance_to_border, 2);
     assert_eq!(scene.nav().get(0, 12, 7).unwrap().distance_to_border, 0);
-    assert_eq!(scene.nav().get(0, 8, 12).unwrap().distance_to_border, 0);
+    // 42fec0 expands the narrow scan range. The last vertical edge is
+    // visited before clipping, so the PC covers x=6..8 inclusive.
+    for x in 5..=9 {
+        let expected = if (6..=8).contains(&x) { 2 } else { 0 };
+        assert_eq!(
+            scene.nav().get(0, x, 12).unwrap().distance_to_border,
+            expected
+        );
+    }
     assert_eq!(scene.nav().get(1, 7, 12).unwrap().distance_to_border, 0);
     scene.trigger_mechanism(2);
     assert_eq!(scene.nav().get(0, 7, 12).unwrap().distance_to_border, 0);
     scene.update_mechanisms(3.);
     assert_eq!(scene.nav().get(0, 7, 12).unwrap().distance_to_border, 0);
     assert_eq!(scene.nav().get(0, 12, 7).unwrap().distance_to_border, 2);
-    assert_eq!(scene.nav().get(0, 12, 8).unwrap().distance_to_border, 2);
-    assert_eq!(scene.nav().get(0, 12, 9).unwrap().distance_to_border, 0);
+    for z in 3..=9 {
+        let expected = if (4..=8).contains(&z) { 2 } else { 0 };
+        assert_eq!(
+            scene.nav().get(0, 12, z).unwrap().distance_to_border,
+            expected
+        );
+    }
     assert_eq!(scene.get_height(0, (12., 7.)), 10.);
     assert_eq!(
         scene.get_distance_to_border_by_scene_coord(0, &Vec3::new(210., 0., 150.)),
@@ -7135,17 +7196,17 @@ fn mechanism_manual_switch_approaches_then_waits_for_c10_before_linking() {
         Vec3::new(-10., 0., -10.),
         Vec3::new(10., 10., 10.),
     );
-    let action = bind_player(&scene, Vec3::new(150., 10., 0.), 0, true).unwrap();
+    let action = bind_player(&scene, Vec3::new(90., 10., 0.), 0, true).unwrap();
     scene.trigger_mechanism(9);
     assert_eq!(scene.switch_state(9), 0);
     assert!(!scene.mechanism_input_locked());
     assert_eq!(
-        scene.interact_mechanism(0, &Vec3::new(150., 10., 0.)),
+        scene.interact_mechanism(0, &Vec3::new(90., 10., 0.)),
         Some(None)
     );
     assert!(scene.mechanism_input_locked());
     assert_eq!(scene.switch_state(9), 0);
-    assert!(scene.update_mechanisms(1.).is_empty());
+    assert!(scene.update_mechanisms(0.4).is_empty());
     let player = scene.get_role_entity(0).unwrap();
     let controller = RoleController::get_role_controller(player.clone()).unwrap();
     assert_eq!(player.transform().borrow().position().x, 50.);
@@ -7178,7 +7239,8 @@ fn mechanism_manual_switch_approaches_then_waits_for_c10_before_linking() {
         .unwrap()
         .on_updating(0.);
     assert_eq!(scene.update_mechanisms(0.), vec![500]);
-    assert!(!scene.mechanism_input_locked());
+    // The switch released, but its linked type 22 now owns the wait.
+    assert!(scene.mechanism_input_locked());
     scene.update_mechanisms(0.5);
     assert_eq!(
         scene
@@ -7190,6 +7252,10 @@ fn mechanism_manual_switch_approaches_then_waits_for_c10_before_linking() {
             .y,
         25.
     );
+    scene.update_mechanisms(0.5);
+    assert!(scene.mechanism_input_locked());
+    scene.update_mechanisms(2.);
+    assert!(!scene.mechanism_input_locked());
 }
 
 #[test]
@@ -7309,41 +7375,76 @@ fn shipped_pressure_plates_trigger_only_on_entry_and_preserve_their_counts() {
             );
             let pos = cell(x, z);
             let outside = cell(x - 12, z);
-            let mut covered = 0;
+            let mut covered = std::collections::BTreeSet::new();
             for i in x - 12..=x + 12 {
                 for j in z - 12..=z + 12 {
                     if scene.pressure_plate_at(layer, &cell(i, j)) == Some(id) {
-                        covered += 1;
+                        if std::env::var_os("PAL3_TRACE_PLATES").is_some() {
+                            eprintln!("pressure-cell {map} {sub} {id} {i} {j}");
+                        }
+                        covered.insert((i, j));
                     }
                 }
             }
-            assert_eq!(covered, count, "{map}/{sub} #{id}");
+            assert_eq!(covered.len(), count, "{map}/{sub} #{id}");
+            assert_eq!(
+                covered,
+                plates::native_cells(map, sub, id),
+                "{map}/{sub} #{id}"
+            );
             let plate = scene.get_root_object(id as i32).unwrap();
             let start = plate.transform().borrow().position();
             assert_ne!(scene.test_item_trigger(&start), Some(proc_id));
-            assert_eq!(scene.enter_pressure_plate(layer, &outside), None);
+            let player = scene.get_role_entity(0).unwrap();
+            scene.set_mechanism_player(Some((player.clone(), layer)));
+            let enter = |p: &Vec3| {
+                player.transform().borrow_mut().set_position(p);
+                scene.enter_pressure_plate(layer, p)
+            };
+            let settle = || {
+                let mut procs = vec![];
+                for _ in 0..180 {
+                    procs.extend(scene.update_mechanisms(1. / 30.));
+                    if !scene.mechanism_input_locked() {
+                        break;
+                    }
+                }
+                assert!(!scene.mechanism_input_locked());
+                assert_eq!(procs, [proc_id], "{map}/{sub} #{id}");
+            };
+            assert!(!enter(&outside));
             if map == "M23" && id == 5 {
-                assert_eq!(scene.enter_pressure_plate(layer, &pos), None);
+                assert!(!enter(&pos));
                 scene.set_mechanism_active(5, true);
-                assert_eq!(scene.enter_pressure_plate(layer, &outside), None);
+                assert!(!enter(&outside));
             }
             scene.set_mechanism_script_running(true);
-            assert_eq!(scene.enter_pressure_plate(layer, &pos), None);
+            assert!(!enter(&pos));
             scene.set_mechanism_script_running(false);
-            assert_eq!(scene.enter_pressure_plate(layer, &outside), None);
-            assert_eq!(scene.enter_pressure_plate(layer, &pos), Some(proc_id), "{map}/{sub} #{id}");
-            assert_eq!(scene.enter_pressure_plate(layer, &pos), None);
-            assert_eq!(scene.enter_pressure_plate(layer, &outside), None);
+            assert!(!enter(&outside));
+            assert!(enter(&pos), "{map}/{sub} #{id}");
+            settle();
+            assert!(!enter(&pos));
+            assert!(!enter(&outside));
             let repeat = map == "M15" || (map == "M23" && id == 5);
-            assert_eq!(scene.enter_pressure_plate(layer, &pos), repeat.then_some(proc_id));
+            assert_eq!(enter(&pos), repeat);
+            if repeat {
+                settle();
+            }
             scene.snapshot_mechanisms(&mut saved);
             let left = saved.mechanism_states(map, sub).unwrap()[&id].remaining;
             assert_eq!(left, if repeat { 255 } else { 0 });
             let restored = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
             scene.restore_mechanisms(&restored);
-            assert_eq!(plate.transform().borrow().position().y, start.y - if repeat { 0. } else { 5. });
-            assert_eq!(scene.enter_pressure_plate(layer, &outside), None);
-            assert_eq!(scene.enter_pressure_plate(layer, &pos), repeat.then_some(proc_id));
+            assert_eq!(
+                plate.transform().borrow().position().y,
+                start.y - if repeat { 0. } else { 5. }
+            );
+            assert!(!enter(&outside));
+            assert_eq!(enter(&pos), repeat);
+            if repeat {
+                settle();
+            }
         }
     }
 }
@@ -7402,7 +7503,7 @@ fn shipped_pickup_container_animates_before_reward_and_restores_without_replayin
     scene.snapshot_mechanisms(&mut saved);
     assert_eq!(
         saved.mechanism_states("m01", "1").unwrap()[&83].animation_time,
-        Some(duration * 0.5)
+        Some(f64::from(duration * 0.5))
     );
     let saved = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
     scene.restore_mechanisms(&saved);
@@ -7741,9 +7842,9 @@ fn ordinary_pickup_and_chest_do_not_interact_when_hidden_or_exhausted() {
 #[test]
 fn pickup_cancels_cleanly_when_player_disappears() {
     let scene = scene(vec![node(41, 41, u16::MAX)]);
-    cache_player(&scene, Vec3::new(150., 10., 0.));
+    cache_player(&scene, Vec3::new(60., 10., 0.));
     assert_eq!(
-        scene.interact_mechanism(0, &Vec3::new(150., 10., 0.)),
+        scene.interact_mechanism(0, &Vec3::new(60., 10., 0.)),
         Some(None)
     );
     scene.set_mechanism_player(None);
@@ -7831,7 +7932,7 @@ fn scripted_teapot_visibility_survives_save_and_scene_reload() {
 }
 
 #[test]
-fn ordinary_pickup_routes_to_a_walkable_stand_position() {
+fn ordinary_pickup_stops_at_wall_instead_of_detouring() {
     let mut pickup = node(2, 24, u16::MAX);
     pickup.position = Vec3::new(42., 10., 42.);
     pickup.ladder_nav_coord1 = (6215, 1);
@@ -7869,7 +7970,16 @@ fn ordinary_pickup_routes_to_a_walkable_stand_position() {
     cache_player(&scene, start);
     assert_eq!(scene.interact_mechanism(0, &start), Some(None));
     scene.update_mechanisms(0.2);
-    assert!(scene.take_pickup_rewards().is_empty());
+    assert_eq!(
+        scene
+            .get_role_entity(0)
+            .unwrap()
+            .transform()
+            .borrow()
+            .position()
+            .x,
+        6.
+    );
     for _ in 0..12 {
         scene.update_mechanisms(0.2);
         let position = scene.get_role_entity(0).unwrap().transform().borrow().position();
@@ -7881,9 +7991,9 @@ fn ordinary_pickup_routes_to_a_walkable_stand_position() {
 }
 
 #[test]
-fn ground_pickup_aborts_without_reward_when_navigation_approach_is_blocked() {
+fn ground_pickup_finishes_when_blocked_inside_reach() {
     let mut pickup = node(41, 41, u16::MAX);
-    pickup.position = Vec3::new(100., 10., 0.);
+    pickup.position = Vec3::new(60., 10., 0.);
     pickup.ladder_nav_coord1.0 = 6601;
     let blocked = NavMapPoint {
         height: 10.,
@@ -7912,7 +8022,7 @@ fn ground_pickup_aborts_without_reward_when_navigation_approach_is_blocked() {
         Some(None)
     );
     scene.update_mechanisms(2.);
-    assert!(scene.take_pickup_rewards().is_empty());
+    assert_eq!(scene.take_pickup_rewards(), vec![(6601, 0)]);
     assert!(!scene.mechanism_input_locked());
     assert_eq!(
         scene
@@ -7924,7 +8034,7 @@ fn ground_pickup_aborts_without_reward_when_navigation_approach_is_blocked() {
             .x,
         0.
     );
-    assert!(scene.get_root_object(41).unwrap().visible());
+    assert!(!scene.get_root_object(41).unwrap().visible());
 }
 
 #[test]
