@@ -23,6 +23,14 @@ fn shipped_m02_four_and_three_enemy_device_lineups() {
     }
 }
 
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_m02_six_matching_enemies_complete_combat_and_settlement() {
+    // Stress all enemy slots. This is a synthetic lineup, not a device log.
+    let _ui = TRIAL_UI.lock().unwrap_or_else(|err| err.into_inner());
+    run_m02(960, 544, false, 26);
+}
+
 fn run_m02(w: u32, h: u32, skip: bool, role: u8) {
     use mini_fs::{Entries, MiniFs, Store};
     use std::{io, path::Path};
@@ -90,6 +98,7 @@ fn run_m02(w: u32, h: u32, skip: bool, role: u8) {
     let mut state = GlobalState::new(assets.clone(), Rc::new(SilentAudio), saved.clone());
     state.set_adv_input_enabled(true);
     let (enemies, opening) = match role {
+        26 => ([7305; 6], Opening::PartyReady),
         25 => ([7305, 7305, 7306, 7306, 0, 0], Opening::PartyReady),
         24 => ([7307, 7305, 7305, 0, 0, 0], Opening::Normal),
         _ => ([7305, 7305, 7305, 0, 0, 0], Opening::Normal),
