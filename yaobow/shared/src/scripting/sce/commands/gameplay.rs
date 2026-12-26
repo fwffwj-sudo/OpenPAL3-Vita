@@ -212,20 +212,25 @@ pub enum SceCommandPawnshopQuery {
 }
 
 impl SceCommandPawnshopQuery {
-    // 0x40792f..0x407947. Only the initial, unmanaged shop is available.
-    // Once UI 7 is implemented these queries also need its pending settings.
-    fn initial_value(self) -> (i16, i32) {
-        match self {
-            Self::Rank(var) | Self::Policy(var) => (var, 0),
-            Self::Term(var) | Self::Interest(var) | Self::Forfeiture(var) => (var, 1),
-        }
+    fn read(self, shop: &super::pawnshop::PawnshopState) -> Option<(i16, i32)> {
+        let (var,value,max) = match self {
+            Self::Rank(_) if !(0..=crate::openpal3::states::pawnshop::MAX_PRINCIPAL).contains(&shop.principal) => return None,
+            Self::Rank(var) => (var, shop.grade(), 4),
+            Self::Policy(var) => (var, shop.policy, 3),
+            Self::Term(var) => (var, shop.term, 2),
+            Self::Interest(var) => (var, shop.interest, 2),
+            Self::Forfeiture(var) => (var, shop.forfeiture, 2),
+        };
+        (value <= max).then_some((var, value as i32))
     }
 }
 
 impl SceCommand for SceCommandPawnshopQuery {
     fn update(&mut self, _: ComRc<ISceneManager>, _: &Ui, state: &mut SceState, _: f32) -> bool {
-        let (var, value) = self.initial_value();
-        write_script_var(state, var, value);
+        let value = self.read(&state.global_state().persistent_state().pawnshop);
+        if let Some((var, value)) = value {
+            write_script_var(state, var, value);
+        }
         true
     }
 }
@@ -283,31 +288,27 @@ impl SceCommand for SceCommandUnavailableActivity {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct SceCommandOpenPawnshop(i32);
-
-impl SceCommandOpenPawnshop {
-    pub fn new(help_proc: i32) -> Self { Self(help_proc) }
-}
-
-impl SceCommand for SceCommandOpenPawnshop {
-    fn update(&mut self, _: ComRc<ISceneManager>, _: &Ui, state: &mut SceState, _: f32) -> bool {
-        // The operand is a callback for an event inside UI 7. Calling it on
-        // entry would incorrectly run Q01/1297 and consume a random choice.
-        log::info!("PAL3 pawnshop UI unavailable, skipping help callback {}", self.0);
-        state.show_mechanism_notice("新安当经营暂未开放。".into());
-        true
-    }
-}
-
 #[test]
-fn unmanaged_pawnshop_preserves_each_script_destination_and_initial_setting() {
+fn pawnshop_queries_read_each_destination_and_skip_unknown_values() {
     use SceCommandPawnshopQuery::*;
-    assert_eq!(Rank(-4).initial_value(), (-4, 0));
-    assert_eq!(Term(1).initial_value(), (1, 1));
-    assert_eq!(Interest(2).initial_value(), (2, 1));
-    assert_eq!(Forfeiture(3).initial_value(), (3, 1));
-    assert_eq!(Policy(4).initial_value(), (4, 0));
+    let mut shop = super::pawnshop::PawnshopState::default();
+    assert_eq!(Rank(-4).read(&shop), Some((-4, 0)));
+    assert_eq!(Term(1).read(&shop), Some((1, 1)));
+    assert_eq!(Interest(2).read(&shop), Some((2, 1)));
+    assert_eq!(Forfeiture(3).read(&shop), Some((3, 1)));
+    assert_eq!(Policy(4).read(&shop), Some((4, 0)));
+    shop.principal = 375_000;
+    shop.policy = 2;
+    shop.interest = 0;
+    shop.forfeiture = 2;
+    shop.term = 3;
+    assert_eq!(Rank(-4).read(&shop), Some((-4, 3)));
+    assert_eq!(Policy(4).read(&shop), Some((4, 2)));
+    assert_eq!(Interest(2).read(&shop), Some((2, 0)));
+    assert_eq!(Forfeiture(3).read(&shop), Some((3, 2)));
+    assert_eq!(Term(1).read(&shop), None);
+    shop.principal = -1;
+    assert_eq!(Rank(-4).read(&shop), None);
 }
 
 #[derive(Clone, Debug)]

@@ -11,6 +11,7 @@ use crate::ydirs;
 use super::inventory::{InventoryState, linked_items};
 use super::magic::MagicState;
 use super::party::PartyState;
+use super::pawnshop::PawnshopState;
 use super::save_file;
 use super::stats::{Resource, StatsState};
 use crate::openpal3::combat::settlement::{BattleFields, SettlementFailure};
@@ -40,6 +41,12 @@ pub struct PersistentState {
     #[serde(default)]
     huaying_joined: bool,
     money: i32,
+    #[serde(default)]
+    pub(crate) pawnshop: PawnshopState,
+    #[serde(default)]
+    appraisal_attempted: bool,
+    #[serde(default)]
+    appraisal_won: bool,
     #[serde(default)]
     favor: [i32; 5],
     #[serde(default)]
@@ -77,6 +84,9 @@ impl PersistentState {
             huaying_mode: None,
             huaying_joined: false,
             money: 0,
+            pawnshop: PawnshopState::default(),
+            appraisal_attempted: false,
+            appraisal_won: false,
             favor: [0; 5],
             huaying_favor: 0,
             play_seconds: 0.0,
@@ -334,6 +344,23 @@ impl PersistentState {
         &self.inventory
     }
 
+    pub(crate) fn inventory_mut(&mut self) -> &mut InventoryState {
+        &mut self.inventory
+    }
+
+    pub(crate) fn appraisal_attempted(&self) -> bool {
+        self.appraisal_attempted
+    }
+
+    pub(crate) fn appraisal_won(&self) -> bool {
+        self.appraisal_won
+    }
+
+    pub(crate) fn finish_appraisal(&mut self, won: bool) {
+        self.appraisal_attempted = true;
+        self.appraisal_won = won;
+    }
+
     pub(crate) fn consume_battle_item(&mut self, id: u32) {
         self.inventory.remove_one(id);
     }
@@ -399,8 +426,13 @@ impl PersistentState {
         use super::inventory::STACK_LIMIT;
 
         let owned = self.inventory.quantity(id);
-        if price <= 0 || owned < 0 {
+        if price < 0 || owned < 0 {
             return 0;
+        }
+        // A one-wen material has zero resale value after integer division.
+        // It still occupies a stack and can be removed by an explicit sale.
+        if price == 0 {
+            return if buying { (STACK_LIMIT - owned).max(0) } else { owned.min(STACK_LIMIT) };
         }
         if buying {
             (STACK_LIMIT - owned).max(0).min(self.money / price).max(0)

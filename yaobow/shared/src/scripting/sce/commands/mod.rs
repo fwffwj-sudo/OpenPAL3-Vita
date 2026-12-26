@@ -60,6 +60,9 @@ mod role_turn_face;
 mod script_run_mode;
 mod set_bigmap_element;
 mod show_chat_rest;
+mod pawnshop;
+mod pawnshop_ui;
+pub use pawnshop_ui::SceCommandOpenPawnshop;
 mod shop;
 mod start_hidefight;
 mod stop_music;
@@ -91,7 +94,7 @@ pub use gameplay::{
     SceAddOperand, SceCommandAdd, SceCommandFavorRank,
     SceCommandAddItem, SceCommandAddMoney, SceCommandAddSkill, SceCommandAverageLv,
     SceCommandFavorAdd, SceCommandFullRoleAtt, SceCommandFullTeamAtt, SceCommandGetFavor,
-    SceCommandOpenPawnshop, SceCommandPawnshopQuery, SceCommandInTeam, SceCommandLocationNote,
+    SceCommandPawnshopQuery, SceCommandInTeam, SceCommandLocationNote,
     SceCommandRemoveItem, SceCommandScriptNotice, SceCommandSetRoleAtt, SceCommandDist,
     SceCommandSwitch2Menu, SceCommandMenuEnable, SceCommandUnavailableActivity,
 };
