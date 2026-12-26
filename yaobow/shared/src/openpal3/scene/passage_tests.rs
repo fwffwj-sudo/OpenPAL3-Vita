@@ -578,3 +578,68 @@ fn shipped_save_points_have_one_visible_marker_and_a_reachable_stand() {
     }
     assert_eq!(counts, (63, 94));
 }
+
+#[test]
+#[ignore = "requires original PAL3_ASSET_PATH"]
+fn shipped_loot_pointer_has_a_reachable_stand() {
+    let assets = crate::openpal3::ui_art::fixture::shipped();
+    let path = std::env::var("PAL3_ASSET_PATH").unwrap();
+    let mut totals = [0usize; 3];
+    let mut failures = Vec::new();
+    for item in std::fs::read_dir(Path::new(&path).join("scene")).unwrap() {
+        let item = item.unwrap().path();
+        if !item.extension().is_some_and(|e| e.eq_ignore_ascii_case("cpk")) { continue; }
+        let name = item.file_stem().unwrap().to_str().unwrap();
+        for file in assets.vfs().entries(format!("/scene/{name}")).unwrap() {
+            let file = file.unwrap();
+            let path = Path::new(&file.name);
+            if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("scn")) { continue; }
+            let block = path.file_stem().unwrap().to_str().unwrap();
+            let core = assets.load_scn_deferred(name, block);
+            let component = core.get_component(IScnSceneComponent::uuid()).unwrap()
+                .query_interface::<IScnSceneComponent>().unwrap();
+            let scene = component.inner::<ScnScene>();
+            if !scene.scn_file.nodes.iter().any(|n| matches!(n.node_type, 24 | 26 | 41)) {
+                continue;
+            }
+            scene.load_objects_for_test();
+            scene.restore_mechanisms(&PersistentState::new("access".into()));
+            for m in scene.mechanisms.borrow().iter().filter(|m| matches!(m.kind, 24 | 26 | 41)) {
+                let target = ClickTarget::Object(m.id);
+                let label = format!("{name}/{block} #{} type {}", m.id, m.kind);
+                let layers: Vec<_> = (0..scene.nav.layer_count()).filter_map(|layer| {
+                    scene.click_position(layer, target).map(|p| (layer, p))
+                }).collect();
+                if !m.active {
+                    assert!(layers.is_empty(), "{label}");
+                    continue;
+                }
+                totals[match m.kind { 24 => 0, 26 => 1, _ => 2 }] += 1;
+                let &[(layer, anchor)] = layers.as_slice() else {
+                    failures.push(label);
+                    continue;
+                };
+                let (x, z) = scene.nav.cell_at(layer, &anchor).unwrap();
+                let mut reachable = false;
+                'search: for r in 0..=10 {
+                    for u in x - r..=x + r {
+                        for v in z - r..=z + r {
+                            if (u - x).abs().max((v - z).abs()) != r { continue; }
+                            let Some(at) = scene.walk_cell_center(layer, (u, v)) else { continue };
+                            if scene.click_reachable(layer, at, target, anchor)
+                                && scene.click_route(layer, at, target, anchor).is_some_and(|p| p.is_empty())
+                            {
+                                reachable = true;
+                                break 'search;
+                            }
+                        }
+                    }
+                }
+                if !reachable { failures.push(label); }
+            }
+            core.unload();
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+    assert_eq!(totals, [723, 48, 117]);
+}

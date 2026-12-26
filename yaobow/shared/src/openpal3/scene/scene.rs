@@ -41,6 +41,7 @@ use encounter::EncounterPursuit;
 // The longest M23/5 mooring spans ten 12-unit NAV cells diagonally.
 // Include the shore markers used to board from either side of the island.
 const DOCK_REACH: f32 = 144.;
+const PICKUP_REACH: f32 = 108.;
 
 fn horizontal_facing_cosine(forward: &Vec3, direction: &Vec3) -> f32 {
     let length = forward.x.hypot(forward.z) * direction.x.hypot(direction.z);
@@ -69,6 +70,7 @@ pub struct ScnScene {
     last_pressure_plate: Cell<Option<u16>>,
     platform_camera: Cell<Option<(u16, Vec3)>>,
     flowers: flowers::FlowerState,
+    pointer_pickup_layers: BTreeMap<u16, usize>,
     save_points: Vec<(u16, usize, Vec3)>,
     save_markers: RefCell<Vec<crate::openpal3::save_marker::SaveMarker>>,
     mechanism_procs: RefCell<Vec<u32>>,
@@ -168,6 +170,16 @@ impl ScnScene {
                     ))
             }));
         }
+        // A picked item approaches on the actor's NAV. Some SCNs name a
+        // floor with no usable ground near the model. Resolve those rare
+        // exceptions once, without changing F selection or saved positions.
+        let pointer_pickup_layers = mechanisms.iter()
+            .filter(|m| matches!(m.kind, 24 | 41))
+            .filter_map(|m| {
+                nav.pickup_layer_override(usize::from(m.layer), &m.position)
+                    .map(|layer| (m.id, layer))
+            })
+            .collect();
         // Resolve fixed type 42 anchors once for the renderer, hit tests
         // and save permission. M11/2 packs a flag above the layer byte,
         // M08/1b has zero instead of the floor height. A blocked centre
@@ -207,6 +219,7 @@ impl ScnScene {
             last_pressure_plate: Cell::new(None),
             platform_camera: Cell::new(None),
             flowers: flowers::FlowerState::default(),
+            pointer_pickup_layers,
             save_points,
             save_markers: RefCell::default(),
             mechanism_procs: RefCell::new(vec![]),
@@ -1114,6 +1127,10 @@ impl ScnScene {
         (Vec3::new(center.x - cos * radius, center.y, center.z + sin * radius), radius)
     }
 
+    fn pointer_layer(&self, m: &Mechanism) -> usize {
+        self.pointer_pickup_layers.get(&m.id).copied().unwrap_or(usize::from(m.layer))
+    }
+
     fn interact_with_mechanism(
         &self,
         layer: usize,
@@ -1137,10 +1154,15 @@ impl ScnScene {
         let mut candidates: Vec<_> = mechanisms
             .iter_mut()
             .filter_map(|mechanism| {
+                let target_layer = if selected.is_some() {
+                    self.pointer_layer(mechanism)
+                } else {
+                    usize::from(mechanism.layer)
+                };
                 if selected.is_some_and(|id| id != mechanism.id)
                     || !(matches!(mechanism.kind, 5 | 23 | 24 | 26 | 29 | 41)
                         || mechanism.can_interact_with_gate())
-                    || mechanism.layer as usize != layer
+                    || target_layer != layer
                 {
                     return None;
                 }
@@ -1876,7 +1898,7 @@ impl ScnScene {
                 .get_root_object(mechanism.id.into())
                 .map_or(0., |entity| Self::interaction_radius(&entity));
             let gap = (pos.x - interaction.target.x).hypot(pos.z - interaction.target.z) - radius;
-            if gap > 108. {
+            if gap > PICKUP_REACH {
                 mechanism.pickup_mut().unwrap().interaction = None;
                 self.mechanism_notices
                     .borrow_mut()
@@ -4198,6 +4220,29 @@ impl Nav {
     fn point_at(&self, layer: usize, position: &Vec3) -> Option<NavMapPoint> {
         let (x, z) = self.cell_at(layer, position)?;
         self.get(layer, x, z)
+    }
+
+    fn pickup_layer_override(&self, layer: usize, anchor: &Vec3) -> Option<usize> {
+        if !self.native || (self.layer_count() == 1 && layer == 0) { return None; }
+        // Inventory job 19 can collect from 108 units away when a table
+        // stops the last step. Use 3D proximity only to disambiguate floors.
+        let has_stand = |l| {
+            let Some((x, z)) = self.cell_at(l, anchor) else { return false };
+            let min = self.nav_file.maps[l].min_coord;
+            let within = |u: i32, v: i32| {
+                let Some(cell) = self.get(l, u, v) else { return false };
+                if cell.distance_to_border == 0 { return false; }
+                let p = Vec3::new(
+                    min.x + u as f32 * 12. + 6.,
+                    cell.height,
+                    min.z + v as f32 * 12. + 6.,
+                );
+                Vec3::sub(&p, anchor).norm2() <= PICKUP_REACH * PICKUP_REACH
+            };
+            within(x, z) || (x - 9..=x + 9).any(|u| (z - 9..=z + 9).any(|v| within(u, v)))
+        };
+        if has_stand(layer) { return None; }
+        (0..self.layer_count()).find(|&l| l != layer && has_stand(l))
     }
 
     fn interaction_layer(&self, layer: usize, anchor: &Vec3) -> usize {

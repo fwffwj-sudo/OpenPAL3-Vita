@@ -402,15 +402,15 @@ fn shipped_cross_layer_pickup_walks_on_the_actor_map_after_a_pc_ray_hit() {
             scene.set_mechanism_player(Some((player.clone(), layer)));
             assert_eq!(scene.pal3_f_target(layer, &start), None);
             assert_eq!(scene.interact_mechanism(layer, &start), None);
-            {
-                let mut objects = scene.mechanisms.borrow_mut();
-                let target = &mut objects[0];
-                assert_ne!(target.layer as usize, layer);
-                assert_eq!(
-                    scene.begin_direct_pickup(target, player.name(), start),
-                    Some(None)
-                );
-            }
+            let authored = usize::from(scene.mechanisms.borrow()[0].layer);
+            assert_ne!(authored, layer);
+            let target = crate::openpal3::scene::ClickTarget::Object(id);
+            assert!(scene.click_position(authored, target).is_none());
+            assert!(scene.click_position(layer, target).is_some());
+            // These timings start *after* the PC ray hit. The field pointer
+            // still routes around a blocked ledge first (Q08/q08 #20).
+            assert_eq!(scene.interact_with_mechanism(layer, &start, Some(id)), Some(None));
+            assert!(scene.mechanism_input_locked(), "{map}/{block} #{id}");
             for tick in 1..=award + 1 {
                 assert!(scene.update_mechanisms(1. / hz as f32).is_empty());
                 let expected = if tick == award {

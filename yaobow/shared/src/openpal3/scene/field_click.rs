@@ -56,7 +56,7 @@ impl ScnScene {
             }
             ClickTarget::Object(id) => {
                 self.mechanisms.borrow().iter().find(|m|
-                    m.id == id && m.layer as usize == layer && Self::click_object(m))?;
+                    m.id == id && self.pointer_layer(m) == layer && Self::click_object(m))?;
                 self.get_root_object(id.into())?
             }
             ClickTarget::Item(id, proc_id) => {
@@ -132,7 +132,7 @@ impl ScnScene {
             hit(transform.position(), 10., z, target);
         };
         for m in self.mechanisms.borrow().iter().filter(|m| Self::click_object(m)) {
-            object(m.id, m.layer as usize, ClickTarget::Object(m.id));
+            object(m.id, self.pointer_layer(m), ClickTarget::Object(m.id));
         }
         for t in self.item_triggers.borrow().iter().filter(|t| t.sce_proc_id != 0) {
             object(t.id, t.layer, ClickTarget::Item(t.id, t.sce_proc_id));
@@ -214,7 +214,9 @@ impl ScnScene {
         None
     }
 
-    fn click_reachable(&self, layer: usize, from: Vec3, target: ClickTarget, anchor: Vec3) -> bool {
+    pub(super) fn click_reachable(
+        &self, layer: usize, from: Vec3, target: ClickTarget, anchor: Vec3,
+    ) -> bool {
         if let ClickTarget::Area(id) = target {
             return self.aabb_triggers.borrow().iter()
                 .any(|t| t.id == id && self.area_in_reach(t, layer, &from));
@@ -252,9 +254,23 @@ impl ScnScene {
             }
             Some(m.kind)
         } else { None };
-        if horizontal >= 100. { return false; }
+        // Job 19 checks horizontal distance, including items on shelves
+        // or just beyond the walk grid. Never bridge an actual break in
+        // the path, pass through a closed gate or operate a distant chest.
+        let pickup = matches!(kind, Some(24 | 41));
+        if pickup {
+            if horizontal > PICKUP_REACH { return false; }
+            let torso = Vec3::new(0., 24., 0.);
+            let start = Vec3::add(&from, &torso);
+            let end = Vec3::new(anchor.x, start.y, anchor.z);
+            if self.walk_gates(layer).iter().any(|g| g.blocks_walk(&start, &end)) {
+                return false;
+            }
+        } else if horizontal >= 100. {
+            return false;
+        }
         match kind {
-            Some(23) => {}
+            Some(23 | 24 | 41) => {}
             _ if offset.norm2() >= 10000. || offset.y.abs() > 72. => return false,
             _ => {}
         }
@@ -267,12 +283,13 @@ impl ScnScene {
             let p = Vec3::lerp(&from, &anchor, n as f32 / steps as f32);
             let Some((x, z)) = self.nav.cell_at(layer, &p) else { return false };
             if self.nav.get_except(layer, x, z, ignore).is_none_or(|c| c.distance_to_border == 0) {
+                if pickup && self.nav.in_jump_area(layer, (x, z), 1) { return false; }
                 blocked = true;
             } else if blocked {
                 return false;
             }
         }
-        !blocked || horizontal <= 64.
+        pickup || !blocked || horizontal <= 64.
     }
 
     pub(crate) fn activate_click(&self, layer: usize, from: Vec3, target: ClickTarget) -> Option<u32> {

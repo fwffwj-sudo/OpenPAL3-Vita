@@ -1095,3 +1095,68 @@ fn shipped_pointer_save_points_with_packed_layer_or_missing_height() {
         }
     });
 }
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
+fn shipped_pointer_loot_above_shelves_and_on_other_grids() {
+    with_scene_assets(|assets, ui| {
+        for (map, room, id, layer, x, z, item) in [
+            ("M08", "1a", 37, 1, 120, 56, 6209),
+            ("M11", "2", 64, 0, 265, 82, 84111),
+            ("M15", "c1", 8, 1, 15, 106, 6222),
+            ("M22", "4", 15, 1, 230, 113, 6208),
+            ("Q01", "bn07", 3, 0, 21, 10, 6005),
+            ("Q05", "n14", 1, 0, 6, 5, 6206),
+            ("Q08", "q08", 19, 1, 159, 100, 6217),
+            ("Q08", "q08", 20, 1, 320, 285, 6223),
+            ("Q08", "qn09", 1, 0, 7, 17, 6206),
+            ("Q09", "fn05", 1, 0, 7, 15, 6405),
+            ("Q09", "cn06", 3, 0, 3, 27, 6402),
+            ("Q10", "q10", 9, 0, 116, 120, 6401),
+        ] {
+            let label = format!("{map}/{room} {id} on L{layer}");
+            let slot = TestSlot::new();
+            let mut seed = PersistentState::new(slot.app().into());
+            seed.stats_mut().fill_all_resources(&assets.stats_data());
+            seed.set_scene_name(map.into(), room.into());
+            seed.set_nav_layer(layer);
+            seed.set_global(i16::MIN, 10600);
+            let core = assets.load_scn_deferred(map, room);
+            let comp = core.get_component(crate::openpal3::comdef::IScnSceneComponent::uuid()).unwrap()
+                .query_interface::<crate::openpal3::comdef::IScnSceneComponent>().unwrap();
+            seed.set_position(layer_cell(comp.inner::<ScnScene>(), layer, x, z));
+            seed.try_save(1).unwrap();
+            let route = Route::load_with_audio(
+                slot.app(), assets, ui, "wg005", Default::default(), Entrances::default(),
+            );
+            route.manager.scene().unwrap().camera_mut().set_aspect(960. / 544.);
+            route.tick(DT);
+            let comp = route.manager.scn_scene().unwrap();
+            let scene = comp.inner::<ScnScene>();
+            let obj = scene.get_root_object(id).unwrap();
+            let p = obj.transform().borrow().position();
+            let tap = project(&route, p);
+            let size = ui.imgui_context().context_mut().io().display_size;
+            let target = ClickTarget::Object(id as u16);
+            let hit = scene.pick_field(layer, 0, tap, size);
+            assert!(matches!(hit, Some(ClickTarget::Object(i)) if i == id as u16), "{label} {hit:?} {tap:?}");
+            assert!(scene.pick_field(1 - layer, 0, tap, size).is_none(), "{label}");
+            if id == 20 {
+                // A blocked strip separates these two walkable points.
+                let pos = route.director.controlled_role_position().unwrap();
+                assert!(!scene.click_route(layer, pos, target, p).unwrap().is_empty());
+            }
+            click(&route, tap);
+            for _ in 0..450 {
+                route.tick(DT);
+                if !obj.visible() && !scene.mechanism_input_locked() { break; }
+            }
+            let vm = route.director.sce_vm();
+            let state = vm.global_state().persistent_state();
+            assert_eq!(state.nav_layer(), layer, "{label}");
+            assert!(!obj.visible(), "{label} {:?}", route.director.controlled_role_position());
+            assert_eq!(state.inventory().quantity(item), 1, "{label}");
+            assert!(scene.click_position(layer, target).is_none(), "{label}");
+        }
+    });
+}
