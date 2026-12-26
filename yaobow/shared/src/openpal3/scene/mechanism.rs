@@ -129,8 +129,8 @@ pub struct MechanismAction {
     pub player: Option<String>,
     pub position: Vec3,
     pub(super) origin: Vec3,
-    target: Vec3,
-    elapsed: f32,
+    pub(super) target: Vec3,
+    pub(super) elapsed: f32,
     pub animation_complete: bool,
 }
 
@@ -309,7 +309,7 @@ impl Mechanism {
         // They need a saved height but have no interactable trigger.
         match node.node_type {
             17 if node.ladder_nav_coord2.0 == 2 => {}
-            5 | 7 | 8 | 19 | 22 | 23 | 24 | 26 | 28 | 29 | 31 | 33 | 34 | 41 => {}
+            5 | 7 | 8 | 11 | 19 | 22 | 23 | 24 | 26 | 28 | 29 | 30 | 31 | 33 | 34 | 41 => {}
             _ => return None,
         }
         if node.node_type == 26 && node.nav_layer >> 8 >= 5 {
@@ -357,7 +357,7 @@ impl Mechanism {
                 floor_passable: initial_floor_passable,
                 motion: None,
                 animation_time: None,
-                native: matches!(node.node_type, 7 | 8 | 31).then_some(NativeState {
+                native: matches!(node.node_type, 7 | 8 | 30 | 31).then_some(NativeState {
                     active: node.active != 0,
                     rotation: node.rotation,
                     rotation_target: None,
@@ -395,7 +395,7 @@ impl Mechanism {
                     }),
                 }),
                 interaction: None,
-                action: matches!(node.node_type, 19 | 29 | 33 | 34).then_some(MechanismAction {
+                action: matches!(node.node_type, 11 | 19 | 29 | 33 | 34).then_some(MechanismAction {
                     phase: ActionPhase::Idle,
                     player: None,
                     position: node.position,
@@ -417,7 +417,7 @@ impl Mechanism {
             proc_id: node.sce_proc_id,
             accepts_f: node.w24 & 2 != 0,
             flower_switch: node.node_type == 23 && node.ladder_nav_coord2.0 == 1,
-            mode: if matches!(node.node_type, 5 | 28) {
+            mode: if matches!(node.node_type, 5 | 11 | 28) {
                 node.ladder_nav_coord1.0
             } else {
                 node.ladder_nav_coord1.1
@@ -577,7 +577,7 @@ impl Mechanism {
         if self.state.remaining == 0 || (!scripted && !self.active) {
             return Activation::Ignored;
         }
-        if matches!(self.kind, 5 | 17 | 24 | 26 | 33 | 41) {
+        if matches!(self.kind, 5 | 11 | 17 | 24 | 26 | 30 | 33 | 41) {
             return Activation::Ignored;
         }
         if self.kind == 28 {
@@ -684,6 +684,22 @@ impl Mechanism {
         if let Some(interaction) = &mut self.state.interaction {
             interaction.phase = SwitchPhase::Action { started: false };
         }
+    }
+
+    pub(super) fn set_crate_gate(&mut self, open: bool, height: f32) -> bool {
+        if self.kind != 30 || self.state.switched == u8::from(open) {
+            return false;
+        }
+        let Some(native) = self.state.native.as_mut() else { return false };
+        // 42c030 releases the passage before the stone has finished sinking.
+        self.state.switched = u8::from(open);
+        let to = self.position.y - if open { (height - 2.).max(0.) } else { 0. };
+        native.movement = Some(Movement::new(self.state.height, to, 2.));
+        true
+    }
+
+    pub(super) fn crate_proc(&self) -> Option<u32> {
+        (self.kind == 11 && self.proc_id != 0).then_some(self.proc_id)
     }
 
     pub fn start_switch_animation(&mut self) {
@@ -910,6 +926,9 @@ impl Mechanism {
                 self.state.height = height;
                 if complete {
                     native.movement = None;
+                    if self.kind == 30 {
+                        return false;
+                    }
                     native.completed = true;
                     native.active = false;
                     self.active = false;

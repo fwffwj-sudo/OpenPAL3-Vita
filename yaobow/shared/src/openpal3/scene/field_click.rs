@@ -16,7 +16,7 @@ pub(crate) enum ClickTarget {
 
 impl ScnScene {
     fn click_object(m: &Mechanism) -> bool {
-        (matches!(m.kind, 24 | 26 | 41) || m.can_interact_with_gate()
+        (matches!(m.kind, 11 | 24 | 26 | 41) || m.can_interact_with_gate()
             || m.can_use_switch() || m.can_board())
             && m.active && m.state.remaining != 0 && !m.pickup_claimed()
             && m.state.chest.as_ref().is_none_or(|c| matches!(c.phase, ChestPhase::Closed))

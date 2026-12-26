@@ -11,6 +11,8 @@ mod flytrap;
 mod flying_rocks;
 #[path = "interaction_grid.rs"]
 mod interaction_grid;
+#[path = "crates.rs"]
+mod crates;
 
 use super::{
     collision::OrientedBox,
@@ -547,6 +549,15 @@ impl ScnScene {
     }
 
     fn apply_mechanism_pose(&self, mechanism: &Mechanism, end: bool) {
+        if mechanism.kind == 11 {
+            if let Some(entity) = self.get_root_object(mechanism.id.into()) {
+                self.apply_crate_pose(mechanism, &entity);
+            }
+            return;
+        }
+        if mechanism.kind == 30 {
+            self.nav.set_box_active(mechanism.id, mechanism.active && mechanism.state.switched == 0);
+        }
         if mechanism.kind == 23 && let Some(pass) = mechanism.state.floor_passable {
             self.nav.set_box_active(mechanism.id, mechanism.active && !pass);
         }
@@ -816,9 +827,7 @@ impl ScnScene {
     }
 
     pub fn set_mechanism_active(&self, id: u16, active: bool) {
-        // Type 30 is a separate blocker behind the animated stones. SCE
-        // 85 releases it after the plate's script has moved the scenery.
-        if self.nav.native && self.scn_file.nodes.iter().any(|n| n.index == id && matches!(n.node_type, 13 | 30)) {
+        if self.nav.native && self.scn_file.nodes.iter().any(|n| n.index == id && n.node_type == 13) {
             self.nav.set_box_active(id, active);
             if let Some(entity) = self.get_root_object(i32::from(id)) {
                 entity.set_visible(active);
@@ -1070,7 +1079,7 @@ impl ScnScene {
         for obj in mechanisms.iter().filter(|m| {
             // Opened chests still win selection. 425f40 rejects their
             // interaction without falling through to the next object.
-            matches!(m.kind, 23 | 24 | 26 | 41)
+            matches!(m.kind, 11 | 23 | 24 | 26 | 41)
                 && m.accepts_f
                 && m.active
                 && !m.pickup_claimed()
@@ -1171,7 +1180,7 @@ impl ScnScene {
                     usize::from(mechanism.layer)
                 };
                 if selected.is_some_and(|id| id != mechanism.id)
-                    || !(matches!(mechanism.kind, 5 | 23 | 24 | 26 | 29 | 41)
+                    || !(matches!(mechanism.kind, 5 | 11 | 23 | 24 | 26 | 29 | 41)
                         || mechanism.can_interact_with_gate())
                     || target_layer != layer
                 {
@@ -1185,7 +1194,7 @@ impl ScnScene {
                     entity.transform().borrow().position()
                 });
                 let distance = Vec3::sub(position, &anchor).norm2();
-                if native_f && (matches!(mechanism.kind, 23 | 24 | 26 | 41)
+                if native_f && (matches!(mechanism.kind, 11 | 23 | 24 | 26 | 41)
                     || (selected.is_none() && choice.is_some()))
                 {
                     return (choice == Some(mechanism.id)).then_some((mechanism, distance));
@@ -1207,6 +1216,10 @@ impl ScnScene {
         }).collect();
         for index in order {
             let mechanism = &mut *candidates[index].0;
+            if mechanism.kind == 11 {
+                self.begin_crate_push(mechanism, *position);
+                return Some(None);
+            }
             if mechanism.kind == 31 {
                 if mechanism.activate(true) == Activation::Started {
                     self.apply_mechanism_pose(mechanism, false);
@@ -1495,6 +1508,23 @@ impl ScnScene {
         for index in 0..count {
             let mut objects = self.mechanisms.borrow_mut();
             let mechanism = &mut objects[index];
+            if mechanism.kind == 11 {
+                if mechanism.active && mechanism.action_locked()
+                    && self.advance_crate(mechanism, delta_sec.max(0.))
+                {
+                    if let Some(pid) = mechanism.crate_proc() {
+                        procs.push(pid);
+                    }
+                    if mechanism.mode() == 2 {
+                        let (id, state) = (mechanism.id, mechanism.state.switched);
+                        self.link_crate_gates(&mut objects, id, state);
+                    }
+                }
+                continue;
+            }
+            if mechanism.kind == 30 && mechanism.state.native.as_ref().is_none_or(|n| n.movement.is_none()) {
+                continue;
+            }
             if mechanism.kind == 17 {
                 // SCE 90 advances through advance_object_motion.
                 continue;
@@ -2767,7 +2797,9 @@ impl ScnScene {
     }
 
     pub(crate) fn allows_saving(&self, layer: usize, position: Vec3) -> bool {
-        !self.flying_rocks.active() && !self.flytraps.active() && (self.scene_type() != 2
+        !self.flying_rocks.active() && !self.flytraps.active()
+            && !self.mechanisms.borrow().iter().any(|m| m.kind == 11 && m.action_locked())
+            && (self.scene_type() != 2
             || self.save_points(layer).any(|point| Self::within_save_point(position, point)))
     }
 
@@ -4010,7 +4042,7 @@ impl ScnScene {
                     sce_proc_id: obj.sce_proc_id,
                 })
             }
-            ScnNodeTypes::ITEM_TRIGGER3 if self.asset_mgr.game() == crate::GameType::PAL3 => {}
+            ScnNodeTypes::ITEM_TRIGGER2 | ScnNodeTypes::ITEM_TRIGGER3 if self.nav.native => {}
             ScnNodeTypes::ITEM_TRIGGER
             | ScnNodeTypes::ITEM_TRIGGER2
             | ScnNodeTypes::ITEM_TRIGGER3 => {
@@ -4050,6 +4082,11 @@ impl ScnScene {
                 obj.rendered_pitch().to_radians(),
             );
             cvd_entity::configure_scene_playback(p, obj.node_type, obj.ladder_nav_coord1.1);
+            if self.nav.native && obj.node_type == 11
+                && let Some(m) = self.mechanisms.borrow().iter().find(|m| m.id == obj.index)
+            {
+                self.apply_crate_pose(m, p);
+            }
             if self.nav.native && obj.node_type == ScnNodeTypes::FLYTRAP {
                 self.flytraps.present.set(true);
                 p.set_visible(obj.active != 0);
@@ -4289,6 +4326,7 @@ pub struct Nav {
     // A removed container must not unblock a cell occupied by another box.
     box_cells: RefCell<BTreeMap<(usize, i32, i32), Vec<u16>>>,
     hidden_boxes: RefCell<HashSet<u16>>,
+    crate_tops: RefCell<BTreeMap<(usize, i32, i32), Vec<(u16, f32)>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -4522,6 +4560,7 @@ impl Nav {
             flowers: RefCell::default(),
             box_cells: RefCell::default(),
             hidden_boxes: RefCell::default(),
+            crate_tops: RefCell::default(),
         }
     }
 
@@ -4560,6 +4599,20 @@ impl Nav {
     }
 
     fn get_except(
+        &self,
+        layer: usize,
+        nav_coord_x: i32,
+        nav_coord_z: i32,
+        ignore: Option<u16>,
+    ) -> Option<NavMapPoint> {
+        let mut point = self.support(layer, nav_coord_x, nav_coord_z, ignore)?;
+        if self.native && self.blocked_by_box(layer, nav_coord_x, nav_coord_z, ignore) {
+            point.distance_to_border = 0;
+        }
+        Some(point)
+    }
+
+    fn support(
         &self,
         layer: usize,
         nav_coord_x: i32,
@@ -4607,8 +4660,12 @@ impl Nav {
                     };
                 }
                 self.apply_flower_floor(layer, nav_coord_x, nav_coord_z, &mut point);
-                if self.blocked_by_box(layer, nav_coord_x, nav_coord_z, ignore) {
-                    point.distance_to_border = 0;
+                if let Some(entries) = self.crate_tops.borrow().get(&(layer, nav_coord_x, nav_coord_z))
+                    && let Some(&(_, height)) = entries.iter().filter(|(id, _)| Some(*id) != ignore)
+                        .max_by_key(|(id, _)| id)
+                {
+                    point.distance_to_border = point.distance_to_border.max(2);
+                    point.height = height;
                 }
             }
             Some(point)
