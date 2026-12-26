@@ -501,3 +501,11 @@ Windows 选定测试共 1,212 次通过，套件包含重复项。常规库 1140
 1. 备份 `ux0:/data/yaobow-beta/OpenPAL3/Save/`，保留可回退的旧版和对应存档。加载同一九龙坡存档，到梯顶按 ○，中途再按一次，落地后立刻走开。反向上梯，查看动作、贴梯位置及镜头。若有旧卡点存档，保留副本验证读档。
 2. SELECT 打开光标，用右摇杆小推、满推、松杆、折返，再点 NPC、拖动和触屏接管。观察光标与点击落点。
 3. 依次打三怪和四怪，检查地表、树叶、角色边缘、淡出、伤害、结算及回图。对照 `prepare_ms`、`peak_ms`、`peak_phase`、`render_present` 和新增分项。退出重开前取回 `ux0:/data/pal3-vita-beta.log`。以上均待真机。
+
+### Beta 68 的 GitHub Actions 构建
+
+[首次自动构建](https://github.com/fwffwj-sudo/OpenPAL3-Vita/actions/runs/51941659284)由 `vita-pal3-beta` 推送 `6de2ad9a` 触发。验收时下载 Artifacts 压缩包，解压后在该目录运行 `sha256sum -c SHA256SUMS.txt`，再比对 `build-manifest.json` 的提交和包体信息。只含文档变更的后续推送未重复构建。
+
+- Ubuntu 24.04、Rust nightly-2026-12-02、VitaSDK 2026-08-25、FFmpeg 7.1.1。下载后复核 ZIP 摘要、锁定子模块、Git 中的 Cargo.lock、四份补丁和包体哈希均与本次构建记录一致。包内仅有程序和 SFO，标题 ID `PAL3V0002`，版本 `00.68`。
+- `OpenPAL3-Vita-beta-68-ci-6de2ad9a.vpk` 共 16,332,643 字节，SHA-256 `71ba9c5ae02b8679a1628bcb82cad9ac3a164a177af6744cd6c5efe4865b65ef`。本机复核副本在 `target/github-actions/51941659284/`。公开发布包仍为上文的 Windows 构建，两者各用随包提供的校验文件。
+- 本地检查脚本接受 Beta 64 和 68 的原包，并拒绝多余文件、缺少程序、空程序、程序内容不符和版本号不符的样本。CI 有 FFmpeg 枚举宽度及 binrw 未来兼容性警告。此轮仅验证构建与封包，未验证掌机运行。
