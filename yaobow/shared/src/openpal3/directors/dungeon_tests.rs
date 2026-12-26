@@ -559,3 +559,36 @@ fn shipped_binhua_pre_fix_save_after_finding_xuejian_can_leave() {
         assert_eq!(scene.nav().cell_at(0, &route.director.controlled_role_position().unwrap()), Some((42, 207)));
     });
 }
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
+fn shipped_deyang_vendor_script_and_legacy_save_return_to_the_street() {
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let mut seed = PersistentState::new(slot.app().into());
+        seed.set_scene_name("Q06".into(), "q06".into());
+        seed.set_global(i16::MIN, 40102);
+        // End of Q06/1002+50 on the previous build. Both choices use
+        // this approach to the vendor before the question appears.
+        let old = Vec3::new(82.00049, 88.61598, -1399.1721);
+        seed.set_position(old);
+        seed.try_save(1).unwrap();
+        let route = Route::load_with_audio(
+            slot.app(), assets, ui, "wg005", Default::default(), Entrances::default(),
+        );
+        let comp = route.manager.scn_scene().unwrap();
+        let scene = comp.inner::<ScnScene>();
+        assert_eq!(scene.nav().cell_at(0, &old), Some((224, 38)));
+        assert_eq!(scene.get_distance_to_border_by_scene_coord(0, &old), 0.);
+        let p = route.director.controlled_role_position().unwrap();
+        assert_eq!(scene.nav().cell_at(0, &p), Some((223, 38)));
+        assert_eq!(Vec3::sub(&scene.player_walk_target(0, 225., 39.), &p).norm(), 0.);
+        assert!(scene.restore_script_landing(0, Vec3::new(old.x, old.y + 1., old.z)).is_none());
+        assert!(scene.restore_script_landing(0, p).is_none());
+        route.step_toward(-1., 0., 12.);
+        let now = route.director.controlled_role_position().unwrap();
+        assert_eq!(scene.nav().cell_at(0, &now), Some((222, 38)));
+        assert_eq!(route.director.sce_vm().global_state().persistent_state().get_global(i16::MIN),
+            Some(40102));
+    });
+}

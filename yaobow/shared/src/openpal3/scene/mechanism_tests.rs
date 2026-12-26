@@ -6707,6 +6707,26 @@ fn player_script_placement_only_corrects_blocked_native_neighbours() {
 }
 
 #[test]
+fn vendor_walk_requires_an_unambiguous_low_edge_and_a_single_open_side() {
+    let target = |middle, right, height| {
+        let mut nav = gate_nav();
+        nav.maps[0].max_coord.x = 48.;
+        nav.maps[0].map[0][0].distance_to_border = 2;
+        nav.maps[0].map[0][0].height = height;
+        nav.maps[0].map[0][1].distance_to_border = middle;
+        nav.maps[0].map[0][2].distance_to_border = right;
+        let scene = scene_with_nav(vec![], "Q06", nav, crate::GameType::PAL3);
+        assert_eq!(scene.player_script_position(0, 1., 0.).x, 12.);
+        scene.player_walk_target(0, 1., 0.).x
+    };
+    assert_eq!(target(1, 0, 0.), 6.);
+    assert_eq!(target(1, 2, 0.), 12.);
+    assert_eq!(target(0, 0, 0.), 12.);
+    assert_eq!(target(0x201, 0, 0.), 12.);
+    assert_eq!(target(1, 0, 46.), 12.);
+}
+
+#[test]
 fn mechanism_gate_restores_easing_then_opens_only_m09_group_two_and_fires_link_once() {
     let mut gate = node(33, 31, 15);
     gate.ladder_nav_coord1.0 = -2;

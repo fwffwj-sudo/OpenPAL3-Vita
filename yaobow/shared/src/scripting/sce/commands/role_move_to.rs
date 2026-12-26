@@ -46,7 +46,7 @@ impl SceCommand for SceCommandRoleMoveTo {
             let scn = scene_manager.scn_scene().unwrap();
             let s = scn.inner::<crate::openpal3::scene::ScnScene>();
             if self.role_id == -1 || self.role_id == state.global_state().role_controlled() {
-                s.player_script_position(nav_layer, self.nav_x, self.nav_z)
+                s.player_walk_target(nav_layer, self.nav_x, self.nav_z)
             } else {
                 s.nav_coord_to_scene_coord(nav_layer, self.nav_x, self.nav_z)
             }

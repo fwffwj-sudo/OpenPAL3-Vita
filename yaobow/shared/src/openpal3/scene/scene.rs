@@ -3631,9 +3631,48 @@ impl ScnScene {
         Vec3::new(origin.x + (x + 0.5) * 12., pos.y, origin.z + (z + 0.5) * 12.)
     }
 
-    // A save immediately after Q02/1003 can contain the uncorrected end
-    // of RolePathTo(41,207). Only recover exact script endpoints, including
-    // height. Never search neighbouring ground or change floors.
+    // Q06/1002 walks up to the vendor. The authored (225,39) AND its
+    // projected (224,38) are clearance-one edges. Only the street to the
+    // west is open. Do not extend this fallback to RoleSetPos, wall cells,
+    // switch groups, temporary barriers or ambiguous sides of a wall.
+    pub(crate) fn player_walk_target(&self, layer: usize, x: f32, z: f32) -> Vec3 {
+        let pos = self.player_script_position(layer, x, z);
+        if !self.nav.native || x.fract() != 0. || z.fract() != 0.
+            || !self.nav.point_at(layer, &pos).is_some_and(|p| p.distance_to_border == 0)
+        {
+            return pos;
+        }
+        let Some((u, v)) = self.nav.cell_at(layer, &pos) else { return pos };
+        let map = &self.nav.nav_file.maps[layer].map;
+        let edge = |a: i32, b: i32| {
+            map.get(b as usize).and_then(|row| row.get(a as usize))
+                .is_some_and(|p| p.distance_to_border == 1)
+        };
+        if u.abs_diff(x as i32) > 1 || v.abs_diff(z as i32) > 1
+            || !edge(u, v) || !edge(x as i32, z as i32)
+            || self.test_nav_trigger(layer, &pos).is_some() || self.test_nav_layer_trigger(layer, &pos)
+        {
+            return pos;
+        }
+        let mut exits = [(u - 1, v), (u + 1, v), (u, v - 1), (u, v + 1)]
+            .into_iter().filter_map(|cell| self.walk_cell_center(layer, cell));
+        let Some(stand) = exits.next() else { return pos };
+        let torso = Vec3::new(0., 24., 0.);
+        if exits.next().is_some() || (stand.y - pos.y).abs() > 45.
+            || self.test_nav_trigger(layer, &stand).is_some()
+            || self.test_nav_layer_trigger(layer, &stand)
+            || self.pressure_plate_at(layer, &stand).is_some()
+            || self.walk_gates(layer).iter().any(|gate| gate.blocks_walk(
+                &Vec3::add(&pos, &torso), &Vec3::add(&stand, &torso),
+            ))
+        {
+            return pos;
+        }
+        stand
+    }
+
+    // A save immediately after Q02/1003 or Q06/1002 can contain the
+    // uncorrected RolePathTo endpoint. Require the exact XYZ on this layer.
     pub(crate) fn restore_script_landing(&self, layer: usize, pos: Vec3) -> Option<Vec3> {
         if !self.nav.native || self.nav.point_at(layer, &pos)?.distance_to_border != 0 {
             return None;
@@ -3644,7 +3683,7 @@ impl ScnScene {
         if Vec3::sub(&pos, &original).norm2() > 0.0001 {
             return None;
         }
-        let corrected = self.player_script_position(layer, x, z);
+        let corrected = self.player_walk_target(layer, x, z);
         let torso = Vec3::new(0., 24., 0.);
         if self.nav.point_at(layer, &corrected)?.distance_to_border == 0
             || self.walk_gates(layer).iter().any(|gate| gate.blocks_walk(
