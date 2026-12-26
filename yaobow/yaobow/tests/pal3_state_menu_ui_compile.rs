@@ -755,6 +755,23 @@ fn system_menu_keeps_slider_capture_and_requires_confirmation_to_return_to_menu(
             if *texture_com_id == sprite_id(&format!("ui/GameMainUI/Communal/StpCtl/Un{name}.tga"))
         )), "should reach {name} and skip locked tabs");
     }
+    // Lineup: select a slot, move, enable auto and magic, then leave.
+    for _ in 0..4 {
+        tap(Key::GamePadR);
+    }
+    tap(Key::GamePadEast);
+    tap(Key::GamePadDPadRight);
+    tap(Key::GamePadEast);
+    assert_eq!(service.formation_slot(0), 4);
+    tap(Key::GamePadDPadUp);
+    tap(Key::GamePadEast);
+    assert!(service.lineup_tactic(0, 5));
+    tap(Key::GamePadDPadUp);
+    tap(Key::GamePadEast);
+    assert!(service.lineup_tactic(0, 3));
+    assert_eq!(tap(Key::GamePadSouth), Data::Int(0));
+    tap(Key::GamePadR);
+    tap(Key::GamePadR);
     tap(Key::GamePadL);
     tap(Key::GamePadNorth);
     tap(Key::GamePadR); // A modal must keep ownership of the shoulder buttons.
@@ -1536,6 +1553,64 @@ fn native_inventory_second_click_targets_reuses_and_cancels_without_consuming_in
 }
 
 #[test]
+fn party_overview_keeps_live_values_and_names_without_atlas_pages() {
+    use shared::openpal3::ui_atlas::{AtlasManifest, Pal3UiAtlas};
+    let host = ScriptHost::new();
+    host.set_script_assets(install_script_assets());
+    host.load_source(
+        r#"
+        import radiance;
+        import shared.openpal3;
+        import yaobow.openpal3.state_menu;
+        pub fn frame(ui: &radiance.IUiHost, atlas: &openpal3.IPal3UiAtlas,
+            game: &openpal3.IPal3MenuState) -> bool {
+            let menu = state_menu.make_menu();
+            menu.paint(ui, atlas, game, 0.0, 0.0, false, false, false)
+        }
+        "#,
+    )
+    .unwrap();
+    let (recorder, ui) = RecordingUiHost::create();
+    recorder.set_display_size(960, 544);
+    let state = Rc::new(RefCell::new(PersistentState::new("missing-art".into())));
+    let service = Pal3MenuState::create(state, Some(Rc::new(menu_data())));
+    let atlas = Pal3UiAtlas::create(
+        ComRc::from_object(TestSprites::default()),
+        b"",
+        AtlasManifest::Tli,
+    );
+    let inputs = vec![
+        host.foreign_box("radiance.comdef.IUiHost", host.intern(ui))
+            .unwrap(),
+        host.foreign_box("shared.openpal3.comdef.IPal3UiAtlas", host.intern(atlas))
+            .unwrap(),
+        host.foreign_box(
+            "shared.openpal3.comdef.IPal3MenuState",
+            host.intern(service),
+        )
+        .unwrap(),
+    ];
+    assert_eq!(
+        host.call_returning_data("frame", inputs).unwrap(),
+        Data::Int(1)
+    );
+    let calls = recorder.calls.borrow();
+    for text in ["景天", "88/88", "经验值"] {
+        assert!(
+            calls
+                .iter()
+                .any(|call| matches!(call,UiCall::TextAt{s,..} if s==text)),
+            "{text}"
+        );
+    }
+    assert!(
+        !calls
+            .iter()
+            .any(|call| matches!(call, UiCall::ImageRect { .. }))
+    );
+}
+
+#[test]
 fn menu_renders_live_party_and_release_latched_inventory_equipment_navigation() {
     let host = ScriptHost::new();
     host.set_script_assets(install_script_assets());
@@ -1622,7 +1697,60 @@ fn menu_renders_live_party_and_release_latched_inventory_equipment_navigation() 
     assert_eq!(frame(0.0, 0.0, false, false, false), Data::Int(1));
     assert!(has_text("12/88"));
     assert!(has_text("321"));
-    assert!(has_text("升级所需经验值\n100"));
+    assert!(has_text("升级所需经验值") && has_text("100"));
+    assert!(has_text("一") && has_text("级"));
+    assert!(
+        !has_text("景天"),
+        "hover must not paint the capability popup"
+    );
+    let has_art = |file: &str| {
+        let id = sprite_id(&format!("ui/GameMainUI/{file}.tga"));
+        recorder.calls.borrow().iter().any(|call| {
+            matches!(call,
+            UiCall::ImageRect { texture_com_id, .. } if *texture_com_id == id)
+        })
+    };
+    assert!(has_art("State/Portrait0") && has_art("State/Portrait1"));
+    assert!(has_art("State/NoBodyFrame") && !has_art("State/Portrait2"));
+    assert!(has_art("Communal/RoleHead00") && has_art("Communal/jt_name"));
+    assert!(has_art("Communal/StpCtl/effect"));
+    let hp = sprite_id("ui/GameMainUI/Communal/J_BarProgress.tga");
+    let fraction = 12.0_f32 / 88.0;
+    assert!(
+        recorder.calls.borrow().iter().any(|call| matches!(call,
+            UiCall::ImageRect { texture_com_id, x0, x1, y0, y1, u0, u1, .. }
+                if *texture_com_id == hp && (*x1, *y0, *y1) == (1098.5, 86., 92.)
+                && (*x0 - (1098.5 - 80. * fraction)).abs() < 0.001
+                && (*u0 - (0.75 - 0.625 * fraction)).abs() < 0.001 && *u1 == 0.75
+        )),
+        "the fill and texture crop must keep their right edge"
+    );
+    assert!(recorder.calls.borrow().iter().any(|call| matches!(call,
+        UiCall::TextAt { s, y, size: Some(size), .. }
+            if s == "12/88" && y + size <= 86.
+    )));
+    frame(460., 210., false, false, false);
+    assert!(!has_text("景天"));
+    frame(460., 210., true, false, true);
+    assert!(has_text("景天"));
+    frame(460., 210., false, true, false);
+    assert!(!has_text("景天"));
+    frame(933., 570., false, false, false);
+    assert!(!has_text("尚未开启") && has_art("Communal/StpCtl/NoSword"));
+    for role in [2, 3, 4] {
+        state.borrow_mut().party_mut().set_in_team(role, true);
+    }
+    frame(1050., 529., true, false, true);
+    frame(1050., 529., false, true, false);
+    frame(0., 0., false, false, false);
+    assert!(has_art("State/Portrait4") && has_art("Communal/cq_name"));
+    assert!(!has_art("State/Portrait0") && !has_art("Communal/jt_name"));
+    assert!(has_art("System/pgup0") && !has_text("切换队员"));
+    for role in [2, 3, 4] {
+        state.borrow_mut().party_mut().set_in_team(role, false);
+    }
+    frame(0., 0., false, false, false);
+    assert!(has_art("State/Portrait0") && !has_art("State/Portrait4"));
     assert!(!has_text("206/206"), "inactive Longkui must not appear");
     for (tile, bounds) in [
         ("Frame_Line", (1184., 44., 1200., 570.)),
@@ -1692,20 +1820,74 @@ fn menu_renders_live_party_and_release_latched_inventory_equipment_navigation() 
         frame(x, y, false, true, false);
     };
     click(840., 570.);
-    click(540., 60.);
-    assert!(has_text("阵心 6"));
-    assert!(has_text("当前阵位 3"));
-    frame(740., 308., true, false, true);
+    click(477., 52.);
+    assert!(!has_text("阵心 6") && !has_text("当前阵位 3"));
+    let has_lineup = |art: &str| {
+        recorder.calls.borrow().iter().any(|call| {
+            matches!(call,
+            UiCall::ImageRect { texture_com_id, .. }
+                if *texture_com_id == sprite_id(&format!("ui/GameMainUI/Lineup/{art}.tga")))
+        })
+    };
+    for name in [
+        "Frame",
+        "Zhenlie",
+        "RoleFrame",
+        "PlankUp",
+        "PlankDw",
+        "Lineup00",
+        "Lineup30",
+        "Lineup10",
+        "Lineup20",
+        "Lineup40",
+        "Lineup50",
+    ] {
+        assert!(has_lineup(name), "{name}");
+    }
+    frame(736., 326., true, false, true);
     assert_eq!(state.borrow().party().formation_slot(0), Some(3));
-    frame(960., 308., false, true, false);
+    frame(960., 326., false, true, false);
     assert_eq!(state.borrow().party().formation_slot(0), Some(3));
-    click(740., 308.);
-    assert!(has_text("当前阵位 6"));
+    click(736., 326.);
     assert_eq!(state.borrow().party().formation_slot(0), Some(6));
-    click(620., 60.);
-    click(740., 308.);
+    click(560., 52.);
+    click(736., 326.);
     assert_eq!(state.borrow().party().formation_slot(1), Some(6));
     assert_eq!(state.borrow().party().formation_slot(0), Some(1));
+    let flags = || state.borrow().party().formation_flags(0).unwrap();
+    let manual = flags();
+    for (x, y) in [
+        (1075., 96.),
+        (1147., 96.),
+        (1075., 122.),
+        (1147., 122.),
+        (1075., 148.),
+    ] {
+        click(x, y);
+        assert_eq!(flags(), manual);
+    }
+    frame(1147., 148., true, false, true);
+    frame(1075., 148., false, true, false);
+    assert_eq!(flags(), manual);
+    click(1147., 148.);
+    assert_eq!(flags(), [true, true, false, false, false, true]);
+    click(1147., 96.);
+    assert_eq!(flags(), [true, true, false, false, true, true]);
+    click(1075., 122.);
+    assert_eq!(flags(), [true, true, false, true, true, true]);
+    click(1147., 122.);
+    click(1075., 148.);
+    assert_eq!(flags(), [true, true, true, true, true, false]);
+    frame(0., 0., false, false, false);
+    for name in [
+        "Lineup01", "Lineup31", "Lineup11", "Lineup21", "Lineup41", "Lineup51",
+    ] {
+        assert!(has_lineup(name), "{name}");
+    }
+    click(1075., 148.);
+    click(1075., 96.);
+    assert_eq!(flags(), manual);
+    assert_eq!(state.borrow().party().formation_flags(1), Some(manual));
     frame(1100.0, 570.0, true, false, true);
     frame(1100.0, 570.0, false, true, false);
     frame(0.0, 0.0, false, false, false);
@@ -1733,7 +1915,7 @@ fn menu_renders_live_party_and_release_latched_inventory_equipment_navigation() 
     let unchanged = serde_json::to_value(&*state.borrow()).unwrap();
     for (tab, art, x, y, selected_art) in [
         (3, "Magic/ListFrame.tga", 692., 144., "Magic/Shui2.tga"),
-        (4, "Lineup/Head00.tga", 546., 40., "Lineup/Head01.tga"),
+        (4, "Lineup/Jingtian_lead.tga", 560., 52., "Lineup/Head11.tga"),
         (
             5,
             "Sword/SwordFrame.tga",

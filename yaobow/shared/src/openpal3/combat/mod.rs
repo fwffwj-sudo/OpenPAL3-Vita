@@ -61,6 +61,14 @@ pub(crate) mod trial;
 pub mod ui;
 mod weapons;
 
+// Field lineup uses the same checkboxes and world ordering as the battle editor.
+pub(crate) fn toggle_lineup(flags: [u8; 6], option: i32) -> Option<[u8; 6]> {
+    use tactics::{TacticOption::*, Tactics, TacticsMenu};
+    let key = *[Attack, Item, Skill, Magic, Aggressive, Automatic].get(option as usize)?;
+    let mut menu = TacticsMenu::new(Tactics::from_world(flags));
+    menu.toggle(key).then(|| menu.confirm().0.to_world())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CombatRng {
     state: u32,

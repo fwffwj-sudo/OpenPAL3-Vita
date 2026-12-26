@@ -42,6 +42,7 @@ pub struct Pal3MenuState {
     save_allowed: Cell<bool>,
     audio_mix: Arc<Pal3AudioMix>,
     audio_persistence: AudioPersistence,
+    lineup: RefCell<Option<super::menu_lineup::Lineup>>,
     preview: RefCell<Option<super::menu_preview::MenuPreview>>,
     #[cfg(target_os = "vita")]
     equipment_preview: RefCell<Option<super::menu_equipment_preview::EquipmentPreview>>,
@@ -156,6 +157,7 @@ impl Pal3MenuState {
             save_allowed: Cell::new(false),
             audio_mix,
             audio_persistence,
+            lineup: RefCell::new(None),
             preview: RefCell::new(None),
             #[cfg(target_os = "vita")]
             equipment_preview: RefCell::new(None),
@@ -269,6 +271,20 @@ impl Pal3MenuState {
         self.load_failed.set(true);
     }
 
+    pub fn install_lineup_preview(
+        &self,
+        vfs: Rc<mini_fs::MiniFs>,
+        uploader: radiance_scripting::services::sprite::SpriteUploader,
+    ) {
+        *self.lineup.borrow_mut() = Some(super::menu_lineup::Lineup::new(vfs, uploader));
+    }
+
+    pub fn update_lineup_preview(&self, open: bool) {
+        if let Some(lineup) = self.lineup.borrow_mut().as_mut() {
+            lineup.update(open);
+        }
+    }
+
     pub(crate) fn install_preview(&self, preview: super::menu_preview::MenuPreview) {
         *self.preview.borrow_mut() = Some(preview);
     }
@@ -307,6 +323,7 @@ impl Pal3MenuState {
             self.forge_cancel();
             self.effects.borrow_mut().clear();
         }
+        self.update_lineup_preview(open);
         if let Some(preview) = self.preview.borrow_mut().as_mut() {
             preview.render(open, engine);
         }
@@ -346,6 +363,29 @@ impl Pal3MenuState {
 }
 
 impl IPal3MenuStateImpl for Pal3MenuState {
+    fn lineup_tactic(&self, role: i32, option: i32) -> bool {
+        let state = self.state.borrow();
+        // UI order is attack, item, skill, magic, aggressive, automatic.
+        let Some(&index) = [1, 4, 3, 2, 5, 0].get(option as usize) else {
+            return false;
+        };
+        state.party().contains(role) && state.stats().battle_tactics(role as usize)[index] != 0
+    }
+
+    fn toggle_lineup_tactic(&self, role: i32, option: i32) -> bool {
+        let mut state = self.state.borrow_mut();
+        if !state.party().contains(role) {
+            return false;
+        }
+        let current = state.stats().battle_tactics(role as usize);
+        let Some(flags) = super::combat::toggle_lineup(current, option) else {
+            return false;
+        };
+        state.stats_mut().set_battle_tactics(role as usize, flags);
+        state.party_mut().set_formation_flags(role, flags.map(|f| f != 0));
+        true
+    }
+
     fn formation_slot(&self, role: i32) -> i32 {
         let state = self.state.borrow();
         let party = state.party();
@@ -389,6 +429,11 @@ impl IPal3MenuStateImpl for Pal3MenuState {
     }
 
     fn native_page_preview_texture(&self, page: i32) -> i32 {
+        if page == 4 {
+            return self.lineup.borrow().as_ref().map_or(0, |lineup| {
+                lineup.request(self.state.borrow().party())
+            });
+        }
         self.preview
             .borrow()
             .as_ref()
@@ -1151,6 +1196,22 @@ mod tests {
             .join("../../target/test-data")
             .join(format!("pal3-audio-{name}-{}-{id}", std::process::id()))
             .join("yaobow.toml")
+    }
+
+    #[test]
+    fn lineup_uses_settled_battle_tactics_even_if_legacy_flags_differ() {
+        let state = Rc::new(RefCell::new(PersistentState::new("test".into())));
+        let ui = Pal3MenuState::create(state.clone(), Some(Rc::new(test_data())));
+        assert!(!ui.toggle_lineup_tactic(1, 5));
+        assert!(!ui.toggle_lineup_tactic(0, -1));
+        assert!(!ui.toggle_lineup_tactic(0, 6));
+        assert!(!ui.toggle_lineup_tactic(0, 1));
+        state.borrow_mut().stats_mut().set_battle_tactics(0, [1, 1, 1, 0, 0, 1]);
+        assert!(ui.lineup_tactic(0, 3) && ui.lineup_tactic(0, 5));
+        assert!(ui.toggle_lineup_tactic(0, 1));
+        assert_eq!(state.borrow().stats().battle_tactics(0), [1, 1, 1, 0, 1, 1]);
+        assert!(ui.toggle_lineup_tactic(0, 0));
+        assert_eq!(state.borrow().stats().battle_tactics(0), [0, 0, 0, 0, 0, 1]);
     }
 
     #[test]

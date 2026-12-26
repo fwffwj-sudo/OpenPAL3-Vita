@@ -84,6 +84,9 @@ pub struct PresentationHostStep {
 }
 
 #[cfg(test)]
+pub(super) mod lineup_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::openpal3::{
@@ -2430,6 +2433,9 @@ impl BattlePresentationHost {
             levels,
             cancel_pressed || !self.entry_finished || self.ending.is_some() || ui.io().want_text_input,
         );
+        if !self.ui.in_formation() {
+            self.arena.hide_lineup();
+        }
     }
 
     pub fn command_ui(&self) -> &BattleUi {
@@ -2478,6 +2484,7 @@ impl BattlePresentationHost {
     }
 
     pub fn cancel_selection(&mut self) {
+        self.arena.hide_lineup();
         self.ui.cancel();
     }
 
@@ -2518,7 +2525,7 @@ impl BattlePresentationHost {
         }
         let id = self.commands.queue_party_spell(source, spell, rank, targets)?;
         self.queued[source] = Some(id);
-        self.ui.cancel();
+        self.cancel_selection();
         Ok(())
     }
 
@@ -2533,7 +2540,7 @@ impl BattlePresentationHost {
         }
         let id = self.commands.queue_party_item(source, item, target)?;
         self.queued[source] = Some(id);
-        self.ui.cancel();
+        self.cancel_selection();
         Ok(())
     }
 
@@ -2548,7 +2555,8 @@ impl BattlePresentationHost {
         escape_supported: bool,
         pad: &super::trial::TrialInput,
     ) {
-        if self.trial_item_source().is_none()
+        if !self.trial_assets.as_ref().is_some_and(|a| a.ui_art().is_some())
+            && self.trial_item_source().is_none()
             && self.trial_party_action_source().is_none()
             && let Some((data, _)) = &self.trial_casting
             && (self.casts.iter().any(Option::is_some)
@@ -2617,7 +2625,7 @@ impl BattlePresentationHost {
             || self.round_limit_reached
             || !self.arena.scene.is_active()
         {
-            self.ui.cancel();
+            self.cancel_selection();
             return;
         }
         let guard_supported = self
@@ -2625,7 +2633,6 @@ impl BattlePresentationHost {
             .selected_source()
             .is_some_and(|source| self.guard_supported(source));
         let formation_supported = !self.party_action_in_progress();
-        self.ui.target_markers(ui, &self.commands, &self.arena, names);
         let movement = self.ui.draw_with_actor_idle(
             ui,
             &self.commands,
@@ -2639,6 +2646,19 @@ impl BattlePresentationHost {
             formation_supported,
             pad,
         );
+        if self.ui.in_formation() {
+            if let Some(assets) = &self.trial_assets {
+                self.arena.show_lineup(assets);
+            }
+        } else {
+            self.arena.hide_lineup();
+        }
+        if recovery && !self.ui.in_formation() {
+            let acting = (0..ACTOR_SLOTS).find(|&slot| {
+                self.melees[slot].is_some() || self.casts[slot].is_some() || self.guards[slot].is_some()
+            });
+            self.ui.target_markers(ui, &self.commands, &self.arena, acting, pad);
+        }
         if let Some((source, slot, to)) = movement
             && self.commands.move_party_member(source, slot, to)
         {
@@ -2814,7 +2834,7 @@ impl BattlePresentationHost {
         if terminal.phase() == TerminalPhase::Victory {
             self.guard_idle_playback = [None; ACTOR_SLOTS];
         }
-        self.ui.cancel();
+        self.cancel_selection();
         // 0x4db940 changes mode without setting the 0x4db910 pause
         // byte. Keep a pre-existing round-limit pause, if present.
         self.commands.set_active(false);
@@ -3258,7 +3278,7 @@ impl BattlePresentationHost {
             .map_err(|e| anyhow::anyhow!("Cannot advance cast effect managers: {e:?}"))?;
         self.apply_actor_tracks()?;
         if !self.entry_finished {
-            self.ui.cancel();
+            self.cancel_selection();
             self.entry_finished = self
                 .entry
                 .update_camera(&mut self.arena.scene.camera_mut(), now)?;
@@ -3489,7 +3509,7 @@ impl BattlePresentationHost {
                 },
             ) {
                 self.turns_allowed = false;
-                self.ui.cancel();
+                self.cancel_selection();
                 // 0x4f7910 sets phase 5 or 7 without 0x4db910. Only the
                 // separate phase-4 escape path freezes the clock here.
                 // 0x4f8af0 only cancels the party. Later enemy packets
@@ -3831,7 +3851,7 @@ impl BattlePresentationHost {
                 {
                     // 0x4dc560 schedules closing a stale targeting menu
                     // without consuming a ready actor's turn.
-                    self.ui.cancel();
+                    self.cancel_selection();
                     self.arena.sync_party_formation(formation);
                 }
                 self.apply_death_presentations()?;

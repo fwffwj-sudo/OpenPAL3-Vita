@@ -52,13 +52,17 @@ pub(super) fn rest_yaw(slot: usize) -> f32 {
 }
 
 /// Native 0x509540 chooses fixed battle bodies, independently of adventure models.
-pub(super) fn party_battle_model(slot: usize) -> Option<&'static str> {
+pub(crate) fn party_battle_model(slot: usize) -> Option<&'static str> {
     ["101", "104", "106", "107", "102"].get(slot).copied()
 }
+
+mod lineup;
 
 pub struct ArenaConfig {
     mappings: SceneNames,
     positions: [Vec3; ACTOR_SLOTS],
+    radius: f32,
+    roll: f32,
     party_center: Vec3,
 }
 
@@ -112,11 +116,17 @@ impl ArenaConfig {
         for (index, position) in positions.iter_mut().enumerate() {
             *position = point("RolePos", &format!("Role{index}-"))?;
         }
+        let lineup_value = |key: &str| {
+            ini.section(Some("FiveLineup"))?.get(key)?.split(';').next()?.trim()
+                .parse::<f32>().ok().filter(|x| x.is_finite())
+        };
         // Native 0x5118e8 swaps formation entries 3 and 4, not actor identities.
         positions.swap(2, 3);
         Ok(Self {
             mappings: SceneNames::parse(mapping),
             positions,
+            radius: lineup_value("radius").filter(|r| *r > 0.).unwrap_or(207.),
+            roll: lineup_value("roll").unwrap_or(-0.5),
             party_center: point("FiveLineup", "")?,
         })
     }
@@ -187,6 +197,7 @@ pub struct BattleArena {
     pub selection: ArenaSelection,
     pub rest_positions: [Option<Vec3>; ACTOR_SLOTS],
     party_positions: [Vec3; 6],
+    lineup: lineup::Lineup,
     combined_positions: [Vec3; 6],
     enemy_positions: [Vec3; ACTOR_SLOTS - 5],
     actors: [Option<ComRc<IEntity>>; ACTOR_SLOTS],
@@ -197,6 +208,16 @@ impl BattleArena {
     /// Measure the actual occupied formation, including headroom for tall actors.
     pub(super) fn frame_formation(&self, initial: bool) {
         let mut camera = self.scene.camera_mut();
+        // z05 has a cabin immediately behind the authored end pose. Keep
+        // that eye even on summons and expand horizontally on wide displays.
+        if self.selection.name.eq_ignore_ascii_case("z05") {
+            let aspect = camera.aspect();
+            if initial && aspect > 1. {
+                let ratio = 0.75 * aspect;
+                camera.set_fov43(2. * (ratio * 25f32.to_radians().tan()).atan() / ratio);
+            }
+            return;
+        }
         let matrix = camera.transform().matrix();
         let view = radiance::math::Mat44::inversed(&matrix);
         let view = view.floats();
@@ -262,6 +283,13 @@ impl BattleArena {
             true,
         )
         .with_context(|| format!("Loading battle arena {}", selection.name))?;
+        // The POL loader keeps raw vertices. Match the reflected X/Z of
+        // the combat camera and RolePos table on the ship's asymmetric deck.
+        if selection.name.eq_ignore_ascii_case("z05") {
+            ground.transform().borrow_mut().rotate_axis_angle(
+                &Vec3::new(0., 1., 0.), std::f32::consts::PI,
+            );
+        }
         let scene = CoreScene::create();
         *scene.camera_mut() = camera;
         scene.set_active(false);
@@ -271,6 +299,7 @@ impl BattleArena {
             selection,
             rest_positions,
             party_positions,
+            lineup: lineup::Lineup::new(config, &party_positions),
             combined_positions: config.party_positions(0),
             enemy_positions: std::array::from_fn(|i| config.positions[5 + i]),
             actors: std::array::from_fn(|_| None),

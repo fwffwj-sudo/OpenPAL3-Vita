@@ -40,6 +40,9 @@ use super::{
 };
 use crate::openpal3::ui_art::Canvas;
 
+#[path = "native_list.rs"]
+mod native_list;
+
 pub(crate) fn enable_requested(state: &mut GlobalState) {
     if state.asset_mgr().game() == crate::GameType::PAL3
         && std::env::var("YAOBOW_PAL3_COMBAT_TRIAL").as_deref() == Ok("1")
@@ -111,8 +114,7 @@ struct ActiveTrial {
     cards: Option<ExpPanelOverlay>,
     gains: Option<GainNoticeOverlay>,
     rewards: Option<RewardNoticeOverlay>,
-    item_filter: Option<usize>,
-    magic_filter: Option<usize>,
+    native_list: native_list::List,
     result_panel: ResultPanel,
     game_over_on_defeat: bool,
     opening: Opening,
@@ -120,7 +122,6 @@ struct ActiveTrial {
     escape_failure_secs: f32,
     loss_notices: VecDeque<(String, f32)>,
     item_page: usize,
-    showing_items: bool,
     list_focus: crate::openpal3::pad_focus::PadFocus<(u32, Option<usize>)>,
     item_touch_y: Option<f32>,
     impacts: [f32; ACTOR_SLOTS],
@@ -645,8 +646,7 @@ impl ActiveTrial {
             cards: uploader.as_ref().and_then(|u| ExpPanelOverlay::load(&assets, u).ok()),
             gains: uploader.as_ref().and_then(|u| GainNoticeOverlay::load(&assets, u).ok()),
             rewards: uploader.as_ref().and_then(|u| RewardNoticeOverlay::load(&assets, u).ok()),
-            item_filter: None,
-            magic_filter: None,
+            native_list: Default::default(),
             result_panel: ResultPanel::default(),
             game_over_on_defeat: request.settings.game_over_enabled,
             opening: setup.opening,
@@ -654,7 +654,6 @@ impl ActiveTrial {
             escape_failure_secs: 0.,
             loss_notices: VecDeque::new(),
             item_page: 0,
-            showing_items: false,
             list_focus: Default::default(),
             item_touch_y: None,
             impacts: [0.; ACTOR_SLOTS],
@@ -972,16 +971,21 @@ impl ActiveTrial {
                 let first = list != before || list == (None, None);
                 if first {
                     self.list_focus = Default::default();
+                    self.native_list = Default::default();
+                    self.item_page = 0;
+                    self.item_touch_y = None;
                 }
-                let page = if first { 0 } else { pad.page };
-                let focus_step = if first || (list.0.is_some() && page != 0) {
-                    0
-                } else {
-                    pad.target_step
-                };
-                self.list_focus.begin(focus_step, !first && pad.confirm && page == 0);
-                self.draw_battle_items(state, ui, page);
-                self.draw_party_actions(state, ui);
+                if list != (None, None) && !self.draw_native_list(state, ui, &pad, first) {
+                    let page = if first { 0 } else { pad.page };
+                    let focus_step = if first || (list.0.is_some() && page != 0) {
+                        0
+                    } else {
+                        pad.target_step
+                    };
+                    self.list_focus.begin(focus_step, !first && pad.confirm && page == 0);
+                    self.draw_battle_items(state, ui, page);
+                    self.draw_party_actions(state, ui);
+                }
                 if let Some(notice) = self.host.theft_notice() {
                     Self::draw_notice(ui, state, notice);
                 } else if let Some((notice, remaining)) = self.loss_notices.front_mut() {
@@ -1000,23 +1004,16 @@ impl ActiveTrial {
                     self.opening_notice_secs -= delta;
                     let _font = radiance::imgui::game_font(radiance::imgui::GameFontSize::LARGE)
                         .map(|font| ui.push_font(font));
-                    ui.window("PAL3 encounter opening")
-                        .title_bar(false)
-                        .movable(false)
-                        .no_inputs()
-                        .always_auto_resize(true)
-                        .position(
-                            [ui.io().display_size[0] * 0.5, 92.],
-                            imgui::Condition::Always,
-                        )
-                        .position_pivot([0.5, 0.])
-                        .build(|| {
-                            ui.text(match self.opening {
-                                Opening::PartyReady => "偷袭成功，我方先手",
-                                Opening::EnemiesReady => "遭到偷袭，敌方先手",
-                                Opening::Normal => "",
-                            })
-                        });
+                    let message = match self.opening {
+                        Opening::PartyReady => "偷袭成功，我方先手",
+                        Opening::EnemiesReady => "遭到偷袭，敌方先手",
+                        Opening::Normal => "",
+                    };
+                    let x = (ui.io().display_size[0] - ui.calc_text_size(message)[0]) * 0.5;
+                    let y = ui.io().display_size[1] * 0.085;
+                    let draw = ui.get_background_draw_list();
+                    draw.add_text([x + 1., y + 1.], [0., 0., 0., 0.85], message);
+                    draw.add_text([x, y], [1., 0.94, 0.65, 1.], message);
                 }
                 let before_models = battle_start.elapsed();
                 if delta > 0. {
@@ -1686,78 +1683,29 @@ impl ActiveTrial {
         }
     }
 
-    // Tabs only filter the existing read-only row set. Selecting the active
-    // tab again shows all groups, including disabled entries.
-    fn tabs(
-        ui: &Ui,
-        state: &GlobalState,
-        group: &str,
-        keys: &[&str],
-        selected: &mut Option<usize>,
-    ) -> bool {
-        let mut changed = false;
-        for (i, key) in keys.iter().enumerate() {
-            let index = usize::from(*selected == Some(i));
-            if let Some(image) = tile(&state.asset_mgr(), &format!("control/{group}/{key}{index}"))
-            {
-                if i != 0 {
-                    ui.same_line();
-                }
-                let pos = ui.cursor_screen_pos();
-                if ui.invisible_button(key, [30., 32.]) {
-                    *selected = (index == 0).then_some(i);
-                    changed = true;
-                }
-                image.paint(&ui.get_window_draw_list(), pos, image.size);
-            }
-        }
-        changed
-    }
-
-    fn list_art(ui: &Ui, state: &GlobalState, path: &str, size: [f32; 2]) -> bool {
-        if let Some(panel) = tile(&state.asset_mgr(), path) {
-            panel.paint(&ui.get_background_draw_list(), [12., 102.], size);
-            true
-        } else {
-            false
-        }
-    }
-
+    // Text controls remain available when the installation lacks a panel.
     fn draw_battle_items(&mut self, state: &mut GlobalState, ui: &Ui, page_step: i32) {
         let Some(source) = self.host.trial_item_source() else {
-            self.showing_items = false;
-            self.item_filter = None;
-            self.item_touch_y = None;
             return;
         };
-        if !std::mem::replace(&mut self.showing_items, true) {
-            self.item_page = 0;
-        }
         let data = state.asset_mgr().stats_data();
         let mut choice = None;
         let [width, height] = ui.io().display_size;
         let _font = radiance::imgui::game_font(radiance::imgui::GameFontSize::LARGE)
             .map(|font| ui.push_font(font));
         let size = [width.min(960.) * 0.4, height.min(544.) * 0.53];
-        let native = Self::list_art(ui, state, "control/itemlist/itempanel", size);
         ui.window("战斗道具##battle-items")
-            .title_bar(!native)
             .position([12., 102.], imgui::Condition::Always)
             .size(size, imgui::Condition::Always)
             .resizable(false)
             .movable(false)
             .collapsible(false)
-            .bg_alpha(if native { 0.45 } else { 0.96 })
+            .bg_alpha(0.96)
             .build(|| {
-                if native && Self::tabs(ui, state, "itemlist", &["recover","attack","treasure"], &mut self.item_filter) {
-                    self.item_page = 0;
-                    self.list_focus = Default::default();
-                }
                 // 0x4f95f0 and 0x40d6b0(3) sort a working copy of the
                 // live battle bag. Keep zero-use pearls and signed stacks.
                 let battle = self.host.commands().battle();
-                let mut rows = battle.party_item_rows(&data);
-                if native { rows.retain(|row| self.item_filter.is_none_or(|p| p == row.page)); }
+                let rows = battle.party_item_rows(&data);
                 if rows.is_empty() {
                     ui.text("当前没有可用的战斗道具");
                     return;
@@ -1863,7 +1811,6 @@ impl ActiveTrial {
 
     fn draw_party_actions(&mut self, state: &GlobalState, ui: &Ui) {
         let Some((source, skill)) = self.host.trial_party_action_source() else {
-            self.magic_filter = None;
             return;
         };
         let persistent = state.persistent_state();
@@ -1874,42 +1821,19 @@ impl ActiveTrial {
             .map(|font| ui.push_font(font));
         let mut choice = None;
         let size = [width.min(960.) * 0.4, height.min(544.) * 0.42];
-        let native = Self::list_art(
-            ui,
-            state,
-            if skill {
-                "control/skilllist/skillpanel"
-            } else {
-                "control/magiclist/magicpanel"
-            },
-            size,
-        );
         ui.window(if skill {
             "特技##battle-party-action"
         } else {
             "仙术##battle-party-action"
         })
         .position([12., 102.], imgui::Condition::Always)
-        .title_bar(!native)
         .size(size, imgui::Condition::Always)
         .resizable(false)
         .movable(false)
         .collapsible(false)
-        .bg_alpha(if native { 0.45 } else { 0.96 })
+        .bg_alpha(0.96)
         .build(|| {
-            let mut rows = battle.party_spell_rows(&data, persistent.magic(), source, skill);
-            if native && !skill {
-                if Self::tabs(ui, state, "magiclist",
-                    &["water", "fire", "thunder", "wind", "earth", "double"],
-                    &mut self.magic_filter,
-                ) {
-                    self.list_focus = Default::default();
-                }
-                rows.retain(|row| self.magic_filter.is_none_or(|p| p == row.page));
-            } else if native && let Some(icon) = tile(&state.asset_mgr(), "control/skilllist/skill0") {
-                icon.paint(&ui.get_window_draw_list(), ui.cursor_screen_pos(), icon.size);
-                ui.dummy(icon.size);
-            }
+            let rows = battle.party_spell_rows(&data, persistent.magic(), source, skill);
             if rows.is_empty() {
                 ui.text("当前没有可用招式");
             }
@@ -2086,16 +2010,34 @@ mod tests {
     #[test]
     #[ignore = "requires local PAL3_ASSET_PATH"]
     fn shipped_pad_trial_lists_page_cancel_and_queue_once() {
+        for display in [[960., 544.], [1280., 768.]] {
+            check_trial_lists(display);
+        }
+    }
+
+    fn check_trial_lists(display: [f32; 2]) {
         use radiance::input::Key::*;
         let _lock = TRIAL_UI.lock().unwrap_or_else(|e| e.into_inner());
         let assets = crate::openpal3::ui_art::fixture::shipped();
         let data = assets.stats_data();
         let mut save = PersistentState::new("test-pad".into());
-        for item in [6101, 6110, 6121, 6201] {
-            assert!(save.add_item(item, 1, &data));
+        for item in [6101, 6110, 6121, 6201, 6202, 6204, 6205, 6208, 6209, 6210] {
+            let count = match item {
+                6201 => 55,
+                6202 => 48,
+                6203.. => 50,
+                _ => 1,
+            };
+            assert!(save.add_item(item, count, &data));
         }
         for _ in 0..20 {
             assert!(save.advance_level(0, &data));
+        }
+        for def in data
+            .magics()
+            .filter(|def| def.kind == 0 && def.usable_by[0])
+        {
+            save.magic_mut().learn(0, def.id, &data);
         }
         save.stats_mut().fill_all_resources(&data);
         let persistent = Rc::new(RefCell::new(save));
@@ -2105,20 +2047,100 @@ mod tests {
         scenes.push_scene(adventure.clone());
         adventure.set_active(true);
         state.set_adv_input_enabled(true);
-        state.request_encounter(250, [7301, 0, 0, 0, 0, 0], Opening::PartyReady).unwrap();
+        state
+            .request_encounter(250, [7301, 7301, 0, 0, 0, 0], Opening::PartyReady)
+            .unwrap();
         let mut ctx = imgui::Context::create();
         ctx.set_ini_filename(None);
-        ctx.io_mut().display_size = [960., 544.];
-        ctx.fonts().build_rgba32_texture();
+        ctx.io_mut().display_size = display;
+        let face = crate::load_game_font(
+            crate::GameType::PAL3,
+            &std::env::var("PAL3_ASSET_PATH").unwrap(),
+        );
+        if let Some(face) = face.as_deref() {
+            ctx.fonts().add_font(&[imgui::FontSource::TtfData {
+                data: face,
+                size_pixels: 17.,
+                config: Some(imgui::FontConfig {
+                    glyph_ranges: imgui::FontGlyphRanges::chinese_full(),
+                    ..Default::default()
+                }),
+            }]);
+        }
+        let font = ctx.fonts().build_rgba32_texture();
+        let font = image::RgbaImage::from_raw(font.width, font.height, font.data.to_vec()).unwrap();
+        let action_seen = std::cell::Cell::new(false);
+        let checking_action = std::cell::Cell::new(false);
+        let mut captures = std::collections::HashSet::new();
+        let simultaneous = std::cell::Cell::new(false);
+        let pointer = std::cell::Cell::new(([-100., -100.], false));
+        let enemy_pos = std::cell::Cell::new([[0.; 2]; ACTOR_SLOTS]);
         let pad = synthetic_pad();
         let mut driver = StoryBattleTrial::default();
         let mut frame = |driver: &mut StoryBattleTrial, key| {
             if let Some(key) = key {
                 pad.tap(key);
             }
-            driver.update(&mut state, &scenes, ctx.frame(), 1. / 60., TrialInput::read(&pad));
+            if simultaneous.replace(false) {
+                pad.tap(GamePadEast);
+            }
+            ctx.io_mut().mouse_pos = pointer.get().0;
+            ctx.io_mut().mouse_down[0] = pointer.get().1;
+            let ui = ctx.frame();
+            driver.update(&mut state, &scenes, ui, 1. / 60., TrialInput::read(&pad));
+            if let Some(active) = &driver.active {
+                enemy_pos.set(std::array::from_fn(|slot| {
+                    super::super::ui::aim::head(ui, active.host.arena(), slot)
+                        .map(|([x, y], [fx, fy])| [(x + fx) * 0.5, (y + fy) * 0.5])
+                        .unwrap_or_default()
+                }));
+            }
             pad.end_frame();
-            ctx.render();
+            let draw = ctx.render();
+            let drawn = |key| {
+                let tile = tile(&assets, key).unwrap();
+                draw.draw_lists().flat_map(|l|l.commands()).any(|cmd|
+                    matches!(cmd,imgui::DrawCmd::Elements{count,cmd_params:p} if count>0 && p.texture_id==tile.id))
+            };
+            if checking_action.get() && drawn("pointer/01") {
+                assert!(!driver.active.as_ref().unwrap().host.command_ui().is_open());
+                assert!(!drawn("control/back"));
+                action_seen.set(true);
+                crate::openpal3::ui_art::fixture::capture("action", draw, &font);
+            }
+            if let Some(active) = driver
+                .active
+                .as_ref()
+                .filter(|a| a.host.command_ui().is_open())
+            {
+                let page = if active.host.trial_item_source().is_some() {
+                    if active.native_list.tab == Some(1) {
+                        "items-target"
+                    } else if active.native_list.offset > 0 {
+                        "items-scroll"
+                    } else if active.native_list.focus.is_some_and(|c| c.id == 6202) {
+                        "items-selected"
+                    } else {
+                        "items"
+                    }
+                } else if let Some((_, skill)) = active.host.trial_party_action_source() {
+                    if skill { "skill" } else { "magic" }
+                } else if active.host.command_ui().focused_target.is_some() {
+                    "target"
+                } else {
+                    "command"
+                };
+                if page.starts_with("items") || matches!(page, "skill" | "magic") {
+                    assert!(!drawn("control/back"), "stale command wheel on {page}");
+                }
+                if page == "skill" {
+                    assert!(!drawn("control/scrollbar/scrollbar0"));
+                    assert!(!drawn("control/scrollbar/scrollbar4"));
+                }
+                if captures.insert(page) {
+                    crate::openpal3::ui_art::fixture::capture(page, draw, &font);
+                }
+            }
             assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
             let active = driver.active.as_ref().unwrap();
             active.host.arena().scene.set_active(true);
@@ -2130,23 +2152,153 @@ mod tests {
                 break;
             }
         }
+        let target = |driver: &StoryBattleTrial| {
+            driver
+                .active
+                .as_ref()
+                .unwrap()
+                .host
+                .command_ui()
+                .focused_target
+        };
+        frame(&mut driver, Some(GamePadEast));
+        frame(&mut driver, None);
+        let enemy = target(&driver).unwrap();
+        frame(&mut driver, Some(GamePadDPadRight));
+        let other = target(&driver).unwrap();
+        assert_ne!(other, enemy);
+        pointer.set((enemy_pos.get()[enemy], false));
+        frame(&mut driver, None);
+        assert_eq!(target(&driver), Some(enemy));
+        pointer.set((enemy_pos.get()[other], true));
+        frame(&mut driver, None);
+        assert_eq!(target(&driver), Some(other));
+        // Release over a different body must not submit either target.
+        pointer.set((enemy_pos.get()[enemy], false));
+        frame(&mut driver, None);
+        assert_eq!(target(&driver), Some(enemy));
+        pointer.set(([-100., -100.], false));
+        frame(&mut driver, Some(GamePadSouth));
+        assert_eq!(target(&driver), None);
         for skill in [false, true] {
             frame(&mut driver, Some(GamePadDPadRight));
             frame(&mut driver, Some(GamePadEast));
-            assert_eq!(driver.active.as_ref().unwrap().host.trial_party_action_source(), Some((0, skill)));
+            assert_eq!(
+                driver
+                    .active
+                    .as_ref()
+                    .unwrap()
+                    .host
+                    .trial_party_action_source(),
+                Some((0, skill))
+            );
+            if !skill {
+                let focus =
+                    |d: &StoryBattleTrial| d.active.as_ref().unwrap().native_list.focus.unwrap();
+                let initial = focus(&driver);
+                assert_eq!(initial.id, 301);
+                frame(&mut driver, Some(GamePadDPadRight));
+                let next = focus(&driver);
+                assert_eq!(initial.id, next.id);
+                assert_ne!(initial.target, next.target);
+            }
             frame(&mut driver, Some(GamePadDPadDown));
             frame(&mut driver, Some(GamePadSouth));
-            assert_eq!(driver.active.as_ref().unwrap().host.trial_party_action_source(), None);
+            assert_eq!(
+                driver
+                    .active
+                    .as_ref()
+                    .unwrap()
+                    .host
+                    .trial_party_action_source(),
+                None
+            );
         }
         frame(&mut driver, Some(GamePadDPadRight));
         frame(&mut driver, Some(GamePadEast));
-        assert_eq!(driver.active.as_ref().unwrap().host.trial_item_source(), Some(0));
+        assert_eq!(
+            driver.active.as_ref().unwrap().host.trial_item_source(),
+            Some(0)
+        );
+        frame(&mut driver, Some(GamePadDPadRight));
+        assert_eq!(
+            driver
+                .active
+                .as_ref()
+                .unwrap()
+                .native_list
+                .focus
+                .unwrap()
+                .id,
+            6202
+        );
+        let scale = display[1] / 768.;
+        let point = |x: f32, y: f32| {
+            [
+                display[0] * 0.1 + (6. + x) * scale,
+                display[1] + (y - 322.) * scale,
+            ]
+        };
+        for (y, offset) in [(167., 1), (86., 0)] {
+            for down in [true, false] {
+                pointer.set((point(232., y), down));
+                frame(&mut driver, None);
+            }
+            assert_eq!(driver.active.as_ref().unwrap().native_list.offset, offset);
+        }
+        for (y, down) in [(106., true), (145., true), (145., false)] {
+            pointer.set((point(222., y), down));
+            frame(&mut driver, None);
+        }
+        assert_eq!(driver.active.as_ref().unwrap().native_list.offset, 2);
+        pointer.set(([-100., -100.], false));
+        frame(&mut driver, Some(GamePadDPadUp));
+        simultaneous.set(true);
         frame(&mut driver, Some(GamePadDPadDown));
-        assert_eq!(driver.active.as_ref().unwrap().item_page, 1);
-        frame(&mut driver, None);
+        let active = driver.active.as_ref().unwrap();
+        assert!(active.native_list.offset > 0);
+        assert_eq!(active.host.trial_item_source(), Some(0));
+        simultaneous.set(true);
+        frame(&mut driver, Some(GamePadDPadDown));
+        let active = driver.active.as_ref().unwrap();
+        assert_eq!(active.native_list.tab, Some(1));
+        assert_eq!(active.host.trial_item_source(), Some(0));
+        let choice = active.native_list.focus.unwrap();
+        assert!(choice.target.is_some_and(|s| s >= 5));
+        frame(&mut driver, Some(GamePadDPadRight));
+        let other = driver.active.as_ref().unwrap().native_list.focus.unwrap();
+        assert_eq!(other.id, choice.id);
+        assert_ne!(other.target, choice.target);
+        frame(&mut driver, Some(GamePadSouth));
+        assert_eq!(driver.active.as_ref().unwrap().native_list.focus, None);
         frame(&mut driver, Some(GamePadEast));
-        assert_eq!(driver.active.as_ref().unwrap().host.trial_item_source(), None);
+        frame(&mut driver, Some(GamePadDPadDown));
+        frame(&mut driver, Some(GamePadDPadDown));
+        frame(&mut driver, None);
+        if display[0] == 960. {
+            frame(&mut driver, Some(GamePadEast));
+        } else {
+            for down in [true, false] {
+                pointer.set((enemy_pos.get()[other.target.unwrap()], down));
+                frame(&mut driver, None);
+            }
+        }
+        assert_eq!(
+            driver.active.as_ref().unwrap().host.trial_item_source(),
+            None
+        );
         assert_eq!(persistent.borrow().inventory().quantity(6121), 1);
+        checking_action.set(true);
+        for _ in 0..180 {
+            frame(&mut driver, None);
+            if action_seen.get() {
+                break;
+            }
+        }
+        assert!(
+            action_seen.get(),
+            "no projected marker while executing the queued item"
+        );
     }
 
     #[test]

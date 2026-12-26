@@ -13,6 +13,7 @@ use std::{cell::RefCell, collections::HashMap, rc::Rc};
 pub(crate) struct Art {
     pub cache: Rc<RefCell<ImguiTextureCache>>,
     atlas: ComRc<IPal3UiAtlas>,
+    masks: RefCell<HashMap<String, (usize, Vec<bool>)>>,
     loose: RefCell<HashMap<String, Option<ComRc<ISprite>>>>,
 }
 
@@ -26,6 +27,7 @@ impl AssetManager {
             self.art.replace(Some(Rc::new(Art {
                 cache,
                 atlas,
+                masks: Default::default(),
                 loose: Default::default(),
             })));
         }
@@ -53,13 +55,45 @@ impl Art {
         })
     }
 
+    pub fn hit(&self, name: &str, x: f32, y: f32) -> bool {
+        let masks = self.masks.borrow();
+        let Some((w, mask)) = masks.get(name) else {
+            return true;
+        };
+        let (x, y) = (x as usize, y as usize);
+        x < *w && mask.get(y * w + x).copied().unwrap_or(false)
+    }
+
     // Loose controls use power-of-two backing images with different amounts
     // of transparent padding. Only the visible rectangle is a click target.
     pub fn loose(&self, assets: &AssetManager, name: &str) -> Option<Tile> {
         if !self.loose.borrow().contains_key(name) {
             let uploader = SpriteUploader::new(&*self.cache.try_borrow().ok()?);
-            let sprite = load_visible(assets, name).and_then(|image| {
+            let image = if name == "gbdata/number" {
+                assets
+                    .vfs()
+                    .read_to_end("/basedata/basedata/gbdata/number.tga")
+                    .ok()
+                    .and_then(|b| {
+                        image::load_from_memory_with_format(&b, image::ImageFormat::Tga).ok()
+                    })
+                    .map(|i| i.to_rgba8())
+            } else if let Some(effect) = name.strip_prefix("effect/") {
+                glow(assets, effect)
+            } else {
+                load_visible(assets, name)
+            };
+            let sprite = image.and_then(|image| {
                 let (w, h) = image.dimensions();
+                if name.starts_with("combat/control/")
+                    && name.matches('/').count() == 2
+                    && name.ends_with('0')
+                {
+                    self.masks.borrow_mut().insert(
+                        name.to_owned(),
+                        (w as usize, image.pixels().map(|p| p[3] > 24).collect()),
+                    );
+                }
                 uploader.upload(image.into_raw(), w, h)
             });
             self.loose.borrow_mut().insert(name.to_owned(), sprite);
@@ -68,14 +102,51 @@ impl Art {
     }
 }
 
+// Effect DDS pages use black for zero emission. The UI renderer blends
+// straight alpha, so normalize the hue and use peak intensity as opacity.
+fn glow(assets: &AssetManager, name: &str) -> Option<image::RgbaImage> {
+    let bytes = assets
+        .vfs()
+        .read_to_end(format!("/basedata/basedata/effect/{name}.dds"))
+        .ok()?;
+    let mut image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Dds)
+        .ok()?
+        .to_rgba8();
+    additive_alpha(&mut image, name == "save");
+    Some(image)
+}
+
+fn additive_alpha(image: &mut image::RgbaImage, save: bool) {
+    for pixel in image.pixels_mut() {
+        if save {
+            pixel[1] = (pixel[1] as u16 * 5 / 4).min(255) as u8;
+            pixel[0] = (pixel[0] as u16 * 3 / 2).min(255) as u8;
+        }
+        let [r, g, b, a] = pixel.0;
+        let light = r.max(g).max(b) as u16;
+        if light == 0 {
+            pixel[3] = 0;
+            continue;
+        }
+        for c in 0..3 {
+            pixel[c] = (pixel[c] as u16 * 255 / light) as u8;
+        }
+        pixel[3] = (light * a as u16 / 255) as u8;
+    }
+}
+
 fn load_visible(assets: &AssetManager, name: &str) -> Option<image::RgbaImage> {
     let bytes = assets
         .vfs()
         .read_to_end(format!("/basedata/basedata/ui/{name}.tga"))
         .ok()?;
-    let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Tga)
+    let mut image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Tga)
         .ok()?
         .to_rgba8();
+    // RGB-only highlight. Black is the additive identity, not a row fill.
+    if name == "combat/control/itemlist/selpic" {
+        additive_alpha(&mut image, false);
+    }
     let (mut left, mut top) = image.dimensions();
     let (mut right, mut bottom) = (0, 0);
     for (x, y, p) in image.enumerate_pixels() {
