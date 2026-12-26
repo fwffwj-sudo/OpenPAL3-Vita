@@ -111,8 +111,8 @@ const Q07: Pharmacy = Pharmacy {
     room: "n09",
     start: [-866.64905, -83.97195, 275.823], // NAV (75, 138)
     enter_x: 72.,
-    // One cell farther east the other customer (1209) is closer.
-    counter_x: 11.5,
+    // Approach the west counter from the merchant side of customer 1209.
+    counter_x: 12.5,
     exit_x: 22.,
     enter: 675,
     exit: 676,
@@ -212,31 +212,26 @@ fn visit_pharmacy(
         );
         restored
     };
-    // The counter and both doors are on straight paths. Keep the scripted
-    // Z coordinate and use the stick to walk in world X at 30 Hz.
+    // In Q07 the west wall stops the player in column 12. Approach from
+    // the next row so the pharmacist is closer than customer 1209.
     let walk_x = |route: &Route, goal: f32| {
         assert!(!route.director.sce_vm().global_state().pass_through_wall());
         let component = route.manager.scn_scene().unwrap();
         let scene = component.inner::<ScnScene>();
+        let pos = route.director.controlled_role_position().unwrap();
+        let (_, z) = scene.scene_coord_to_nav_coord(0, &pos);
+        if map == "Q07" && goal == counter_x && z < 27. {
+            for _ in 0..3 {
+                route.step_toward(0., 1., 175. / 30.);
+            }
+        }
         for _ in 0..90 {
             let pos = route.director.controlled_role_position().unwrap();
             let (x, _) = scene.scene_coord_to_nav_coord(0, &pos);
             if (goal - x).abs() < 0.3 || route.director.sce_vm().is_busy() {
                 break;
             }
-            let m = *route.manager.scene().unwrap().camera().transform().matrix();
-            let scale = (goal - x).signum() / m[2][2].abs().max(m[2][0].abs());
-            route
-                .input
-                .borrow()
-                .set_axis(Axis::LeftStickX, m[2][2] * scale);
-            route
-                .input
-                .borrow()
-                .set_axis(Axis::LeftStickY, m[2][0] * scale);
-            route.tick(1. / 30.);
-            route.input.borrow().clear_axis(Axis::LeftStickX);
-            route.input.borrow().clear_axis(Axis::LeftStickY);
+            route.step_toward((goal - x).signum(), 0., 175. / 30.);
         }
         drop(component);
         route.settle();
@@ -247,6 +242,7 @@ fn visit_pharmacy(
             route.input.borrow().tap(key);
             route.tick(1. / 30.);
             route.input.borrow().end_frame();
+            route.tick(1. / 30.); // Let the shop observe the release after payment.
         };
         walk_x(route, counter_x);
         tap(Key::F);

@@ -453,6 +453,21 @@ fn shipped_shop_cancel_held_confirm_and_reload_apply_each_trade_once() {
                 .persistent_state()
                 .clone()
         };
+        let checkout = |shop: &mut SceCommandOpenShop| {
+            let before = state().battle_fields();
+            // Holding confirm on the list must not pay for the basket.
+            for review in [true, false] {
+                route.input.borrow().press_down(Key::GamePadEast);
+                for _ in 0..3 {
+                    assert!(!frame(shop));
+                }
+                route.input.borrow().release(Key::GamePadEast);
+                assert!(!frame(shop));
+                if review {
+                    assert_eq!(state().battle_fields(), before);
+                }
+            }
+        };
         let before = state().battle_fields();
         let mut shop = open();
         assert!(!frame(&mut shop));
@@ -469,11 +484,7 @@ fn shipped_shop_cancel_held_confirm_and_reload_apply_each_trade_once() {
         assert_eq!(state().battle_fields(), before);
         route.input.borrow().tap(Key::GamePadDPadRight);
         assert!(!frame(&mut shop));
-        route.input.borrow().press_down(Key::GamePadEast);
-        for _ in 0..3 {
-            assert!(!frame(&mut shop));
-        }
-        route.input.borrow().release(Key::GamePadEast);
+        checkout(&mut shop);
         route.input.borrow().tap(Key::Escape);
         assert!(frame(&mut shop));
 
@@ -510,11 +521,7 @@ fn shipped_shop_cancel_held_confirm_and_reload_apply_each_trade_once() {
             route.input.borrow().tap(key);
             assert!(!frame(&mut shop));
         }
-        route.input.borrow().press_down(Key::GamePadEast);
-        for _ in 0..3 {
-            assert!(!frame(&mut shop));
-        }
-        route.input.borrow().release(Key::GamePadEast);
+        checkout(&mut shop);
         route.input.borrow().tap(Key::GamePadSouth);
         assert!(frame(&mut shop));
         let mut expected = before;
@@ -534,10 +541,11 @@ fn shipped_shop_cancel_held_confirm_and_reload_apply_each_trade_once() {
         );
         let mut shop = open();
         assert!(!frame(&mut shop));
-        for key in [Key::GamePadWest, Key::GamePadDPadDown, Key::GamePadEast] {
+        for key in [Key::GamePadWest, Key::GamePadDPadDown] {
             route.input.borrow().tap(key);
             assert!(!frame(&mut shop));
         }
+        checkout(&mut shop);
         route.input.borrow().tap(Key::GamePadSouth);
         assert!(frame(&mut shop));
         assert_eq!(state().money(), 950);
