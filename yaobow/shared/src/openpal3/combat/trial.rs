@@ -639,6 +639,7 @@ impl ActiveTrial {
                         .actor(slot)
                         .is_some_and(|actor| actor.role_id == Some(738))
             });
+            let battle_start = std::time::Instant::now();
             let step = self.host.advance_trial_input(
                 f64::from(delta),
                 &mut self.terminal,
@@ -657,7 +658,9 @@ impl ActiveTrial {
             if step.entry_finished && !std::mem::replace(&mut self.framed_formation, true) {
                 self.host.arena().frame_formation(true);
             }
+            let before_audio = battle_start.elapsed();
             step.play_motion_audio(state)?;
+            let after_audio = battle_start.elapsed();
             let mut replaced = std::array::from_fn::<_, ACTOR_SLOTS, _>(|slot| {
                 step.turns
                     .as_ref()
@@ -927,8 +930,20 @@ impl ActiveTrial {
                             })
                         });
                 }
+                let before_models = battle_start.elapsed();
                 if delta > 0. {
                     self.host.update_models(delta);
+                }
+                let elapsed = battle_start.elapsed();
+                if elapsed.as_millis() >= 80 || step.melees.iter().any(|(_, m)| !m.hits.is_empty()) {
+                    log::info!(
+                        "PAL3 battle frame ms: host={} audio={} feedback_ui={} models={} total={}",
+                        before_audio.as_millis(),
+                        (after_audio - before_audio).as_millis(),
+                        (before_models - after_audio).as_millis(),
+                        (elapsed - before_models).as_millis(),
+                        elapsed.as_millis()
+                    );
                 }
                 scene.set_active(false);
                 return Ok(None);
@@ -2752,6 +2767,101 @@ mod tests {
         assert_eq!(persistent.borrow().inventory().quantity(6001), 0);
         assert!(std::ptr::eq(&*scenes.scene().unwrap(), &*adventure));
         scenes.unload_all_scenes();
+    }
+
+    #[test]
+    #[ignore = "requires original assets via PAL3_ASSET_PATH; CPU scenes and silent audio"]
+    fn shipped_7301_prepares_the_effect_table_once_even_if_unavailable() {
+        use mini_fs::{Entries, MiniFs, Store};
+        use std::{cell::Cell, io, path::Path};
+
+        struct WatchEffects {
+            inner: MiniFs,
+            opens: Rc<Cell<usize>>,
+            fail: bool,
+        }
+        impl Store for WatchEffects {
+            type File = mini_fs::File;
+
+            fn open_path(&self, path: &Path) -> io::Result<Self::File> {
+                if path.ends_with("flexeff.data") {
+                    self.opens.set(self.opens.get() + 1);
+                    if self.fail {
+                        return Err(io::ErrorKind::NotConnected.into());
+                    }
+                }
+                self.inner.open_path(&Path::new("/").join(path))
+            }
+
+            fn entries_path(&self, path: &Path) -> io::Result<Entries<'_>> {
+                self.inner.entries_path(&Path::new("/").join(path))
+            }
+        }
+
+        let _ui = TRIAL_UI.lock().unwrap_or_else(|error| error.into_inner());
+        for fail in [false, true] {
+            let opens = Rc::new(Cell::new(0));
+            let watch = WatchEffects {
+                inner: packfs::init_virtual_fs(std::env::var("PAL3_ASSET_PATH").unwrap(), None),
+                opens: opens.clone(),
+                fail,
+            };
+            let vfs = MiniFs::new(false).mount("/", watch);
+            let assets = Rc::new(AssetManager::new(Rc::new(UnusedFactory), Rc::new(vfs)));
+            let mut save = PersistentState::new("OpenPAL3".into());
+            save.set_scene_name("M01".into(), "1".into());
+            save.stats_mut().fill_all_resources(&assets.stats_data());
+            let scenes: ComRc<ISceneManager> = ComRc::from_object(DefaultSceneManager::new());
+            scenes.push_scene(assets.load_scn("M01", "1"));
+            let mut state = GlobalState::new(
+                assets.clone(),
+                Rc::new(SilentAudio),
+                Rc::new(RefCell::new(save)),
+            );
+            state.set_adv_input_enabled(true);
+            state
+                .request_encounter(12, [7301, 7301, 0, 0, 0, 0], Opening::Normal)
+                .unwrap();
+            let mut context = imgui::Context::create();
+            context.set_ini_filename(None);
+            context.io_mut().display_size = [800., 600.];
+            context.fonts().build_rgba32_texture();
+            let request = *state.story_battle().current().unwrap();
+            let mut trial = ActiveTrial::prepare(&state, &scenes, context.frame(), request).unwrap();
+            context.render();
+            assert_eq!(opens.get(), 1, "load the effect table during preparation");
+            let host = &mut trial.host;
+            host.arena().scene.set_active(true);
+            let mut hp = Vec::new();
+            for _ in 0..900 {
+                if host.commands().ready_actors().any(|slot| slot == 0)
+                    && !host.has_pending_presentations()
+                    && host.select_source(0)
+                {
+                    assert!((5..ACTOR_SLOTS).any(|slot| host.select_attack_target(slot)));
+                }
+                let step = host
+                    .advance_trial(1. / 30., &mut trial.terminal, state.persistent_state().magic())
+                    .unwrap();
+                step.play_motion_audio(&mut state).unwrap();
+                host.queue_ready_trial_orders(state.persistent_state().magic()).unwrap();
+                host.update_models(1. / 30.);
+                assert_eq!(opens.get(), 1, "never reopen on impact");
+                let current = host.commands().battle().actor(0).unwrap().vitals.current.hp;
+                if hp.last() != Some(&current) {
+                    hp.push(current);
+                }
+                if hp.len() == 3 {
+                    break;
+                }
+            }
+            assert_eq!(hp, [88, 78, 68]);
+            if !fail {
+                assert!(assets.try_combat_effect_catalog().is_ok());
+                assert_eq!(opens.get(), 1);
+            }
+            scenes.unload_all_scenes();
+        }
     }
 
     pub(crate) fn save_bishan_encounter_return(

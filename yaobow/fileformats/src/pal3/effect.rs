@@ -88,6 +88,15 @@ pub struct EffectCatalog {
 }
 
 impl EffectCatalog {
+    /// Keep only the packed stream. In particular, drop the archive's
+    /// memory-backed file before allocating the decoded catalog.
+    pub fn read_from(mut file: impl io::Read) -> io::Result<Self> {
+        let mut packed = vec![0; PACKED_SIZE];
+        file.read_exact(&mut packed)?;
+        drop(file);
+        Self::read(&packed)
+    }
+
     /// Native 0x4ce110 unpacks only the first 0x2c047 bytes. The shipped file
     /// contains unrelated serialized scratch after that compressed stream.
     pub fn read(bytes: &[u8]) -> io::Result<Self> {
@@ -203,6 +212,15 @@ fn invalid() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_from_leaves_the_scratch_tail_unread_and_rejects_a_short_stream() {
+        let mut file = io::Cursor::new(vec![0; PACKED_SIZE + 256]);
+        assert!(EffectCatalog::read_from(&mut file).is_err());
+        assert_eq!(file.position() as usize, PACKED_SIZE);
+        let err = EffectCatalog::read_from(&[][..]).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
 
     #[test]
     fn active_templates_and_sparse_tracks_preserve_native_order_and_payloads() {

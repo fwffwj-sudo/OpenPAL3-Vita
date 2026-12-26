@@ -291,6 +291,8 @@ impl CoreRadianceEngine {
             }
         };
 
+        #[cfg(any(vita, test))]
+        let before_render = frame_start.elapsed();
         rendering_engine.render(scene, viewport, ui_frame);
         drop(rendering_engine);
         crate::perf::count(
@@ -300,6 +302,18 @@ impl CoreRadianceEngine {
 
         let phase_start = std::time::Instant::now();
         self.rendering_engine.borrow_mut().end_frame();
+        #[cfg(any(vita, test))]
+        {
+            let total = frame_start.elapsed();
+            if total.as_millis() >= 200 {
+                log::info!(
+                    "vita: slow frame ms: update={} render_present={} total={}",
+                    before_render.as_millis(),
+                    (total - before_render).as_millis(),
+                    total.as_millis()
+                );
+            }
+        }
         crate::perf::count(
             "engine.end_frame_total_ns",
             phase_start.elapsed().as_nanos() as u64,

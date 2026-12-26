@@ -184,8 +184,15 @@ impl AssetManager {
         if let Some(data) = self.combat_effect_catalog.get() {
             return Ok(data.clone());
         }
-        let bytes = self.vfs.read_to_end(self.basedata_path.join("cbdata/flexeff.data"))?;
-        let data = Rc::new(EffectCatalog::read(&bytes)?);
+        let start = std::time::Instant::now();
+        let file = self.vfs.open(self.basedata_path.join("cbdata/flexeff.data"))?;
+        let open = start.elapsed();
+        let data = Rc::new(EffectCatalog::read_from(file)?);
+        log::info!(
+            "PAL3 flexeff ready: open={}ms decode={}ms",
+            open.as_millis(),
+            start.elapsed().saturating_sub(open).as_millis()
+        );
         Ok(self.combat_effect_catalog.get_or_init(|| data).clone())
     }
 

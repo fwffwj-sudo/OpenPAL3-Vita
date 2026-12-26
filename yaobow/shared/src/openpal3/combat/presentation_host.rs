@@ -2074,6 +2074,9 @@ pub struct BattlePresentationHost {
     trial_enemy_profiles: [Option<EnemyAiProfile>; ACTOR_SLOTS],
     orders_scanned: bool,
     trial_assets: Option<std::rc::Rc<crate::openpal3::asset_manager::AssetManager>>,
+    // AssetManager shares successful loads. Remember an unavailable optional
+    // effect here only until this battle ends, never retry on every strike.
+    loose_catalog_failed: bool,
     summon_serial: u32,
     zhonglou_models: [Option<crosscom::ComRc<radiance::comdef::IEntity>>; 6],
     actor_tasks: [ActorTaskQueue<Phase>; ACTOR_SLOTS],
@@ -2145,6 +2148,7 @@ impl BattlePresentationHost {
             trial_enemy_profiles: [None; ACTOR_SLOTS],
             orders_scanned: false,
             trial_assets: None,
+            loose_catalog_failed: false,
             summon_serial: 0,
             zhonglou_models: Default::default(),
             actor_tasks: std::array::from_fn(|_| ActorTaskQueue::default()),
@@ -2206,7 +2210,22 @@ impl BattlePresentationHost {
                 );
             }
         }
-        self.prepare_casts(data, links)
+        self.prepare_casts(data, links)?;
+        self.loose_catalog_failed = false;
+        // Enemy attack markers can request a particle and the hit sound on
+        // the same frame. Move the first catalog load to arena preparation.
+        if (5..ACTOR_SLOTS).any(|slot| {
+            self.commands
+                .battle()
+                .actor(slot)
+                .and_then(|actor| {
+                    super::enemy_cues::enemy_melee_cue(actor, AttackMarkers::NATIVE.primary)
+                })
+                .is_some_and(|cue| cue.effect.is_some())
+        }) {
+            let _ = self.loose_effect_catalog();
+        }
+        Ok(())
     }
 
     fn prepare_casts(
@@ -4036,14 +4055,29 @@ impl BattlePresentationHost {
         Ok(())
     }
 
+    fn loose_effect_catalog(&mut self) -> Option<std::rc::Rc<fileformats::pal3::effect::EffectCatalog>> {
+        if self.loose_catalog_failed {
+            return None;
+        }
+        let assets = self.trial_assets.as_ref()?;
+        let start = std::time::Instant::now();
+        match assets.try_combat_effect_catalog() {
+            Ok(catalog) => Some(catalog),
+            Err(error) => {
+                self.loose_catalog_failed = true;
+                log::warn!(
+                    "PAL3 flexeff unavailable after {}ms, skipping loose effects this battle: {error}",
+                    start.elapsed().as_millis()
+                );
+                None
+            }
+        }
+    }
+
     // These effects have no owner polling the returned handle. They share
     // the ordinary manager and can outlive the action that spawned them.
     fn loose_effect(&mut self, id: u32, position: radiance::math::Vec3) {
-        let Some(catalog) = self
-            .trial_assets
-            .as_ref()
-            .and_then(|a| a.try_combat_effect_catalog().ok())
-        else {
+        let Some(catalog) = self.loose_effect_catalog() else {
             return;
         };
         let p = super::movement::reflected(position);

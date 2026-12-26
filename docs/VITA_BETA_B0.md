@@ -273,3 +273,34 @@ VPK 位于 `target/vita-beta-50/`，版本为 `00.50`，标题 ID 为 `PAL3V0002
 Windows 默认测试 shared 932 项、radiance 78 项及选跑的 11 项资源回归通过。包含开场对话、表情和动作等待、Q01 过门重试、两处码头跟随、战斗标记、角色透明度和切换模型。本机记录见 `target/motion62/` 的 `poses-before.log`、`probe-fixed.log`、`opening.log`、`shared.log`、`actors.log` 和 `engine.log`。
 
 尚未采集 Vita GPU 画面。下次含此修正的测试包应在永安当初遇连续点按推进两人对话，再慢按一次对照，检查景天收动作、雪见走近后做动作、转身和切镜时的画面。现有 Beta 62 不含此修正。
+
+## 璧山 7301 受击长帧
+
+2026-12-26，Beta 62 的设备日志 `pal3-vita-beta.log`，本机副本 `target/combat62/beta62-79df5a1c.log`，SHA-256 前缀 `79DF5A1C3FD58CBA`。用景天在璧山 M01/1 先遇角色 11，再遇角色 12。普通攻击后等敌方出手，分别记录进场、每次伤害和返回地图。两场均胜利返回。
+
+| 战斗与出手槽 | 命中时间 | 景天 HP | 下一帧间隔 |
+| --- | --- | --- | --- |
+| 单怪 10 | 02:31:26 | 88 → 78 | 1.10 秒 |
+| 双怪 9 | 02:32:06 | 78 → 68 | 1.10 秒 |
+| 双怪 7 | 02:32:08 | 68 → 58 | 1.09 秒 |
+
+日志行 626–627、641–644。另有进场 2.62 和 2.33 秒，两者分开统计。我方攻击的六条目标伤害记录之后均未紧跟此类长帧。[帧循环](../radiance/radiance/src/application/application.rs)在相邻两次更新起点相距超过一秒时记录间隔并限制模拟步长。仅凭日志不能把整个间隔归给某一函数。此前六次资源包错误 19 均已重开，02:19:25 到达 Q01/y，命中附近没有重开记录。
+
+### 桌面对照与改动
+
+7301 的普通攻击标记请求声音 `wd123` 和特效 325。[演出宿主](../yaobow/shared/src/openpal3/combat/presentation_host.rs)原先到命中时才取特效表，成功后缓存，失败则静默放弃，下次又重试。Windows 以本机游戏资源、CPU 场景、静音输出和 30 Hz 固定输入跟踪双怪，四次扣血仍发生在更新序号 277、285、601、917，HP 依次为 78、68、58、48。
+
+| 条件 | 改前命中时打开特效表次数 | 改后准备时 / 命中时 | 首次命中战斗更新，单次样本 |
+| --- | --- | --- | --- |
+| 正常资源 | 1 | 1 / 0 | 51.465 → 0.874 毫秒 |
+| 读包后注入不可用错误 | 4 | 1 / 0 | 6.717 → 0.605 毫秒 |
+
+第二组专门验证重试次数，模拟错误跳过了解码。第一组后续三次命中未重读，桌面未重现连续一秒停顿。样本来自本机 `target/combat62/` 下的 before、after、retry-before 和 retry-after 日志，不含真机音频与 GPU。正式回归 `shipped_7301_prepares_the_effect_table_once_even_if_unavailable` 验证两种情况下准备时打开一次、连击不重开和 HP 变化。
+
+有对应特效的敌人入场时预读。首次进场可能增加耗时。可选特效表不可用时记录警告，本场跳过这些特效，下一场允许重试。技能读取流程独立。[资源管理器](../yaobow/shared/src/openpal3/asset_manager.rs)及[解析器](../yaobow/fileformats/src/pal3/effect.rs)仅复制有效压缩流 180,295 字节，解压前释放文件缓冲。[CPK 打开操作](../yaobow/packfs/src/cpk/cpk_archive.rs)仍会读入整个 9,297,120 字节成员。
+
+Windows 默认回归通过 shared 932 项、radiance 78 项和 fileformats 107 项。另选跑特效表故障、胜利、撤退、战后返回、状态法术以及动作标记。对应日志在 `target/combat62/` 下的 final-shared.log、radiance.log、formats.log 和 final-hits.log。
+
+### 下次真机验收
+
+现有 Beta 62 不含这些改动。下次含修正的版本按相同路线冷启动打一场，再连续打一场。应保持音效、受击动作、伤害与结算正确，命中时无明显停顿，检查入场是否变慢。核对 `PAL3 flexeff ready` 或 `unavailable`，再对齐每次命中的 `PAL3 battle frame ms` 与 `vita: slow frame ms`。战斗更新达到 80 毫秒或有近战命中时输出演出、声音、反馈界面及模型耗时，引擎达到 200 毫秒时另记渲染前及渲染呈现耗时。若仍复现，按实测最长阶段继续查。
