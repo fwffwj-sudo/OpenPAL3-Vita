@@ -147,7 +147,7 @@ fn sword_route(assets: &Rc<AssetManager>, ui: &Rc<UiManager>, pick: Key, win: bo
                 .borrow_mut()
                 .set_scene_name(scene.into(), area.into());
             let mut props = director.props_mut();
-            props.create_scene(false);
+            props.create_scene(false).unwrap();
             props.restore_scene();
             props
                 .sce_vm

@@ -157,48 +157,56 @@ pub struct ScnFile {
 }
 
 pub fn scn_load_from_file<P: AsRef<Path>>(vfs: &MiniFs, path: P, game: GameType) -> ScnFile {
-    let mut reader = BufReader::new(vfs.open(path).unwrap());
+    try_scn_load_from_file(vfs, path, game).expect("load SCN")
+}
+
+pub(crate) fn try_scn_load_from_file<P: AsRef<Path>>(
+    vfs: &MiniFs,
+    path: P,
+    game: GameType,
+) -> anyhow::Result<ScnFile> {
+    let mut reader = BufReader::new(vfs.open(path)?);
     let mut magic = [0u8; 4];
-    reader.read_exact(&mut magic).unwrap();
+    reader.read_exact(&mut magic)?;
 
     match magic {
         [0x53, 0x43, 0x4e, 0x00] => (), // "SCN"
-        _ => panic!("Not a valid scn file"),
+        _ => anyhow::bail!("Not a valid scn file"),
     }
 
-    let magic2 = reader.read_u16::<LittleEndian>().unwrap();
+    let magic2 = reader.read_u16::<LittleEndian>()?;
     if magic2 != 1 {
-        panic!("Not a valid scn file");
+        anyhow::bail!("Not a valid scn file");
     }
 
-    let role_num = reader.read_u16::<LittleEndian>().unwrap();
-    let role_offset = reader.read_u32::<LittleEndian>().unwrap();
-    let node_num = reader.read_u16::<LittleEndian>().unwrap();
-    let node_offset = reader.read_u32::<LittleEndian>().unwrap();
+    let role_num = reader.read_u16::<LittleEndian>()?;
+    let role_offset = reader.read_u32::<LittleEndian>()?;
+    let node_num = reader.read_u16::<LittleEndian>()?;
+    let node_offset = reader.read_u32::<LittleEndian>()?;
 
-    let cpk_name = reader.read_gbk_string(32).unwrap();
-    let scn_name = reader.read_gbk_string(32).unwrap();
-    let scn_base_name = reader.read_gbk_string(32).unwrap();
+    let cpk_name = reader.read_gbk_string(32)?;
+    let scn_name = reader.read_gbk_string(32)?;
+    let scn_base_name = reader.read_gbk_string(32)?;
 
-    let scene_type = reader.read_u32::<LittleEndian>().unwrap();
-    let is_night = reader.read_u32::<LittleEndian>().unwrap();
-    let skybox_id = reader.read_u32::<LittleEndian>().unwrap();
+    let scene_type = reader.read_u32::<LittleEndian>()?;
+    let is_night = reader.read_u32::<LittleEndian>()?;
+    let skybox_id = reader.read_u32::<LittleEndian>()?;
 
     let mut roles = vec![];
-    reader.seek(SeekFrom::Start(role_offset as u64)).unwrap();
+    reader.seek(SeekFrom::Start(role_offset as u64))?;
     for _i in 0..role_num {
-        let v = read_scn_role(&mut reader);
+        let v = read_scn_role(&mut reader)?;
         roles.push(v);
     }
 
     let mut nodes = vec![];
-    reader.seek(SeekFrom::Start(node_offset as u64)).unwrap();
+    reader.seek(SeekFrom::Start(node_offset as u64))?;
     for _i in 0..node_num {
-        let node = read_scn_node(&mut reader, game);
+        let node = read_scn_node(&mut reader, game)?;
         nodes.push(node);
     }
 
-    ScnFile {
+    Ok(ScnFile {
         cpk_name,
         scn_name,
         scn_base_name,
@@ -207,29 +215,29 @@ pub fn scn_load_from_file<P: AsRef<Path>>(vfs: &MiniFs, path: P, game: GameType)
         skybox_id,
         roles,
         nodes,
-    }
+    })
 }
 
-fn read_scn_role(reader: &mut dyn Read) -> ScnRole {
-    let index = reader.read_u8().unwrap();
-    let b1 = reader.read_u8().unwrap();
-    let name = reader.read_gbk_string(64).unwrap();
-    let w42 = reader.read_u16::<LittleEndian>().unwrap();
-    let facing = reader.read_f32::<LittleEndian>().unwrap();
-    let nav_layer = reader.read_u32::<LittleEndian>().unwrap();
-    let position_x = reader.read_f32::<LittleEndian>().unwrap();
-    let position_z = reader.read_f32::<LittleEndian>().unwrap();
-    let flag_0x54 = reader.read_u32::<LittleEndian>().unwrap();
-    let dw58 = reader.read_u32::<LittleEndian>().unwrap();
-    let sce_proc_id = reader.read_u32::<LittleEndian>().unwrap();
-    let dw60 = reader.read_u32::<LittleEndian>().unwrap();
-    let action_name = reader.read_gbk_string(16).unwrap();
-    let dw74 = reader.read_u32::<LittleEndian>().unwrap();
-    let dw78 = reader.read_u32::<LittleEndian>().unwrap();
-    let dw7c = reader.read_u32::<LittleEndian>().unwrap();
-    let path_mode = reader.read_u32::<LittleEndian>().unwrap();
+fn read_scn_role(reader: &mut dyn Read) -> anyhow::Result<ScnRole> {
+    let index = reader.read_u8()?;
+    let b1 = reader.read_u8()?;
+    let name = reader.read_gbk_string(64)?;
+    let w42 = reader.read_u16::<LittleEndian>()?;
+    let facing = reader.read_f32::<LittleEndian>()?;
+    let nav_layer = reader.read_u32::<LittleEndian>()?;
+    let position_x = reader.read_f32::<LittleEndian>()?;
+    let position_z = reader.read_f32::<LittleEndian>()?;
+    let flag_0x54 = reader.read_u32::<LittleEndian>()?;
+    let dw58 = reader.read_u32::<LittleEndian>()?;
+    let sce_proc_id = reader.read_u32::<LittleEndian>()?;
+    let dw60 = reader.read_u32::<LittleEndian>()?;
+    let action_name = reader.read_gbk_string(16)?;
+    let dw74 = reader.read_u32::<LittleEndian>()?;
+    let dw78 = reader.read_u32::<LittleEndian>()?;
+    let dw7c = reader.read_u32::<LittleEndian>()?;
+    let path_mode = reader.read_u32::<LittleEndian>()?;
     // 0x84: count followed by 48 dwords (16 waypoints * 3 floats) of path data.
-    let path_block = reader.read_dw_vec(49).unwrap();
+    let path_block = reader.read_dw_vec(49)?;
     let waypoint_count = path_block[0];
     let mut patrol_path = vec![];
     for i in 0..(waypoint_count as usize).min(16) {
@@ -242,12 +250,12 @@ fn read_scn_role(reader: &mut dyn Read) -> ScnRole {
             patrol_path.push(Vec3::new(x, y, z));
         }
     }
-    let dw148 = reader.read_u32::<LittleEndian>().unwrap();
-    let dw14c = reader.read_u32::<LittleEndian>().unwrap();
-    let move_speed = reader.read_u32::<LittleEndian>().unwrap();
-    let dw154 = reader.read_dw_vec(29).unwrap();
+    let dw148 = reader.read_u32::<LittleEndian>()?;
+    let dw14c = reader.read_u32::<LittleEndian>()?;
+    let move_speed = reader.read_u32::<LittleEndian>()?;
+    let dw154 = reader.read_dw_vec(29)?;
 
-    ScnRole {
+    Ok(ScnRole {
         index,
         b1,
         name,
@@ -271,57 +279,57 @@ fn read_scn_role(reader: &mut dyn Read) -> ScnRole {
         dw14c,
         move_speed,
         dw154,
-    }
+    })
 }
 
-fn read_scn_node(reader: &mut dyn Read, game: GameType) -> ScnNode {
-    let index = reader.read_u8().unwrap() as u16;
-    let active = reader.read_u8().unwrap();
-    let remaining_triggers = reader.read_u8().unwrap();
-    let switch_state = reader.read_u8().unwrap();
-    let name = reader.read_gbk_string(32).unwrap();
-    let w24 = reader.read_u16::<LittleEndian>().unwrap();
-    let w26 = reader.read_u16::<LittleEndian>().unwrap();
-    let position_x = reader.read_f32::<LittleEndian>().unwrap();
-    let position_y = reader.read_f32::<LittleEndian>().unwrap();
-    let position_z = reader.read_f32::<LittleEndian>().unwrap();
-    let rotation = reader.read_f32::<LittleEndian>().unwrap();
-    let nav_coord_min_x = reader.read_i32::<LittleEndian>().unwrap();
-    let nav_coord_min_z = reader.read_i32::<LittleEndian>().unwrap();
-    let nav_coord_max_x = reader.read_i32::<LittleEndian>().unwrap();
-    let nav_coord_max_z = reader.read_i32::<LittleEndian>().unwrap();
-    let node_type = reader.read_u16::<LittleEndian>().unwrap();
-    let nav_layer = reader.read_u16::<LittleEndian>().unwrap();
-    let ladder_nav_coord1_x = reader.read_i32::<LittleEndian>().unwrap();
-    let ladder_nav_coord1_z = reader.read_i32::<LittleEndian>().unwrap();
-    let ladder_nav_coord2_x = reader.read_i32::<LittleEndian>().unwrap();
-    let ladder_nav_coord2_z = reader.read_i32::<LittleEndian>().unwrap();
-    let ladder_switch_layer = reader.read_i32::<LittleEndian>().unwrap();
-    let b49 = reader.read_u8_vec(6).unwrap();
-    let w66 = reader.read_w_vec(4).unwrap();
-    let b6e = reader.read_u8_vec(18).unwrap();
-    let sce_proc_id = reader.read_u32::<LittleEndian>().unwrap();
-    let d84 = reader.read_u32::<LittleEndian>().unwrap();
-    let b88 = reader.read_u8_vec(192).unwrap();
+fn read_scn_node(reader: &mut dyn Read, game: GameType) -> anyhow::Result<ScnNode> {
+    let index = reader.read_u8()? as u16;
+    let active = reader.read_u8()?;
+    let remaining_triggers = reader.read_u8()?;
+    let switch_state = reader.read_u8()?;
+    let name = reader.read_gbk_string(32)?;
+    let w24 = reader.read_u16::<LittleEndian>()?;
+    let w26 = reader.read_u16::<LittleEndian>()?;
+    let position_x = reader.read_f32::<LittleEndian>()?;
+    let position_y = reader.read_f32::<LittleEndian>()?;
+    let position_z = reader.read_f32::<LittleEndian>()?;
+    let rotation = reader.read_f32::<LittleEndian>()?;
+    let nav_coord_min_x = reader.read_i32::<LittleEndian>()?;
+    let nav_coord_min_z = reader.read_i32::<LittleEndian>()?;
+    let nav_coord_max_x = reader.read_i32::<LittleEndian>()?;
+    let nav_coord_max_z = reader.read_i32::<LittleEndian>()?;
+    let node_type = reader.read_u16::<LittleEndian>()?;
+    let nav_layer = reader.read_u16::<LittleEndian>()?;
+    let ladder_nav_coord1_x = reader.read_i32::<LittleEndian>()?;
+    let ladder_nav_coord1_z = reader.read_i32::<LittleEndian>()?;
+    let ladder_nav_coord2_x = reader.read_i32::<LittleEndian>()?;
+    let ladder_nav_coord2_z = reader.read_i32::<LittleEndian>()?;
+    let ladder_switch_layer = reader.read_i32::<LittleEndian>()?;
+    let b49 = reader.read_u8_vec(6)?;
+    let w66 = reader.read_w_vec(4)?;
+    let b6e = reader.read_u8_vec(18)?;
+    let sce_proc_id = reader.read_u32::<LittleEndian>()?;
+    let d84 = reader.read_u32::<LittleEndian>()?;
+    let b88 = reader.read_u8_vec(192)?;
     let path_waypoints = decode_node_path(d84, &b88);
-    let w148 = reader.read_u16::<LittleEndian>().unwrap();
-    let b14a = reader.read_u8_vec(34).unwrap();
-    let vec1_x = reader.read_f32::<LittleEndian>().unwrap();
-    let vec1_y = reader.read_f32::<LittleEndian>().unwrap();
-    let vec1_z = reader.read_f32::<LittleEndian>().unwrap();
-    let vec2_x = reader.read_f32::<LittleEndian>().unwrap();
-    let vec2_y = reader.read_f32::<LittleEndian>().unwrap();
-    let vec2_z = reader.read_f32::<LittleEndian>().unwrap();
-    let dw184 = reader.read_dw_vec(6).unwrap();
+    let w148 = reader.read_u16::<LittleEndian>()?;
+    let b14a = reader.read_u8_vec(34)?;
+    let vec1_x = reader.read_f32::<LittleEndian>()?;
+    let vec1_y = reader.read_f32::<LittleEndian>()?;
+    let vec1_z = reader.read_f32::<LittleEndian>()?;
+    let vec2_x = reader.read_f32::<LittleEndian>()?;
+    let vec2_y = reader.read_f32::<LittleEndian>()?;
+    let vec2_z = reader.read_f32::<LittleEndian>()?;
+    let dw184 = reader.read_dw_vec(6)?;
     // PAL3 node records are 620 bytes; PAL3A trims the trailing tail by
     // 16 bytes (604-byte records), so read 192 bytes there instead of 208.
     let tail_len = match game {
         GameType::PAL3A => 192,
         _ => 208,
     };
-    let b = reader.read_u8_vec(tail_len).unwrap();
+    let b = reader.read_u8_vec(tail_len)?;
 
-    ScnNode {
+    Ok(ScnNode {
         index,
         active,
         remaining_triggers,
@@ -351,7 +359,7 @@ fn read_scn_node(reader: &mut dyn Read, game: GameType) -> ScnNode {
         aabb_trigger_coord2: Vec3::new(vec2_x, vec2_y, vec2_z),
         dw184,
         b,
-    }
+    })
 }
 
 fn decode_node_path(count: u32, bytes: &[u8]) -> Vec<Vec3> {
@@ -382,18 +390,18 @@ mod tests {
         }
         record[0x80] = 5;
         record[0x81] = 1;
-        let role = read_scn_role(&mut Cursor::new(record));
+        let role = read_scn_role(&mut Cursor::new(record)).unwrap();
         assert_eq!(role.encounter_palette(), Some((5, [7301, 7303, 7304])));
         assert_eq!(role.patrol_mode(), 1);
 
         record[1] = 4;
-        let guard = read_scn_role(&mut Cursor::new(record));
+        let guard = read_scn_role(&mut Cursor::new(record)).unwrap();
         assert_eq!(guard.encounter_palette(), None);
         record[1] = 2;
         for invalid in [0, 7, 255] {
             record[0x80] = invalid;
             assert!(
-                read_scn_role(&mut Cursor::new(record))
+                read_scn_role(&mut Cursor::new(record)).unwrap()
                     .encounter_palette()
                     .is_none()
             );
@@ -408,7 +416,7 @@ mod tests {
             data[0x48..0x4a].copy_from_slice(&23u16.to_le_bytes());
             data[0x148..0x14a].copy_from_slice(&3u16.to_le_bytes());
             let mut reader = Cursor::new(data);
-            let node = read_scn_node(&mut reader, game);
+            let node = read_scn_node(&mut reader, game).unwrap();
             assert_eq!(node.index, 8);
             assert_eq!(node.active, 1);
             assert_eq!(node.remaining_triggers, 255);

@@ -48,56 +48,56 @@ pub struct NavFile {
 }
 
 pub fn nav_load_from_file<P: AsRef<Path>>(vfs: &MiniFs, path: P) -> NavFile {
-    let mut reader = BufReader::new(vfs.open(path).unwrap());
+    try_nav_load_from_file(vfs, path).expect("load NAV")
+}
+
+pub(crate) fn try_nav_load_from_file<P: AsRef<Path>>(vfs: &MiniFs, path: P) -> anyhow::Result<NavFile> {
+    let mut reader = BufReader::new(vfs.open(path)?);
     let mut magic = [0u8; 4];
-    reader.read_exact(&mut magic).unwrap();
+    reader.read_exact(&mut magic)?;
 
     match magic {
         [0x4e, 0x41, 0x56, 0x00] => (), // "nav"
-        _ => panic!("Not a valid nav file"),
+        _ => anyhow::bail!("Not a valid nav file"),
     };
 
-    let version = reader.read_u8().unwrap();
+    let version = reader.read_u8()?;
     if version != 1 && version != 2 {
-        panic!("nav version should be 1 or 2");
+        anyhow::bail!("nav version should be 1 or 2");
     }
 
-    let count = reader.read_u8().unwrap();
-    let unknown1_offset = reader.read_u32::<LittleEndian>().unwrap();
-    let unknown2_offset = reader.read_u32::<LittleEndian>().unwrap();
+    let count = reader.read_u8()?;
+    let unknown1_offset = reader.read_u32::<LittleEndian>()?;
+    let unknown2_offset = reader.read_u32::<LittleEndian>()?;
 
-    reader
-        .seek(SeekFrom::Start(unknown1_offset as u64))
-        .unwrap();
+    reader.seek(SeekFrom::Start(unknown1_offset as u64))?;
     let mut maps = vec![];
     for _ in 0..count {
-        maps.push(nav_read_unknown1(&mut reader, version));
+        maps.push(nav_read_unknown1(&mut reader, version)?);
     }
 
-    reader
-        .seek(SeekFrom::Start(unknown2_offset as u64))
-        .unwrap();
+    reader.seek(SeekFrom::Start(unknown2_offset as u64))?;
     let mut unknown2 = vec![];
     for _ in 0..count {
-        unknown2.push(nav_read_unknown2(&mut reader, version));
+        unknown2.push(nav_read_unknown2(&mut reader, version)?);
     }
 
-    NavFile {
+    Ok(NavFile {
         version: version as u32,
         maps,
         unknown2,
-    }
+    })
 }
 
-fn nav_read_unknown1(reader: &mut dyn Read, version: u8) -> NavMap {
+fn nav_read_unknown1(reader: &mut dyn Read, version: u8) -> anyhow::Result<NavMap> {
     let mut layer_triggers = None;
     if version == 2 {
         let mut v = vec![];
         for _i in 0..8 {
-            let min_x = reader.read_i32::<LittleEndian>().unwrap();
-            let min_y = reader.read_i32::<LittleEndian>().unwrap();
-            let max_x = reader.read_i32::<LittleEndian>().unwrap();
-            let max_y = reader.read_i32::<LittleEndian>().unwrap();
+            let min_x = reader.read_i32::<LittleEndian>()?;
+            let min_y = reader.read_i32::<LittleEndian>()?;
+            let max_x = reader.read_i32::<LittleEndian>()?;
+            let max_y = reader.read_i32::<LittleEndian>()?;
             v.push(NavLayerTrigger {
                 nav_coord_min: (min_x, min_y),
                 nav_coord_max: (max_x, max_y),
@@ -106,20 +106,20 @@ fn nav_read_unknown1(reader: &mut dyn Read, version: u8) -> NavMap {
         layer_triggers = Some(v);
     }
 
-    let max_coord_x = reader.read_f32::<LittleEndian>().unwrap();
-    let max_coord_y = reader.read_f32::<LittleEndian>().unwrap();
-    let max_coord_z = reader.read_f32::<LittleEndian>().unwrap();
-    let min_coord_x = reader.read_f32::<LittleEndian>().unwrap();
-    let min_coord_y = reader.read_f32::<LittleEndian>().unwrap();
-    let min_coord_z = reader.read_f32::<LittleEndian>().unwrap();
-    let width = reader.read_u32::<LittleEndian>().unwrap();
-    let height = reader.read_u32::<LittleEndian>().unwrap();
+    let max_coord_x = reader.read_f32::<LittleEndian>()?;
+    let max_coord_y = reader.read_f32::<LittleEndian>()?;
+    let max_coord_z = reader.read_f32::<LittleEndian>()?;
+    let min_coord_x = reader.read_f32::<LittleEndian>()?;
+    let min_coord_y = reader.read_f32::<LittleEndian>()?;
+    let min_coord_z = reader.read_f32::<LittleEndian>()?;
+    let width = reader.read_u32::<LittleEndian>()?;
+    let height = reader.read_u32::<LittleEndian>()?;
     let mut map = vec![];
     for _ in 0..height {
         let mut tmp = vec![];
         for _ in 0..width {
-            let height = reader.read_f32::<LittleEndian>().unwrap();
-            let distance_to_border = reader.read_u32::<LittleEndian>().unwrap();
+            let height = reader.read_f32::<LittleEndian>()?;
+            let distance_to_border = reader.read_u32::<LittleEndian>()?;
             tmp.push(NavMapPoint {
                 height,
                 distance_to_border,
@@ -129,32 +129,32 @@ fn nav_read_unknown1(reader: &mut dyn Read, version: u8) -> NavMap {
         map.push(tmp);
     }
 
-    NavMap {
+    Ok(NavMap {
         layer_triggers,
         max_coord: Vec3::new(max_coord_x, max_coord_y, max_coord_z),
         min_coord: Vec3::new(min_coord_x, min_coord_y, min_coord_z),
         width,
         height,
         map,
-    }
+    })
 }
 
-fn nav_read_unknown2(reader: &mut dyn Read, _version: u8) -> NavUnknown2 {
-    let count1 = reader.read_u16::<LittleEndian>().unwrap();
-    let count2 = reader.read_u16::<LittleEndian>().unwrap();
+fn nav_read_unknown2(reader: &mut dyn Read, _version: u8) -> anyhow::Result<NavUnknown2> {
+    let count1 = reader.read_u16::<LittleEndian>()?;
+    let count2 = reader.read_u16::<LittleEndian>()?;
     let mut unknown21 = vec![];
     for _ in 0..count1 {
-        let x = reader.read_f32::<LittleEndian>().unwrap();
-        let y = reader.read_f32::<LittleEndian>().unwrap();
-        let z = reader.read_f32::<LittleEndian>().unwrap();
+        let x = reader.read_f32::<LittleEndian>()?;
+        let y = reader.read_f32::<LittleEndian>()?;
+        let z = reader.read_f32::<LittleEndian>()?;
         unknown21.push(Vec3::new(x, y, z))
     }
 
     let mut unknown22 = vec![];
     for _ in 0..count2 {
-        let unknown1 = reader.read_u16::<LittleEndian>().unwrap();
-        let unknown2 = reader.read_u16::<LittleEndian>().unwrap();
-        let unknown3 = reader.read_u16::<LittleEndian>().unwrap();
+        let unknown1 = reader.read_u16::<LittleEndian>()?;
+        let unknown2 = reader.read_u16::<LittleEndian>()?;
+        let unknown3 = reader.read_u16::<LittleEndian>()?;
         unknown22.push(NavUnknown22 {
             unknown1,
             unknown2,
@@ -162,8 +162,8 @@ fn nav_read_unknown2(reader: &mut dyn Read, _version: u8) -> NavUnknown2 {
         })
     }
 
-    NavUnknown2 {
+    Ok(NavUnknown2 {
         unknown21,
         unknown22,
-    }
+    })
 }

@@ -48,6 +48,7 @@ pub struct SceCommandLoadScene {
     painted: bool,
     started: bool,
     cpk_changed: bool,
+    retry_after: f32,
 }
 
 impl SceCommand for SceCommandLoadScene {
@@ -73,6 +74,11 @@ impl SceCommand for SceCommandLoadScene {
             return false;
         }
         if !self.started {
+            if self.retry_after > 0. {
+                self.retry_after -= delta_sec.max(0.);
+                state.render_load_retry();
+                return false;
+            }
             let resolved = state.asset_mgr().resolve_scene_block(&self.name, &self.sub_name);
             if resolved != self.sub_name {
                 log::info!("PAL3 scene alias {}/{} -> {resolved}", self.name, self.sub_name);
@@ -80,6 +86,17 @@ impl SceCommand for SceCommandLoadScene {
             }
             #[cfg(target_os = "vita")]
             log::info!("vita: entering PAL3 scene {}/{}", self.name, self.sub_name);
+            // Check both files before mutating the old scene or the save. Models
+            // are still staged only after the old scene has been popped.
+            let scene = match state.asset_mgr().try_load_scn(&self.name, &self.sub_name, staged) {
+                Ok(scene) => scene,
+                Err(error) => {
+                    log::error!("Scene {}/{} not ready, retrying: {error:#}", self.name, self.sub_name);
+                    self.retry_after = 1.;
+                    state.render_load_retry();
+                    return false;
+                }
+            };
             let last_scene = scene_manager.scn_scene();
             if let Some(scene) = &last_scene {
                 let mut saved = state.global_state_mut().persistent_state_mut();
@@ -100,13 +117,6 @@ impl SceCommand for SceCommandLoadScene {
             state.field.object = None;
             state.field.tracking = false;
             scene_manager.pop_scene();
-            let scene = if staged {
-                state
-                    .asset_mgr()
-                    .load_scn_deferred(&self.name, &self.sub_name)
-            } else {
-                state.asset_mgr().load_scn(&self.name, &self.sub_name)
-            };
             scene_manager.push_scene(scene);
             #[cfg(target_os = "vita")]
             log::info!("vita: registered PAL3 scene {}/{}", self.name, self.sub_name);
@@ -180,6 +190,7 @@ impl SceCommandLoadScene {
             painted: false,
             started: false,
             cpk_changed: false,
+            retry_after: 0.,
         }
     }
 }

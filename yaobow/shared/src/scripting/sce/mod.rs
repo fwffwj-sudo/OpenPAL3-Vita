@@ -375,6 +375,18 @@ impl SceState {
             .unwrap_or(true)
     }
 
+    pub(crate) fn render_load_retry(&self) {
+        self.render_loading(0., 0.);
+        self.ui.with_ui_host(|ui| {
+            ui.text_at_size(
+                (ui.display_size_x() as f32 - 300.) * 0.5,
+                ui.display_size_y() as f32 * 0.5,
+                20., 1., 1., 1., 1.,
+                "场景资源读取失败，正在重试…",
+            );
+        });
+    }
+
     /// Set the dialog avatar/portrait (PAL3 `dlgface`). The p7 renderer
     /// loads the portrait sprite; called outside any `with_ui_host`
     /// scope so the texture-cache upload doesn't re-enter a held borrow.

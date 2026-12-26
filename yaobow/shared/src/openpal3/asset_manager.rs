@@ -21,13 +21,13 @@ use crate::GameType;
 
 use super::comdef::IScnSceneComponent;
 use super::loaders::nav_loader::NavFile;
-use super::loaders::nav_loader::nav_load_from_file;
+use super::loaders::nav_loader::try_nav_load_from_file;
 use super::loaders::pol::create_entity_from_pol_model;
 #[cfg(target_os = "vita")]
 use super::loaders::pol::PreparedGround;
 use super::loaders::sce_loader::SceFile;
 use super::loaders::sce_loader::sce_load_from_file;
-use super::loaders::scn_loader::scn_load_from_file;
+use super::loaders::scn_loader::try_scn_load_from_file;
 use super::loaders::stats::StatsData;
 use super::scene::ScnScene;
 use super::scene::create_animated_mesh_from_mv3;
@@ -212,33 +212,39 @@ impl AssetManager {
     }
 
     pub fn load_scn(self: &Rc<Self>, cpk_name: &str, scn_name: &str) -> ComRc<IScene> {
-        let scn_name = self.resolve_scene_block(cpk_name, scn_name);
-        let scene_path = self.scn_path(cpk_name, scn_name);
-
-        let scn_file = scn_load_from_file(&self.vfs, scene_path, self.game);
-        let nav_file = self.load_nav(&scn_file.cpk_name, &scn_file.scn_base_name);
-
-        let scene = CoreScene::create();
-        scene.set_lighting(self.load_lgt(cpk_name, &scn_file.scn_base_name, scn_file.is_night));
-        let component = ScnScene::new(scene.clone(), &self, cpk_name, scn_name, scn_file, nav_file);
-        scene.add_component(IScnSceneComponent::uuid(), ComRc::from_object(component));
-        scene
+        self.try_load_scn(cpk_name, scn_name, false).expect("load scene")
     }
 
+    #[cfg(test)]
     pub(crate) fn load_scn_deferred(
         self: &Rc<Self>,
         cpk_name: &str,
         scn_name: &str,
     ) -> ComRc<IScene> {
-        let scene = self.load_scn(cpk_name, scn_name);
-        scene
-            .get_component(IScnSceneComponent::uuid())
-            .unwrap()
-            .query_interface::<IScnSceneComponent>()
-            .unwrap()
-            .inner::<ScnScene>()
-            .defer_loading();
-        scene
+        self.try_load_scn(cpk_name, scn_name, true).expect("load deferred scene")
+    }
+
+    pub(crate) fn try_load_scn(
+        self: &Rc<Self>,
+        cpk_name: &str,
+        scn_name: &str,
+        deferred: bool,
+    ) -> anyhow::Result<ComRc<IScene>> {
+        use anyhow::Context;
+        let scn_name = self.resolve_scene_block(cpk_name, scn_name);
+        let scene_path = self.scn_path(cpk_name, scn_name);
+        let scn_file = try_scn_load_from_file(&self.vfs, &scene_path, self.game)
+            .with_context(|| format!("opening {}", scene_path.display()))?;
+        let nav_file = self.try_load_nav(&scn_file.cpk_name, &scn_file.scn_base_name)?;
+
+        let scene = CoreScene::create();
+        scene.set_lighting(self.load_lgt(cpk_name, &scn_file.scn_base_name, scn_file.is_night));
+        let component = ScnScene::new(scene.clone(), self, cpk_name, scn_name, scn_file, nav_file);
+        if deferred {
+            component.defer_loading();
+        }
+        scene.add_component(IScnSceneComponent::uuid(), ComRc::from_object(component));
+        Ok(scene)
     }
 
     /// Load the scene's dynamic light table into a [`SceneLighting`] consumed
@@ -364,6 +370,11 @@ impl AssetManager {
     }
 
     pub fn load_nav(&self, cpk_name: &str, scn_name: &str) -> NavFile {
+        self.try_load_nav(cpk_name, scn_name).expect("load NAV")
+    }
+
+    fn try_load_nav(&self, cpk_name: &str, scn_name: &str) -> anyhow::Result<NavFile> {
+        use anyhow::Context;
         let nav_path = match self.game {
             GameType::PAL3A => self
                 .scene_path
@@ -380,7 +391,8 @@ impl AssetManager {
                 .join(scn_name)
                 .with_extension("nav"),
         };
-        nav_load_from_file(&self.vfs, nav_path)
+        try_nav_load_from_file(&self.vfs, &nav_path)
+            .with_context(|| format!("opening {}", nav_path.display()))
     }
 
     pub fn load_role(

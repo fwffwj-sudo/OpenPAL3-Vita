@@ -249,7 +249,7 @@ impl AdventureDirector {
         };
         if !show_loading {
             let mut props = director.props_mut();
-            props.create_scene(false);
+            props.create_scene(false).ok()?;
             props.restore_scene();
         }
         Some(director)
@@ -355,12 +355,22 @@ impl IDirectorImpl for AdventureDirector {
                 match phase {
                     SaveLoadPhase::Paint => {
                         props.sce_vm.state().render_loading(0., 0.);
-                        props.pending_load = Some(SaveLoadPhase::Create);
+                        props.pending_load = Some(SaveLoadPhase::Create(0.));
                     }
-                    SaveLoadPhase::Create => {
-                        props.create_scene(true);
-                        props.sce_vm.state().render_loading(0., 0.);
-                        props.pending_load = Some(SaveLoadPhase::Load);
+                    SaveLoadPhase::Create(delay) => {
+                        props.pending_load = Some(if delay > 0. {
+                            SaveLoadPhase::Create(delay - delta_sec.max(0.))
+                        } else if let Err(error) = props.create_scene(true) {
+                            log::error!("Saved scene not ready, retrying: {error:#}");
+                            SaveLoadPhase::Create(1.)
+                        } else {
+                            SaveLoadPhase::Load
+                        });
+                        if matches!(props.pending_load, Some(SaveLoadPhase::Create(_))) {
+                            props.sce_vm.state().render_load_retry();
+                        } else {
+                            props.sce_vm.state().render_loading(0., 0.);
+                        }
                     }
                     SaveLoadPhase::Load => {
                         let progress = props
@@ -444,7 +454,7 @@ struct AdventureDirectorProps {
 #[derive(Clone, Copy)]
 enum SaveLoadPhase {
     Paint,
-    Create,
+    Create(f32),
     Load,
 }
 
@@ -479,19 +489,16 @@ impl AdventureDirectorProps {
         active
     }
 
-    fn create_scene(&mut self, deferred: bool) {
+    fn create_scene(&mut self, deferred: bool) -> anyhow::Result<()> {
         let (name, sub_name) = {
             let state = self.sce_vm.global_state().persistent_state();
             (state.scene_name().unwrap(), state.sub_scene_name().unwrap())
         };
         let assets = self.sce_vm.state().asset_mgr();
-        let scene = if deferred {
-            assets.load_scn_deferred(&name, &sub_name)
-        } else {
-            assets.load_scn(&name, &sub_name)
-        };
+        let scene = assets.try_load_scn(&name, &sub_name, deferred)?;
         self.scene_manager.unload_all_scenes();
         self.scene_manager.push_scene(scene);
+        Ok(())
     }
 
     fn restore_scene(&mut self) {

@@ -1105,3 +1105,86 @@ fn shipped_checkpoint_matches_scn_order_without_applying_misaligned_groups() {
         manager.unload_all_scenes();
     });
 }
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_q01_wake_retries_scene_and_nav_before_replacing_yn10a() {
+    use crate::scripting::sce::commands::SceCommandLoadScene;
+    use mini_fs::{Entries, MiniFs, Store};
+    use std::{cell::Cell, io, path::Path};
+
+    // Delay both files in turn, as if the volume were not yet ready. The
+    // archive reader's own descriptor recovery has separate tests in packfs.
+    struct WakeFs {
+        inner: Rc<MiniFs>,
+        failures: Rc<Cell<usize>>,
+    }
+    impl Store for WakeFs {
+        type File = mini_fs::File;
+        fn open_path(&self, path: &Path) -> io::Result<Self::File> {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let step = self.failures.get();
+            if (step == 0 && name.eq_ignore_ascii_case("y.scn"))
+                || (step == 1 && name.eq_ignore_ascii_case("y.nav"))
+            {
+                self.failures.set(step + 1);
+                return Err(io::ErrorKind::NotConnected.into());
+            }
+            self.inner.open_path(&Path::new("/").join(path))
+        }
+        fn entries_path(&self, path: &Path) -> io::Result<Entries<'_>> {
+            self.inner.entries_path(&Path::new("/").join(path))
+        }
+    }
+
+    with_scene_assets(|assets, ui| {
+        let failures = Rc::new(Cell::new(2));
+        let fs = MiniFs::new(false).mount("/", WakeFs {
+            inner: assets.vfs_rc(),
+            failures: failures.clone(),
+        });
+        let assets = Rc::new(AssetManager::new(Rc::new(UnusedFactory), Rc::new(fs)));
+        let slot = TestSlot::new();
+        let mut seed = PersistentState::new(slot.app().into());
+        seed.set_scene_name("Q01".into(), "yn10a".into());
+        seed.stats_mut().fill_all_resources(&assets.stats_data());
+        seed.add_money(281);
+        seed.try_save(1).unwrap();
+        let route = Route::load_with_audio(
+            slot.app(), &assets, ui, "wg005", Default::default(), NoHooks,
+        );
+        let command = RefCell::new(SceCommandLoadScene::new("Q01".into(), "y".into()));
+        let done = Cell::new(false);
+        failures.set(0);
+        let mut observed = 0;
+        for _ in 0..600 {
+            ui.update(1. / 30., |frame| {
+                let mut vm = route.director.sce_vm_mut();
+                done.set(command.borrow_mut().update(
+                    route.manager.clone(), frame, vm.state_mut(), 1. / 30.,
+                ));
+            });
+            if failures.get() != observed {
+                observed = failures.get();
+                assert!(!done.get());
+                let scene = route.manager.scn_scene().unwrap();
+                assert_eq!(scene.inner::<ScnScene>().sub_name(), "yn10a");
+                let vm = route.director.sce_vm();
+                let state = vm.global_state().persistent_state();
+                assert_eq!(state.sub_scene_name().as_deref(), Some("yn10a"));
+                assert_eq!(state.money(), 281);
+            }
+            if done.get() { break; }
+        }
+        assert_eq!(observed, 2);
+        assert!(done.get());
+        assert_eq!(route.manager.scn_scene().unwrap().inner::<ScnScene>().sub_name(), "y");
+        let vm = route.director.sce_vm();
+        let state = vm.global_state().persistent_state();
+        assert_eq!(state.sub_scene_name().as_deref(), Some("y"));
+        assert_eq!(state.money(), 281);
+        assert!(state.mechanism_states("Q01", "yn10a").is_some());
+        let disk = PersistentState::try_load(slot.app(), 1).unwrap();
+        assert_eq!(disk.sub_scene_name().as_deref(), Some("yn10a"));
+    });
+}
