@@ -10,6 +10,13 @@ use crate::{
 const GL_CG_VERTEX_SHADER_EXT: u32 = 0x890e;
 const GL_CG_FRAGMENT_SHADER_EXT: u32 = 0x890f;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Variant {
+    Standard,
+    Additive,
+    OpaqueLightmap,
+}
+
 pub struct VitaGLShader {
     name: String,
     vertex_shader: u32,
@@ -31,7 +38,8 @@ impl Shader for VitaGLShader {
 }
 
 impl VitaGLShader {
-    pub fn new(shader: ShaderProgram, additive: bool) -> anyhow::Result<Self> {
+    pub(super) fn new(shader: ShaderProgram, variant: Variant) -> anyhow::Result<Self> {
+        let additive = variant == Variant::Additive;
         let actor = shader == ShaderProgram::Pal3Actor;
         let data = if additive {
             ShaderProgramData::new(
@@ -41,7 +49,12 @@ impl VitaGLShader {
                 VertexComponents::POSITION | VertexComponents::TEXCOORD,
             )
         } else {
-            shader_program_data(shader)
+            let mut data = shader_program_data(shader);
+            if variant == Variant::OpaqueLightmap {
+                data.name = "OpaqueLightmap";
+                data.frag_src = include_bytes!("shaders/lightmap_opaque.frag");
+            }
+            data
         };
         log::info!("vita: compiling Cg shader {}", data.name);
         let mut shader = Self {

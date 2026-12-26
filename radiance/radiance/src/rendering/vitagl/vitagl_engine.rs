@@ -14,7 +14,19 @@ use crate::{
 
 use super::{factory::VitaGLComponentFactory, imgui, render_object::VitaGLRenderObject};
 
+#[derive(Default)]
+struct RenderSample {
+    frames: u32,
+    scene_us: u64,
+    ui_us: u64,
+    swap_us: u64,
+    scene_draws: usize,
+    ui_draws: usize,
+    worst_us: u64,
+}
+
 pub struct VitaGLRenderingEngine {
+    sample: RenderSample,
     factory: Rc<VitaGLComponentFactory>,
     imgui: ImguiRenderer,
     reported_ui_draw: bool,
@@ -38,6 +50,7 @@ impl VitaGLRenderingEngine {
         Self {
             factory: Rc::new(VitaGLComponentFactory::new()),
             imgui: ImguiRenderer::new(),
+            sample: RenderSample::default(),
             reported_ui_draw: false,
             reported_scene_draw: false,
             large_scene_sample: None,
@@ -47,6 +60,7 @@ impl VitaGLRenderingEngine {
 
 impl RenderingEngine for VitaGLRenderingEngine {
     fn render(&mut self, scene: Option<ComRc<IScene>>, viewport: Viewport, ui_frame: ImguiFrame) {
+        let start = Instant::now();
         unsafe {
             glDepthMask(GL_TRUE as u8);
             glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -97,6 +111,9 @@ impl RenderingEngine for VitaGLRenderingEngine {
             let mut fading = false;
             let mut cull_backfaces = false;
             let mut premultiplied = false;
+            let mut blending = true;
+            let mut program = None;
+            let mut bound_textures = [None; 2];
             unsafe {
                 glEnable(GL_BLEND);
                 glBlendEquation(GL_FUNC_ADD);
@@ -112,6 +129,13 @@ impl RenderingEngine for VitaGLRenderingEngine {
                     continue;
                 }
                 obj.upload_visible_pose();
+                let needs_blend = !material.opaque_output(model_alpha);
+                if blending != needs_blend {
+                    unsafe {
+                        if needs_blend { glEnable(GL_BLEND) } else { glDisable(GL_BLEND) }
+                    }
+                    blending = needs_blend;
+                }
                 if cull_backfaces != material.culls_backfaces() {
                     cull_backfaces = material.culls_backfaces();
                     unsafe {
@@ -138,30 +162,34 @@ impl RenderingEngine for VitaGLRenderingEngine {
                     fading = true;
                     unsafe { glDepthMask(GL_FALSE as u8) };
                 }
-                if !multiply && !additive && premultiplied != material.uses_lightmap() {
+                if blending && !multiply && !additive && premultiplied != material.uses_lightmap() {
                     premultiplied = material.uses_lightmap();
                     let source = if premultiplied { GL_ONE } else { GL_SRC_ALPHA };
                     unsafe { glBlendFunc(source, GL_ONE_MINUS_SRC_ALPHA) };
                 }
                 let Some(shader) = material.shader() else {
                     draw_fixed_function(&obj, &view, &proj);
+                    program = None;
+                    bound_textures = [None; 2];
                     scene_draws += 1;
                     continue;
                 };
                 unsafe {
-                    glUseProgram(shader.program());
+                    if program != Some(shader.program()) {
+                        glUseProgram(shader.program());
+                        program = Some(shader.program());
+                    }
 
                     let textures = material.textures();
                     let uses_uv = shader.components().contains(VertexComponents::TEXCOORD);
                     let uses_uv2 = shader.components().contains(VertexComponents::TEXCOORD2);
-                    if let Some(texture) = textures.first() {
-                        glActiveTexture(GL_TEXTURE0);
-                        glBindTexture(GL_TEXTURE_2D, texture.texture_id());
-                    }
-
-                    if uses_uv2 && let Some(texture) = textures.get(1) {
-                        glActiveTexture(GL_TEXTURE1);
-                        glBindTexture(GL_TEXTURE_2D, texture.texture_id());
+                    for (unit, texture) in textures.iter().take(if uses_uv2 { 2 } else { 1 }).enumerate() {
+                        let id = texture.texture_id();
+                        if bound_textures[unit] != Some(id) {
+                            glActiveTexture(if unit == 0 { GL_TEXTURE0 } else { GL_TEXTURE1 });
+                            glBindTexture(GL_TEXTURE_2D, id);
+                            bound_textures[unit] = Some(id);
+                        }
                     }
 
                     {
@@ -199,7 +227,6 @@ impl RenderingEngine for VitaGLRenderingEngine {
 
                         if uses_uv2 {
                             glEnableVertexAttribArray(2);
-                            glBindBuffer(GL_ARRAY_BUFFER, obj.vertex_buffer());
                             glVertexAttribPointer(
                                 2,
                                 2,
@@ -216,7 +243,7 @@ impl RenderingEngine for VitaGLRenderingEngine {
                         glDrawElements(
                             GL_TRIANGLES,
                             obj.index_count(),
-                            GL_UNSIGNED_INT,
+                            obj.index_type(),
                             std::ptr::null(),
                         );
                         scene_draws += 1;
@@ -224,6 +251,7 @@ impl RenderingEngine for VitaGLRenderingEngine {
                 }
             }
             unsafe {
+                if !blending { glEnable(GL_BLEND); }
                 if multiply || additive || fading {
                     glDepthMask(GL_TRUE as u8);
                 }
@@ -241,9 +269,30 @@ impl RenderingEngine for VitaGLRenderingEngine {
             let error = unsafe { glGetError() };
             log::info!("vita: submitted first 3D frame: {scene_draws} draws, GL error {error:#06x}");
         }
-        let first_ui_draw = imgui::render(!self.reported_ui_draw) && !self.reported_ui_draw;
+        let ui_start = Instant::now();
+        let ui_draws = imgui::render(!self.reported_ui_draw);
+        let first_ui_draw = ui_draws > 0 && !self.reported_ui_draw;
+        let swap_start = Instant::now();
         unsafe {
             vglSwapBuffers(GL_FALSE as u8);
+        }
+        let end = Instant::now();
+        let sample = &mut self.sample;
+        sample.frames += 1;
+        sample.scene_draws += scene_draws;
+        sample.ui_draws += ui_draws;
+        sample.scene_us += (ui_start - start).as_micros() as u64;
+        sample.ui_us += (swap_start - ui_start).as_micros() as u64;
+        sample.swap_us += (end - swap_start).as_micros() as u64;
+        sample.worst_us = sample.worst_us.max((end - start).as_micros() as u64);
+        if sample.frames == 120 {
+            // CPU wall times. Swap can include queued GPU work or a vblank.
+            log::info!(
+                "vita: render 120 avg us scene={} ui={} swap={} peak={} draws={}/{}",
+                sample.scene_us / 120, sample.ui_us / 120, sample.swap_us / 120, sample.worst_us,
+                sample.scene_draws / 120, sample.ui_draws / 120,
+            );
+            *sample = RenderSample::default();
         }
         if scene_objects >= 600 {
             let (start, frames) = self.large_scene_sample.get_or_insert_with(|| (Instant::now(), 0));
@@ -326,7 +375,7 @@ fn draw_fixed_function(obj: &VitaGLRenderObject, view: &Mat44, projection: &Mat4
         glVertexPointer(3, GL_FLOAT, obj.stride(), obj.vertex_offset() as *const _);
         glTexCoordPointer(2, GL_FLOAT, obj.stride(), texcoord as *const _);
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, obj.index_buffer());
-        glDrawElements(GL_TRIANGLES, obj.index_count(), GL_UNSIGNED_INT, std::ptr::null());
+        glDrawElements(GL_TRIANGLES, obj.index_count(), obj.index_type(), std::ptr::null());
         glDisableClientState(GL_TEXTURE_COORD_ARRAY);
         glDisableClientState(GL_VERTEX_ARRAY);
         glDisable(GL_ALPHA_TEST);

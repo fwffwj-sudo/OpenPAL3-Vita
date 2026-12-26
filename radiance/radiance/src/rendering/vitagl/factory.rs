@@ -12,12 +12,12 @@ use crate::rendering::{
 };
 
 use super::{
-    material::VitaGLMaterial, render_object::VitaGLRenderObject, shader::VitaGLShader,
+    material::VitaGLMaterial, render_object::VitaGLRenderObject, shader::{Variant, VitaGLShader},
     texture::VitaGLTexture,
 };
 
 pub struct VitaGLComponentFactory {
-    shaders: RefCell<HashMap<(ShaderProgram, bool), Option<Rc<VitaGLShader>>>>,
+    shaders: RefCell<HashMap<(ShaderProgram, Variant), Option<Rc<VitaGLShader>>>>,
     textures: RefCell<HashMap<String, Weak<VitaGLTexture>>>,
 }
 
@@ -60,11 +60,14 @@ impl ComponentFactory for VitaGLComponentFactory {
         host_dynamic: bool,
     ) -> RenderObjectHandle {
         let program = material_def.shader();
-        let additive = program == ShaderProgram::TexturedNoLight
-            && material_def.blend() == BlendMode::Additive;
+        let variant = match (program, material_def.blend()) {
+            (ShaderProgram::TexturedNoLight, BlendMode::Additive) => Variant::Additive,
+            (ShaderProgram::TexturedLightmap, BlendMode::Opaque) => Variant::OpaqueLightmap,
+            _ => Variant::Standard,
+        };
         let material = Rc::new(VitaGLMaterial::new(
             material_def,
-            self.create_shader(program, additive),
+            self.create_shader(program, variant),
             material_def
                 .textures()
                 .iter()
@@ -125,11 +128,15 @@ impl VitaGLComponentFactory {
         texture
     }
 
-    fn create_shader(&self, shader: ShaderProgram, additive: bool) -> Option<Rc<VitaGLShader>> {
+    fn create_shader(&self, shader: ShaderProgram, variant: Variant) -> Option<Rc<VitaGLShader>> {
         self.shaders
             .borrow_mut()
-            .entry((shader, additive))
-            .or_insert_with(|| match VitaGLShader::new(shader, additive) {
+            .entry((shader, variant))
+            .or_insert_with(|| match VitaGLShader::new(shader, variant) {
+                Err(error) if variant == Variant::OpaqueLightmap => {
+                    log::warn!("vita: retrying standard lightmap: {error:#}");
+                    VitaGLShader::new(shader, Variant::Standard).ok().map(Rc::new)
+                }
                 Ok(shader) => Some(Rc::new(shader)),
                 Err(error) => {
                     log::warn!("vita: using fixed-function rendering for {shader:?}: {error:#}");

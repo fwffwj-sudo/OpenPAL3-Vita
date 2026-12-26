@@ -14,7 +14,8 @@ pub struct VitaGLRenderObject {
     pending: RefCell<Option<PendingMorph>>,
     vertices: RefCell<VertexBuffer>,
     material: Rc<VitaGLMaterial>,
-    indices: Vec<u32>,
+    index_count: i32,
+    index_type: u32,
     bounds: Cell<Option<([f32; 3], [f32; 3])>>,
 
     model_matrix: RefCell<Mat44>,
@@ -69,6 +70,7 @@ impl VitaGLRenderObject {
         host_dynamic: bool,
     ) -> anyhow::Result<Self> {
         let mut buffers = [0; 2];
+        let index_type;
 
         unsafe {
             use vitagl_sys::*;
@@ -87,12 +89,22 @@ impl VitaGLRenderObject {
             glBindBuffer(GL_ARRAY_BUFFER, 0);
 
             glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffers[1]);
-            glBufferData(
-                GL_ELEMENT_ARRAY_BUFFER,
-                (std::mem::size_of::<u32>() * indices.len()) as i32,
-                indices.as_ptr() as *const _,
-                GL_STATIC_DRAW,
-            );
+            // Both render paths use the same EBO. Large meshes must keep
+            // full-width indices, small ones can discard the CPU copy too.
+            if indices.iter().all(|&index| index <= u16::MAX as u32) {
+                let short: Vec<u16> = indices.iter().map(|&index| index as u16).collect();
+                index_type = GL_UNSIGNED_SHORT;
+                glBufferData(
+                    GL_ELEMENT_ARRAY_BUFFER, std::mem::size_of_val(short.as_slice()) as i32,
+                    short.as_ptr().cast(), GL_STATIC_DRAW,
+                );
+            } else {
+                index_type = GL_UNSIGNED_INT;
+                glBufferData(
+                    GL_ELEMENT_ARRAY_BUFFER, std::mem::size_of_val(indices.as_slice()) as i32,
+                    indices.as_ptr().cast(), GL_STATIC_DRAW,
+                );
+            }
             glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
         }
 
@@ -102,7 +114,8 @@ impl VitaGLRenderObject {
             pending: RefCell::default(),
             vertices: RefCell::new(vertices),
             material,
-            indices,
+            index_count: indices.len() as i32,
+            index_type,
             bounds: Cell::new(bounds),
             model_matrix: RefCell::new(Mat44::new_identity()),
             uv_xform: Cell::new([
@@ -189,7 +202,11 @@ impl VitaGLRenderObject {
     }
 
     pub fn index_count(&self) -> i32 {
-        self.indices.len() as i32
+        self.index_count
+    }
+
+    pub fn index_type(&self) -> u32 {
+        self.index_type
     }
 
     pub fn set_model_matrix(&self, model_matrix: Mat44) {

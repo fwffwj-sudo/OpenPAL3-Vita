@@ -59,6 +59,13 @@ impl VitaGLMaterial {
         self.program == ShaderProgram::Pal3Actor && self.shader.is_some()
     }
 
+    pub(super) fn opaque_output(&self, model_alpha: f32) -> bool {
+        self.shader.is_some() && model_alpha == 1. && (
+            (self.uses_lightmap() && self.blend == BlendMode::Opaque)
+            || (self.program == ShaderProgram::Pal3Actor && self.blend == BlendMode::AlphaTest)
+        )
+    }
+
     pub fn uses_lightmap(&self) -> bool {
         self.program == ShaderProgram::TexturedLightmap
     }

@@ -4,10 +4,10 @@ use imgui::internal::{RawCast, RawWrapper};
 use imgui::{DrawCmd, DrawData, DrawVert, sys};
 use vitagl_sys::*;
 
-pub(super) fn render(report: bool) -> bool {
+pub(super) fn render(report: bool) -> usize {
     unsafe { sys::igRender() };
     let Some(raw) = (unsafe { sys::igGetDrawData().as_ref() }) else {
-        return false;
+        return 0;
     };
     let data = unsafe { DrawData::from_raw(raw) };
     let [scale_x, scale_y] = data.framebuffer_scale;
@@ -16,7 +16,7 @@ pub(super) fn render(report: bool) -> bool {
     let fb_width = (width * scale_x) as i32;
     let fb_height = (height * scale_y) as i32;
     if fb_width <= 0 || fb_height <= 0 || data.draw_lists_count() == 0 {
-        return false;
+        return 0;
     }
 
     if report {
@@ -65,7 +65,10 @@ pub(super) fn render(report: bool) -> bool {
     set_state();
 
     let mut draws = 0;
+    let mut last_texture = None;
+    let mut last_clip = None;
     for list in data.draw_lists() {
+        let mut last_offset = None;
         for command in list.commands() {
             match command {
                 DrawCmd::Elements { count, cmd_params } => {
@@ -83,25 +86,45 @@ pub(super) fn render(report: bool) -> bool {
                         let vertex = vertex.cast::<u8>();
                         let indices = list.idx_buffer().as_ptr().add(cmd_params.idx_offset);
                         let stride = size_of::<DrawVert>() as i32;
-                        glVertexPointer(
-                            2, GL_FLOAT, stride, vertex.add(offset_of!(DrawVert, pos)).cast(),
-                        );
-                        glTexCoordPointer(
-                            2, GL_FLOAT, stride, vertex.add(offset_of!(DrawVert, uv)).cast(),
-                        );
-                        glColorPointer(
-                            4, GL_UNSIGNED_BYTE, stride, vertex.add(offset_of!(DrawVert, col)).cast(),
-                        );
-                        glBindTexture(GL_TEXTURE_2D, cmd_params.texture_id.id() as u32);
-                        glScissor(x, fb_height - bottom, right - x, bottom - y);
+                        if last_offset != Some(cmd_params.vtx_offset) {
+                            glVertexPointer(
+                                2, GL_FLOAT, stride, vertex.add(offset_of!(DrawVert, pos)).cast(),
+                            );
+                            glTexCoordPointer(
+                                2, GL_FLOAT, stride, vertex.add(offset_of!(DrawVert, uv)).cast(),
+                            );
+                            glColorPointer(
+                                4, GL_UNSIGNED_BYTE, stride, vertex.add(offset_of!(DrawVert, col)).cast(),
+                            );
+                            last_offset = Some(cmd_params.vtx_offset);
+                        }
+                        let texture = cmd_params.texture_id.id() as u32;
+                        if last_texture != Some(texture) {
+                            glBindTexture(GL_TEXTURE_2D, texture);
+                            last_texture = Some(texture);
+                        }
+                        // Consecutive HUD sprites usually have the same scissor.
+                        let clip = (x, y, right, bottom);
+                        if last_clip != Some(clip) {
+                            glScissor(x, fb_height - bottom, right - x, bottom - y);
+                            last_clip = Some(clip);
+                        }
                         glDrawElements(GL_TRIANGLES, count as i32, GL_UNSIGNED_SHORT, indices.cast());
                     }
                     draws += 1;
                 }
-                DrawCmd::ResetRenderState => set_state(),
-                DrawCmd::RawCallback { callback, raw_cmd } => unsafe {
-                    callback(list.raw(), raw_cmd);
-                },
+                DrawCmd::ResetRenderState => {
+                    set_state();
+                    last_offset = None;
+                    last_texture = None;
+                    last_clip = None;
+                }
+                DrawCmd::RawCallback { callback, raw_cmd } => {
+                    unsafe { callback(list.raw(), raw_cmd) };
+                    last_offset = None;
+                    last_texture = None;
+                    last_clip = None;
+                }
             }
         }
     }
@@ -122,5 +145,5 @@ pub(super) fn render(report: bool) -> bool {
             data.total_idx_count, fb_width, fb_height,
         );
     }
-    draws > 0
+    draws
 }
