@@ -156,9 +156,14 @@ impl SceCommand for SceCommandLoadScene {
             state.global_state_mut().play_default_bgm();
         }
 
-        state.try_call_proc_by_name(&format!("_{}_{}", self.name, self.sub_name));
+        let name = format!("_{}_{}", self.name, self.sub_name);
         if staged {
+            if let Some(id) = state.context().proc_id_by_name(&name) {
+                state.submit_proc(id);
+            }
             state.show_scene_title(&self.name, &self.sub_name);
+        } else {
+            state.try_call_proc_by_name(&name);
         }
 
         #[cfg(target_os = "vita")]

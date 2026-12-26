@@ -26,6 +26,9 @@ use std::rc::Rc;
 
 use super::error::EntityError;
 
+mod script_action;
+use script_action::{ScriptAction, ScriptClip};
+
 #[derive(PartialEq, Copy, Clone, Debug)]
 pub enum RoleAnimationRepeatMode {
     Repeat(i32),
@@ -79,6 +82,8 @@ pub struct RoleController {
     /// Allocated only for a model driven by the PAL3 battle clock.
     pub(crate) battle_playback:
         RefCell<Option<Box<crate::openpal3::combat::actor_animation::BattlePlayback>>>,
+    script_action: Cell<Option<ScriptAction>>,
+    script_clips: RefCell<HashMap<String, Option<ScriptClip>>>,
     model_alpha: Cell<Option<f32>>,
     weapon_meshes: RefCell<Vec<ComRc<IStaticMeshComponent>>>,
     idle_anim_name: String,
@@ -139,6 +144,8 @@ impl RoleController {
             active_anim_name: RefCell::new(idle_anim_name.clone()),
             playback_id: Cell::new(0),
             battle_playback: RefCell::new(None),
+            script_action: Cell::new(None),
+            script_clips: RefCell::new(HashMap::new()),
             model_alpha: Cell::new(None),
             weapon_meshes: RefCell::new(Vec::new()),
             idle_anim_name,
@@ -375,6 +382,7 @@ impl RoleController {
         {
             return false;
         }
+        self.clear_script_action();
         self.animations.insert(anim_name.clone(), anim.clone());
         *self.active_anim_name.borrow_mut() = anim_name;
         *self.anim_repeat_mode.borrow_mut() = repeat_mode;
@@ -504,6 +512,7 @@ impl RoleController {
         }
         self.animations
             .retain(|name, _| name == &self.idle_anim_name);
+        self.script_clips.borrow_mut().clear();
         *self.model_name.borrow_mut() = model.to_string();
         self.walking_anim_name.replace(None);
         self.running_anim_name.replace(None);
@@ -600,8 +609,11 @@ impl IComponentImpl for RoleController {
 
     fn on_unloading(&self) {}
 
-    fn on_updating(&self, _delta_sec: f32) -> crosscom::Void {
+    fn on_updating(&self, delta_sec: f32) -> crosscom::Void {
         if self.is_active() {
+            if self.advance_script_action(delta_sec) {
+                return;
+            }
             if self.active_anim().value().morph_animation_state() == MorphAnimationState::Finished {
                 self.state.replace(RoleState::AnimationFinished);
                 let mode = *self.anim_repeat_mode.borrow();
@@ -642,6 +654,10 @@ impl IComponentImpl for RoleController {
         }
     }
 }
+
+// Mesh keyframes, attachment samplers and events share this coordinate.
+// PAL3 script actions convert their own 4800 Hz clock at the boundary.
+const MV3_MESH_RATE: f32 = 4580.;
 
 pub fn create_animated_mesh_from_mv3<P: AsRef<Path>>(
     entity: ComRc<IEntity>,
@@ -695,7 +711,7 @@ pub fn create_animated_mesh_from_mv3<P: AsRef<Path>>(
 
         morph_targets.push(MorphTarget::new(
             geometries,
-            anim_timestamps[frame_index] as f32 / 4580.,
+            anim_timestamps[frame_index] as f32 / MV3_MESH_RATE,
             component_factory.clone(),
         ));
     }
@@ -705,11 +721,11 @@ pub fn create_animated_mesh_from_mv3<P: AsRef<Path>>(
     for anim in mv3file.action_desc {
         let name = anim.name.as_str()?;
         if name.starts_with("hold") {
-            hold_time = anim.tick as f32 / 4580.;
+            hold_time = anim.tick as f32 / MV3_MESH_RATE;
         }
         events.push(AnimationEvent::new(
             name.to_owned(),
-            anim.tick as f32 / 4580.,
+            anim.tick as f32 / MV3_MESH_RATE,
         ));
     }
 

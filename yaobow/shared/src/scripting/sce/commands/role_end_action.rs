@@ -1,7 +1,8 @@
+use super::role_show_action::RoleActionWait;
 use crate::{
     openpal3::{
         directors::SceneManagerExtensions,
-        scene::{RoleAnimationRepeatMode, RoleState},
+        scene::{RoleAnimationRepeatMode, RoleController, RoleState},
     },
     scripting::sce::{SceCommand, SceState},
 };
@@ -13,9 +14,19 @@ use radiance::comdef::ISceneManager;
 #[derive(Debug, Clone)]
 pub struct SceCommandRoleEndAction {
     role_id: i32,
+    wait: RoleActionWait,
 }
 
 impl SceCommand for SceCommandRoleEndAction {
+    fn initialize(&mut self, scene_manager: ComRc<ISceneManager>, state: &mut SceState) {
+        // 0x435130 registers a fresh role wait even without a held pose.
+        if state.asset_mgr().game() == crate::GameType::PAL3
+            && let Some(role) = self.wait.attach(&scene_manager, state, self.role_id)
+        {
+            role.inner::<RoleController>().end_script_action();
+        }
+    }
+
     fn update(
         &mut self,
         scene_manager: ComRc<ISceneManager>,
@@ -23,6 +34,9 @@ impl SceCommand for SceCommandRoleEndAction {
         state: &mut SceState,
         _delta_sec: f32,
     ) -> bool {
+        if state.asset_mgr().game() == crate::GameType::PAL3 {
+            return self.wait.poll(&scene_manager);
+        }
         scene_manager
             .resolve_role_mut_do(state, self.role_id, |_, rc| {
                 // A looping action (`RoleShowAction` mode `-1`) wraps forever and
@@ -46,6 +60,9 @@ impl SceCommand for SceCommandRoleEndAction {
 
 impl SceCommandRoleEndAction {
     pub fn new(role_id: i32) -> Self {
-        Self { role_id }
+        Self {
+            role_id,
+            wait: RoleActionWait::default(),
+        }
     }
 }

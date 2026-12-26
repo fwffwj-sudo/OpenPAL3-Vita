@@ -38,6 +38,11 @@ impl SceCommand for SceCommandPlaySound {
                 state.global_state_mut().add_sound_source(source.clone());
 
                 self.source = Some(source);
+                // 0x437650 submits repeat count to audio without a script wait.
+                if state.asset_mgr().game() == crate::GameType::PAL3 && self.times > 1 {
+                    state.repeating_sounds.push(self.clone());
+                    self.source = None;
+                }
             }
             Err(e) => log::error!("Cannot open sound {}: {:?}", &self.name, e),
         }
@@ -50,24 +55,28 @@ impl SceCommand for SceCommandPlaySound {
         _state: &mut SceState,
         _delta_sec: f32,
     ) -> bool {
-        if self.times <= 1 {
-            return true;
-        }
-
-        if self.source.is_none() {
-            return true;
-        }
-
-        if self.source.as_mut().unwrap().borrow_mut().state() == AudioSourceState::Stopped {
-            self.times -= 1;
-            self.source.as_mut().unwrap().borrow_mut().restart();
-        }
-
-        false
+        self.poll()
     }
 }
 
 impl SceCommandPlaySound {
+    pub(in crate::scripting::sce) fn poll(&mut self) -> bool {
+        if self.times <= 1 {
+            return true;
+        }
+
+        let Some(source) = &self.source else {
+            return true;
+        };
+        let mut source = source.borrow_mut();
+        if source.state() == AudioSourceState::Stopped {
+            self.times -= 1;
+            source.restart();
+        }
+
+        false
+    }
+
     pub fn new(name: String, times: i32) -> Self {
         Self {
             name,

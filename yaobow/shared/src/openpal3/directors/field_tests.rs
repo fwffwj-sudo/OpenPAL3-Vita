@@ -294,3 +294,6 @@ mod story_route;
 mod restore158_tests;
 #[path = "script_plate_tests.rs"]
 mod script_plate_tests;
+
+#[path = "opening_tests.rs"]
+mod opening_tests;
