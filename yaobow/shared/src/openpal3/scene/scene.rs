@@ -3192,55 +3192,72 @@ impl ScnScene {
         }
     }
 
-    pub fn test_ladder(&self, layer: usize, coord: &Vec3) -> Option<LadderTestResult> {
-        println!("testing ladder layer {} coord {:?}", layer, coord);
-        const D: f32 = 100.;
-        let nav_coord = self
-            .nav
-            .round_nav_coord(layer, self.scene_coord_to_nav_coord(layer, coord));
-        for ladder in &*self.ladder_triggers.borrow() {
-            let new_layer = if ladder.switch_layer {
-                (layer + 1) % 2
-            } else {
-                layer
-            };
+    // The ladder endpoints are walk cells. SCE's fractional scale and cell
+    // corner can both put the actor in the previous row of the live NAV.
+    fn ladder_endpoint(&self, layer: usize, (x, z): (i32, i32)) -> Option<Vec3> {
+        let point = self.nav.get(layer, x, z)?;
+        if point.distance_to_border == 0 || !point.height.is_finite() {
+            return None;
+        }
+        let origin = self.nav_min_coord(layer);
+        let (dx, dz) = self.nav.cell_size(layer)?;
+        Some(Vec3::new(
+            origin.x + (x as f32 + 0.5) * dx,
+            point.height,
+            origin.z + (z as f32 + 0.5) * dz,
+        ))
+    }
 
-            let mut ladder_position = ladder.position;
-            ladder_position.y = coord.y;
-            if ladder.sce_proc_id != 0 {
-                if Vec3::sub(coord, &ladder_position).norm2() < D * D {
-                    return Some(LadderTestResult::SceProc(ladder.sce_proc_id as u32));
+    pub(crate) fn restore_ladder_landing(&self, layer: usize, pos: Vec3) -> Option<Vec3> {
+        if self.get_distance_to_border_by_scene_coord(layer, &pos) != 0. {
+            return None;
+        }
+        // Only repair the exact old teleport destination on a blocked cell.
+        for ladder in self.ladder_triggers.borrow().iter().filter(|l| l.sce_proc_id == 0) {
+            for (l, cell) in ladder.ends() {
+                if l == layer && let Some(center) = self.ladder_endpoint(l, cell) {
+                    let old = self.nav_coord_to_scene_coord(l, cell.0 as f32, cell.1 as f32);
+                    if Vec3::sub(&pos, &old).norm2() < 0.01 {
+                        return Some(center);
+                    }
                 }
             }
+        }
+        None
+    }
 
-            if self
-                .nav
-                .check_connectivity(layer, nav_coord, ladder.nav_coord1)
-            {
-                return Some(LadderTestResult::NewPosition((
-                    ladder.switch_layer,
-                    self.nav_coord_to_scene_coord(
-                        new_layer,
-                        ladder.nav_coord2.0 as f32,
-                        ladder.nav_coord2.1 as f32,
-                    ),
-                )));
-            } else if self
-                .nav
-                .check_connectivity(layer, nav_coord, ladder.nav_coord2)
-            {
-                return Some(LadderTestResult::NewPosition((
-                    ladder.switch_layer,
-                    self.nav_coord_to_scene_coord(
-                        new_layer,
-                        ladder.nav_coord1.0 as f32,
-                        ladder.nav_coord1.1 as f32,
-                    ),
-                )));
+    pub fn test_ladder(&self, layer: usize, coord: &Vec3) -> Option<LadderTestResult> {
+        let here = self.nav.cell_at(layer, coord)?;
+        let mut nearest = None;
+        let mut best = f32::INFINITY;
+        for ladder in &*self.ladder_triggers.borrow() {
+            if ladder.sce_proc_id != 0 {
+                let mut position = ladder.position;
+                position.y = coord.y;
+                if Vec3::sub(coord, &position).norm2() < 100. * 100. {
+                    return Some(LadderTestResult::SceProc(ladder.sce_proc_id));
+                }
+                continue;
+            }
+
+            let [a, b] = ladder.ends();
+            for ((source, start), (target, end)) in [(a, b), (b, a)] {
+                if layer != source || here.0.abs_diff(start.0).saturating_add(here.1.abs_diff(start.1)) > 7 {
+                    continue;
+                }
+                let Some(entry) = self.ladder_endpoint(source, start) else { continue };
+                let distance = Vec3::sub(coord, &entry).norm2();
+                if distance >= best || (coord.y - entry.y).abs() > 45. {
+                    continue;
+                }
+                let Some(landing) = self.ladder_endpoint(target, end) else { continue };
+                if self.nav.check_connectivity(layer, here, start) {
+                    best = distance;
+                    nearest = Some(LadderTestResult::Traverse { id: ladder.id, entry, landing, layer: target });
+                }
             }
         }
-
-        None
+        nearest
     }
 
     pub fn get_height(&self, layer: usize, nav_coord: (f32, f32)) -> f32 {
@@ -3581,6 +3598,8 @@ impl ScnScene {
         match obj.node_type {
             ScnNodeTypes::LADDER | ScnNodeTypes::LADDER2 => {
                 self.ladder_triggers.borrow_mut().push(LadderTrigger {
+                    id: obj.index,
+                    layer: obj.nav_layer as usize,
                     position: obj.position,
                     nav_coord1: obj.ladder_nav_coord1,
                     nav_coord2: obj.ladder_nav_coord2,
@@ -4243,6 +4262,8 @@ pub struct SceItemTrigger {
 }
 
 pub struct LadderTrigger {
+    id: u16,
+    layer: usize,
     position: Vec3,
     nav_coord1: (i32, i32),
     nav_coord2: (i32, i32),
@@ -4250,12 +4271,19 @@ pub struct LadderTrigger {
     sce_proc_id: u32,
 }
 
+impl LadderTrigger {
+    fn ends(&self) -> [(usize, (i32, i32)); 2] {
+        let other = if self.switch_layer { self.layer ^ 1 } else { self.layer };
+        [(self.layer, self.nav_coord1), (other, self.nav_coord2)]
+    }
+}
+
 #[allow(dead_code)]
 pub struct TriggerTarget {}
 
 pub enum LadderTestResult {
     SceProc(u32),
-    NewPosition((bool, Vec3)),
+    Traverse { id: u16, entry: Vec3, landing: Vec3, layer: usize },
 }
 
 #[cfg(test)]

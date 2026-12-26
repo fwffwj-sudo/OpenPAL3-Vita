@@ -122,6 +122,7 @@ fn sword_route(assets: &Rc<AssetManager>, ui: &Rc<UiManager>, pick: Key, win: bo
             encounter_rng: CombatRng::new(6),
             map: Default::default(),
             field_jump: None,
+            ladder: None,
             pointer: Default::default(),
             camera_rotation: 0.,
             layer_switch_triggered: false,

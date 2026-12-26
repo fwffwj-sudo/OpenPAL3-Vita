@@ -461,42 +461,92 @@ fn shipped_script_turn_adds_degrees_to_each_absolute_direction() {
 
 #[test]
 #[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
-fn shipped_ladder_saves_the_landing_even_without_a_layer_change() {
+fn shipped_ladder_circle_climbs_both_ways_and_saves_walkable_landings() {
     with_scene_assets(|assets, ui| {
-        for (map, block, x, z, expected_layer) in
-            [("M02", "1", 230., 50., 0), ("M15", "a", 47., 46., 1)]
-        {
+        for (map, block, a, b, other_layer) in [
+            ("M02", "1", (230, 50), (236, 50), 0),
+            ("M02", "1", (102, 144), (95, 140), 0),
+            ("M02", "1", (48, 76), (40, 77), 0),
+            ("M15", "a", (47, 46), (3, 15), 1),
+        ] {
             let slot = TestSlot::new();
             let mut seed = PersistentState::new(slot.app().into());
             seed.set_scene_name(map.into(), block.into());
             seed.stats_mut().fill_all_resources(&assets.stats_data());
             seed.try_save(1).unwrap();
             let route = Route::load_with_audio(
-                slot.app(),
-                assets,
-                ui,
-                "wg005",
-                Default::default(),
-                NoHooks,
+                slot.app(), assets, ui, "wg005", Default::default(), NoHooks,
             );
             let component = route.manager.scn_scene().unwrap();
             let scene = component.inner::<ScnScene>();
-            let from = scene.nav_coord_to_scene_coord(0, x + 0.5, z + 0.5);
-            let Some(LadderTestResult::NewPosition((_, landing))) = scene.test_ladder(0, &from)
-            else {
-                panic!("missing ladder in {map}/{block}");
-            };
+            let role = route.manager.get_resolved_role(route.director.sce_vm().state(), -1).unwrap();
+            let controller = RoleController::get_role_controller(role).unwrap();
+            let from = scene.nav_coord_to_scene_coord(0, a.0 as f32 + 0.5, a.1 as f32 + 0.5);
             assert!(route.director.teleport_controlled_role(from));
-            route.input.borrow().tap(Key::F);
-            route.tick(1. / 30.);
-            route.input.borrow().end_frame();
-            let pos = route.director.controlled_role_position().unwrap();
-            assert_eq!(
-                [pos.x, pos.y, pos.z],
-                [landing.x, landing.y, landing.z],
-                "{map}/{block}"
-            );
-            check_layer(&route, slot.app(), expected_layer);
+            for (source, target, expected) in [(0, other_layer, b), (other_layer, 0, a)] {
+                let from = route.director.controlled_role_position().unwrap();
+                let Some(LadderTestResult::Traverse { landing, .. }) = scene.test_ladder(source, &from)
+                else { panic!("missing ladder {map}/{block} {from:?} -> {expected:?}") };
+                assert_eq!(scene.nav().cell_at(target, &landing), Some(expected));
+                let clip = if from.y < landing.y { "c05" } else { "c052" };
+                route.input.borrow().tap(Key::GamePadEast);
+                route.tick(1. / 30.);
+                route.input.borrow().end_frame();
+                assert!(route.director.props.borrow().ladder.is_some(), "{map} {expected:?}");
+                let mut intermediate = 0;
+                for i in 0..240 {
+                    if i == 10 {
+                        route.input.borrow().tap(Key::GamePadEast);
+                    }
+                    route.tick(1. / 30.);
+                    route.input.borrow().end_frame();
+                    if route.director.props.borrow().ladder.is_none() {
+                        break;
+                    }
+                    let p = route.director.controlled_role_position().unwrap();
+                    if (p.y - landing.y).abs() > 2. && (p.y - from.y).abs() > 2. {
+                        assert_eq!(controller.inner::<RoleController>().active_animation_name(), clip);
+                        intermediate += 1;
+                    }
+                }
+                assert!(intermediate >= 10 && route.director.props.borrow().ladder.is_none());
+                let pos = route.director.controlled_role_position().unwrap();
+                assert_eq!([pos.x, pos.y, pos.z], [landing.x, landing.y, landing.z]);
+                assert!(scene.get_distance_to_border_by_scene_coord(target, &pos) > 0.);
+                check_layer(&route, slot.app(), target);
+                assert!([(12., 0.), (-12., 0.), (0., 12.), (0., -12.)].into_iter().any(|(dx, dz)| {
+                    let walk = scene.walk_player(target, pos, Vec3::new(pos.x + dx, pos.y, pos.z + dz));
+                    scene.nav().cell_at(target, &walk) != Some(expected)
+                }), "no way off {map} {expected:?}");
+                // Exercise the real field input gate as well as the terrain query.
+                let mut walked = false;
+                for key in [Key::GamePadDPadRight, Key::GamePadDPadLeft, Key::GamePadDPadUp, Key::GamePadDPadDown] {
+                    route.input.borrow().press_down(key);
+                    for _ in 0..3 {
+                        route.tick(1. / 30.);
+                        route.input.borrow().end_frame();
+                    }
+                    route.input.borrow().release(key);
+                    route.input.borrow().end_frame();
+                    let next = route.director.controlled_role_position().unwrap();
+                    walked = scene.nav().cell_at(target, &next) != Some(expected)
+                        && scene.get_distance_to_border_by_scene_coord(target, &next) > 0.;
+                    assert!(route.director.teleport_controlled_role(pos));
+                    if walked { break; }
+                }
+                assert!(walked, "pad input stuck at {map} {expected:?}");
+                let old = scene.nav_coord_to_scene_coord(target, expected.0 as f32, expected.1 as f32);
+                let stuck = matches!(expected, (236, 50) | (102, 144));
+                assert_eq!(scene.restore_ladder_landing(target, old).is_some(), stuck);
+                if stuck {
+                    let mut props = route.director.props.borrow_mut();
+                    props.sce_vm.global_state_mut().persistent_state_mut().set_position(old);
+                    props.restore_scene();
+                    drop(props);
+                    assert_eq!(scene.nav().cell_at(target, &route.director.controlled_role_position().unwrap()), Some(expected));
+                    check_layer(&route, slot.app(), target);
+                }
+            }
         }
     });
 }

@@ -164,6 +164,7 @@ impl AdventureDirector {
                 encounter_rng: CombatRng::new(if cfg!(test) { 6 } else { rand::random() }),
                 map: minimap::Map::default(),
                 field_jump: None,
+                ladder: None,
                 pointer: Default::default(),
                 camera_rotation: 0.,
                 layer_switch_triggered: false,
@@ -246,6 +247,7 @@ impl AdventureDirector {
                 encounter_rng: CombatRng::new(if cfg!(test) { 6 } else { rand::random() }),
                 map: minimap::Map::default(),
                 field_jump: None,
+                ladder: None,
                 pointer: Default::default(),
                 camera_rotation: 0.,
                 layer_switch_triggered: false,
@@ -307,6 +309,7 @@ impl AdventureDirector {
         props.pending_load.is_none()
             && props.combat_trial.loading_progress().is_none()
             && props.field_jump.is_none()
+            && props.ladder.is_none()
             && props.sce_vm.state().can_save_here(&props.scene_manager)
     }
 
@@ -444,6 +447,8 @@ impl IDirectorImpl for AdventureDirector {
 
 #[path = "minimap.rs"]
 mod minimap;
+#[path = "ladder.rs"]
+mod ladder;
 
 struct AdventureDirectorProps {
     map: minimap::Map,
@@ -455,6 +460,7 @@ struct AdventureDirectorProps {
     // Shared over field updates and encounters, separate from the battle RNG.
     encounter_rng: CombatRng,
     field_jump: Option<FieldJump>,
+    ladder: Option<ladder::Motion>,
     pointer: field_pointer::FieldPointer,
     camera_rotation: f32,
     layer_switch_triggered: bool,
@@ -537,6 +543,11 @@ impl AdventureDirectorProps {
             saved.restore_facing(&mut role_entity.transform().borrow_mut());
         }
         let mut position = global_state.persistent_state().position();
+        if let Some(center) = scn.restore_ladder_landing(role.inner::<RoleController>().nav_layer(), position) {
+            log::info!("PAL3 restored legacy ladder position {position:?} to {center:?}");
+            position = center;
+            global_state.persistent_state_mut().set_position(position);
+        }
         if let Some(bank) = scn.restore_jump_bank(role.inner::<RoleController>().nav_layer(), position) {
             log::info!("PAL3 restored legacy creek position {position:?} to {bank:?}");
             position = bank;
@@ -762,7 +773,7 @@ impl AdventureDirectorProps {
         // to the next tick. All modal/scene-transition returns discard it.
         let mut pointer = std::mem::take(&mut self.pointer);
         let free_before = self.field_pointer_enabled();
-        if self.advance_field_jump(delta_sec) {
+        if self.advance_ladder(delta_sec) || self.advance_field_jump(delta_sec) {
             return None;
         }
         if self.update_combat_trial(delta_sec) {
@@ -1161,13 +1172,8 @@ impl AdventureDirectorProps {
                 scene.test_ladder(nav_layer, &position)
             };
             match result {
-                Some(LadderTestResult::NewPosition((new_layer, new_position))) => {
-                    debug!(
-                        "Ladder detected, new_layer: {:?} new position: {:?}",
-                        &new_layer, &new_position
-                    );
-
-                    self.place_field_player(new_position, new_layer);
+                Some(LadderTestResult::Traverse { id, entry, landing, layer }) => {
+                    self.start_ladder(id, position, entry, landing, layer);
                 }
                 Some(LadderTestResult::SceProc(proc_id)) => {
                     debug!("Ladder detected, proc_id {}", &proc_id);
