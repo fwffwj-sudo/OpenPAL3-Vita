@@ -179,13 +179,21 @@ pub(in crate::openpal3::combat) fn hud_context(w: f32) -> (imgui::Context, RgbaI
 
 pub(in crate::openpal3::combat) fn spell_ship(
     aspect: f32,
+    source: usize,
+    with_gu: bool,
 ) -> (
     Box<BattlePresentationHost>,
     std::rc::Rc<crate::openpal3::asset_manager::AssetManager>,
 ) {
-    let host = ship(aspect, 3);
+    let mut host = ship(aspect, source);
     host.arena.frame_formation(true);
     let assets = host.trial_assets.as_ref().unwrap().clone();
+    if with_gu {
+        host.commands
+            .battle_mut_for_test()
+            .item_bag
+            .receive(6113, 1, &assets.stats_data());
+    }
     (host, assets)
 }
 
