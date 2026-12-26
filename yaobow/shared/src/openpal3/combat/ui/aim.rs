@@ -33,7 +33,7 @@ impl Pointer {
         Some(Self(mesh))
     }
 
-    fn paint(&self, ui: &Ui, id: imgui::TextureId, [x, y]: [f32; 2], scale: f32) {
+    fn paint(&self, ui: &Ui, id: imgui::TextureId, [x, y]: [f32; 2], [sx, sy]: [f32; 2]) {
         let (sin, cos) = (ui.time() as f32 * 2.1).sin_cos();
         let frame = &self.0.frames[0];
         let draw = ui.get_background_draw_list();
@@ -42,8 +42,8 @@ impl Pointer {
             let [a, b, c] = vertices.map(|v| {
                 let [u, v, z] = v.position;
                 [
-                    x + (u * cos - v * sin) * scale * 1.55,
-                    y - ((z + 5.7) * 1.32 + (u * sin + v * cos) * 0.34) * scale,
+                    x + (u * cos - v * sin) * sx * 1.55,
+                    y - ((z + 5.7) * 1.32 + (u * sin + v * cos) * 0.34) * sy,
                 ]
             });
             if (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]) <= 0. {
@@ -135,17 +135,24 @@ impl BattleUi {
             return;
         }
         let scale = (w / 1280.).min(h / 768.);
-        // The AI page marks the acting party member above the head,
+        // AI and the spell book mark the acting party member above the head,
         // offset toward the front of the stance. Keep selection reticles
         // and their hit tests unchanged outside this page.
-        let ai = matches!(self.selection, Selection::Tactics(_)) && self.source == Some(slot);
-        let marker_scale = if ai {
-            let height = (feet[1] - y).abs().min(200. * scale);
-            x = (x - height * 0.14).max(20. * scale);
-            y = (y - height * 0.10).max(56. * scale);
-            scale * 1.75
-        } else {
-            scale
+        let marker_scale = match self.selection {
+            Selection::Tactics(_) | Selection::PartyAction { skill: false }
+                if self.source == Some(slot) =>
+            {
+                let height = (feet[1] - y).abs().min(200. * scale);
+                x = (x - height * 0.14).max(20. * scale);
+                if matches!(self.selection, Selection::Tactics(_)) {
+                    y = (y - height * 0.10).max(56. * scale);
+                    [scale * 1.75; 2]
+                } else {
+                    y = (y - height * 0.03).max(40. * scale);
+                    [scale * 1.5, scale * 1.12]
+                }
+            }
+            _ => [scale; 2],
         };
         let pointer = self.pointer.get_or_init(|| Pointer::load(assets));
         if let (Some(model), Some(tile)) = (pointer, native::tile(assets, "pointer/01")) {
@@ -155,7 +162,7 @@ impl BattleUi {
             .map(|f| ui.push_font(f));
         let text = format!("{hp}/{max}");
         let [tw, th] = ui.calc_text_size(&text);
-        let gap = 13. * marker_scale + 2.;
+        let gap = 13. * marker_scale[0] + 2.;
         ui.get_background_draw_list().add_text(
             [
                 if x + gap + tw <= w {
@@ -163,7 +170,7 @@ impl BattleUi {
                 } else {
                     (x - gap - tw).max(0.)
                 },
-                (y - marker_scale * 23. - th * 0.65).max(0.),
+                (y - marker_scale[1] * 23. - th * 0.65).max(0.),
             ],
             [1.; 4],
             text,
