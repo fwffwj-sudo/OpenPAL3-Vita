@@ -1,8 +1,10 @@
 # 仙剑奇侠传三 Vita 进度
 
-更新于 2026-12-26 · [Beta 65 本地测试](VITA_BETA_B0.md#beta-65) · [Beta 64 公开预发布](VITA_BETA_B0.md#beta-64)
+更新于 2026-12-26 · [Beta 66 本地性能测试](VITA_BETA_B0.md#beta-66) · [Beta 64 公开预发布](VITA_BETA_B0.md#beta-64)
 
 ## 当前结论
+
+**[Beta 66](VITA_BETA_B0.md#beta-66)** 本地性能包，构建提交 `282d42bd`。日志合并成行写入，战斗提前准备常用资源。九龙坡三只 7305 的桌面复现中，进战准备之后的游戏资源打开从 50 次降到 0 次。Windows 选定 1,185 项通过，日志专项另 4 项通过。首场准备成本、内存、掌机受击与胜利帧间隔待真机验证。
 
 **[Beta 65](VITA_BETA_B0.md#beta-65)** 仅本机提供，待真机。修复逍遥客栈选项、付费住宿、动态存档点与遮挡、战斗视距、结算排布和金额提示。构建提交 `e3a08a92`，Windows 选定回归 1,221 项通过。见[柜台操作](reverse/INPUT.md)、[胜利与经验卡](reverse/UI.md)、[机位与默认阵位](reverse/COMBAT_CAMERA.md)。优先核对住宿扣款、存档点绕镜头和胜利后钱包差额。
 
@@ -82,7 +84,7 @@ Beta 57 的清单记录了 `43f802ea` 和未提交改动。整理时另外保存
 
 ## 任务与后续验收
 
-当前按[分工计划](PAL3_REVERSE_PLAN.md)和 [Beta 65 路线](VITA_BETA_B0.md#beta-65)验收，保留 Beta 63 手柄回归。
+当前按[分工计划](PAL3_REVERSE_PLAN.md)和 [Beta 66 路线](VITA_BETA_B0.md#beta-66)验收，保留 Beta 63 手柄回归。
 
 | 编号 | 状态 | 下一步 | 通过条件 |
 | --- | --- | --- | --- |
