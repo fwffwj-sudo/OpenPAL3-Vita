@@ -1,19 +1,31 @@
 # OpenPAL3 Vita
 
-**本分支仅针对 PlayStation Vita（PS Vita）进行修改、维护和发布。** 移植工作包括手柄操作、界面适配、游戏功能补全、性能优化和实机兼容性修复。其他平台的版本和支持请前往上游 [OpenPAL3](https://github.com/dontpanic92/OpenPAL3)。
+《仙剑奇侠传三》开源版的 **PlayStation Vita 移植分支**。当前公开预发布版为 **Beta 68**（`PAL3V0002`，`00.68`）。可测试开场、探索、存读档和普通遇敌，剧情战默认关闭，尚未验证完整通关。
 
-**[下载 PS Vita Beta 64 和 SHA-256 校验文件](https://github.com/fwffwj-sudo/OpenPAL3-Vita/releases/tag/beta-64)** · [实体键操作表](docs/reverse/INPUT.md) · [已知问题与进度](docs/PROGRESS.md)
+**[从零安装到 PSV](docs/VITA_INSTALL.md)** · [原版资源清单](docs/VITA_INSTALL.md#原版资源清单) · [手柄和触屏](docs/reverse/INPUT.md#当前实体键操作) · [升级和存档](docs/VITA_INSTALL.md#升级和存档) · [常见问题](docs/VITA_INSTALL.md#常见问题)
 
-这是公开测试版，尚未在 Vita 上验证完整通关。安装包不含《仙剑奇侠传三》游戏数据。界面在运行时从玩家自备的 PC 版数据中读取图集。
+## 下载与安装
 
-[Beta 64 实机路线](docs/VITA_BETA_B0.md#beta-64)覆盖逍遥客栈柜台对话、光标点选、地面存档标志、状态与队列、战斗菜单和目标血量。
+| 需要准备 | 从哪里获取 |
+| --- | --- |
+| 游戏程序 | [下载 Beta 68 VPK](https://github.com/fwffwj-sudo/OpenPAL3-Vita/releases/download/beta-68/OpenPAL3-Vita-beta-68.vpk) · [SHA256SUMS.txt](https://github.com/fwffwj-sudo/OpenPAL3-Vita/releases/download/beta-68/SHA256SUMS.txt) · [发布说明](https://github.com/fwffwj-sudo/OpenPAL3-Vita/releases/tag/beta-68) |
+| 游戏数据 | 自备正版 [方块游戏 PC 版《仙剑奇侠传三》](https://store.cubejoy.com/html/en/store/goodsdetail/detail81.html) 本传。对照样本为 `1000039`，其他发行版未验证。[逐文件核对](docs/VITA_INSTALL.md#核对游戏文件) |
+| 掌机环境 | 已能运行自制程序的 PSV、[VitaShell](https://github.com/TheOfficialFloW/VitaShell/releases/tag/v2.02) 和 `libshacccg.suprx`。[检查模块及缺少时的安装方法](docs/VITA_INSTALL.md#检查掌机环境) |
 
-## 安装与试用
+1. 旧 Beta 用户先备份 `ux0:/data/yaobow-beta/OpenPAL3/Save/`。首次安装建议在 `ux0:` 预留 3 GiB。
+2. 从 PC 安装目录把 **`basedata`、`scene`、`music`、`movie`、`snd` 五个文件夹整份复制**到 `ux0:/data/PAL3/`。确认能直接看到 `ux0:/data/PAL3/basedata/basedata.cpk`。保留原目录和 WAV 文件，无需解包。
+3. 用 VitaShell 安装 VPK，打开 **OpenPAL3 Vita Beta**，按 ↑、○ 开始新游戏。无需下载源码或配置桌面编辑器。
 
-1. 备份 `ux0:/data/yaobow-beta/OpenPAL3/Save/`。Beta 64 沿用 `PAL3V0002`，版本 `00.64`，可覆盖旧 Beta。与 Alpha 的 `PAL3V0001` 分开安装。迁移旧档时先[复制测试槽](docs/VITA_BETA_B0.md#安装与存档)。
-2. 在支持自制程序并已配置 `libshacccg.suprx` 的 Vita 上，用 VitaShell 安装 VPK。将正版 PC 游戏数据放在 `ux0:/data/PAL3/`，保留 `basedata`、`scene`、`music`、`movie`、`snd` 等目录及其中的 CPK 文件。
-3. 用左摇杆移动，○ 确定，× 返回，START 开关菜单。按 SELECT 切换手柄光标，用右摇杆移动、方向键微调、○ 点击或按住拖动，L/R 滚动。在场景内可点地面行走，点人物或物件接近并互动。× 停止本次移动。再按 SELECT 恢复快捷键。
-4. 普通遇敌可直接测试。要测剧情战，在系统页开启“剧情战斗测试”，读档后复查。反馈问题时请在重启前保留 `ux0:/data/pal3-vita-beta.log`，注明版本、地图、操作顺序和出现异常的时刻。
+安装包不含原版资源。已有完整数据和运行环境时，升级只需备份存档、核对并安装新版 VPK。[完整指南](docs/VITA_INSTALL.md)包括 USB / FTP 传输、目录示例、校验命令、存读档测试和日志排查。
+
+**相对 Beta 64 的变化**　这次更新包括客栈住宿、存档点显示、战斗结算、九龙坡上下梯和手柄光标调整，也改进了场景读取和战斗准备。Beta 68 的掌机性能待复测。
+
+## 开始游戏
+
+- **探索**　左摇杆移动，右摇杆转镜头，○ 互动或推进对话，× 返回，靠近梯口按 ○ 上下梯，△ 跳跃，存档点附近按 □，START 开关菜单。
+- **点选**　轻点前触屏，或按 SELECT 切换光标。右摇杆移动，方向键微调，○ 点击或按住拖动，L/R 滚动。再按 SELECT 恢复快捷键。
+- **战斗**　普通遇敌可直接测试。要试剧情战，先另存一槽，再到系统页打开「剧情战斗测试」，读档后复查。详见[操作表](docs/reverse/INPUT.md#当前实体键操作)。
+- **反馈**　重启前保存 `ux0:/data/pal3-vita-beta.log`，附版本、资源来源、地图和操作步骤。[提交问题](https://github.com/fwffwj-sudo/OpenPAL3-Vita/issues) · [已知问题与进度](docs/PROGRESS.md) · [Beta 68 复测路线](docs/VITA_BETA_B0.md#beta-68)
 
 ## 与上游的关系
 
@@ -25,11 +37,15 @@
 
 `vita-pal3-beta` 是测试包对应的发布分支。开发在 `reverse/main` 汇总战斗、地形、机关、商店、剧情、存档、[界面](docs/reverse/UI.md)和[按键](docs/reverse/INPUT.md)。[分支索引](docs/PAL3_REVERSE_PLAN.md) · [逆向进度](docs/PAL3_REVERSE_ROADMAP.md) · [Beta 规划](docs/VITA_BETA_PLAN.md) · [逐版回归](docs/VITA_BETA_B0.md) · [Git 与文档规范](AGENTS.md)
 
-在已准备好 [Vita 开发环境](docs/VITA_ALPHA.md#构建)、子模块和锁定依赖的 Windows 上，从 `beta-64` 标签执行 `./Build-Vita-Test.ps1 -Offline -BetaBuild 64`。输出位于 `target/vita-beta-64/`，其中 `build-manifest.json` 记录源码、依赖和包体校验值。
+在已准备好 [Vita 开发环境](docs/VITA_ALPHA.md#构建)、子模块和锁定依赖的 Windows 上，从 `beta-68` 标签执行 `./Build-Vita-Test.ps1 -Offline -BetaBuild 68`。输出位于 `target/vita-beta-68/`，其中 `build-manifest.json` 记录源码、依赖和包体校验值。
 
 ## 仙三开源版上游项目
 
-以下构建状态、社区和多平台说明来自上游项目。PS Vita 用户请参阅本页顶部的[安装与试用](#安装与试用)。
+本项目为非官方开源实现，游戏版权归原权利人所有。PS Vita 用户请按[本分支指南](docs/VITA_INSTALL.md)安装。
+
+<details>
+<summary>展开上游项目介绍、社区和桌面平台说明（不适用于本分支 VPK）</summary>
+
 
 [![Windows](https://img.shields.io/github/actions/workflow/status/dontpanic92/OpenPAL3/ci-windows.yml?branch=master&style=flat-square&label=Windows&logo=windows)](https://github.com/dontpanic92/OpenPAL3/actions/workflows/ci-windows.yml?query=branch%3Amaster)
 [![Linux](https://img.shields.io/github/actions/workflow/status/dontpanic92/OpenPAL3/ci-linux.yml?branch=master&style=flat-square&label=Linux&logo=linux)](https://github.com/dontpanic92/OpenPAL3/actions/workflows/ci-linux.yml?query=branch%3Amaster)
@@ -94,3 +110,5 @@ v0.3 版本请前往[上游 Releases](https://github.com/dontpanic92/OpenPAL3/re
 - [仙剑三高难度吧](https://tieba.baidu.com/f?kw=%E4%BB%99%E5%89%913%E9%AB%98%E9%9A%BE%E5%BA%A6) 有一些关于仙剑三数据文件的目录结构与内容的讨论
 - [这个转帖](https://tieba.baidu.com/p/5381666939?red_tag=0041464978) 分析了 `pol` 文件的部分结构
 - [看雪论坛的这篇帖子](https://bbs.pediy.com/thread-157228.htm) 分析了 `cpk` 与 `sce` 的文件格式
+
+</details>

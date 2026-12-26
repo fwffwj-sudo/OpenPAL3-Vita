@@ -1,10 +1,10 @@
 # 仙剑奇侠传三 Vita 进度
 
-更新于 2026-12-26 · [Beta 68 本地爬梯与性能测试](VITA_BETA_B0.md#beta-68) · [Beta 64 公开预发布](VITA_BETA_B0.md#beta-64)
+更新于 2026-12-26 · [Beta 68 公开预发布](https://github.com/fwffwj-sudo/OpenPAL3-Vita/releases/tag/beta-68) · [PSV 安装与升级](VITA_INSTALL.md) · [资源校验](VITA_INSTALL.md#核对游戏文件) · [按键表](reverse/INPUT.md#当前实体键操作)
 
 ## 当前结论
 
-**[Beta 68](VITA_BETA_B0.md#beta-68)** 仅本地，构建 `ca289893`。修复九龙坡梯子瞬移和卡在禁行格的问题。按 ○ 上下三架梯子及 M15/a 跨层梯、走离、落点存档和两处旧坐标恢复均通过桌面回归。调整右摇杆光标、分批准备战斗动作、缩减 Vita 角色顶点和不透明绘制开销。待真机核对动作、光标、三怪和四怪的流畅度及画面。
+**[Beta 68](VITA_BETA_B0.md#beta-68)** 已公开预发布，构建 `ca289893`。修复九龙坡梯子瞬移和卡在禁行格的问题。按 ○ 上下三架梯子及 M15/a 跨层梯、走离、落点存档和两处旧坐标恢复均通过桌面回归。调整右摇杆光标、分批准备战斗动作、缩减 Vita 角色顶点和不透明绘制开销。待真机核对动作、光标、三怪和四怪的流畅度及画面。
 
 **[Beta 67](VITA_BETA_B0.md#beta-67)** 本地测试，构建 `1f632d66`。九龙坡地面小文件分块读取，重用相同角色的动作帧和战场贴图。Vita 先显示加载画面，再分批准备战斗。视野外角色保留动画时钟和事件，绘制时提交最新姿势。实机九龙坡回图稳定采样 36.2～36.9 fps，三怪、四怪进战分别 6,253 和 4,009 ms。详见 [Beta 68 的对照](VITA_BETA_B0.md#beta-68)。
 
@@ -107,6 +107,7 @@ Beta 57 的清单记录了 `43f802ea` 和未提交改动。整理时另外保存
 
 | 日期或版本 | 平台 | 结果 | 证据 |
 | --- | --- | --- | --- |
+| 2026-12-26 | Beta 68，`ca289893`，Windows PowerShell 5.1 | 从公开发布页重新下载 VPK 和 SHA256SUMS，校验与本地构建一致。方块版五个目录 355/355 文件匹配，模拟缺件和内容不同均能定位。未在掌机复测 | [安装与校验](VITA_INSTALL.md)、[构建记录](VITA_BETA_B0.md#beta-68) |
 | 2026-12-23 | PAL-06，修复 `2964951e`，回归 `661fe556`，原版离线与 Windows 隔离副本 | 两条码头路线均从上游过程进入。450 项常规、24 项脚本与场景通过，复查 564 个踏板触发格与 81,251 个已知脚本位置无分歧。未打包、未实机 | [码头对照](PAL3_SCE_FIELD_TRACE.md#码头镜头与船只位移)，本机 `target/pal3-loop-20261214/docks/` |
 | 2026-12-23 | PAL-06，修复 `743e139d`，回归 `99f41bbb`，原版离线与 Windows 隔离副本 | 原版仿真 24 种踩踏顺序通过。桌面两条连续路线、三次存读档、受控重进通过。449 项常规、19 项脚本与场景通过。复查 564 个踏板触发格、81,251 个脚本位置，无分歧。未打包、未实机 | [连续机关与重进](PAL3_SCE_FIELD_TRACE.md#m23-连续机关与存读档)，本机 `target/pal3-loop-20261214/m23-route/` |
 | 2026-12-22 | PAL-06，源码 `c446c83f`，原版离线与 Windows 隔离副本 | 447 项常规、18 项脚本与场景、16 项菜单界面通过。原版指令下一条偏移 81,251 处一致。14 个脚本踏板共 564 个触发格，逐格复核通过。未打包、未实机 | [脚本与踏板记录](PAL3_SCE_FIELD_TRACE.md)，本机 `target/pal3-loop-20261214/main-ops/post-*.log` |
@@ -143,7 +144,7 @@ Beta 57 的清单记录了 `43f802ea` 和未提交改动。整理时另外保存
 
 ## 复测入口
 
-从[安装与实机路线](VITA_BETA_B0.md)开始。核对日志首行版本，保留出错前的存档副本和对应构建的 `yaobow.elf`。包有多个同号实验目录时，以完整目录清单和哈希辨别。
+按[安装指南](VITA_INSTALL.md)准备数据，再执行[Beta 68 实机路线](VITA_BETA_B0.md#beta-68)。核对日志首行版本，保留出错前的存档副本和对应构建的 `yaobow.elf`。包有多个同号实验目录时，以完整目录清单和哈希辨别。
 
 需要重建时，从仓库根目录执行下列命令。脚本默认读取上级目录的 `.pal3-tools/`，可用 `-ToolsDirectory` 指定独立工具链。用新编号，避免覆盖旧版。
 
@@ -151,6 +152,6 @@ Beta 57 的清单记录了 `43f802ea` 和未提交改动。整理时另外保存
 $numbers = @(Get-ChildItem target -Directory -ErrorAction SilentlyContinue | ForEach-Object {
     if ($_.Name -match '^vita-beta-(\d+)') { [int]$Matches[1] }
 })
-$next = 1 + (($numbers + @(63) | Measure-Object -Maximum).Maximum)
+$next = 1 + (($numbers + @(68) | Measure-Object -Maximum).Maximum)
 .\Build-Vita-Test.ps1 -BetaBuild $next -Offline
 ```

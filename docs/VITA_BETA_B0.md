@@ -1,6 +1,6 @@
 # Vita Beta 逐版回归记录
 
-本页保留各构建的验证范围。最新优先级见[项目进度](PROGRESS.md)。
+首次安装或升级请看[PSV 下载、原版资源与安装指南](VITA_INSTALL.md)。本页保留各构建的验证范围。最新优先级见[项目进度](PROGRESS.md)。
 
 ## Beta 27 首轮路线
 
@@ -492,12 +492,12 @@ Windows 选定测试共 1,212 次通过，套件包含重复项。常规库 1140
 - 战斗准备按动作让出执行权，预算内继续处理缓存命中。MV3 预读保留动作数据，绑定时才创建网格。Vita 角色只上传位置与 UV，单顶点 32 降到 20 字节。在 101、102、305、306、307 的七段动作上逐帧比对 137,310 个顶点及索引一致。三怪、四怪均通过入场、攻击、胜利和回图，进入后没有新增游戏文件打开。桌面耗时不能代替 Vita 帧率。
 - VitaGL 可用时采用 16 位索引，大网格保留 32 位。对确定不透明的输出关闭混合，不透明光照贴图省去透明裁剪，保留一般着色器回退。合并重复纹理绑定和 UI 裁剪状态。`vita: render 120 avg us` 记录 CPU 侧场景、UI 提交、交换耗时和峰值。`swap` 可能包含 GPU 排队和垂直同步。
 
-### 本地交付与复测
+### 公开预发布与复测
 
-- `fix/vita-beta68-ladders` 源码 `ca289893ce28a41abce539e2fb2e7b86f3d9bece`，离线锁定构建，`PAL3V0002` / `00.68`。`target/vita-beta-68/OpenPAL3-Vita-beta-68.vpk`，SHA-256 `84A864285216889E84FFC0B52999251B1175E2AAE28180F77E405C6FC4E10F6A`。清单和 ELF 留在同目录。已核对锁文件、四项补丁、调试 ELF、VPK 仅含 `eboot.bin` 和 `sce_sys/param.sfo`、ZIP 完整性、SFO 与旧版 63～67 包哈希。保留既有的 FFmpeg 枚举宽度和 cdylib 目标警告。未上传。
+- `fix/vita-beta68-ladders` 源码 `ca289893ce28a41abce539e2fb2e7b86f3d9bece`，离线锁定构建，`PAL3V0002` / `00.68`。`target/vita-beta-68/OpenPAL3-Vita-beta-68.vpk`，SHA-256 `84A864285216889E84FFC0B52999251B1175E2AAE28180F77E405C6FC4E10F6A`。清单和 ELF 留在同目录。已核对锁文件、四项补丁、调试 ELF、VPK 仅含 `eboot.bin` 和 `sce_sys/param.sfo`、ZIP 完整性、SFO 与旧版 63～67 包哈希。保留既有的 FFmpeg 枚举宽度和 cdylib 目标警告。[Beta 68 预发布页](https://github.com/fwffwj-sudo/OpenPAL3-Vita/releases/tag/beta-68)提供 VPK 和校验文件。
 - Windows 四个库 1,144 项通过。含资源、输入、三怪与四怪、地图、战场、结算等专项共 1,227 次通过，按测试名去重为 1,219 项。另用 `tools/pal3_terrain_checks.py` 重放原版采样，462 组条件、M01 的 15 次跨格全部一致。构建、测试及本机日志在 `target/integration68/`。
 - 额外的 `shipped_actor_blink_binding_matches_original_motion_and_alpha_frames` 在读取 `PAL3_BLINK_TRAVEL_ORACLE` 时缺少原始对照文件，未进入逐帧比较，未计入通过项。角色透明度切换、动作标记及挂点的资源测试已通过。
 
-1. 备份 `ux0:/data/yaobow-beta/OpenPAL3/Save/`，保留 Beta 67。加载同一九龙坡存档，到梯顶按 ○，中途再按一次，落地后立刻走开。反向上梯，查看动作、贴梯位置及镜头。若有旧卡点存档，保留副本验证读档。
+1. 备份 `ux0:/data/yaobow-beta/OpenPAL3/Save/`，保留可回退的旧版和对应存档。加载同一九龙坡存档，到梯顶按 ○，中途再按一次，落地后立刻走开。反向上梯，查看动作、贴梯位置及镜头。若有旧卡点存档，保留副本验证读档。
 2. SELECT 打开光标，用右摇杆小推、满推、松杆、折返，再点 NPC、拖动和触屏接管。观察光标与点击落点。
 3. 依次打三怪和四怪，检查地表、树叶、角色边缘、淡出、伤害、结算及回图。对照 `prepare_ms`、`peak_ms`、`peak_phase`、`render_present` 和新增分项。退出重开前取回 `ux0:/data/pal3-vita-beta.log`。以上均待真机。

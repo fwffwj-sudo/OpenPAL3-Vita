@@ -1,5 +1,7 @@
 # OpenPAL3 Vita v0.1.0-alpha.1
 
+此页只记录 Alpha。当前公开 Beta 的下载、按键和存档目录见[PSV 安装指南](VITA_INSTALL.md)。
+
 这是《仙剑奇侠传三》开源版的首次 Vita 私有测试，内部构建号为 23，LiveArea 标题 ID 为 `PAL3V0001`。移植以 [OpenPAL3](https://github.com/dontpanic92/OpenPAL3) 的 `f220659` 为基础，沿用 [Radiance](../LICENSE_RADIANCE) 和 [Protosept/P7](https://github.com/dontpanic92/protosept)，在 Vita 上使用 [VitaSDK](https://github.com/vitasdk) 和 [vitaGL](https://github.com/Rinnegatamante/vitaGL)。分支源代码随仓库发布，参见 [GPLv3](../LICENSE) 和各依赖的许可说明。
 
 ## 安装和操作
