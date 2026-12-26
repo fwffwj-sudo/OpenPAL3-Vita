@@ -436,6 +436,19 @@ impl GlobalState {
         )
     }
 
+    pub(crate) fn prepare_combat_hit_sound(&mut self, name: &str) {
+        let assets = &self.asset_mgr;
+        let engine = &self.audio_engine;
+        let mix = &self.audio_mix;
+        if let Err(error) = self.combat_audio.prepare_hit_sound(
+            name,
+            |name| assets.load_snd_data(name),
+            || mixed_source(engine.create_source(), mix.clone(), AudioChannel::Sound),
+        ) {
+            log::warn!("PAL3 could not prepare {name}, will retry at its marker: {error}");
+        }
+    }
+
     pub fn play_combat_sound(&mut self, name: &str) -> std::io::Result<()> {
         self.play_combat_sound_with_looping(name, false)
     }
@@ -448,12 +461,17 @@ impl GlobalState {
         let assets = &self.asset_mgr;
         let engine = &self.audio_engine;
         let mix = &self.audio_mix;
+        let start = std::time::Instant::now();
         let source = self.combat_audio.play_with_looping(
             name,
             looping,
             |name| assets.load_snd_data(name),
             || mixed_source(engine.create_source(), mix.clone(), AudioChannel::Sound),
         )?;
+        let elapsed = start.elapsed().as_millis();
+        if elapsed >= 20 {
+            log::info!("PAL3 slow combat cue {name}: {elapsed}ms looping={looping}");
+        }
         if !self
             .sound_sources
             .iter()

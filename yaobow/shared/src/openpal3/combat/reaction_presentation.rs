@@ -28,7 +28,7 @@ fn reaction_clip(slot: usize, actor: &PhysicalActor, current: &str) -> &'static 
     }
 }
 
-fn party_reaction_sound(slot: usize, defending: bool) -> Option<&'static str> {
+pub(super) fn party_reaction_sound(slot: usize, defending: bool) -> Option<&'static str> {
     if slot >= 5 {
         None
     } else if defending {

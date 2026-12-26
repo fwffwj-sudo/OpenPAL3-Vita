@@ -119,10 +119,16 @@ impl<T: Send + Sync + 'static> OpenAlSourceTickable for Mutex<OpenAlAudioSource<
     }
 }
 
+enum OneShot {
+    Prepared(alto::Buffer),
+    Queued,
+}
+
 pub struct OpenAlAudioSource<T: Send + Sync> {
     context: Arc<Context>,
     streaming_source: alto::StreamingSource,
     decoder: Option<Box<dyn Decoder>>,
+    one_shot: Option<OneShot>,
     state: AudioSourceState,
     looping: bool,
     _marker: std::marker::PhantomData<T>,
@@ -130,6 +136,15 @@ pub struct OpenAlAudioSource<T: Send + Sync> {
 
 impl<T: Send + Sync> AudioSource for OpenAlAudioSource<T> {
     fn update(&mut self) {
+        if self.one_shot.is_some() {
+            // Keep the processed buffer on its source, including after natural EOF.
+            if self.state == AudioSourceState::Playing
+                && self.streaming_source.state() == alto::SourceState::Stopped
+            {
+                self.state = AudioSourceState::Stopped;
+            }
+            return;
+        }
         if self.decoder.is_none() {
             return;
         }
@@ -187,6 +202,19 @@ impl<T: Send + Sync> AudioSource for OpenAlAudioSource<T> {
     }
 
     fn play(&mut self, looping: bool) {
+        if self.one_shot.is_some() && !looping {
+            if let Some(OneShot::Prepared(buffer)) = self.one_shot.take() {
+                self.streaming_source.queue_buffer(buffer).unwrap();
+            } else {
+                self.streaming_source.rewind();
+            }
+            self.one_shot = Some(OneShot::Queued);
+            self.streaming_source.play();
+            self.state = AudioSourceState::Playing;
+            self.looping = false;
+            return;
+        }
+        self.one_shot = None;
         self.stop();
 
         self.looping = looping;
@@ -194,6 +222,10 @@ impl<T: Send + Sync> AudioSource for OpenAlAudioSource<T> {
     }
 
     fn restart(&mut self) {
+        if self.one_shot.is_some() {
+            self.play(self.looping);
+            return;
+        }
         if self.decoder.is_none() {
             return;
         }
@@ -211,7 +243,11 @@ impl<T: Send + Sync> AudioSource for OpenAlAudioSource<T> {
     fn stop(&mut self) {
         self.state = AudioSourceState::Stopped;
         self.streaming_source.stop();
-        while self.streaming_source.unqueue_buffer().is_ok() {}
+        if self.one_shot.is_none() {
+            while self.streaming_source.buffers_queued() > 0
+                && self.streaming_source.unqueue_buffer().is_ok()
+            {}
+        }
     }
 
     fn state(&self) -> AudioSourceState {
@@ -263,6 +299,7 @@ impl<T: Send + Sync> OpenAlAudioSource<T> {
             context,
             streaming_source,
             decoder: None,
+            one_shot: None,
             state: AudioSourceState::Stopped,
             looping: false,
             _marker: std::marker::PhantomData,
@@ -300,7 +337,23 @@ type OpenAlAudioMemorySource = OpenAlAudioSource<_MemorySource>;
 
 impl AudioMemorySource for OpenAlAudioMemorySource {
     fn set_data(&mut self, data: Vec<u8>, codec_hint: Codec) {
+        if self.one_shot.take().is_some() {
+            self.stop();
+        }
         self.decoder = Some(create_decoder(data, codec_hint));
+    }
+
+    fn prepare_one_shot_wav(&mut self, data: Vec<u8>) -> std::io::Result<()> {
+        let mut decoder = WavDecoder::try_new(data)?;
+        let buffer = decoder.short_pcm()?
+            .and_then(|samples| create_buffer_from_samples(samples, &self.context))
+            .and_then(Result::ok);
+        self.one_shot = None;
+        self.stop();
+        self.decoder = Some(Box::new(decoder));
+        self.one_shot = buffer.map(OneShot::Prepared);
+        self.looping = false;
+        Ok(())
     }
 }
 
@@ -371,6 +424,10 @@ impl AudioSource for EngineOwnedMemorySource {
 impl AudioMemorySource for EngineOwnedMemorySource {
     fn set_data(&mut self, data: Vec<u8>, codec_hint: Codec) {
         self.inner.lock().unwrap().set_data(data, codec_hint);
+    }
+
+    fn prepare_one_shot_wav(&mut self, data: Vec<u8>) -> std::io::Result<()> {
+        self.inner.lock().unwrap().prepare_one_shot_wav(data)
     }
 }
 
@@ -446,5 +503,85 @@ fn create_decoder(data: Vec<u8>, codec: Codec) -> Box<dyn Decoder> {
         Codec::Mp3 => Box::new(SymphoniaDecoder::new(data)),
         Codec::Ogg => Box::new(OggDecoder::new(data)),
         Codec::Wav => Box::new(WavDecoder::new(data)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn silent_wav(samples: usize) -> Vec<u8> {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 44100,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::new(&mut bytes, spec).unwrap();
+        for _ in 0..samples {
+            writer.write_sample(0i16).unwrap();
+        }
+        writer.finalize().unwrap();
+        bytes.into_inner()
+    }
+
+    #[test]
+    fn short_wav_is_complete_bounded_and_rewound_for_streaming() {
+        assert!(WavDecoder::try_new(Vec::new()).is_err());
+        let mut decoder = WavDecoder::try_new(silent_wav(23144)).unwrap();
+        let samples = decoder.short_pcm().unwrap().unwrap();
+        assert_eq!((samples.channels, samples.sample_rate, samples.data.len()), (2, 44100, 23144));
+        let mut total = 0;
+        while let Some(chunk) = decoder.fetch_samples().unwrap() {
+            total += chunk.data.len();
+        }
+        assert_eq!(total, samples.data.len());
+        let mut large = WavDecoder::try_new(silent_wav(65538)).unwrap();
+        assert!(large.short_pcm().unwrap().is_none());
+        assert_eq!(large.fetch_samples().unwrap().unwrap().data.len(), 1024);
+    }
+
+    #[test]
+    #[ignore = "requires OpenAL Soft with ALSOFT_DRIVERS=null"]
+    fn prepared_hit_reuses_one_buffer_through_eof_restart_stop_and_loop_switch() {
+        assert_eq!(std::env::var("ALSOFT_DRIVERS").unwrap(), "null");
+        let engine = OpenAlAudioEngine::new();
+        engine.set_master_volume(0.);
+        let mut voice = OpenAlAudioMemorySource::new(engine.context.clone());
+        voice.prepare_one_shot_wav(silent_wav(23144)).unwrap();
+        voice.update();
+        assert_eq!(voice.state(), AudioSourceState::Stopped);
+        assert_eq!(voice.streaming_source.buffers_queued(), 0);
+        voice.play(false);
+        assert_eq!(voice.streaming_source.buffers_queued(), 1);
+        voice.restart();
+        voice.pause();
+        voice.update();
+        assert_eq!(voice.state(), AudioSourceState::Paused);
+        voice.resume();
+        let start = std::time::Instant::now();
+        while voice.state() == AudioSourceState::Playing && start.elapsed().as_secs() < 3 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            voice.update();
+        }
+        assert_eq!(voice.state(), AudioSourceState::Stopped);
+        assert_eq!(voice.streaming_source.buffers_queued(), 1);
+        for _ in 0..3 {
+            voice.restart();
+            assert_eq!(voice.streaming_source.state(), alto::SourceState::Playing);
+            assert_eq!(voice.streaming_source.buffers_queued(), 1);
+            voice.stop();
+        }
+        voice.restart_with_looping(true);
+        assert!(voice.one_shot.is_none());
+        assert_eq!(voice.streaming_source.buffers_queued(), 20);
+        voice.stop();
+        assert_eq!(voice.streaming_source.buffers_queued(), 0);
+        voice.prepare_one_shot_wav(silent_wav(23144)).unwrap();
+        voice.play(false);
+        voice.set_data(silent_wav(4096), Codec::Wav);
+        voice.play(false);
+        assert_eq!(voice.streaming_source.buffers_queued(), 4);
     }
 }

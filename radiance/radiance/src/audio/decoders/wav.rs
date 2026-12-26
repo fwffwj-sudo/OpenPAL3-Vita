@@ -34,9 +34,39 @@ impl Decoder for WavDecoder {
 
 impl WavDecoder {
     pub fn new(data: Vec<u8>) -> Self {
-        let cursor = Cursor::new(data);
-        let decoder = WavReader::new(cursor).unwrap();
-
-        Self { decoder }
+        Self::try_new(data).unwrap()
     }
+
+    pub(crate) fn try_new(data: Vec<u8>) -> std::io::Result<Self> {
+        let decoder = WavReader::new(Cursor::new(data)).map_err(invalid_wav)?;
+        Ok(Self { decoder })
+    }
+
+    /// Decode one small cue and leave the stream ready for looping or fallback.
+    pub(crate) fn short_pcm(&mut self) -> std::io::Result<Option<super::Samples>> {
+        let spec = self.decoder.spec();
+        if spec.bits_per_sample != 16
+            || spec.sample_format != hound::SampleFormat::Int
+            || !matches!(spec.channels, 1 | 2)
+            || self.decoder.len() == 0
+            || self.decoder.len() > 65536
+        {
+            return Ok(None);
+        }
+        let data = self
+            .decoder
+            .samples::<i16>()
+            .collect::<Result<_, _>>()
+            .map_err(invalid_wav)?;
+        self.decoder.seek(0)?;
+        Ok(Some(super::Samples {
+            data,
+            sample_rate: spec.sample_rate as i32,
+            channels: spec.channels.into(),
+        }))
+    }
+}
+
+fn invalid_wav(error: hound::Error) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, error)
 }

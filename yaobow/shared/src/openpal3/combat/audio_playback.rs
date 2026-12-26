@@ -46,10 +46,33 @@ pub struct CombatAudioBank {
 
 struct CachedVoice {
     source: Rc<RefCell<Box<dyn AudioMemorySource>>>,
-    looping: bool,
+    // None means prepared but not yet triggered by an animation marker.
+    looping: Option<bool>,
 }
 
 impl CombatAudioBank {
+    pub(crate) fn prepare_hit_sound(
+        &mut self,
+        name: &str,
+        load: impl FnOnce(&str) -> io::Result<Vec<u8>>,
+        create: impl FnOnce() -> Box<dyn AudioMemorySource>,
+    ) -> io::Result<()> {
+        if !self.sources.contains_key(name) {
+            let data = load(name)?;
+            let mut source = create();
+            source.prepare_one_shot_wav(data)?;
+            source.set_relative(true);
+            self.sources.insert(
+                name.to_owned(),
+                CachedVoice {
+                    source: Rc::new(RefCell::new(source)),
+                    looping: None,
+                },
+            );
+        }
+        Ok(())
+    }
+
     /// Native 0x53dfb0 caches by cue name; gbSound2DNode::Play reuses its sample
     /// handle. Repeating a cue restarts it instead of adding an overlapping voice.
     pub fn play(
@@ -69,11 +92,10 @@ impl CombatAudioBank {
         create: impl FnOnce() -> Box<dyn AudioMemorySource>,
     ) -> io::Result<Rc<RefCell<Box<dyn AudioMemorySource>>>> {
         if let Some(voice) = self.sources.get_mut(name) {
-            if voice.looping == looping {
-                voice.source.borrow_mut().restart();
-            } else {
-                voice.source.borrow_mut().restart_with_looping(looping);
-                voice.looping = looping;
+            match voice.looping.replace(looping) {
+                None => voice.source.borrow_mut().play(looping),
+                Some(previous) if previous == looping => voice.source.borrow_mut().restart(),
+                Some(_) => voice.source.borrow_mut().restart_with_looping(looping),
             }
             return Ok(voice.source.clone());
         }
@@ -87,7 +109,7 @@ impl CombatAudioBank {
             name.to_owned(),
             CachedVoice {
                 source: source.clone(),
-                looping,
+                looping: Some(looping),
             },
         );
         Ok(source)
@@ -272,6 +294,22 @@ mod tests {
                 .collect();
             assert_eq!(victory_cleanup_cues(&battle), expected, "{case}");
         }
+    }
+
+    #[test]
+    fn preparing_the_same_hit_twice_is_silent_and_replays_one_voice_at_markers() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut bank = CombatAudioBank::default();
+        bank.prepare_hit_sound("wd123", |_| Ok(vec![]), || Box::new(RecordedSource(calls.clone())))
+            .unwrap();
+        bank.prepare_hit_sound("wd123", |_| panic!("duplicate read"), || panic!("duplicate voice"))
+            .unwrap();
+        assert_eq!(*calls.lock().unwrap(), ["data", "relative"]);
+        for _ in 0..2 {
+            bank.play("wd123", |_| panic!("read at hit"), || panic!("created at hit"))
+                .unwrap();
+        }
+        assert_eq!(*calls.lock().unwrap(), ["data", "relative", "play", "restart"]);
     }
 
     #[test]

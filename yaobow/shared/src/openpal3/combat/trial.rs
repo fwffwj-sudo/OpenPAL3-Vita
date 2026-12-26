@@ -334,6 +334,7 @@ impl StoryBattleTrial {
             });
             match result {
                 Ok(mut trial) => {
+                    trial.prepare_hit_sounds(state);
                     trial.host.restore_session(self.session);
                     log::info!(
                         "PAL3 combat trial started: {:?}, enemies={:?}, opening={:?}",
@@ -406,6 +407,26 @@ enum EndingProgress {
 }
 
 impl ActiveTrial {
+    fn prepare_hit_sounds(&self, state: &mut GlobalState) {
+        let start = std::time::Instant::now();
+        let battle = self.host.commands().battle();
+        for slot in 5..ACTOR_SLOTS {
+            let Some(actor) = battle.actor(slot) else { continue };
+            let marker = super::commands::AttackMarkers::NATIVE.primary;
+            if let Some(cue) = super::enemy_cues::enemy_melee_cue(actor, marker) {
+                state.prepare_combat_hit_sound(cue.sound);
+            }
+        }
+        for slot in 0..5 {
+            if battle.actor(slot).is_some()
+                && let Some(name) = super::reaction_presentation::party_reaction_sound(slot, false)
+            {
+                state.prepare_combat_hit_sound(name);
+            }
+        }
+        log::info!("PAL3 battle hit sounds prepared in {}ms", start.elapsed().as_millis());
+    }
+
     // Keep the battle setup's large temporaries out of the idle update's stack frame.
     #[cfg_attr(target_os = "vita", inline(never))]
     fn prepare(
@@ -2778,12 +2799,16 @@ mod tests {
         struct WatchEffects {
             inner: MiniFs,
             opens: Rc<Cell<usize>>,
+            hit_sounds: Rc<Cell<usize>>,
             fail: bool,
         }
         impl Store for WatchEffects {
             type File = mini_fs::File;
 
             fn open_path(&self, path: &Path) -> io::Result<Self::File> {
+                if path.ends_with("wd123.wav") || path.ends_with("we015.wav") {
+                    self.hit_sounds.set(self.hit_sounds.get() + 1);
+                }
                 if path.ends_with("flexeff.data") {
                     self.opens.set(self.opens.get() + 1);
                     if self.fail {
@@ -2801,9 +2826,11 @@ mod tests {
         let _ui = TRIAL_UI.lock().unwrap_or_else(|error| error.into_inner());
         for fail in [false, true] {
             let opens = Rc::new(Cell::new(0));
+            let hit_sounds = Rc::new(Cell::new(0));
             let watch = WatchEffects {
                 inner: packfs::init_virtual_fs(std::env::var("PAL3_ASSET_PATH").unwrap(), None),
                 opens: opens.clone(),
+                hit_sounds: hit_sounds.clone(),
                 fail,
             };
             let vfs = MiniFs::new(false).mount("/", watch);
@@ -2829,6 +2856,8 @@ mod tests {
             let request = *state.story_battle().current().unwrap();
             let mut trial = ActiveTrial::prepare(&state, &scenes, context.frame(), request).unwrap();
             context.render();
+            trial.prepare_hit_sounds(&mut state);
+            assert_eq!(hit_sounds.get(), 2, "prepare wd123 and we015 once each");
             assert_eq!(opens.get(), 1, "load the effect table during preparation");
             let host = &mut trial.host;
             host.arena().scene.set_active(true);
@@ -2847,6 +2876,7 @@ mod tests {
                 host.queue_ready_trial_orders(state.persistent_state().magic()).unwrap();
                 host.update_models(1. / 30.);
                 assert_eq!(opens.get(), 1, "never reopen on impact");
+                assert_eq!(hit_sounds.get(), 2, "no sound I/O at the attack or reaction");
                 let current = host.commands().battle().actor(0).unwrap().vitals.current.hp;
                 if hp.last() != Some(&current) {
                     hp.push(current);

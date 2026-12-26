@@ -187,6 +187,10 @@ impl AudioMemorySource for MixedAudioSource {
     fn set_data(&mut self, data: Vec<u8>, codec_hint: Codec) {
         self.source.set_data(data, codec_hint);
     }
+
+    fn prepare_one_shot_wav(&mut self, data: Vec<u8>) -> std::io::Result<()> {
+        self.source.prepare_one_shot_wav(data)
+    }
 }
 
 #[cfg(test)]

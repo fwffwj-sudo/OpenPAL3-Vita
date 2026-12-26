@@ -84,6 +84,12 @@ pub trait AudioSource: Send + Sync {
 
 pub trait AudioMemorySource: AudioSource {
     fn set_data(&mut self, data: Vec<u8>, codec_hint: Codec);
+
+    /// Prepare a short, frequently replayed sound without starting it.
+    fn prepare_one_shot_wav(&mut self, data: Vec<u8>) -> std::io::Result<()> {
+        self.set_data(data, Codec::Wav);
+        Ok(())
+    }
 }
 
 pub trait AudioCustomDecoderSource: AudioSource {
