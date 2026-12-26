@@ -948,6 +948,7 @@ fn save_browser_pages_to_slot_36_and_confirms_every_save_and_load() {
         .unwrap();
     let frame = |standalone: bool, x: f64, y: f64, press: bool, release: bool, down: bool| {
         recorder.calls.borrow_mut().clear();
+        drawn.borrow_mut().clear();
         host.call_returning_data(
             "frame",
             vec![
