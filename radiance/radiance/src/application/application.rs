@@ -139,6 +139,16 @@ impl IApplicationImpl for Application {
             let elapsed = end_time.duration_since(start_time).as_secs_f32();
             start_time = end_time;
 
+            // Vita can resume the same event loop after minutes in LiveArea.
+            // Do not advance scripts, physics or timers by the suspended time.
+            #[cfg(vita)]
+            let elapsed = if elapsed > 1.0 {
+                log::info!("vita: frame gap {elapsed:.2}s, resuming with one simulation frame");
+                1.0 / 30.0
+            } else {
+                elapsed
+            };
+
             for kv in inner.components.iter() {
                 kv.value().component.on_updating(elapsed);
             }

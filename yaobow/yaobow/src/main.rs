@@ -200,6 +200,9 @@ fn init_logger(agent_sink: Option<AgentLogSink>) {
 
 }
 
+#[cfg(any(vita, test))]
+mod vita_log;
+
 #[cfg(vita)]
 fn init_vita_logger() {
     let path = if shared::ydirs::VITA_BETA_BUILD.is_some() {
@@ -207,7 +210,7 @@ fn init_vita_logger() {
     } else {
         "ux0:data/pal3-vita.log"
     };
-    if let Ok(file) = std::fs::File::create(path) {
+    if let Ok(file) = vita_log::VitaLog::create(path) {
         let logger = simplelog::WriteLogger::new(
             simplelog::LevelFilter::Info,
             simplelog::Config::default(),

@@ -9,6 +9,8 @@ pub mod pkg;
 pub mod plain_fs;
 pub mod sfb;
 pub mod streaming_file;
+#[cfg(any(vita, test))]
+mod vita_reader;
 pub mod ypk;
 pub mod zpk;
 pub mod zpkg;
@@ -174,8 +176,7 @@ fn mount_packages_recursive(
 
 #[cfg(vita)]
 fn create_reader<P: AsRef<Path>>(path: P) -> anyhow::Result<Box<dyn SeekRead>> {
-    let file = std::fs::File::open(path.as_ref())?;
-    Ok(Box::new(file))
+    Ok(Box::new(vita_reader::ArchiveReader::open(path.as_ref())?))
 }
 
 #[cfg(any(windows, linux, macos, android))]
