@@ -143,7 +143,7 @@ pub use set_bigmap_element::SceCommandSetBigMapElement;
 pub(crate) use world_map::{SceCommandSwitchRs, city_flight};
 pub use show_chat_rest::SceCommandShowChatRest;
 pub use shop::SceCommandOpenShop;
-pub use start_hidefight::SceCommandStartHideFight;
+pub use start_hidefight::{SceCommandGiveCloth, SceCommandStartHideFight};
 pub use stop_music::SceCommandStopMusic;
 pub use testgoto::SceCommandTestGoto;
 

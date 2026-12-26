@@ -68,7 +68,7 @@ pub(super) fn read_script_var(state: &mut SceState, var: i16) -> i32 {
     }.unwrap_or(0)
 }
 
-fn write_script_var(state: &mut SceState, var: i16, value: i32) {
+pub(super) fn write_script_var(state: &mut SceState, var: i16, value: i32) {
     if var < 0 {
         state.global_state_mut().persistent_state_mut().set_global(var, value);
     } else {

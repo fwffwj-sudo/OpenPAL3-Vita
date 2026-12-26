@@ -1035,6 +1035,11 @@ impl AdventureDirectorProps {
         let scene_rc = self.scene_manager.scn_scene().unwrap();
         if !self.sce_vm.is_busy() {
             let scene = scene_rc.inner::<crate::openpal3::scene::ScnScene>();
+            if native_pal3 && self.sce_vm.state_mut().update_hide_fight(
+                scene, nav_layer, &position, delta_sec,
+            ) {
+                return None;
+            }
             let heading = if moving_direction.norm() > 0.5 {
                 moving_direction
             } else {
@@ -1050,27 +1055,6 @@ impl AdventureDirectorProps {
                 return None;
             }
             if self.offer_field_jump(scene, nav_layer, position, heading) {
-                return None;
-            }
-            if let Some(guard) = scene.detect_warehouse_guard(nav_layer, &position) {
-                // The main-story variable has value 30901 while looking for clothes.
-                let searching = self.sce_vm.global_state().persistent_state().get_global(i16::MIN)
-                    == Some(30901);
-                log::info!(
-                    "PAL3 warehouse guard {guard} spotted the player in {}/{}; restarting={searching}",
-                    scene.name(),
-                    scene.sub_name()
-                );
-                if searching {
-                    self.sce_vm.restart_warehouse_search();
-                }
-                self.sce_vm.state_mut().show_mechanism_notice(
-                    if searching {
-                        "被巡守发现了，重新来过。"
-                    } else {
-                        "巡守发现了景天。"
-                    }.into(),
-                );
                 return None;
             }
         }

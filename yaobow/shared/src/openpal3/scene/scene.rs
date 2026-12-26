@@ -78,7 +78,6 @@ pub struct ScnScene {
     chest_rewards: RefCell<Vec<ChestReward>>,
     broken_chest_models: RefCell<HashSet<u16>>,
     mechanism_script_running: Cell<bool>,
-    warehouse_guard_detected: Cell<bool>,
     encounter_contact: Cell<Option<u8>>,
     encounter_pursuits: RefCell<BTreeMap<u8, EncounterPursuit>>,
     saved_encounter_roles: RefCell<BTreeMap<u8, ComRc<IRoleController>>>,
@@ -99,15 +98,6 @@ enum PickupWalk {
     Moving,
     Arrived,
     Blocked,
-}
-
-fn warehouse_guard_in_range(guard: &Vec3, forward: &Vec3, player: &Vec3) -> bool {
-    let delta = Vec3::sub(player, guard);
-    let distance = delta.x.hypot(delta.z);
-    let facing = forward.x * delta.x + forward.z * delta.z;
-    delta.y.abs() <= 24.
-        && (distance <= 30.
-            || (distance <= 80. && facing >= distance * std::f32::consts::FRAC_1_SQRT_2))
 }
 
 ComObject_ScnSceneComponent!(super::ScnScene);
@@ -227,7 +217,6 @@ impl ScnScene {
             chest_rewards: RefCell::new(vec![]),
             broken_chest_models: RefCell::new(HashSet::new()),
             mechanism_script_running: Cell::new(false),
-            warehouse_guard_detected: Cell::new(false),
             encounter_contact: Cell::new(None),
             encounter_pursuits: RefCell::new(BTreeMap::new()),
             saved_encounter_roles: RefCell::default(),
@@ -3338,41 +3327,6 @@ impl ScnScene {
             .map(|(_, _, proc_id)| proc_id)
     }
 
-    pub(crate) fn detect_warehouse_guard(&self, layer: usize, position: &Vec3) -> Option<u8> {
-        if self.asset_mgr.game() != crate::GameType::PAL3
-            || !self.cpk_name.eq_ignore_ascii_case("Q01")
-            || !self.scn_file.is_night
-        {
-            return None;
-        }
-        let noticed = self
-            .scn_file
-            .roles
-            .iter()
-            .filter(|role| role.is_warehouse_patrol())
-            .find_map(|role| {
-                let entity = self.get_role_entity(i32::from(role.index))?;
-                let controller = RoleController::get_role_controller(entity.clone())?;
-                let controller = controller.inner::<RoleController>();
-                if !entity.visible() || !controller.is_active() || controller.nav_layer() != layer {
-                    return None;
-                }
-                let transform = entity.transform();
-                let transform = transform.borrow();
-                let guard = transform.position();
-                let matrix = transform.matrix();
-                let forward = Vec3::new(-matrix[0][2], 0., -matrix[2][2]);
-                (warehouse_guard_in_range(&guard, &forward, position)
-                    && self.nav.warehouse_guard_can_see(layer, &guard, position))
-                    .then_some(role.index)
-            });
-        if self.warehouse_guard_detected.replace(noticed.is_some()) {
-            None
-        } else {
-            noticed
-        }
-    }
-
     pub(crate) fn finish_encounter(&self, role: u8, escaped: bool) {
         self.encounter_pursuits.borrow_mut().remove(&role);
         if let Some(controller) = self
@@ -4379,31 +4333,6 @@ impl Nav {
                 cell.distance_to_border != 0 && (cell.height - anchor.y).abs() <= 45.
             })
         }).unwrap_or(layer)
-    }
-
-    fn warehouse_guard_can_see(&self, layer: usize, from: &Vec3, to: &Vec3) -> bool {
-        let Some(map) = self.nav_file.maps.get(layer) else {
-            return false;
-        };
-        let Some((step_x, step_z)) = self.cell_size(layer) else { return false };
-        let x = (from.x - map.min_coord.x) / step_x;
-        let z = (from.z - map.min_coord.z) / step_z;
-        let dx = (to.x - from.x) / step_x;
-        let dz = (to.z - from.z) / step_z;
-        let steps = (2. * dx.hypot(dz)).ceil().max(1.) as usize;
-        (0..=steps).all(|sample| {
-            let progress = sample as f32 / steps as f32;
-            let x = (x + dx * progress).floor() as i32;
-            let z = (z + dz * progress).floor() as i32;
-            let on_patrol_edge = map
-                .map
-                .get(z as usize)
-                .and_then(|row| row.get(x as usize))
-                .is_some_and(|point| point.distance_to_border as u8 == 1);
-            // The warehouse paths use clearance-1 cells beside the shelves.
-            // They restrict player movement but still allow the guard to see.
-            on_patrol_edge || self.get(layer, x, z).is_some_and(|point| point.distance_to_border > 0)
-        })
     }
 
     fn switch_step(&self, layer: usize, from: Vec3, mut to: Vec3) -> Option<Vec3> {

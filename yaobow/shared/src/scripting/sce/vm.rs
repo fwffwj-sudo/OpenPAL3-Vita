@@ -34,18 +34,6 @@ pub struct SceVm {
 }
 
 impl SceVm {
-    pub(crate) fn restart_warehouse_search(&mut self) {
-        // Entry coordinates from Q01 SCE procedure 1013, after the first briefing.
-        self.state.global_state_mut().set_adv_input_enabled(false);
-        let waits = &mut self.state.context.task_mut().waits;
-        waits.push(Box::new(SceCommandLoadScene::new(
-            "Q01".into(),
-            "ya".into(),
-        )));
-        waits.push(Box::new(SceCommandRoleSetLayer::new(-1, 0)));
-        waits.push(Box::new(SceCommandRoleSetPos::new(-1, 51, 48)));
-    }
-
     pub(crate) fn world_map_open(&self) -> bool {
         self.state.context.waits().any(|cmd| cmd.world_map_open())
     }
@@ -1035,10 +1023,7 @@ impl SceProcContext {
                 // CEft_Load
                 nop_command!(self, CEft_Load, i32)
             }
-            149 => {
-                // GiveCloth
-                nop_command!(self, GiveCloth, i16)
-            }
+            149 => command!(self, SceCommandGiveCloth, var: i16),
             150 => {
                 // LoadAct
                 nop_command!(self, LoadAct, i32, string)

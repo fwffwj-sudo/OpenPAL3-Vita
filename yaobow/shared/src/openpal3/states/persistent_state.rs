@@ -51,6 +51,8 @@ pub struct PersistentState {
     appraisal_attempted: bool,
     #[serde(default)]
     appraisal_won: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) hide_fight_elapsed: Option<f32>,
     #[serde(default)]
     favor: [i32; 5],
     #[serde(default)]
@@ -108,6 +110,7 @@ impl PersistentState {
             pawnshop: PawnshopState::default(),
             appraisal_attempted: false,
             appraisal_won: false,
+            hide_fight_elapsed: None,
             play_seconds: 0.0,
             encounter_items: EncounterItems::default(),
             thumbnail_png: None,

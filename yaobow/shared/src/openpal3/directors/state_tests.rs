@@ -302,6 +302,45 @@ fn shipped_progress_layer_inputs_and_immediate_reload() {
 
 #[test]
 #[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_pawnshop_timeout_restarts_then_outfit_wins_once() {
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let mut seed = PersistentState::new(slot.app().into());
+        seed.set_scene_name("Q01".into(), "ya".into());
+        seed.set_position(Vec3::new(4.0148926, 0.5424249, -945.37103));
+        seed.set_global(i16::MIN, 30901);
+        seed.hide_fight_elapsed = Some(179.);
+        seed.try_save(1).unwrap();
+        let calls = Entrances::default();
+        let route = Route::load_with_audio(
+            slot.app(), assets, ui, "wg005", Default::default(), calls.clone(),
+        );
+        let count = |pid| calls.0.borrow().iter().filter(|&&id| id == pid).count();
+        assert_eq!((count(1701), count(1702)), (0, 0));
+        for _ in 0..40 {
+            route.tick(1. / 30.);
+            if count(1702) > 0 { break; }
+        }
+        route.play_story_battles(30901, &[]);
+        assert_eq!((count(1701), count(1702)), (0, 1));
+        {
+            let mut vm = route.director.sce_vm_mut();
+            let mut state = vm.global_state_mut().persistent_state_mut();
+            assert!(state.hide_fight_elapsed.is_some_and(|t| t < 1.));
+            state.hide_fight_elapsed = Some(179.99);
+            assert!(state.grant_world_item(6310, &assets.stats_data()));
+        }
+        route.play_story_battles(30902, &[]);
+        assert_eq!((count(1701), count(1702)), (1, 1));
+        let vm = route.director.sce_vm();
+        let state = vm.global_state().persistent_state();
+        assert_eq!(state.hide_fight_elapsed, None);
+        assert_eq!(state.inventory().quantity(6310), 1);
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
 fn shipped_warehouse_ladder_repeated_confirm_does_not_restart_the_wait() {
     with_scene_assets(|assets, ui| {
         let slot = TestSlot::new();
