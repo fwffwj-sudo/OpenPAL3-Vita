@@ -172,3 +172,23 @@ target/ui/aim3.log 共 10 项通过。双敌 7301 合成遭遇，实际手柄轮
 从仓库根目录设置本机 PAL3_ASSET_PATH 和 PAL3_UI_PREVIEW=1 后运行 `cargo test --locked --offline -p yaobow --test pal3_party_overview -- --ignored --test-threads=1`。使用实际 PAL3 图集、P7 的 MenuState::paint、运行时 ImGui 宿主和 CPU 三角形合成，内存队伍动态修改等级、经验、资源、时间和钱，不读个人存档。target/ui/previews/party-1024x768.png 使用本机游戏字体，party-960x544.png 用项目的 LXGWNeoXiHeiScreen 18px、横向采样 1、完整中文字形、图集宽 2048 和非二次幂高度，保持运行时字体不变。另有 party-single 和 party-fifth 两组相同尺寸文件。背景是纯色，字体采样、透明混合和实机操作需在设备上确认。
 
 实现提交 2f13e50e。桌面去重后 32 项通过。target/ui/party-final.log 包括对话 2、实绘总览 1、封面及存读档 8、状态 16 项，未跑性能采样。target/ui/party-state.log 为状态 17 项复测，含新增空图集回退。覆盖第五名切换及离队、头像和姓名、额外属性按下松开、血条位置及纹理方向、手柄肩键和返回、禁用态、道具与装备选择。target/ui/party-shared.log 另有共享预览工厂的战斗、存档环和璧山 4 项通过。
+
+## 第五轮 · 队列
+
+基线 14e155f2。以用户队列图左上 (114, 29)、宽 1024 为基准，下缘按既有 4:3 页签推算。验收范围为第五页原飘带、明暗头像、阵形签、透明场景上的金阵与站姿、空位、右栏六项战术和底栏。核对现行阵位交换及战斗实际读取的战术，禁止改战斗规则。回放 1024×768、960×544，覆盖少人、队序、释放确认、返回与总览回归，单列尚需真机核实的部分。
+
+### 取材、状态与交互
+
+- 实际安装的 TLI 在第 5 张图集提供 Lineup/RoleFrame、Zhenlie、Frame、Head、各人的 *_lead、NoBody、PlankUp/Dw 和 Lineup00 至 51。页面保留全屏暗化与透明中区。底栏复用已校准的状态页，选中第 5 项。少人时不画空行的姓名和战术，五人时沿用四格加翻页。选择头像指定换阵成员，不改剧情控制角色。
+- 按截图在 800×600 逻辑画布排两列三行。攻击、物品、特技、仙术、全力、手动的图号顺序为 0、3、1、2、4、5。对应战斗世界数组下标 1、4、3、2、5、0，support_first 为真时显示 40。直接读 stats.battle_tactics，点击复用 TacticsMenu 的 toggle 和 confirm，只有接受修改才写回战斗状态并同步历史 formation_flags。手动时前五项不生效，打开自动同时勾攻击，取消攻击回到手动。没有从旧标志重新初始化战术。
+- 触控按下和松开须命中同一个头像、阵位或按钮。选头像后可点阵位或模型主体。方向键在头像行左右选人，○进入阵位，左右选位、○交换。头像行按上或阵位行按下进入战术的手动格，方向键选项、○切换，×退出。L/R 切页和关闭键沿用原路径。没有改动底层映射。
+- 非 Vita 的 MenuPreview 旧入口仅提供 wl.pol 单平面，VitaGL 无可用离屏目标。第 5 页两端统一由 menu_lineup.rs 在帧前读取本机数据，把平面原纹理 wl.tga 按参考金线拟合的透视关系采样。按水、火、风、雷、土、中六个落点投影队伍当前阵位的 C01.MV3 首帧、模型引用的 TGA 和 pointer.cvd 的 01.tga。透明层为 512×448，放在逻辑 (80,64)，用深度缓冲处理遮挡。只在成员或位置变化时重新生成，退出释放。确认当帧保留原图层，下一帧使用新位置。资源不可用时回退头像，缺队列图集时保留原简化换阵。
+- 截图中四人位置仅在测试通过 place_member 构造。测试使用内存临时队伍、安装数据、实际菜单脚本、ImGui 绘制列表及 CPU 回放，未读取个人存档。960×544 读取项目内 Vita 字体及对应字库配置。回放以纯色代替探索场景，金阵和人物均来自当前程序的绘制。
+
+### 验证与差距
+
+实现提交 `6de70fb9`。桌面离线回归见 `target/ui/lineup-final.log`，对话 2、实装回放 1、启动菜单 8、状态菜单 17，合计 28 项通过，排除性能采样。另见 `target/ui/lineup-shared-final.log`，角色菜单、阵位、战术和结算 25 项通过。缺 PAL3_TACTICS_TRACE 的 5 个离线对照用例保持忽略。战后状态与历史标记不一致的测试确认新值不被旧值覆盖。
+
+- `target/ui/previews/lineup-{1024x768,960x544}.png` 为全页。相同尺寸还有 lineup-auto、lineup-confirm、lineup-moved、lineup-center、lineup-fifth、lineup-single。party 系列复核原总览。测试以 PAL3_ASSET_PATH 指向安装目录、PAL3_UI_PREVIEW=1、PAL3_STATE_OUT 指向本树 target/ui，运行 `cargo test --locked --offline -p yaobow --test pal3_party_overview -- --ignored --test-threads=1`。
+- 首轮发现 MV3 贴图 V 方向、页内按钮图号及全力的反向显示有误，已校正。手柄换位先改变阵位会造成确认帧闪回头像，现对手柄和触控确认帧均断言实际绘制的纹理 ID。换位后核对新 ID，切战术时核对 ID 复用。另测阵心、模型主体、点下拖出、手动禁用、五人换页、成员离队重排、单人、切页与关闭。
+- 差距包括静态站姿与空位标志未播放原版动画，投影、光照、名字字形和点击轮廓为近似，缺队列页原生桌面同帧动态对照。未验证真实场景透出、Vita 内存峰值与切页耗时、真机手柄和触控。本树未做 ARM 检查或打包。

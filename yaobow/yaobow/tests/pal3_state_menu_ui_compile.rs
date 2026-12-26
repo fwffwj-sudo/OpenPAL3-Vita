@@ -755,6 +755,23 @@ fn system_menu_keeps_slider_capture_and_requires_confirmation_to_return_to_menu(
             if *texture_com_id == sprite_id(&format!("ui/GameMainUI/Communal/StpCtl/Un{name}.tga"))
         )), "should reach {name} and skip locked tabs");
     }
+    // Lineup: select a slot, move, enable auto and magic, then leave.
+    for _ in 0..4 {
+        tap(Key::GamePadR);
+    }
+    tap(Key::GamePadEast);
+    tap(Key::GamePadDPadRight);
+    tap(Key::GamePadEast);
+    assert_eq!(service.formation_slot(0), 4);
+    tap(Key::GamePadDPadUp);
+    tap(Key::GamePadEast);
+    assert!(service.lineup_tactic(0, 5));
+    tap(Key::GamePadDPadUp);
+    tap(Key::GamePadEast);
+    assert!(service.lineup_tactic(0, 3));
+    assert_eq!(tap(Key::GamePadSouth), Data::Int(0));
+    tap(Key::GamePadR);
+    tap(Key::GamePadR);
     tap(Key::GamePadL);
     tap(Key::GamePadNorth);
     tap(Key::GamePadR); // A modal must keep ownership of the shoulder buttons.
@@ -1803,20 +1820,74 @@ fn menu_renders_live_party_and_release_latched_inventory_equipment_navigation() 
         frame(x, y, false, true, false);
     };
     click(840., 570.);
-    click(540., 60.);
-    assert!(has_text("阵心 6"));
-    assert!(has_text("当前阵位 3"));
-    frame(740., 308., true, false, true);
+    click(477., 52.);
+    assert!(!has_text("阵心 6") && !has_text("当前阵位 3"));
+    let has_lineup = |art: &str| {
+        recorder.calls.borrow().iter().any(|call| {
+            matches!(call,
+            UiCall::ImageRect { texture_com_id, .. }
+                if *texture_com_id == sprite_id(&format!("ui/GameMainUI/Lineup/{art}.tga")))
+        })
+    };
+    for name in [
+        "Frame",
+        "Zhenlie",
+        "RoleFrame",
+        "PlankUp",
+        "PlankDw",
+        "Lineup00",
+        "Lineup30",
+        "Lineup10",
+        "Lineup20",
+        "Lineup40",
+        "Lineup50",
+    ] {
+        assert!(has_lineup(name), "{name}");
+    }
+    frame(736., 326., true, false, true);
     assert_eq!(state.borrow().party().formation_slot(0), Some(3));
-    frame(960., 308., false, true, false);
+    frame(960., 326., false, true, false);
     assert_eq!(state.borrow().party().formation_slot(0), Some(3));
-    click(740., 308.);
-    assert!(has_text("当前阵位 6"));
+    click(736., 326.);
     assert_eq!(state.borrow().party().formation_slot(0), Some(6));
-    click(620., 60.);
-    click(740., 308.);
+    click(560., 52.);
+    click(736., 326.);
     assert_eq!(state.borrow().party().formation_slot(1), Some(6));
     assert_eq!(state.borrow().party().formation_slot(0), Some(1));
+    let flags = || state.borrow().party().formation_flags(0).unwrap();
+    let manual = flags();
+    for (x, y) in [
+        (1075., 96.),
+        (1147., 96.),
+        (1075., 122.),
+        (1147., 122.),
+        (1075., 148.),
+    ] {
+        click(x, y);
+        assert_eq!(flags(), manual);
+    }
+    frame(1147., 148., true, false, true);
+    frame(1075., 148., false, true, false);
+    assert_eq!(flags(), manual);
+    click(1147., 148.);
+    assert_eq!(flags(), [true, true, false, false, false, true]);
+    click(1147., 96.);
+    assert_eq!(flags(), [true, true, false, false, true, true]);
+    click(1075., 122.);
+    assert_eq!(flags(), [true, true, false, true, true, true]);
+    click(1147., 122.);
+    click(1075., 148.);
+    assert_eq!(flags(), [true, true, true, true, true, false]);
+    frame(0., 0., false, false, false);
+    for name in [
+        "Lineup01", "Lineup31", "Lineup11", "Lineup21", "Lineup41", "Lineup51",
+    ] {
+        assert!(has_lineup(name), "{name}");
+    }
+    click(1075., 148.);
+    click(1075., 96.);
+    assert_eq!(flags(), manual);
+    assert_eq!(state.borrow().party().formation_flags(1), Some(manual));
     frame(1100.0, 570.0, true, false, true);
     frame(1100.0, 570.0, false, true, false);
     frame(0.0, 0.0, false, false, false);
@@ -1844,7 +1915,7 @@ fn menu_renders_live_party_and_release_latched_inventory_equipment_navigation() 
     let unchanged = serde_json::to_value(&*state.borrow()).unwrap();
     for (tab, art, x, y, selected_art) in [
         (3, "Magic/ListFrame.tga", 692., 144., "Magic/Shui2.tga"),
-        (4, "Lineup/Head00.tga", 546., 40., "Lineup/Head01.tga"),
+        (4, "Lineup/Jingtian_lead.tga", 560., 52., "Lineup/Head11.tga"),
         (
             5,
             "Sword/SwordFrame.tga",
