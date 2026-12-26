@@ -1,5 +1,9 @@
 # OpenPAL3 Vita
 
+[![PS Vita VPK 自动构建](https://github.com/fwffwj-sudo/OpenPAL3-Vita/actions/workflows/ci-psvita.yml/badge.svg?branch=vita-pal3-beta&event=push)](https://github.com/fwffwj-sudo/OpenPAL3-Vita/actions/workflows/ci-psvita.yml?query=branch%3Avita-pal3-beta)
+[![最新发布版本](https://img.shields.io/github/v/release/fwffwj-sudo/OpenPAL3-Vita?include_prereleases&label=VPK)](https://github.com/fwffwj-sudo/OpenPAL3-Vita/releases)
+[![发布附件累计下载量](https://img.shields.io/github/downloads/fwffwj-sudo/OpenPAL3-Vita/total?label=downloads)](https://github.com/fwffwj-sudo/OpenPAL3-Vita/releases)
+
 《仙剑奇侠传三》开源版的 **PlayStation Vita 移植分支**。当前公开预发布版为 **Beta 68**（`PAL3V0002`，`00.68`）。可测试开场、探索、存读档和普通遇敌，剧情战默认关闭，尚未验证完整通关。
 
 **[从零安装到 PSV](docs/VITA_INSTALL.md)** · [原版资源清单](docs/VITA_INSTALL.md#原版资源清单) · [手柄和触屏](docs/reverse/INPUT.md#当前实体键操作) · [升级和存档](docs/VITA_INSTALL.md#升级和存档) · [常见问题](docs/VITA_INSTALL.md#常见问题)
@@ -33,6 +37,18 @@
 
 项目沿用上游的多平台工程结构，部分 Vita 功能需要修改共享代码。Windows 用于开发、交叉编译和回归测试。本分支不提供其他平台的发行包或兼容性保证。
 
+## GitHub Actions 自动打包
+
+[查看 PS Vita VPK 构建](https://github.com/fwffwj-sudo/OpenPAL3-Vita/actions/workflows/ci-psvita.yml) · [工作流配置](.github/workflows/ci-psvita.yml)
+
+- **自动构建**　向 `vita-pal3-beta` 推送代码、依赖或工作流改动时，GitHub 会编译并打包。仅改 Markdown 或 `docs/` 目录时跳过。同一分支有新推送时，取消上一次仍在运行的推送构建。
+- **手动构建**　有写入权限的维护者可在上方工作流页面点 **Run workflow**，选择 `vita-pal3-beta`。构建号留空使用当前默认值 `68`，也可输入 1 到 9999 的整数。更新公开 Beta 时请同步修改工作流默认值。
+- **下载测试包**　登录 GitHub，打开成功的运行记录，在 **Artifacts** 下载 `OpenPAL3-Vita-beta-…-ci-…`，解压后得到 VPK、`SHA256SUMS.txt` 和 `build-manifest.json`。产物保留 30 天。VPK 文件名带提交短号，校验时请用同一份压缩包里的清单和实际文件名。
+
+**安装前请备份存档。** 自动构建沿用 `PAL3V0002` 和 Beta 存档目录，会覆盖已安装的 Beta。工作流只上传构建产物，不会创建标签或更新 Releases。日常游玩请优先下载本页顶部的公开测试版。
+
+首页构建徽章显示本分支的推送构建结果，涵盖交叉编译、打包、包内文件和应用版本检查。掌机运行效果见[实机记录](docs/VITA_BETA_B0.md)。下载量统计所有公开发布附件，包含校验文件。
+
 ## 开发与验证
 
 `vita-pal3-beta` 是测试包对应的发布分支。开发在 `reverse/main` 汇总战斗、地形、机关、商店、剧情、存档、[界面](docs/reverse/UI.md)和[按键](docs/reverse/INPUT.md)。[分支索引](docs/PAL3_REVERSE_PLAN.md) · [逆向进度](docs/PAL3_REVERSE_ROADMAP.md) · [Beta 规划](docs/VITA_BETA_PLAN.md) · [逐版回归](docs/VITA_BETA_B0.md) · [Git 与文档规范](AGENTS.md)
@@ -45,14 +61,6 @@
 
 <details>
 <summary>展开上游项目介绍、社区和桌面平台说明（不适用于本分支 VPK）</summary>
-
-
-[![Windows](https://img.shields.io/github/actions/workflow/status/dontpanic92/OpenPAL3/ci-windows.yml?branch=master&style=flat-square&label=Windows&logo=windows)](https://github.com/dontpanic92/OpenPAL3/actions/workflows/ci-windows.yml?query=branch%3Amaster)
-[![Linux](https://img.shields.io/github/actions/workflow/status/dontpanic92/OpenPAL3/ci-linux.yml?branch=master&style=flat-square&label=Linux&logo=linux)](https://github.com/dontpanic92/OpenPAL3/actions/workflows/ci-linux.yml?query=branch%3Amaster)
-[![macOS](https://img.shields.io/github/actions/workflow/status/dontpanic92/OpenPAL3/ci-macos.yml?branch=master&style=flat-square&label=macOS&logo=apple)](https://github.com/dontpanic92/OpenPAL3/actions/workflows/ci-macos.yml?query=branch%3Amaster)
-[![Android](https://img.shields.io/github/actions/workflow/status/dontpanic92/OpenPAL3/ci-android.yml?branch=master&style=flat-square&label=Android&logo=android)](https://github.com/dontpanic92/OpenPAL3/actions/workflows/ci-android.yml?query=branch%3Amaster)
-[![PSVita](https://img.shields.io/github/actions/workflow/status/dontpanic92/OpenPAL3/ci-psvita.yml?branch=master&style=flat-square&label=PlayStation%20Vita&logo=playstation)](https://github.com/dontpanic92/OpenPAL3/actions/workflows/ci-psvita.yml?query=branch%3Amaster)
-
 
 > 云对雨，雪对风，仙剑对妖弓。
 
