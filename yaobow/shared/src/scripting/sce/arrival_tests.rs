@@ -109,6 +109,7 @@ fn shipped_progress_story_arrivals() {
             if let Some(pid) = scene.test_nav_trigger(layer, &p) {
                 if (1000..2000).contains(&pid) {
                     assert_eq!(scene.walk_trigger(layer, &p, &p), Some(pid));
+                    assert_eq!(scene.walk_trigger(layer, &p, &p), None);
                     events += 1;
                 } else {
                     assert_eq!(scene.walk_trigger(layer, &p, &p), None);

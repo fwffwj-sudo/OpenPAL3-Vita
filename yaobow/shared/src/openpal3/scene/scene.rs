@@ -55,6 +55,7 @@ pub struct ScnScene {
     scn_file: ScnFile,
     nav: Nav,
     nav_triggers: RefCell<Vec<SceNavTrigger>>,
+    last_nav_event: Cell<Option<(usize, u32)>>,
     aabb_triggers: RefCell<Vec<SceAabbTrigger>>,
     item_triggers: RefCell<Vec<SceItemTrigger>>,
     ladder_triggers: RefCell<Vec<LadderTrigger>>,
@@ -170,6 +171,7 @@ impl ScnScene {
             scn_file,
             nav,
             nav_triggers: RefCell::new(vec![]),
+            last_nav_event: Cell::new(None),
             aabb_triggers: RefCell::new(vec![]),
             item_triggers: RefCell::new(vec![]),
             ladder_triggers: RefCell::new(vec![]),
@@ -399,6 +401,7 @@ impl ScnScene {
 
     pub(crate) fn restore_mechanisms_except(&self, state: &PersistentState, skip: &[u16]) {
         self.last_pressure_plate.set(None);
+        self.last_nav_event.set(None);
         self.platform_camera.set(None);
         self.restore_flowers(state, skip);
         self.mechanism_procs.borrow_mut().clear();
@@ -772,6 +775,9 @@ impl ScnScene {
             && let Some(gate) = self.nav_triggers.borrow_mut().iter_mut()
                 .find(|g| g.id == id && matches!(g.node_type, 0 | 14) && g.sce_proc_id != 0)
         {
+            if !active && self.last_nav_event.get() == Some((usize::from(gate.layer), gate.sce_proc_id)) {
+                self.last_nav_event.set(None);
+            }
             gate.active = active;
             if let Some(entity) = self.get_root_object(i32::from(id)) {
                 entity.set_visible(active);
@@ -3058,14 +3064,22 @@ impl ScnScene {
     // Test the whole zone, not the individual cell. Keep 1xxx events live
     // on arrival: M23/2101 and M25/2101 intentionally start inside one.
     pub(crate) fn walk_trigger(&self, layer: usize, from: &Vec3, to: &Vec3) -> Option<u32> {
-        let proc = self.test_nav_trigger(layer, to)?;
-        if self.nav.native
-            && matches!(proc, 100..=999 | 2000..=2999)
-            && self.test_nav_trigger(layer, from) == Some(proc)
+        let entered = self.test_nav_trigger(layer, to);
+        if !self.nav.native {
+            return entered;
+        }
+        // A story event may start on the very first stationary tick, but
+        // must not be submitted every frame while the player stands inside
+        // it. Otherwise M23/1001 keeps the VM busy after the conversation.
+        let contact = entered.map(|id| (layer, id));
+        let last = self.last_nav_event.replace(contact);
+        let id = entered?;
+        if (matches!(id, 100..=999 | 2000..=2999) || last == contact)
+            && self.test_nav_trigger(layer, from) == Some(id)
         {
             return None;
         }
-        Some(proc)
+        Some(id)
     }
 
     pub fn test_nav_trigger(&self, layer: usize, coord: &Vec3) -> Option<u32> {
