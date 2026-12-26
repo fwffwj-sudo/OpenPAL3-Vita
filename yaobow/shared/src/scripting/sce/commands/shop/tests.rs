@@ -485,6 +485,8 @@ fn negative_probabilities_draw_both_fallbacks_before_acceptance() {
 #[ignore = "requires PAL3_ASSET_PATH and a single ImGui test thread"]
 fn shipped_shop_input_replays_cancel_and_checkout_in_separate_frames() {
     let assets = assets();
+    crate::openpal3::ui_art::fixture::install(&assets);
+    let art = assets.ui_art().unwrap();
     let data = assets.stats_data();
     let sce = assets.load_sce("Q01");
     let mut state = PersistentState::new("shop".into());
@@ -498,7 +500,7 @@ fn shipped_shop_input_replays_cancel_and_checkout_in_separate_frames() {
         let exit = ui
             .window("shop-test")
             .size([800., 480.], Condition::Always)
-            .build(|| order.draw(ui, state, &data, keys))
+            .build(|| order.draw(ui, state, &data, keys, TradeArt(Some(&art))))
             .unwrap();
         assert!(imgui.render().total_vtx_count > 0);
         exit

@@ -3866,7 +3866,7 @@ impl Nav {
         Some(if self.native { (12., 12.) } else { size })
     }
 
-    fn cell_at(&self, layer: usize, position: &Vec3) -> Option<(i32, i32)> {
+    pub(crate) fn cell_at(&self, layer: usize, position: &Vec3) -> Option<(i32, i32)> {
         let origin = self.nav_file.maps.get(layer)?.min_coord;
         let (dx, dz) = self.cell_size(layer)?;
         if !position.x.is_finite() || !position.z.is_finite() {

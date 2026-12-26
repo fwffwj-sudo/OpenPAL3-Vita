@@ -34,6 +34,11 @@ use super::{
     setup::BattleSetup,
     timeline::{ACTOR_SLOTS, Opening},
 };
+use super::{
+    ending_exp::ExpPanelOverlay, ending_gains::GainNoticeOverlay,
+    ending_rewards::RewardNoticeOverlay, ui::native::tile,
+};
+use crate::openpal3::ui_art::Canvas;
 
 pub(crate) fn enable_requested(state: &mut GlobalState) {
     if state.asset_mgr().game() == crate::GameType::PAL3
@@ -103,6 +108,11 @@ struct ActiveTrial {
     ending_elapsed: f32,
     ending_banner: bool,
     ending_fade: [u8; 4],
+    cards: Option<ExpPanelOverlay>,
+    gains: Option<GainNoticeOverlay>,
+    rewards: Option<RewardNoticeOverlay>,
+    item_filter: Option<usize>,
+    magic_filter: Option<usize>,
     result_panel: ResultPanel,
     game_over_on_defeat: bool,
     opening: Opening,
@@ -593,6 +603,9 @@ impl ActiveTrial {
         // Only encounter requests have a map enemy to release. Keep story
         // battles under the same restriction for manual and item escapes.
         host.block_escape(request.encounter_role.is_none());
+        let uploader = assets.ui_art().map(|art| {
+            radiance_scripting::services::sprite::SpriteUploader::new(&art.cache.borrow())
+        });
         Ok(Self {
             id: request.id,
             host,
@@ -607,6 +620,11 @@ impl ActiveTrial {
             ending_elapsed: 0.,
             ending_banner: false,
             ending_fade: [0; 4],
+            cards: uploader.as_ref().and_then(|u| ExpPanelOverlay::load(&assets, u).ok()),
+            gains: uploader.as_ref().and_then(|u| GainNoticeOverlay::load(&assets, u).ok()),
+            rewards: uploader.as_ref().and_then(|u| RewardNoticeOverlay::load(&assets, u).ok()),
+            item_filter: None,
+            magic_filter: None,
             result_panel: ResultPanel::default(),
             game_over_on_defeat: request.settings.game_over_enabled,
             opening: setup.opening,
@@ -925,16 +943,16 @@ impl ActiveTrial {
                 self.draw_battle_items(state, ui, pad.page);
                 self.draw_party_actions(state, ui);
                 if let Some(notice) = self.host.theft_notice() {
-                    Self::draw_notice(ui, notice);
+                    Self::draw_notice(ui, state, notice);
                 } else if let Some((notice, remaining)) = self.loss_notices.front_mut() {
                     *remaining -= delta;
-                    Self::draw_notice(ui, notice);
+                    Self::draw_notice(ui, state, notice);
                     if *remaining <= 0. {
                         self.loss_notices.pop_front();
                     }
                 } else if self.escape_failure_secs > 0. {
                     self.escape_failure_secs -= delta;
-                    Self::draw_notice(ui, "逃跑失败，已消耗本次行动");
+                    Self::draw_notice(ui, state, "逃跑失败，已消耗本次行动");
                 } else if self.opening != Opening::Normal
                     && self.opening_notice_secs > 0.
                     && self.host.entry_finished()
@@ -1018,9 +1036,9 @@ impl ActiveTrial {
         {
             if self.result_panel.age.is_none() || (self.animated_ending && !panel_ready) {
                 self.draw_combat_feedback(ui);
-                self.draw_ending_transition(ui, outcome);
+                self.draw_ending_transition(ui, outcome, state);
                 if let Some(text) = self.host.theft_notice() {
-                    Self::draw_notice(ui, text);
+                    Self::draw_notice(ui, state, text);
                 }
                 return Ok(None);
             }
@@ -1159,6 +1177,19 @@ impl ActiveTrial {
                 // Each running callback reports a step, even on frames with
                 // no visibility change. A new notice can start in this scan.
                 self.result_panel.notice = None;
+                if let Some(victory) = self.host.ending().and_then(|e| e.victory_presentation()) {
+                    for event in &group.events {
+                        match event {
+                            VictoryEvent::Gain { index, step } => {
+                                if let (Some(view), Some(n)) = (&mut self.gains, victory.gain_notice(*index)) { view.apply(n, step); }
+                            }
+                            VictoryEvent::Reward { index, step } => {
+                                if let (Some(view), Some(n)) = (&mut self.rewards, victory.reward_notice(*index)) { view.apply(n, step); }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 for event in &group.events {
                     match event {
                         VictoryEvent::Ui(step) => apply(step),
@@ -1195,7 +1226,7 @@ impl ActiveTrial {
         }
     }
 
-    fn draw_ending_transition(&self, ui: &Ui, outcome: BattleOutcome) {
+    fn draw_ending_transition(&self, ui: &Ui, outcome: BattleOutcome, state: &GlobalState) {
         let [width, height] = ui.io().display_size;
         if self.ending_fade[3] > 0 {
             ui.get_background_draw_list()
@@ -1204,6 +1235,12 @@ impl ActiveTrial {
                 .build();
         }
         if self.ending_banner || !self.animated_ending {
+            let key = if outcome == BattleOutcome::Victory { "result/bigwin" } else { "result/biglose" };
+            if let Some(image) = tile(&state.asset_mgr(), key) {
+                // ending_ui.rs: original y=-50 plus 163 transparent rows.
+                Canvas::new(ui).paint(ui, image, 150., 113.);
+                return;
+            }
             let banner = if outcome == BattleOutcome::Victory { "战斗胜利" } else { "战斗失败" };
             let _font = radiance::imgui::game_font(radiance::imgui::GameFontSize::LARGE)
                 .map(|font| ui.push_font(font));
@@ -1218,10 +1255,16 @@ impl ActiveTrial {
         }
     }
 
-    fn draw_notice(ui: &Ui, text: &str) {
+    fn draw_notice(ui: &Ui, state: &GlobalState, text: &str) {
+        let canvas = Canvas::new(ui);
+        let panel = tile(&state.asset_mgr(), "dialog");
+        if let Some(image) = panel {
+            canvas.paint(ui, image, 298., 82.);
+        }
         let _font = radiance::imgui::game_font(radiance::imgui::GameFontSize::LARGE)
             .map(|font| ui.push_font(font));
         ui.window("PAL3 combat notice")
+            .bg_alpha(if panel.is_some() { 0. } else { 0.9 })
             .title_bar(false)
             .movable(false)
             .no_inputs()
@@ -1280,6 +1323,52 @@ impl ActiveTrial {
                 .build();
         }
         let _alpha = ui.push_style_var(imgui::StyleVar::Alpha(reveal));
+        if let (Some(panel), Some(cards), Some(art)) =
+            (native_panel, &self.cards, state.asset_mgr().ui_art())
+            && panel.visible()
+            && let Ok(mut cache) = art.cache.try_borrow_mut()
+        {
+            let c = Canvas::new(ui);
+            if cards
+                .draw(panel, ui, &mut *cache, c.origin, c.scale)
+                .is_ok()
+            {
+                let shown = self.result_panel.notice.is_some_and(|index| {
+                    if presentation.is_some_and(|v| v.gain_notice(index).is_some()) {
+                        self.gains
+                            .as_ref()
+                            .is_some_and(|g| g.draw(ui, &mut *cache, c.origin, c.scale).is_ok())
+                    } else {
+                        self.rewards
+                            .as_ref()
+                            .is_some_and(|r| r.draw(ui, &mut *cache, c.origin, c.scale).is_ok())
+                    }
+                });
+                drop(cache);
+                if !shown && let Some(text) = notice {
+                    Self::draw_notice(ui, state, text);
+                }
+                return ui
+                    .window("##pal3-card-confirm")
+                    .position(c.pos(310., 516.), imgui::Condition::Always)
+                    .no_decoration()
+                    .movable(false)
+                    .always_auto_resize(true)
+                    .bg_alpha(0.)
+                    .build(|| {
+                        let _disabled = ui.begin_disabled(reveal < 1.);
+                        ui.button_with_size(
+                            if self.result_panel.confirmed {
+                                "加快演出"
+                            } else {
+                                "继续"
+                            },
+                            [150. * c.scale, 38. * c.scale],
+                        )
+                    })
+                    .unwrap_or(false);
+            }
+        }
         ui.window("##PAL3 battle result")
             .position(
                 [width * 0.5, height * 0.5 + (1. - reveal) * 28.],
@@ -1545,9 +1634,47 @@ impl ActiveTrial {
         }
     }
 
+    // Tabs only filter the existing read-only row set. Selecting the active
+    // tab again shows all groups, including disabled entries.
+    fn tabs(
+        ui: &Ui,
+        state: &GlobalState,
+        group: &str,
+        keys: &[&str],
+        selected: &mut Option<usize>,
+    ) -> bool {
+        let mut changed = false;
+        for (i, key) in keys.iter().enumerate() {
+            let index = usize::from(*selected == Some(i));
+            if let Some(image) = tile(&state.asset_mgr(), &format!("control/{group}/{key}{index}"))
+            {
+                if i != 0 {
+                    ui.same_line();
+                }
+                let pos = ui.cursor_screen_pos();
+                if ui.invisible_button(key, [30., 32.]) {
+                    *selected = (index == 0).then_some(i);
+                    changed = true;
+                }
+                image.paint(&ui.get_window_draw_list(), pos, image.size);
+            }
+        }
+        changed
+    }
+
+    fn list_art(ui: &Ui, state: &GlobalState, path: &str, size: [f32; 2]) -> bool {
+        if let Some(panel) = tile(&state.asset_mgr(), path) {
+            panel.paint(&ui.get_background_draw_list(), [12., 102.], size);
+            true
+        } else {
+            false
+        }
+    }
+
     fn draw_battle_items(&mut self, state: &mut GlobalState, ui: &Ui, page_step: i32) {
         let Some(source) = self.host.trial_item_source() else {
             self.showing_items = false;
+            self.item_filter = None;
             self.item_touch_y = None;
             return;
         };
@@ -1559,21 +1686,25 @@ impl ActiveTrial {
         let [width, height] = ui.io().display_size;
         let _font = radiance::imgui::game_font(radiance::imgui::GameFontSize::LARGE)
             .map(|font| ui.push_font(font));
+        let size = [width.min(960.) * 0.4, height.min(544.) * 0.53];
+        let native = Self::list_art(ui, state, "control/itemlist/itempanel", size);
         ui.window("战斗道具##battle-items")
+            .title_bar(!native)
             .position([12., 102.], imgui::Condition::Always)
-            .size(
-                [width.min(960.) * 0.4, height.min(544.) * 0.53],
-                imgui::Condition::Always,
-            )
+            .size(size, imgui::Condition::Always)
             .resizable(false)
             .movable(false)
             .collapsible(false)
-            .bg_alpha(0.96)
+            .bg_alpha(if native { 0.45 } else { 0.96 })
             .build(|| {
+                if native && Self::tabs(ui, state, "itemlist", &["recover","attack","treasure"], &mut self.item_filter) {
+                    self.item_page = 0;
+                }
                 // 0x4f95f0 and 0x40d6b0(3) sort a working copy of the
                 // live battle bag. Keep zero-use pearls and signed stacks.
                 let battle = self.host.commands().battle();
-                let rows = battle.party_item_rows(&data);
+                let mut rows = battle.party_item_rows(&data);
+                if native { rows.retain(|row| self.item_filter.is_none_or(|p| p == row.page)); }
                 if rows.is_empty() {
                     ui.text("当前没有可用的战斗道具");
                     return;
@@ -1675,6 +1806,7 @@ impl ActiveTrial {
 
     fn draw_party_actions(&mut self, state: &GlobalState, ui: &Ui) {
         let Some((source, skill)) = self.host.trial_party_action_source() else {
+            self.magic_filter = None;
             return;
         };
         let persistent = state.persistent_state();
@@ -1684,22 +1816,38 @@ impl ActiveTrial {
         let _font = radiance::imgui::game_font(radiance::imgui::GameFontSize::LARGE)
             .map(|font| ui.push_font(font));
         let mut choice = None;
+        let size = [width.min(960.) * 0.4, height.min(544.) * 0.42];
+        let native = Self::list_art(
+            ui,
+            state,
+            if skill {
+                "control/skilllist/skillpanel"
+            } else {
+                "control/magiclist/magicpanel"
+            },
+            size,
+        );
         ui.window(if skill {
             "特技##battle-party-action"
         } else {
             "仙术##battle-party-action"
         })
         .position([12., 102.], imgui::Condition::Always)
-        .size(
-            [width.min(960.) * 0.4, height.min(544.) * 0.42],
-            imgui::Condition::Always,
-        )
+        .title_bar(!native)
+        .size(size, imgui::Condition::Always)
         .resizable(false)
         .movable(false)
         .collapsible(false)
-        .bg_alpha(0.96)
+        .bg_alpha(if native { 0.45 } else { 0.96 })
         .build(|| {
-            let rows = battle.party_spell_rows(&data, persistent.magic(), source, skill);
+            let mut rows = battle.party_spell_rows(&data, persistent.magic(), source, skill);
+            if native && !skill {
+                Self::tabs(ui, state, "magiclist", &["water","fire","thunder","wind","earth","double"], &mut self.magic_filter);
+                rows.retain(|row| self.magic_filter.is_none_or(|p| p == row.page));
+            } else if native && let Some(icon) = tile(&state.asset_mgr(), "control/skilllist/skill0") {
+                icon.paint(&ui.get_window_draw_list(), ui.cursor_screen_pos(), icon.size);
+                ui.dummy(icon.size);
+            }
             if rows.is_empty() {
                 ui.text("当前没有可用招式");
             }
@@ -2939,6 +3087,7 @@ mod tests {
                 None,
             )),
         ));
+        crate::openpal3::ui_art::fixture::install(&assets);
         let data = assets.stats_data();
         let persistent = PersistentState::new("OpenPAL3".into());
         let initial_stats = persistent.stats().clone();

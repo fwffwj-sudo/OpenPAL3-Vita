@@ -58,7 +58,8 @@ fn newly_opened_menu_leaves_one_clean_hud_frame_for_thumbnail_capture() {
     let (recorder, ui) = RecordingUiHost::create();
     recorder.set_display_size(800, 600);
     let ui_id = host.intern(ui);
-    let sprites_id = host.intern(ComRc::<ISpriteService>::from_object(TestSprites));
+    let loaded = Rc::new(RefCell::new(Vec::new()));
+    let sprites_id = host.intern(ComRc::<ISpriteService>::from_object(TestSprites(loaded.clone())));
     let atlas_id = host.intern(ComRc::<IPal3UiAtlas>::from_object(TestAtlas));
     let game_id = host.intern(Pal3MenuState::create(
         Rc::new(RefCell::new(PersistentState::new("capture-test".into()))),
@@ -78,6 +79,12 @@ fn newly_opened_menu_leaves_one_clean_hud_frame_for_thumbnail_capture() {
             ],
         )
         .unwrap();
+    for role in 0..5 {
+        for variant in 0..3 {
+            let path = format!("/basedata/basedata/ui/scene/face/face{role}/face0{variant}.tga");
+            assert!(loaded.borrow().contains(&path), "{path}");
+        }
+    }
     let frame = || {
         recorder.calls.borrow_mut().clear();
         host.call_void(
@@ -136,7 +143,7 @@ fn native_loading_screen_crops_progress_animates_and_resets_on_letterboxed_canva
     .unwrap();
     let (recorder, ui) = RecordingUiHost::create();
     let ui_id = host.intern(ui);
-    let sprites_id = host.intern(ComRc::<ISpriteService>::from_object(TestSprites));
+    let sprites_id = host.intern(ComRc::<ISpriteService>::from_object(TestSprites::default()));
     let atlas_id = host.intern(ComRc::<IPal3UiAtlas>::from_object(TestAtlas));
     let renderer = host
         .call_returning_data(
@@ -270,7 +277,7 @@ fn native_pickup_notice_centers_stacked_text_and_fades_without_a_panel() {
     let (recorder, ui) = RecordingUiHost::create();
     recorder.set_display_size(800, 600);
     let ui_id = host.intern(ui);
-    let sprites_id = host.intern(ComRc::<ISpriteService>::from_object(TestSprites));
+    let sprites_id = host.intern(ComRc::<ISpriteService>::from_object(TestSprites::default()));
     let atlas_id = host.intern(ComRc::<IPal3UiAtlas>::from_object(TestAtlas));
     let renderer = host
         .call_returning_data(
@@ -336,7 +343,7 @@ fn native_mechanism_notice_uses_shipped_note_nine_slice() {
     let (recorder, ui) = RecordingUiHost::create();
     recorder.set_display_size(800, 600);
     let ui_id = host.intern(ui);
-    let sprites_id = host.intern(ComRc::<ISpriteService>::from_object(TestSprites));
+    let sprites_id = host.intern(ComRc::<ISpriteService>::from_object(TestSprites::default()));
     let atlas_id = host.intern(ComRc::<IPal3UiAtlas>::from_object(TestAtlas));
     let renderer = host
         .call_returning_data(
@@ -916,10 +923,12 @@ impl ISpriteImpl for TestSprite {
     }
 }
 
-struct TestSprites;
+#[derive(Default)]
+struct TestSprites(Rc<RefCell<Vec<String>>>);
 radiance_scripting::ComObject_SpriteService!(crate::TestSprites);
 impl ISpriteServiceImpl for TestSprites {
     fn load_sprite(&self, path: &str) -> Option<ComRc<ISprite>> {
+        self.0.borrow_mut().push(path.into());
         Some(ComRc::from_object(TestSprite(sprite_id(path))))
     }
 
@@ -1615,6 +1624,17 @@ fn menu_renders_live_party_and_release_latched_inventory_equipment_navigation() 
     assert!(has_text("321"));
     assert!(has_text("升级所需经验值\n100"));
     assert!(!has_text("206/206"), "inactive Longkui must not appear");
+    for (tile, bounds) in [
+        ("Frame_Line", (1184., 44., 1200., 570.)),
+        ("HeadBk", (1085., 62., 1200., 162.)),
+        ("StpCtl/NoSword", (878., 546., 988., 596.)),
+        ("StpCtl/NoJusticeBook", (966., 546., 1076., 596.)),
+    ] {
+        let id = sprite_id(&format!("ui/GameMainUI/Communal/{tile}.tga"));
+        assert!(recorder.calls.borrow().iter().any(|call| matches!(call,
+            UiCall::ImageRect { texture_com_id, x0, y0, x1, y1, .. }
+            if *texture_com_id == id && (*x0, *y0, *x1, *y1) == bounds)), "{tile}");
+    }
     frame(580.0, 570.0, true, false, true);
     assert!(!has_text("Medicine"), "press alone must not navigate");
     frame(800.0, 400.0, false, true, false);

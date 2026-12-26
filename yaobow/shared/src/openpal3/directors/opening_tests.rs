@@ -82,7 +82,7 @@ fn start_with_panel(
             proc_hooks: vec![Box::new(events.clone())],
         }),
         ComRc::from_object(panel),
-        ComRc::from_object(Hud),
+        ComRc::from_object(Hud::default()),
     );
     director
         .sce_vm_mut()

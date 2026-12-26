@@ -2183,6 +2183,7 @@ impl BattlePresentationHost {
     ) -> Result<()> {
         let data = assets.stats_data();
         let links = assets.combat_effect_links();
+        self.ui.assets = Some(assets.clone());
         self.trial_assets = Some(assets.clone());
         if self.commands.battle().zhonglou_second_form.is_some() {
             let role = data
@@ -2605,6 +2606,7 @@ impl BattlePresentationHost {
             .selected_source()
             .is_some_and(|source| self.guard_supported(source));
         let formation_supported = !self.party_action_in_progress();
+        self.ui.target_markers(ui, &self.commands, &self.arena, names);
         let movement = self.ui.draw_with_actor_idle(
             ui,
             &self.commands,
