@@ -769,28 +769,18 @@ fn shipped_pointer_ladder_runs_the_m15_story_into_a_real_battle() {
         let slot = TestSlot::new();
         let calls = Entrances::default();
         let route = from_cell(&slot, assets, ui, "M15", "a", (47, 46), calls.clone());
-        route.director.sce_vm_mut().global_state_mut().persistent_state_mut()
-            .set_global(i16::MIN, 72000);
+        {
+            let mut vm = route.director.sce_vm_mut();
+            let mut state = vm.global_state_mut().persistent_state_mut();
+            state.set_global(i16::MIN, 72000);
+            prepare_story_party(&mut state, assets, 50);
+        }
         let comp = route.manager.scn_scene().unwrap();
         let scene = comp.inner::<ScnScene>();
         let ladder = scene.get_root_object(4).unwrap();
         click(&route, project(&route, ladder.transform().borrow().position()));
-        for tick in 0..6000 {
-            if tick % 4 == 1 && route.director.props.borrow().ladder.is_none() {
-                route.input.borrow().tap(Key::GamePadEast);
-            }
-            route.tick(DT);
-            route.input.borrow().end_frame();
-            let vm = route.director.sce_vm();
-            if let Some(req) = vm.global_state().story_battle().current() {
-                assert_eq!(req.enemies.map(|id| id.unwrap_or_default()), [0, 0, 0, 0, 0, 717]);
-                assert!(req.encounter_role.is_none());
-                assert_eq!(calls.0.borrow().iter().filter(|&&n| n == 1004).count(), 1);
-                return;
-            }
-        }
-        panic!("M15 story did not reach the boss: {:?}, {:?}",
-            route.director.sce_vm().script_progress(), calls.0.borrow());
+        route.play_story_battles(72100, &[[0, 0, 0, 0, 0, 717]]);
+        assert_eq!(calls.0.borrow().iter().filter(|&&n| n == 1004).count(), 1);
     });
 }
 
@@ -916,8 +906,12 @@ fn shipped_ocean_platform_clicks_reach_the_m23_story_fight() {
         let slot = TestSlot::new();
         let calls = Entrances::default();
         let route = from_cell(&slot, assets, ui, "M23", "5", (111, 11), calls.clone());
-        route.director.sce_vm_mut().global_state_mut().persistent_state_mut()
-            .set_global(i16::MIN, 140300);
+        {
+            let mut vm = route.director.sce_vm_mut();
+            let mut state = vm.global_state_mut().persistent_state_mut();
+            state.set_global(i16::MIN, 140300);
+            prepare_story_party(&mut state, assets, 85);
+        }
         let comp = route.manager.scn_scene().unwrap();
         let scene = comp.inner::<ScnScene>();
         let root = scene.get_root_object(1).unwrap();
@@ -945,22 +939,137 @@ fn shipped_ocean_platform_clicks_reach_the_m23_story_fight() {
         }
         let dest = field_cell(scene, 123, 183);
         click(&route, project(&route, dest));
-        for tick in 0..6000 {
-            if tick % 4 == 1 && calls.0.borrow().contains(&1002) {
-                route.input.borrow().tap(Key::GamePadEast);
-            }
-            route.tick(DT);
-            route.input.borrow().end_frame();
-            let vm = route.director.sce_vm();
-            if let Some(req) = vm.global_state().story_battle().current() {
-                assert_eq!(req.enemies.map(|id| id.unwrap_or_default()), [0, 0, 0, 728, 729, 0]);
-                assert!(req.encounter_role.is_none());
-                assert_eq!(calls.0.borrow().iter().filter(|&&n| n == 1002).count(), 1);
-                return;
+        route.play_story_battles(140500, &[
+            [0, 0, 0, 728, 729, 0],
+            [0, 0, 0, 730, 730, 0],
+            [0, 0, 0, 0, 0, 731],
+        ]);
+        assert_eq!(calls.0.borrow().iter().filter(|&&n| n == 1002).count(), 1);
+    });
+}
+
+fn use_item(route: &Route, id: u16, pid: u32, pointer: bool) {
+    let layer = route.director.sce_vm().global_state().persistent_state().nav_layer();
+    let comp = route.manager.scn_scene().unwrap();
+    let scene = comp.inner::<ScnScene>();
+    let pos = scene.click_position(layer, ClickTarget::Item(id, pid))
+        .unwrap_or_else(|| panic!("{} #{} hidden or not on L{layer}", scene.name(), id));
+    if pointer {
+        let tap = project(route, pos);
+        let size = route.ui.imgui_context().context_mut().io().display_size;
+        let picked = scene.pick_field(layer, 0, tap.map(f32::floor), size);
+        assert!(matches!(picked, Some(ClickTarget::Item(i, p)) if i == id && p == pid),
+            "{id} {pid}: {picked:?}");
+        click(route, tap);
+    } else {
+        route.input.borrow().tap(Key::GamePadEast);
+        route.tick(DT);
+        route.input.borrow().end_frame();
+    }
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
+fn shipped_quest_doors_kitchen_basement_and_thunder_hall() {
+    with_scene_assets(|assets, ui| {
+        for pointer in [false, true] {
+            for (map, block, cell, obj, pid, dest, layer) in [
+                ("Q01", "yn07", (3, 13), 1, 138, "yn06", 0),
+                ("Q06", "q06", (166, 160), 67, 2019, "1", 1),
+            ] {
+                let slot = TestSlot::new();
+                let calls = Entrances::default();
+                let route = from_cell(&slot, assets, ui, map, block, cell, calls.clone());
+                use_item(&route, obj, pid, pointer);
+                for _ in 0..120 {
+                    if calls.0.borrow().contains(&pid) { break; }
+                    route.tick(DT);
+                }
+                route.settle();
+                assert_eq!(calls.0.borrow().iter().filter(|&&n| n == pid).count(), 1,
+                    "{map} pointer={pointer} {:?}", calls.0.borrow());
+                let comp = route.manager.scn_scene().unwrap();
+                let scene = comp.inner::<ScnScene>();
+                assert_eq!(scene.sub_name(), dest);
+                let pos = route.director.controlled_role_position().unwrap();
+                assert_eq!(route.director.sce_vm().global_state().persistent_state().nav_layer(), layer);
+                assert!(scene.get_distance_to_border_by_scene_coord(layer, &pos) > 0.);
             }
         }
-        panic!("M23 story stalled: {:?}, {:?}, {:?}",
-            route.director.controlled_role_position(),
-            route.director.sce_vm().script_progress(), calls.0.borrow());
+    });
+}
+
+fn finish_dialogue(route: &Route, pid: u32, stage: i32) {
+    for tick in 0..6000 {
+        if tick % 4 == 1 && route.director.sce_vm().is_busy() {
+            route.input.borrow().tap(Key::GamePadEast);
+        }
+        route.tick(DT);
+        route.input.borrow().end_frame();
+        if !route.director.sce_vm().is_busy()
+            && route.director.sce_vm().global_state().persistent_state().get_global(i16::MIN) == Some(stage)
+        {
+            return;
+        }
+    }
+    panic!("stalled at {pid}: {:?}, {:?}, {:?}", route.director.sce_vm().script_progress(),
+        route.director.controlled_role_position(),
+        route.director.sce_vm().global_state().persistent_state().get_global(i16::MIN));
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
+fn shipped_quest_bamboo_to_wooden_sword() {
+    with_scene_assets(|assets, ui| {
+        for pointer in [false, true] {
+            let slot = TestSlot::new();
+            let (route, calls) = super::entrance_tests::walk_into(
+                assets, ui, &slot, "Q01", "x", (142, 40), 1005, 10401,
+            );
+            finish_dialogue(&route, 1005, 10402);
+            route.manager.scene().unwrap().camera_mut().set_aspect(960. / 544.);
+            route.tick(DT);
+            let comp = route.manager.scn_scene().unwrap();
+            let scene = comp.inner::<ScnScene>();
+            if !pointer {
+                route.walk((131, 40));
+            }
+            use_item(&route, 6, 1006, pointer);
+            finish_dialogue(&route, 1006, 10600);
+            assert_eq!(calls.0.borrow().iter().filter(|&&n| n == 1006).count(), 1);
+            assert!(scene.click_position(0, ClickTarget::Item(6, 1006)).is_none());
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
+fn shipped_quest_vine_spirit_drop_starts_the_next_story_fight() {
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let calls = Entrances::default();
+        let mut seed = PersistentState::new(slot.app().into());
+        prepare_story_party(&mut seed, assets, 18);
+        seed.set_scene_name("M10".into(), "5".into());
+        seed.set_nav_layer(1);
+        seed.set_global(i16::MIN, 41500);
+        let manager: ComRc<ISceneManager> = ComRc::from_object(DefaultSceneManager::new());
+        manager.push_scene(assets.load_scn("M10", "5"));
+        let (at, dx, dz) = super::entrance_tests::approach_on_layer(
+            manager.scn_scene().unwrap().inner::<ScnScene>(), 1, 1004, (48, 51),
+        );
+        manager.pop_scene();
+        seed.set_position(at);
+        seed.try_save(1).unwrap();
+        let route = Route::load_with_audio(
+            slot.app(), assets, ui, "wg005", Default::default(), calls.clone(),
+        );
+        route.step_toward(dx as f32, dz as f32, 12.);
+        route.play_story_battles(41600, &[[0, 0, 0, 0, 0, 712]]);
+        route.manager.scene().unwrap().camera_mut().set_aspect(960. / 544.);
+        route.tick(DT);
+        use_item(&route, 16, 1005, true);
+        route.play_story_battles(50100, &[[0, 0, 0, 0, 0, 726]]);
+        assert_eq!(calls.0.borrow().iter().filter(|&&n| n == 1005).count(), 1);
     });
 }

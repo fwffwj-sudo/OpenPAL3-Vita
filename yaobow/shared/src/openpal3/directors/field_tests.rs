@@ -332,3 +332,70 @@ mod opening_tests;
 
 #[path = "wake_tests.rs"]
 mod wake_tests;
+
+// Give these controlled late-game checkpoints enough damage to keep the
+// regression short. Do not replace the battle, its result or the SCE waits.
+fn prepare_story_party(state: &mut PersistentState, assets: &Rc<AssetManager>, target: i32) {
+    use crate::openpal3::states::stats::Attributes;
+    let data = assets.stats_data();
+    for slot in 0..4 {
+        state.party_mut().set_in_team(slot, true);
+        let level = state.stats().character(slot).unwrap().level();
+        for _ in level..target {
+            assert!(state.advance_level(slot, &data));
+        }
+        assert!(state.stats_mut().add_base_attributes(
+            slot, Attributes { attack: 5000, ..Default::default() }, &data,
+        ));
+    }
+    state.stats_mut().fill_all_resources(&data);
+}
+
+impl Route {
+    fn play_story_battles(&self, stage: i32, expected: &[[u32; 6]]) {
+        let mut swapped = false;
+        let mut fights = 0;
+        let mut settled = 0;
+        let mut must_fail = false;
+        for tick in 0..24000 {
+            let fighting = self.director.is_in_combat();
+            if fighting && fights == settled {
+                let vm = self.director.sce_vm();
+                let req = vm.global_state().story_battle().current().unwrap();
+                let ids = req.enemies.map(Option::unwrap_or_default);
+                must_fail = req.settings.must_fail;
+                assert!(req.encounter_role.is_none());
+                assert_eq!(expected.get(fights), Some(&ids));
+                if stage == 50100 {
+                    assert!(must_fail && !req.settings.game_over_enabled);
+                }
+                fights += 1;
+            }
+            let press = if fighting {
+                self.director.props_mut().combat_trial.play_story_frame(false, &mut swapped)
+            } else {
+                tick % 4 == 1 && self.director.sce_vm().is_busy()
+            };
+            if press { self.input.borrow().tap(Key::GamePadEast); }
+            self.tick(1. / 30.);
+            self.input.borrow().end_frame();
+            let vm = self.director.sce_vm();
+            let global = vm.global_state();
+            if fighting && !global.story_battle().suspended() {
+                assert_eq!(global.story_battle().script_result(), Some(!must_fail));
+                settled += 1;
+            }
+            if settled == expected.len() && !vm.is_busy() && global.adv_input_enabled() {
+                let state = global.persistent_state();
+                assert_eq!(state.get_global(i16::MIN), Some(stage));
+                assert!(self.manager.scn_scene().is_some());
+                assert!(self.director.controlled_role_position().is_some());
+                return;
+            }
+        }
+        let vm = self.director.sce_vm();
+        panic!("blocked before {stage}, {settled}/{fights}, {:?} {:?} {:?}",
+            vm.script_progress(), vm.global_state().persistent_state().get_global(i16::MIN),
+            self.director.controlled_role_position());
+    }
+}

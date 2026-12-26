@@ -345,12 +345,23 @@ fn shipped_ice_party_snowball_routes_and_boss() {
             assert_eq!(calls.0.borrow().iter().filter(|&&n| n == pid).count(), 1);
             assert!(!scene.mechanism_input_locked() && !route.director.sce_vm().is_busy());
         }
+        {
+            let mut vm = route.director.sce_vm_mut();
+            let mut state = vm.global_state_mut().persistent_state_mut();
+            prepare_story_party(&mut state, assets, 75);
+        }
         step(105, (9, 204));
         play(105, 130900, "5");
         if !calls.0.borrow().contains(&1008) {
             step(1008, (37, 54));
         }
         play(1008, 130900, "5");
+        route.play_story_battles(131000, &[[0, 0, 0, 0, 0, 721]]);
+        step(1009, (20, 38));
+        route.play_story_battles(131001, &[
+            [0, 0, 0, 0, 0, 726], [0, 0, 0, 0, 0, 727],
+        ]);
+        assert_eq!(calls.0.borrow().iter().filter(|&&n| n == 1009).count(), 1);
     });
 }
 
