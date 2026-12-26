@@ -10,12 +10,11 @@ use radiance::comdef::ISceneManager;
 #[derive(Debug, Clone)]
 pub struct SceCommandLkGhost {
     ghost: i32,
-    error: Option<String>,
 }
 
 impl SceCommandLkGhost {
     pub fn new(ghost: i32) -> Self {
-        Self { ghost, error: None }
+        Self { ghost }
     }
 }
 
@@ -30,26 +29,15 @@ impl SceCommand for SceCommandLkGhost {
         }
         let model = if self.ghost == 0 { "105" } else { "106" };
         if !scenes
-            .resolve_role_do(state, 2, |_, role| role.switch_idle_model(model))
+            .resolve_role_do(state, 2, |_, role| role.switch_script_model(model))
             .unwrap_or(false)
         {
-            self.error = Some(format!(
-                "Cannot switch Long Kui to model {model}. Only idle model handoffs are supported."
-            ));
+            // A missing actor or damaged clip cannot be fixed by waiting a frame.
+            log::warn!("LK_Ghost: could not switch role 2 to {model}, keeping previous form");
         }
     }
 
-    fn update(&mut self, _: ComRc<ISceneManager>, ui: &Ui, _: &mut SceState, _: f32) -> bool {
-        if let Some(error) = &self.error {
-            ui.window("PAL3 ghost form stopped")
-                .size([480., 160.], imgui::Condition::FirstUseEver)
-                .build(|| {
-                    ui.text_wrapped(error);
-                    ui.text_wrapped("Reload a save or restart. The story has not advanced.");
-                });
-            false
-        } else {
-            true
-        }
+    fn update(&mut self, _: ComRc<ISceneManager>, _: &Ui, _: &mut SceState, _: f32) -> bool {
+        true
     }
 }

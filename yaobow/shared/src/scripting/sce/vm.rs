@@ -1601,7 +1601,7 @@ mod gameplay_tests {
         });
         let mut context = SceProcContext::new_from_id(sce, 500);
         for expected in [
-            "SceCommandLkGhost { ghost: -7, error: None }",
+            "SceCommandLkGhost { ghost: -7 }",
             "SceCommandInTeam { role_id: 4, enabled: -7 }",
             "SceCommandIfInTeam { role_id: 4 }",
             "SceCommandAddSkill { role_id: 0, skill_id: 4101 }",
