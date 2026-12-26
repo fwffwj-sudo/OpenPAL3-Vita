@@ -87,7 +87,7 @@ impl IPal3StatusRendererImpl for Hud {
     fn set_menu_open(&self, open: bool) {
         self.menu_open.set(open);
     }
-    fn open_save_menu(&self) {}
+    fn open_save_menu(&self) { self.menu_open.set(true); }
     fn set_save_input(&self, _: ComRc<IInputService>) {}
     fn is_menu_open(&self) -> bool {
         self.menu_open.get()

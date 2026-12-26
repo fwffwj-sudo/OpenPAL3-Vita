@@ -62,6 +62,7 @@ pub struct ScnScene {
     last_pressure_plate: Cell<Option<u16>>,
     platform_camera: Cell<Option<(u16, Vec3)>>,
     flowers: flowers::FlowerState,
+    save_markers: RefCell<Vec<crate::openpal3::save_marker::SaveMarker>>,
     mechanism_procs: RefCell<Vec<u32>>,
     pickup_rewards: RefCell<Vec<(i32, i32)>>,
     chest_rewards: RefCell<Vec<ChestReward>>,
@@ -113,7 +114,20 @@ impl IComponentImpl for ScnScene {
         self.saved_encounter_roles.borrow_mut().clear();
     }
 
-    fn on_updating(&self, _delta_sec: f32) {}
+    fn on_updating(&self, delta_sec: f32) {
+        let mut markers = self.save_markers.borrow_mut();
+        if markers.is_empty() {
+            return;
+        }
+        let player = self.mechanism_player.borrow();
+        let layer = player.as_ref().map(|(entity, fallback)| {
+            RoleController::get_role_controller(entity.clone())
+                .map_or(*fallback, |c| c.inner::<RoleController>().nav_layer())
+        });
+        for marker in markers.iter_mut() {
+            marker.update(layer, delta_sec);
+        }
+    }
 }
 
 impl ScnScene {
@@ -162,6 +176,7 @@ impl ScnScene {
             last_pressure_plate: Cell::new(None),
             platform_camera: Cell::new(None),
             flowers: flowers::FlowerState::default(),
+            save_markers: RefCell::default(),
             mechanism_procs: RefCell::new(vec![]),
             pickup_rewards: RefCell::new(vec![]),
             chest_rewards: RefCell::new(vec![]),
@@ -3511,6 +3526,21 @@ impl ScnScene {
                 layer: obj.nav_layer,
                 sce_proc_id: obj.sce_proc_id,
             });
+        }
+
+        if self.nav.native && obj.node_type == 42 {
+            let layer = usize::from(obj.nav_layer);
+            if obj.active == 0 || layer >= self.nav.layer_count()
+                || self.save_markers.borrow().iter().any(|m| m.matches(layer, obj.position))
+            {
+                return None;
+            }
+            let marker = crate::openpal3::save_marker::SaveMarker::create(
+                &self.asset_mgr, self, layer, obj.position, obj.index,
+            )?;
+            let root = marker.root.clone();
+            self.save_markers.borrow_mut().push(marker);
+            return Some(root);
         }
 
         let visible = obj.node_type != 17 && obj.node_type != 25;

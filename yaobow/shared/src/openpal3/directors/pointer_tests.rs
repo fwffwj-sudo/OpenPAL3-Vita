@@ -43,6 +43,33 @@ fn load(slot: &TestSlot, assets: &Rc<AssetManager>, ui: &Rc<UiManager>, area: &s
 
 #[test]
 #[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
+fn shipped_pointer_save_ring_and_square_open_the_same_menu() {
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let world = assets.load_scn_deferred("M02", "1");
+        let c = world.get_component(crate::openpal3::comdef::IScnSceneComponent::uuid())
+            .unwrap().query_interface::<crate::openpal3::comdef::IScnSceneComponent>().unwrap();
+        let point = c.inner::<ScnScene>().save_points(0).next().unwrap();
+        let start = Vec3::add(&point, &Vec3::new(35., 0., 0.));
+        let route = load(&slot, assets, ui, "M02", "1", start, Entrances::default());
+        let hud = route.director.sce_vm().state().status_renderer();
+        assert!(route.director.can_save_here());
+        assert!(!hud.is_menu_open());
+        let tap = project(&route, point);
+        click(&route, tap);
+        assert!(hud.is_menu_open(), "tap {tap:?} at {point:?}");
+        hud.set_menu_open(false);
+        route.tick(DT);
+        assert!(!hud.is_menu_open());
+        route.input.borrow().tap(Key::GamePadWest);
+        route.tick(DT);
+        route.input.borrow().end_frame();
+        assert!(hud.is_menu_open());
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
 fn shipped_pointer_inn_pad_walks_to_keeper_and_ignores_guest() {
     with_scene_assets(|assets, ui| {
         let slot = TestSlot::new();

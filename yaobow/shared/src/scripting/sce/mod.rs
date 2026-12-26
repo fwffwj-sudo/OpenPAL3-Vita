@@ -149,7 +149,7 @@ pub struct SceState {
     mechanism_notice: Option<(String, f32)>,
     reward_notices: Vec<RewardNotice>,
     hazard_damage_feedback: Vec<HazardDamageFeedback>,
-    save_marker_press: Option<[f32; 2]>,
+    save_marker_press: Option<(usize, Vec3, [f32; 2])>,
 }
 
 #[derive(Clone, Debug)]
@@ -490,41 +490,42 @@ impl SceState {
             )
         });
         if !renderer.is_menu_open()
-            && let (Some(matrix), Some(scene), Some(role), Some(position)) = (
-                view_projection.as_ref(), scene_manager.scn_scene(),
-                scene_manager.get_resolved_role(self, -1),
-                role_position,
+            && let (Some(scene), Some(role), Some(position)) = (
+                scene_manager.scn_scene(), scene_manager.get_resolved_role(self, -1), role_position,
             )
             && let Some(controller) = crate::openpal3::scene::RoleController::get_role_controller(role)
         {
-            let scene = scene.inner::<crate::openpal3::scene::ScnScene>();
+            use crate::openpal3::scene::{ClickTarget, ScnScene};
+            let scene = scene.inner::<ScnScene>();
             let layer = controller.inner::<crate::openpal3::scene::RoleController>().nav_layer();
             let ui = self.ui.ui();
             let pointer = ui.io().mouse_pos;
-            let mut over_save_point = false;
-            let mut near_save_point = false;
-            let mut seen = Vec::new();
-            for point in scene.save_points(layer) {
-                if seen.iter().any(|p| Vec3::sub(p, &point).norm() < 0.1) {
-                    continue;
+            let near = |point: Vec3| ScnScene::within_save_point(position, point);
+            // The save marker lives in the scene. Pick the visible NAV surface
+            // only on pointer edges so a bridge or another layer wins a hit.
+            let pointed = || {
+                if ui.io().want_capture_mouse || !scene.save_points(layer).any(near) {
+                    return None;
                 }
-                seen.push(point);
-                let near = crate::openpal3::scene::ScnScene::within_save_point(position, point);
-                near_save_point |= near;
-                let hit = crate::openpal3::save_marker::draw(
-                    ui, &self.asset_mgr, scene, layer, point, matrix,
-                );
-                over_save_point |= near && hit;
-            }
+                let ClickTarget::Ground(ground) = scene.pick_field(
+                    layer, self.global_state.role_controlled(), pointer, ui.io().display_size,
+                )? else { return None };
+                scene.save_points(layer).find(|&point| {
+                    near(point) && crate::openpal3::save_marker::on_disc(point, ground)
+                })
+            };
             if ui.is_mouse_clicked(imgui::MouseButton::Left) {
-                self.save_marker_press = (over_save_point && !ui.io().want_capture_mouse).then_some(pointer);
+                self.save_marker_press = pointed().map(|p| (layer, p, pointer));
             }
             let tapped = ui.is_mouse_released(imgui::MouseButton::Left)
-                && self.save_marker_press.take().is_some_and(|start| {
-                    over_save_point && (start[0] - pointer[0]).hypot(start[1] - pointer[1]) < 18.
+                && self.save_marker_press.take().is_some_and(|(start_layer, point, start)| {
+                    layer == start_layer && (start[0] - pointer[0]).hypot(start[1] - pointer[1]) < 18.
+                        && pointed().is_some_and(|hit| Vec3::sub(&hit, &point).norm() < 0.1)
                 });
             let pressed = self.input().get_key_state(radiance::input::Key::GamePadWest).pressed();
-            if near_save_point && self.can_save_here(&scene_manager) && (tapped || pressed) {
+            if (tapped || (pressed && scene.save_points(layer).any(near)))
+                && self.can_save_here(&scene_manager)
+            {
                 renderer.open_save_menu();
             }
         } else {

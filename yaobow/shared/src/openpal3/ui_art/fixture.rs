@@ -3,6 +3,8 @@ use crate::openpal3::ui_atlas::{AtlasManifest, Pal3UiAtlas};
 use radiance_scripting::services::sprite::SpriteService;
 
 mod preview;
+mod raster;
+pub(crate) use raster::raster;
 pub(crate) use preview::{capture, capture_on};
 use preview::Images;
 
