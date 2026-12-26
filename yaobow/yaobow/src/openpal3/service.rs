@@ -216,7 +216,7 @@ impl Pal3Service {
             return Some(atlas.clone());
         }
         let cache = self.texture_cache.borrow().clone()?;
-        let sprites = SpriteService::create(asset_mgr.vfs_rc(), cache);
+        let sprites = SpriteService::create(asset_mgr.vfs_rc(), cache.clone());
         let kind = match asset_mgr.game() {
             GameType::PAL3A => AtlasManifest::Plug,
             _ => AtlasManifest::Tli,
@@ -227,6 +227,7 @@ impl Pal3Service {
         )
         .ok()?;
         let atlas = Pal3UiAtlas::create(sprites, &manifest, kind);
+        asset_mgr.install_ui_art(cache, atlas.clone());
         *self.ui_atlas.borrow_mut() = Some((asset_mgr, atlas.clone()));
         Some(atlas)
     }

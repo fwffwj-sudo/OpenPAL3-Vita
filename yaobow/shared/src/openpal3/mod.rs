@@ -17,4 +17,5 @@ pub mod movie_gallery;
 pub mod save_slots;
 pub mod scene;
 pub mod states;
+pub(crate) mod ui_art;
 pub mod ui_atlas;

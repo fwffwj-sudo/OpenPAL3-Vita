@@ -1,3 +1,4 @@
+pub(super) mod native;
 use imgui::{Condition, ProgressBar, StyleColor, Ui};
 
 pub use super::tactics::TacticsMenu;
@@ -57,6 +58,8 @@ enum Selection {
 
 #[derive(Default)]
 pub struct BattleUi {
+    target_press: Option<usize>,
+    pub(super) assets: Option<std::rc::Rc<crate::openpal3::asset_manager::AssetManager>>,
     source: Option<usize>,
     selection: Selection,
     pending: Option<BattleUiCommand>,
@@ -109,6 +112,7 @@ impl BattleUi {
     }
 
     pub fn cancel(&mut self) {
+        self.target_press = None;
         self.source = None;
         self.selection = Selection::Command;
         self.pending = None;
@@ -310,101 +314,28 @@ impl BattleUi {
         let [width, height] = ui.io().display_size;
         let _font = radiance::imgui::game_font(radiance::imgui::GameFontSize::LARGE)
             .map(|font| ui.push_font(font));
-        self.draw_timeline(ui, commands, names, commands.first_ready(actor_idle));
-        ui.window("敌方状态##pal3-enemy-turns")
-            .collapsible(false)
-            .resizable(false)
-            .movable(false)
-            .always_auto_resize(true)
-            .bg_alpha(0.92)
-            .position([width - 12., 12.], Condition::Always)
-            .position_pivot([1., 0.])
-            .build(|| {
-                for (slot, name) in names.iter().enumerate().skip(5) {
-                    let Some(actor) = commands.battle().actor(slot) else {
-                        continue;
-                    };
-                    if actor.vitals.removed {
-                        continue;
-                    }
-                    if actor.vitals.enabled {
-                        ui.text(name);
-                    } else {
-                        ui.text_disabled(format!("{name}  已击败"));
-                    }
-                    draw_resource(
-                        ui,
-                        "精",
-                        actor.vitals.current.hp,
-                        actor.vitals.maximum.hp,
-                        142.,
-                        HEALTH,
-                    );
-                }
-            });
-        ui.window("PAL3 battle party")
-            .title_bar(false)
-            .collapsible(false)
-            .resizable(false)
-            .movable(false)
-            .always_auto_resize(true)
-            .bg_alpha(0.92)
-            .position([12., height - 12.], Condition::Always)
-            .position_pivot([0., 1.])
-            .build(|| {
-                for (slot, name) in names.iter().enumerate().take(5) {
-                    let Some(actor) = commands.battle().actor(slot) else {
-                        continue;
-                    };
-                    let enabled = !resolving_action && actor_idle[slot] && next == Some(slot);
-                    {
-                        let _disabled = ui.begin_disabled(
-                            !enabled
-                                || self.pending.is_some()
-                                || matches!(self.selection, Selection::Formation { .. }),
-                        );
-                        let label = if self.source == Some(slot) {
-                            format!("{name} 已选##battle-role-{slot}")
-                        } else {
-                            format!("{name}##battle-role-{slot}")
-                        };
-                        if ui.button_with_size(label, [126., 0.]) {
-                            self.select_source(commands, slot);
-                        }
-                    }
-                    ui.same_line();
-                    if !actor.vitals.enabled {
-                        ui.text_disabled("倒下");
-                    } else if let Some(label) = actor.control_label() {
-                        ui.text(label);
-                    } else if commands.battle().tactics[slot].automatic {
-                        ui.text("自动");
-                    } else if enabled {
-                        ui.text("可行动");
-                    }
-                    let current = actor.vitals.current;
-                    let maximum = actor.vitals.maximum;
-                    draw_resource(ui, "精", current.hp, maximum.hp, 106., HEALTH);
-                    ui.same_line();
-                    draw_resource(
-                        ui,
-                        "气",
-                        current.qi,
-                        maximum.qi,
-                        106.,
-                        [0.48, 0.33, 0.13, 1.],
-                    );
-                    ui.same_line();
-                    draw_resource(
-                        ui,
-                        "神",
-                        current.mp,
-                        maximum.mp,
-                        106.,
-                        [0.19, 0.35, 0.61, 1.],
-                    );
-                }
-            });
+        let art = self.assets.clone().filter(|a| a.ui_art().is_some());
+        let native = art.as_ref().is_some_and(|a| {
+            self.native_hud(a, ui, commands, names, next, actor_idle, resolving_action)
+        });
+        if !native {
+            self.fallback_hud(ui, commands, names, actor_idle, next, resolving_action);
+        }
+        if recovery_supported
+            && self.selection == Selection::Command
+            && let (Some(a), Some(source)) = (art.as_ref(), self.source)
+            && self.wheel(
+                a,
+                ui,
+                commands,
+                source,
+                defend_supported,
+                escape_supported,
+                formation_supported,
+            )
+        {
+            return None;
+        }
         ui.window("PAL3 battle commands")
             .title_bar(false)
             .collapsible(false)
@@ -693,6 +624,113 @@ impl BattleUi {
         self.selection = Selection::Command;
     }
 
+    fn fallback_hud(
+        &mut self,
+        ui: &Ui,
+        commands: &BattleCommands,
+        names: &[String; ACTOR_SLOTS],
+        actor_idle: [bool; ACTOR_SLOTS],
+        next: Option<usize>,
+        resolving_action: bool,
+    ) {
+        let [width, height] = ui.io().display_size;
+        self.draw_timeline(ui, commands, names, commands.first_ready(actor_idle));
+        ui.window("敌方状态##pal3-enemy-turns")
+            .collapsible(false)
+            .resizable(false)
+            .movable(false)
+            .always_auto_resize(true)
+            .bg_alpha(0.92)
+            .position([width - 12., 12.], Condition::Always)
+            .position_pivot([1., 0.])
+            .build(|| {
+                for (slot, name) in names.iter().enumerate().skip(5) {
+                    let Some(actor) = commands.battle().actor(slot) else {
+                        continue;
+                    };
+                    if actor.vitals.removed {
+                        continue;
+                    }
+                    if actor.vitals.enabled {
+                        ui.text(name);
+                    } else {
+                        ui.text_disabled(format!("{name}  已击败"));
+                    }
+                    draw_resource(
+                        ui,
+                        "精",
+                        actor.vitals.current.hp,
+                        actor.vitals.maximum.hp,
+                        142.,
+                        HEALTH,
+                    );
+                }
+            });
+        ui.window("PAL3 battle party")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .movable(false)
+            .always_auto_resize(true)
+            .bg_alpha(0.92)
+            .position([12., height - 12.], Condition::Always)
+            .position_pivot([0., 1.])
+            .build(|| {
+                for (slot, name) in names.iter().enumerate().take(5) {
+                    let Some(actor) = commands.battle().actor(slot) else {
+                        continue;
+                    };
+                    let enabled = !resolving_action && actor_idle[slot] && next == Some(slot);
+                    {
+                        let _disabled = ui.begin_disabled(
+                            !enabled
+                                || self.pending.is_some()
+                                || matches!(self.selection, Selection::Formation { .. }),
+                        );
+                        let label = if self.source == Some(slot) {
+                            format!("{name} 已选##battle-role-{slot}")
+                        } else {
+                            format!("{name}##battle-role-{slot}")
+                        };
+                        if ui.button_with_size(label, [126., 0.]) {
+                            self.select_source(commands, slot);
+                        }
+                    }
+                    ui.same_line();
+                    if !actor.vitals.enabled {
+                        ui.text_disabled("倒下");
+                    } else if let Some(label) = actor.control_label() {
+                        ui.text(label);
+                    } else if commands.battle().tactics[slot].automatic {
+                        ui.text("自动");
+                    } else if enabled {
+                        ui.text("可行动");
+                    }
+                    let current = actor.vitals.current;
+                    let maximum = actor.vitals.maximum;
+                    draw_resource(ui, "精", current.hp, maximum.hp, 106., HEALTH);
+                    ui.same_line();
+                    draw_resource(
+                        ui,
+                        "气",
+                        current.qi,
+                        maximum.qi,
+                        106.,
+                        [0.48, 0.33, 0.13, 1.],
+                    );
+                    ui.same_line();
+                    draw_resource(
+                        ui,
+                        "神",
+                        current.mp,
+                        maximum.mp,
+                        106.,
+                        [0.19, 0.35, 0.61, 1.],
+                    );
+                }
+            });
+    }
+
     fn draw_timeline(
         &self,
         ui: &Ui,
@@ -816,6 +854,63 @@ mod tests {
         actors[0] = Some(player);
         actors[5] = Some(actor());
         BattleCommands::new(BattleState::new(actors, Opening::PartyReady, 1, 0))
+    }
+
+    #[test]
+    #[ignore = "requires local PAL3_ASSET_PATH"]
+    fn shipped_wheel_uses_cropped_tiles_and_queues_only_valid_targets() {
+        let assets = crate::openpal3::ui_art::fixture::shipped();
+        let mut context = imgui::Context::create();
+        context.set_ini_filename(None);
+        context.io_mut().display_size = [960., 544.];
+        context.fonts().build_rgba32_texture();
+        let commands = commands(false);
+        let mut panel = BattleUi {
+            assets: Some(assets.clone()),
+            ..Default::default()
+        };
+        let names = std::array::from_fn(|slot| format!("actor-{slot}"));
+        let mut frame = |x: f32, y: f32, held| {
+            let io = context.io_mut();
+            io.mouse_pos = [480. + (x - 400.) * 544. / 600., y * 544. / 600.];
+            io.mouse_down[0] = held;
+            panel.draw_with_actor_idle(
+                context.frame(),
+                &commands,
+                &names,
+                [true; ACTOR_SLOTS],
+                &[None; ACTOR_SLOTS],
+                true,
+                true,
+                false,
+                false,
+                true,
+            );
+            let draw = context.render();
+            assert!(draw.total_vtx_count > 0);
+            assert!(
+                draw.draw_lists()
+                    .flat_map(|list| list.commands())
+                    .any(|cmd| matches!(cmd,
+                imgui::DrawCmd::Elements { cmd_params, .. } if cmd_params.texture_id.id()>100))
+            );
+            panel.selection
+        };
+        frame(0., 0., false);
+        frame(707., 553., true);
+        assert!(frame(707., 553., false) == Selection::Command);
+        frame(707., 497., true);
+        assert!(frame(707., 497., false) == Selection::AttackTarget);
+        assert!(!panel.choose_target(&commands, 0));
+        assert!(panel.choose_target(&commands, 5));
+        assert_eq!(
+            native::tile(&assets, "control/attack0").unwrap().size,
+            [45., 45.]
+        );
+        assert_eq!(
+            native::tile(&assets, "attacksequen/back").unwrap().size,
+            [312., 27.]
+        );
     }
 
     #[test]
