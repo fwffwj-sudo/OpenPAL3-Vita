@@ -1,4 +1,9 @@
 //! Optional CPU inspection of the actual ImGui draw lists. No assets are written out.
+use radiance::rendering::{
+    ComponentFactory, MaterialDef, RenderObjectHandle, RenderTarget, RenderingComponent, Texture,
+    TextureDef, VertexBuffer, VideoPlayer,
+};
+use imgui::TextureId;
 use image::{Rgba, RgbaImage};
 use imgui::{DrawCmd, DrawData, DrawVert};
 use std::{cell::RefCell, collections::HashMap};
@@ -95,5 +100,53 @@ fn triangle(dst: &mut RgbaImage, tex: &RgbaImage, v: [DrawVert; 3], clip: [f32; 
                 out[i] = (out[i] as f32 * (1. - alpha) + color(i) * alpha).round() as u8;
             }
         }
+    }
+}
+
+pub(crate) struct Images(pub(crate) std::cell::Cell<usize>);
+struct CpuTexture(u32, u32);
+impl Texture for CpuTexture {
+    fn width(&self) -> u32 {
+        self.0
+    }
+    fn height(&self) -> u32 {
+        self.1
+    }
+}
+impl ComponentFactory for Images {
+    fn create_imgui_texture(
+        &self,
+        pixels: &[u8],
+        _: u32,
+        w: u32,
+        h: u32,
+        _: Option<TextureId>,
+    ) -> (Box<dyn Texture>, TextureId) {
+        assert_eq!(pixels.len(), w as usize * h as usize * 4);
+        self.0.set(self.0.get() + 1);
+        remember(self.0.get(), w, h, pixels);
+        (Box::new(CpuTexture(w, h)), TextureId::from(self.0.get()))
+    }
+    fn remove_imgui_texture(&self, _: Option<TextureId>) {}
+    fn create_texture(&self, _: &TextureDef) -> Box<dyn Texture> {
+        unreachable!()
+    }
+    fn create_render_object(
+        &self,
+        _: VertexBuffer,
+        _: Vec<u32>,
+        _: &MaterialDef,
+        _: bool,
+    ) -> RenderObjectHandle {
+        unreachable!()
+    }
+    fn create_rendering_component(&self, _: Vec<RenderObjectHandle>) -> RenderingComponent {
+        unreachable!()
+    }
+    fn create_video_player(&self) -> Box<VideoPlayer> {
+        unreachable!()
+    }
+    fn create_render_target(&self, _: u32, _: u32) -> Box<dyn RenderTarget> {
+        unreachable!()
     }
 }

@@ -156,3 +156,19 @@ target/ui/aim3.log 共 10 项通过。双敌 7301 合成遭遇，实际手柄轮
 预览目录 target/ui/previews。设 PAL3_UI_PREVIEW=1，以单线程运行 `cargo test -p shared --lib -- --include-ignored openpal3::combat::ui:: shipped_pad_trial_lists_page shipped_save_ring --test-threads=1`。1280×768 和 960×544 的文件名前缀包括 command、sword、sword-disabled、items、items-selected、items-scroll、items-target、skill、magic、target、action。items-selected 为金创药，items-target 为梅花镖。target 是选中一名敌人，action 是道具进入演出，两个阶段均可见行动者，黄菱形与白字已留间隔。截图原件、材质、测试图与日志均未加入 Git。
 
 后续仍要比较 PC 与真机同状态画面，特别是存档点场景遮挡、战斗头顶高度、深色场景的对比度、手柄光标实机切换及多队员面板。此次以桌面模拟按键和指针事件验证，未跑 Vita 和原版同帧像素差。
+
+## 第四轮 · 队伍总览
+
+基线 fef7ac55。参考图有效区 (114,54) 起 1024×768。打开状态菜单，核对四列立绘、竖排中文等级、五灵方位、经验、右栏标题和精气神、底部选择状态。按队序与实际资源动态绘制。以本机图集、内存队伍、实际 P7 入口在 1024×768 和 960×544 分别测绘制及操作，检查人数变化、头像选择、子页返回和缺图降级。
+
+### 四列与状态栏
+
+保留菜单原有的 800×600 逻辑画布和立绘、八个页签基准。沿用 member_role 返回的实际队序。等级逐字竖排，十级按参考图显示“一十级”。五灵属性 13 至 17 按水、火、风、雷、土放在上、右、左下、右下、左。经验和升级剩余值各自缩进，99 级显示横杠。右栏钱币框移到 x=596，时钟与金额使用青色。精气神紫、蓝、橙三条在图集内同时裁切位置和 UV，右端固定，由头像框的圆形图案压住末端。数值在条上。选中页签的 StpCtl/effect 约束在 4:3 边界内。仅在按住立绘时显示额外属性，默认页光标停留不再遮挡角色。
+
+首轮实绘发现单人空列只覆盖上方 176 个逻辑单位。现保留 NoBodyFrame 底边并延展中段，按四列底边对齐。第五人沿用分页，原文字按钮改用系统原图箭头。第一次联测 party-all.log 的第五人入口旧点击点未命中，调整图形和热区到 (638,515) 后复测。空列高度、第五人入口和按住查看属性属于本次适配，仍需原版对应人数截图核对。
+
+### 预览与回归
+
+从仓库根目录设置本机 PAL3_ASSET_PATH 和 PAL3_UI_PREVIEW=1 后运行 `cargo test --locked --offline -p yaobow --test pal3_party_overview -- --ignored --test-threads=1`。使用实际 PAL3 图集、P7 的 MenuState::paint、运行时 ImGui 宿主和 CPU 三角形合成，内存队伍动态修改等级、经验、资源、时间和钱，不读个人存档。target/ui/previews/party-1024x768.png 使用本机游戏字体，party-960x544.png 用项目的 LXGWNeoXiHeiScreen 18px、横向采样 1、完整中文字形、图集宽 2048 和非二次幂高度，保持运行时字体不变。另有 party-single 和 party-fifth 两组相同尺寸文件。背景是纯色，字体采样、透明混合和实机操作需在设备上确认。
+
+实现提交 2f13e50e。桌面去重后 32 项通过。target/ui/party-final.log 包括对话 2、实绘总览 1、封面及存读档 8、状态 16 项，未跑性能采样。target/ui/party-state.log 为状态 17 项复测，含新增空图集回退。覆盖第五名切换及离队、头像和姓名、额外属性按下松开、血条位置及纹理方向、手柄肩键和返回、禁用态、道具与装备选择。target/ui/party-shared.log 另有共享预览工厂的战斗、存档环和璧山 4 项通过。
