@@ -1041,8 +1041,8 @@ impl AdventureDirectorProps {
             s.walk_trigger(nav_layer, &before_move, &position)
         };
         if let Some(proc_id) = proc_id_opt {
-            debug!("New proc triggerd by nav: {}", proc_id);
-            self.sce_vm.call_proc(proc_id);
+            let scene = scene_rc.inner::<crate::openpal3::scene::ScnScene>();
+            self.sce_vm.enter_nav_region(scene, proc_id);
         }
 
         #[cfg(vita)]

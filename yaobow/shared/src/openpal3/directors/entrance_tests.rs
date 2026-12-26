@@ -41,21 +41,7 @@ fn shipped_doors_wait_until_the_player_walks_back() {
         ] {
             eprintln!("{map}/{room} walk into {enter} -> {dest}");
             let slot = TestSlot::new();
-            let mut seed = PersistentState::new(slot.app().into());
-            seed.stats_mut().fill_all_resources(&assets.stats_data());
-            seed.set_scene_name(map.into(), room.into());
-            let manager: ComRc<ISceneManager> = ComRc::from_object(DefaultSceneManager::new());
-            manager.push_scene(assets.load_scn(map, room));
-            let (at, dx, dz) = approach(manager.scn_scene().unwrap().inner::<ScnScene>(), enter, edge);
-            manager.pop_scene();
-            seed.set_position(at);
-            seed.try_save(1).unwrap();
-            let calls = Entrances::default();
-            let route = Route::load_with_audio(
-                slot.app(), assets, ui, "wg005", Default::default(), calls.clone(),
-            );
-            assert!(!calls.0.borrow().contains(&enter));
-            route.step_toward(dx as f32, dz as f32, 12.);
+            let (route, calls) = walk_into(assets, ui, &slot, map, room, edge, enter, 0);
             route.settle();
             for _ in 0..8 {
                 route.tick(1. / 30.);
@@ -110,6 +96,60 @@ fn shipped_doors_wait_until_the_player_walks_back() {
             let (dx, dz) = *path.last().unwrap();
             route.step_toward(-dx, -dz, 12.);
             assert_eq!(calls.0.borrow().iter().filter(|&&p| p == back).count(), 1);
+        }
+    });
+}
+
+fn walk_into(
+    assets: &Rc<AssetManager>,
+    ui: &Rc<UiManager>,
+    slot: &TestSlot,
+    map: &str,
+    room: &str,
+    edge: (i32, i32),
+    enter: u32,
+    story: i32,
+) -> (Route, Entrances) {
+    let mut seed = PersistentState::new(slot.app().into());
+    seed.stats_mut().fill_all_resources(&assets.stats_data());
+    seed.set_scene_name(map.into(), room.into());
+    seed.set_global(i16::MIN, story);
+    let manager: ComRc<ISceneManager> = ComRc::from_object(DefaultSceneManager::new());
+    manager.push_scene(assets.load_scn(map, room));
+    let (at, dx, dz) = approach(manager.scn_scene().unwrap().inner::<ScnScene>(), enter, edge);
+    manager.pop_scene();
+    seed.set_position(at);
+    seed.try_save(1).unwrap();
+    let calls = Entrances::default();
+    let route = Route::load_with_audio(
+        slot.app(), assets, ui, "wg005", Default::default(), calls.clone(),
+    );
+    assert!(!calls.0.borrow().contains(&enter));
+    route.step_toward(dx as f32, dz as f32, 12.);
+    (route, calls)
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_q01_pawnshop_outer_doors_use_the_matching_hall_exit() {
+    with_scene_assets(|assets, ui| {
+        for (room, edge, missing) in [
+            ("1", (30, 143), 389),
+            ("2", (32, 89), 363),
+            ("3", (32, 89), 347),
+            ("4", (32, 84), 331),
+        ] {
+            eprintln!("Q01/{room} -> {missing}");
+            let slot = TestSlot::new();
+            let (route, calls) = walk_into(assets, ui, &slot, "Q01", room, edge, missing, 140100);
+            route.settle();
+            assert!(calls.0.borrow().contains(&(missing + 1)));
+            assert!(!calls.0.borrow().contains(&missing));
+            let comp = route.manager.scn_scene().unwrap();
+            let scene = comp.inner::<ScnScene>();
+            assert!(scene.sub_name().eq_ignore_ascii_case("d"));
+            let p = route.director.controlled_role_position().unwrap();
+            assert!(scene.get_distance_to_border_by_scene_coord(0, &p) > 0.);
         }
     });
 }

@@ -279,6 +279,22 @@ impl SceVm {
         self.state.call_proc(proc_id)
     }
 
+    pub(crate) fn enter_nav_region(&mut self, scene: &crate::openpal3::scene::ScnScene, id: u32) {
+        let mut target = id;
+        if self.state.asset_mgr().game() == crate::GameType::PAL3 {
+            let block = scene.sub_name();
+            if scene.name().eq_ignore_ascii_case("q01")
+                && matches!((block, id), ("1", 389) | ("2", 363) | ("3", 347) | ("4", 331))
+                && !self.state.context().has_proc(id)
+            {
+                // The four pawnshop exteriors refer to missing procedures.
+                // Each matching hall exit loads Q01/d at the same front door.
+                target = id + 1;
+            }
+        }
+        self.call_proc(target);
+    }
+
     pub fn state(&self) -> &SceState {
         &self.state
     }
@@ -1734,6 +1750,10 @@ impl SceExecutionContext {
     }
 
     pub fn call_proc(&mut self, proc_id: u32, global_state: &mut GlobalState) {
+        if !self.has_proc(proc_id) {
+            warn!("Cannot call missing procedure {} in {}", proc_id, self.sce_name);
+            return;
+        }
         let mut context = SceProcContext::new_from_id(self.sce.clone(), proc_id);
         context.source_name.clone_from(&self.sce_name);
         self.task_mut().stack.push(context);
