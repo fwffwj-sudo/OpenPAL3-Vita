@@ -1,0 +1,351 @@
+//! Real ImGui frames, temporary field saves, and the Vita pointer translator.
+use super::*;
+use radiance::imgui::MouseInput;
+use crate::openpal3::scene::ClickTarget;
+#[path = "../../../../../radiance/radiance/src/input/pad_pointer.rs"]
+mod pad_pointer;
+use pad_pointer::{PadPointer, Sample};
+
+const DT: f32 = 1. / 30.;
+
+fn project(route: &Route, p: Vec3) -> [f32; 2] {
+    let scene = route.manager.scene().unwrap();
+    let camera = scene.camera();
+    let vp = Mat44::multiplied(camera.projection_matrix(), &Mat44::inversed(camera.transform().matrix()));
+    let size = route.ui.imgui_context().context_mut().io().display_size;
+    let [x, y] = crate::scripting::sce::project_world_point(&vp, p, size).unwrap();
+    assert!(x >= 0. && y >= 0. && x < size[0] && y < size[1], "{p:?} -> {x},{y} on {size:?}");
+    [x,y]
+}
+
+fn click(route: &Route, [x,y]: [f32; 2]) {
+    let context = route.ui.imgui_context();
+    let [sx, sy] = context.context_mut().io().display_framebuffer_scale;
+    context.mouse_input().borrow_mut().enqueue(MouseInput::Click {
+        position: Some([x*sx, y*sy]), button: imgui::MouseButton::Left,
+    }).unwrap();
+    route.tick(DT);
+    route.tick(DT);
+}
+
+fn load(slot: &TestSlot, assets: &Rc<AssetManager>, ui: &Rc<UiManager>, area: &str,
+        block: &str, pos: Vec3, calls: Entrances) -> Route {
+    let mut save = PersistentState::new(slot.app().into());
+    save.set_scene_name(area.into(), block.into());
+    save.set_position(pos);
+    save.set_global(i16::MIN, 10600);
+    save.stats_mut().fill_all_resources(&assets.stats_data());
+    save.try_save(1).unwrap();
+    let route = Route::load_with_audio(slot.app(), assets, ui, "wg005", Default::default(), calls.clone());
+    calls.0.borrow_mut().clear();
+    route
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
+fn shipped_pointer_inn_pad_walks_to_keeper_and_ignores_guest() {
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let calls = Entrances::default();
+        let route = load(&slot, assets, ui, "Q01", "xn01", Vec3::new(84., -0.4, 60.), calls.clone());
+        let component = route.manager.scn_scene().unwrap();
+        let scene = component.inner::<ScnScene>();
+        let npc = scene.get_role_entity(12).unwrap();
+        let start = route.director.controlled_role_position().unwrap();
+        let target = npc.transform().borrow().position();
+        let tap = project(&route, Vec3::add(&target, &Vec3::new(0., 36., 0.)));
+        let context = ui.imgui_context();
+        let size = context.context_mut().io().display_size;
+        assert!(Vec3::sub(&start, &target).norm() > 144.);
+        assert!(scene.pick_field(1, 0, tap, size).is_none());
+        let picked = scene.pick_field(0, 0, tap, size);
+        assert!(matches!(picked, Some(ClickTarget::Role(12, 1415))), "{picked:?} at {tap:?}");
+
+        let mut pad = PadPointer::default();
+        let mut frame = |sample| {
+            assert!(pad.sample(true, sample));
+            if sample.circle || sample.select {
+                assert!(!pad.allows_walk());
+            }
+            // Win32 polls the system mouse before NewFrame. Force ImGui to
+            // queue the pad position even when the stick is stationary.
+            context.context_mut().io_mut().mouse_pos = [-f32::MAX; 2];
+            assert!(pad.apply(context.context_mut().io_mut(), false));
+            route.tick(DT);
+            let ctx = context.context_mut();
+            assert!(ctx.io().mouse_draw_cursor);
+            assert_eq!(ctx.io().mouse_down[0], sample.circle);
+            ctx.io().mouse_pos
+        };
+        let mut pos = frame(Sample { select: true, ..Default::default() });
+        for _ in 0..90 {
+            if (pos[0]-tap[0]).hypot(pos[1]-tap[1]) < 1. { break; }
+            let stick = std::array::from_fn(|i| {
+                let delta = tap[i]-pos[i];
+                delta.signum() * (delta.abs() / (780.*DT)).sqrt().min(1.)
+            });
+            pos = frame(Sample { stick, ..Default::default() });
+        }
+        assert!((pos[0]-tap[0]).hypot(pos[1]-tap[1]) < 1., "{pos:?} {tap:?}");
+        for _ in 0..4 {
+            assert_eq!(frame(Sample { circle: true, ..Default::default() }), pos);
+        }
+        assert!(calls.0.borrow().is_empty());
+        let mut last = start;
+        for _ in 0..150 {
+            assert_eq!(frame(Sample::default()), pos);
+            let here = route.director.controlled_role_position().unwrap();
+            assert!((here.x-last.x).hypot(here.z-last.z) <= 6.);
+            assert!(scene.get_distance_to_border_by_scene_coord(0, &here) > 0., "{here:?}");
+            last = here;
+            if route.director.sce_vm().is_busy() { break; }
+        }
+        for _ in 0..4 { frame(Sample::default()); }
+        assert_eq!(&*calls.0.borrow(), &[1415, 1416], "{start:?} -> {last:?}, keeper {target:?}");
+        assert!(route.director.sce_vm().is_busy());
+        // The release that advances dialogue may not become a new ground order.
+        frame(Sample { circle: true, ..Default::default() });
+        frame(Sample::default());
+        for _ in 0..24 { frame(Sample::default()); }
+        assert!(!route.director.sce_vm().is_busy());
+        assert!(route.director.sce_vm().global_state().adv_input_enabled());
+        assert_eq!(&*calls.0.borrow(), &[1415, 1416]);
+        assert!(Vec3::sub(&route.director.controlled_role_position().unwrap(), &last).norm() < 1.);
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
+fn shipped_pointer_bishan_loot_once() {
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let route = load(&slot, assets, ui, "M01", "1", Vec3::new(0.,0.,0.), Entrances::default());
+        let component = route.manager.scn_scene().unwrap();
+        let scene = component.inner::<ScnScene>();
+        let item = scene.get_root_object(83).unwrap();
+        let point = item.transform().borrow().position();
+        let mut start = point;
+        start.z -= 144.;
+        let (x,z) = scene.nav().cell_at(0,&start).unwrap();
+        start.y = scene.nav().get(0,x,z).unwrap().height;
+        assert!(route.director.teleport_controlled_role(start));
+        route.tick(DT);
+        let tap = project(&route, point);
+        let size = ui.imgui_context().context_mut().io().display_size;
+        assert!(scene.pick_field(1, 0, tap, size).is_none());
+        let picked = scene.pick_field(0, 0, tap, size);
+        assert!(matches!(picked, Some(ClickTarget::Object(83))), "{picked:?} {tap:?}");
+        click(&route, tap);
+        for _ in 0..240 { route.tick(DT); }
+        assert!(!item.visible(), "{start:?} -> {:?}", route.director.controlled_role_position());
+        assert_eq!(route.director.sce_vm().global_state().persistent_state().inventory().quantity(8101), 1);
+        let cell = |x, z| field_cell(scene, x, z);
+        for (id, start) in [(17, cell(82, 220)), (14, cell(180, 156))] {
+            assert!(route.director.teleport_controlled_role(start));
+            route.tick(DT);
+            let obj = scene.get_root_object(id).unwrap();
+            let point = obj.transform().borrow().position();
+            let tap = project(&route, point);
+            let pick = scene.pick_field(0,0,tap,size);
+            assert!(matches!(pick,Some(ClickTarget::Object(i)) if i==id as u16), "{id} {pick:?}");
+            click(&route, tap);
+            for _ in 0..240 { route.tick(DT); }
+            let vm = route.director.sce_vm();
+            let saved = vm.global_state().persistent_state();
+            let here = route.director.controlled_role_position().unwrap();
+            assert!(Vec3::sub(&here, &point).norm() < 100.);
+            if id == 17 {
+                assert!(!obj.visible());
+                assert_eq!(saved.inventory().quantity(6226),1);
+            } else {
+                let chest = &saved.mechanism_states("M01","1").unwrap()[&14];
+                let job = chest.chest.as_ref().unwrap();
+                assert!(serde_json::to_value(&job.phase).unwrap() == "Opened" || job.attempts == 1);
+            }
+        }
+        let bank = cell(215,109);
+        let far = scene.field_jump_landing(0,bank,Vec3::new(0.,0.,1.)).unwrap();
+        assert!(route.director.teleport_controlled_role(bank));
+        route.tick(DT);
+        let tap = project(&route,far);
+        // ImGui rounds the click down to a logical pixel. A small angle
+        // change on a cell boundary can move the first legal bank sample.
+        let pick = scene.pick_field(0, 0, tap.map(f32::floor), size);
+        let Some(ClickTarget::Ground(goal)) = pick else { panic!("{pick:?}") };
+        let expected = scene.field_jump_landing(0, bank, Vec3::sub(&goal, &bank)).unwrap();
+        assert!(Vec3::sub(&expected, &far).norm() < 12.);
+        click(&route,tap);
+        route.tick(DT);
+        assert!(route.director.props_mut().field_jump.is_some(), "{pick:?}");
+        for _ in 0..90 { route.tick(DT); }
+        let here = route.director.controlled_role_position().unwrap();
+        assert!(Vec3::sub(&here, &expected).norm() < 0.1, "{here:?} {expected:?}");
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
+fn shipped_pointer_ground_detours_redirects_stops_and_respects_menu() {
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let start = Vec3::new(363.25488,123.65,-9.972046);
+        let route = load(&slot, assets, ui, "M01", "1", start, Entrances::default());
+        let component = route.manager.scn_scene().unwrap();
+        let scene = component.inner::<ScnScene>();
+        let cell = |x, z| field_cell(scene, x, z);
+        let here = || route.director.controlled_role_position().unwrap();
+        let target = cell(177,145);
+        let other = cell(180,155);
+        let point = |goal| {
+            let tap = project(&route,goal);
+            let size = ui.imgui_context().context_mut().io().display_size;
+            let hit = scene.pick_field(0,0,tap,size);
+            assert!(matches!(hit,Some(ClickTarget::Ground(p)) if Vec3::sub(&p,&goal).norm()<1.),
+                "{tap:?} {goal:?} -> {hit:?}");
+            click(&route,tap);
+        };
+        assert_eq!(scene.nav().get(0,180,145).unwrap().distance_to_border, 0);
+        let hud = route.director.sce_vm().state().status_renderer();
+        hud.set_menu_open(true);
+        point(target);
+        hud.set_menu_open(false);
+        route.tick(DT);
+        assert!(Vec3::sub(&here(),&start).norm()<1.);
+        point(other);
+        route.tick(DT);
+        assert!(Vec3::sub(&here(),&start).norm()>1.);
+        route.input.borrow().tap(Key::GamePadSouth);
+        route.tick(DT);
+        route.input.borrow().end_frame();
+        let stopped = here();
+        for _ in 0..10 { route.tick(DT); }
+        assert!(Vec3::sub(&here(),&stopped).norm()<0.1);
+        point(other);
+        route.input.borrow().set_axis(Axis::LeftStickX,1.);
+        route.tick(DT);
+        route.input.borrow().clear_axis(Axis::LeftStickX);
+        let stopped = here();
+        for _ in 0..10 { route.tick(DT); }
+        assert!(Vec3::sub(&here(),&stopped).norm()<0.1);
+        point(other);
+        point(target);
+        let mut last = here();
+        for _ in 0..90 {
+            route.tick(DT);
+            let pos = here();
+            assert!((pos.x-last.x).hypot(pos.z-last.z) <= 6.);
+            assert!(scene.get_distance_to_border_by_scene_coord(0,&pos)>0., "{pos:?}");
+            last = pos;
+        }
+        assert!(Vec3::sub(&last,&target).norm()<2., "{last:?} -> {target:?}");
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
+fn shipped_pointer_street_event_replaces_old_destination() {
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let calls = Entrances::default();
+        let route = load(&slot, assets, ui, "Q01", "x", Vec3::new(196., 0., -299.), calls.clone());
+        let component = route.manager.scn_scene().unwrap();
+        let scene = component.inner::<ScnScene>();
+        let door = scene.nav_coord_to_scene_coord(0, 236.5, 45.5);
+        let tap = project(&route, door);
+        let size = ui.imgui_context().context_mut().io().display_size;
+        let pick = scene.pick_field(0, 0, tap, size);
+        assert!(matches!(pick, Some(ClickTarget::Ground(_))), "{door:?} {tap:?} {pick:?}");
+        click(&route, tap);
+        for _ in 0..180 {
+            route.tick(DT);
+            if route.director.sce_vm().is_busy() { break; }
+        }
+        assert!(calls.0.borrow().contains(&207), "{door:?} {:?} {:?}", route.director.controlled_role_position(), calls.0.borrow());
+        route.settle();
+        let component = route.manager.scn_scene().unwrap();
+        assert_eq!(component.inner::<ScnScene>().sub_name(), "xn01");
+        let here = route.director.controlled_role_position().unwrap();
+        for _ in 0..12 { route.tick(DT); }
+        assert!(Vec3::sub(&here, &route.director.controlled_role_position().unwrap()).norm() < 0.1);
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
+fn shipped_pointer_near_inn_blocked_press_and_specific_keeper() {
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let mut save = PersistentState::new(slot.app().into());
+        save.set_scene_name("Q01".into(), "xn01".into());
+        save.set_position(Vec3::new(84., -0.4, -8.));
+        save.set_global(i16::MIN, 121200);
+        save.try_save(1).unwrap();
+        let calls = Entrances::default();
+        let route = Route::load_with_audio(
+            slot.app(), assets, ui, "wg005", Default::default(), calls.clone(),
+        );
+        calls.0.borrow_mut().clear();
+        let component = route.manager.scn_scene().unwrap();
+        let scene = component.inner::<ScnScene>();
+        let start = route.director.controlled_role_position().unwrap();
+        let npc = scene.get_role_entity(11).unwrap();
+        let anchor = npc.transform().borrow().position();
+        let tap = project(&route, Vec3::add(&anchor, &Vec3::new(0., 47., 0.)));
+        let context = ui.imgui_context();
+        let [sx, sy] = context.context_mut().io().display_framebuffer_scale;
+        let down = |pressed, x: f32| {
+            context.mouse_input().borrow_mut().enqueue(MouseInput::Button {
+                button: imgui::MouseButton::Left,
+                down: pressed,
+                position: Some([x * sx, tap[1] * sy]),
+            }).unwrap();
+            route.tick(DT);
+        };
+        let hud = route.director.sce_vm().state().status_renderer();
+        hud.set_menu_open(true);
+        down(true, tap[0]);
+        hud.set_menu_open(false);
+        down(false, tap[0]);
+        down(true, tap[0]);
+        down(false, tap[0] - 48.);
+        route.tick(DT);
+        assert!(calls.0.borrow().is_empty());
+        click(&route, tap);
+        route.tick(DT);
+        route.tick(DT);
+        assert_eq!(&*calls.0.borrow(), &[1801, 1802]);
+        assert!(Vec3::sub(&start, &route.director.controlled_role_position().unwrap()).norm() < 0.1);
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
+fn shipped_pointer_stops_on_bishan_layer_transition() {
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let route = load(&slot, assets, ui, "M01", "3", Vec3::new(0., 0., 0.), Entrances::default());
+        let component = route.manager.scn_scene().unwrap();
+        let scene = component.inner::<ScnScene>();
+        let from = field_cell(scene, 39, 98);
+        let to = field_cell(scene, 39, 95);
+        assert!(scene.test_nav_layer_trigger(0, &to));
+        assert!(route.director.teleport_controlled_role(from));
+        route.tick(DT);
+        let tap = project(&route, to);
+        let size = ui.imgui_context().context_mut().io().display_size;
+        let pick = scene.pick_field(0, 0, tap.map(f32::floor), size);
+        assert!(matches!(pick, Some(ClickTarget::Ground(_))), "{pick:?} at {tap:?}");
+        click(&route, tap);
+        let layer = || route.director.sce_vm().global_state().persistent_state().nav_layer();
+        for _ in 0..30 {
+            route.tick(DT);
+            if layer() == 1 { break; }
+        }
+        assert_eq!(layer(), 1);
+        let landed = route.director.controlled_role_position().unwrap();
+        assert!(scene.get_distance_to_border_by_scene_coord(1, &landed) > 0.);
+        for _ in 0..12 { route.tick(DT); }
+        assert_eq!(layer(), 1);
+        assert!(Vec3::sub(&route.director.controlled_role_position().unwrap(), &landed).norm() < 0.1);
+    });
+}

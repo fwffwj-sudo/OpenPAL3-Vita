@@ -32,6 +32,9 @@ use radiance::{
 
 use crate::agent_common::AgentBridge;
 
+#[path = "field_pointer.rs"]
+mod field_pointer;
+
 pub struct AdventureDirector {
     props: RefCell<AdventureDirectorProps>,
 }
@@ -161,6 +164,7 @@ impl AdventureDirector {
                 encounter_rng: CombatRng::new(if cfg!(test) { 6 } else { rand::random() }),
                 map: minimap::Map::default(),
                 field_jump: None,
+                pointer: Default::default(),
                 camera_rotation: 0.,
                 layer_switch_triggered: false,
                 hazard_cooldown: 0.,
@@ -242,6 +246,7 @@ impl AdventureDirector {
                 encounter_rng: CombatRng::new(if cfg!(test) { 6 } else { rand::random() }),
                 map: minimap::Map::default(),
                 field_jump: None,
+                pointer: Default::default(),
                 camera_rotation: 0.,
                 layer_switch_triggered: false,
                 hazard_cooldown: 0.,
@@ -447,6 +452,7 @@ struct AdventureDirectorProps {
     // Shared over field updates and encounters, separate from the battle RNG.
     encounter_rng: CombatRng,
     field_jump: Option<FieldJump>,
+    pointer: field_pointer::FieldPointer,
     camera_rotation: f32,
     layer_switch_triggered: bool,
     hazard_cooldown: f32,
@@ -575,6 +581,7 @@ impl AdventureDirectorProps {
         scene_manager: ComRc<ISceneManager>,
         delta_sec: f32,
         moving_direction: &Vec3,
+        waypoint: Option<Vec3>,
     ) {
         let role = scene_manager
             .get_resolved_role(self.sce_vm.state(), -1)
@@ -583,11 +590,13 @@ impl AdventureDirectorProps {
         let mut position = role.transform().borrow().position();
 
         let nav_layer = role_controller.inner::<RoleController>().nav_layer();
-        let travel = Vec3::scalar_mul(175. * delta_sec.clamp(0., 0.2), moving_direction);
+        let stride = 175. * delta_sec.clamp(0., 0.2);
+        let distance = waypoint.map_or(stride, |p| stride.min((p.x-position.x).hypot(p.z-position.z)));
+        let travel = Vec3::scalar_mul(distance, moving_direction);
         let requested = Vec3::add(&position, &travel);
         let scn = scene_manager.scn_scene().unwrap();
         let scene = scn.inner::<crate::openpal3::scene::ScnScene>();
-        let target_position = if self.sce_vm.global_state().pass_through_wall() {
+        let target_position = if waypoint.is_none() && self.sce_vm.global_state().pass_through_wall() {
             requested
         } else {
             scene.walk_player(nav_layer, position, requested)
@@ -714,6 +723,10 @@ impl AdventureDirectorProps {
         if !(jump_pressed || right_click || tapped) {
             return false;
         }
+        self.start_field_jump(scene, from, landing)
+    }
+
+    fn start_field_jump(&mut self, scene: &ScnScene, from: Vec3, landing: Vec3) -> bool {
         let Some(role) = self.scene_manager.get_resolved_role(self.sce_vm.state(), -1) else {
             return false;
         };
@@ -739,6 +752,10 @@ impl AdventureDirectorProps {
     }
 
     fn do_update(&mut self, delta_sec: f32) -> Option<ComRc<IDirector>> {
+        // Only an uninterrupted field frame may carry a press or route over
+        // to the next tick. All modal/scene-transition returns discard it.
+        let mut pointer = std::mem::take(&mut self.pointer);
+        let free_before = self.field_pointer_enabled();
         if self.advance_field_jump(delta_sec) {
             return None;
         }
@@ -913,11 +930,18 @@ impl AdventureDirectorProps {
             .advance_encounter_items(delta_sec);
         self.test_save();
 
-        let moving_direction = get_moving_direction(
+        let mut moving_direction = get_moving_direction(
             self.input_engine.clone(),
             self.scene_manager.scene().unwrap(),
         );
-        self.move_role(self.scene_manager.clone(), delta_sec, &moving_direction);
+        let mut waypoint = None;
+        let mut arrived = None;
+        if free_before && self.field_pointer_enabled() && moving_direction.norm() < 0.5 {
+            (waypoint, arrived) = self.field_pointer_step(&mut pointer, &mut moving_direction);
+        } else {
+            pointer = Default::default();
+        }
+        self.move_role(self.scene_manager.clone(), delta_sec, &moving_direction, waypoint);
 
         self.camera_rotation =
             get_camera_rotation(self.input_engine.clone(), self.camera_rotation, delta_sec);
@@ -1084,20 +1108,12 @@ impl AdventureDirectorProps {
             self.layer_switch_triggered = false;
         }
 
-        if cfg!(target_os = "vita") && !self.sce_vm.is_busy() {
-            let ui = self.ui.ui();
-            let io = ui.io();
-            if !io.want_capture_mouse
-                && ui.is_mouse_released(imgui::MouseButton::Left)
-                && let Some(proc_id) = scene_rc
-                    .inner::<crate::openpal3::scene::ScnScene>()
-                    .tap_loot(nav_layer, &position, io.mouse_pos, io.display_size)
-            {
-                if let Some(proc_id) = proc_id {
-                    self.sce_vm.call_proc(proc_id);
-                }
+        if !nav_layer_triggered && !self.sce_vm.is_busy() {
+            if let Some(target) = arrived {
+                self.finish_field_click(scene, nav_layer, position, target);
                 return None;
             }
+            self.pointer = pointer;
         }
 
         let interact_pressed = {
@@ -1106,6 +1122,7 @@ impl AdventureDirectorProps {
                 || input.get_key_state(Key::GamePadEast).pressed()
         };
         if interact_pressed {
+            self.pointer = Default::default();
             let trigger_proc_id = {
                 let scene = scene_rc.inner::<crate::openpal3::scene::ScnScene>();
                 scene

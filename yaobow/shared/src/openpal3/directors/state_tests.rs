@@ -192,8 +192,8 @@ fn shipped_layer_transition_is_saved_before_the_next_tick() {
         let scene = component.inner::<ScnScene>();
         // Walk into the strip at z=95. The first valid cell on the other
         // layer lies beyond the strip, so both the position and layer change.
-        let from = scene.nav_coord_to_scene_coord(0, 39.5, 96.5);
-        let to = scene.nav_coord_to_scene_coord(0, 39.5, 95.5);
+        let from = field_cell(scene, 39, 96);
+        let to = field_cell(scene, 39, 95);
         assert!(scene.test_nav_layer_trigger(0, &to));
         assert!(route.director.teleport_controlled_role(from));
         let m = route

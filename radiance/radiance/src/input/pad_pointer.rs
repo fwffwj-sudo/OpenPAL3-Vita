@@ -53,6 +53,14 @@ impl PadPointer {
         self.active
     }
 
+    // Left stick can take over a field route while the cursor is idle.
+    // Keep it neutral during a click, including its release frame.
+    pub fn allows_walk(&self) -> bool {
+        self.active && self.visible && !self.interrupted && !self.wait_for_release
+            && !self.down && !self.pad.circle && !self.pad.select && !self.pad.cancel
+            && self.pad.arrows == [0; 2] && self.pad.wheel == 0 && self.pad.stick == [0.; 2]
+    }
+
     #[cfg(vita)]
     pub fn showing_help(&self) -> bool {
         self.visible && self.pad.select

@@ -28,4 +28,5 @@ pub use role_controller::{
     create_mv3_entity,
 };
 pub use scene::{LadderTestResult, ScnScene};
+pub(crate) use scene::ClickTarget;
 pub use shadow::build_role_shadow;

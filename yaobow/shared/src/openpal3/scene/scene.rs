@@ -1,3 +1,6 @@
+#[path = "field_click.rs"]
+mod field_click;
+pub(crate) use field_click::ClickTarget;
 #[path = "flowers.rs"]
 mod flowers;
 #[path = "interaction_grid.rs"]
@@ -937,59 +940,6 @@ impl ScnScene {
         self.interact_with_mechanism(layer, position, None)
     }
 
-    pub(crate) fn tap_loot(
-        &self,
-        layer: usize,
-        position: &Vec3,
-        tap: [f32; 2],
-        [width, height]: [f32; 2],
-    ) -> Option<Option<u32>> {
-        let camera = self.scene.camera();
-        let view_projection = radiance::math::Mat44::multiplied(
-            camera.projection_matrix(),
-            &radiance::math::Mat44::inversed(camera.transform().matrix()),
-        );
-        let radius = (height * 0.045).clamp(16., 32.);
-        let selected = self.mechanisms.borrow().iter().filter_map(|mechanism| {
-            if !(matches!(mechanism.kind, 24 | 26 | 41) || mechanism.can_interact_with_gate())
-                || mechanism.layer as usize != layer
-                || mechanism.state.remaining == 0
-                || mechanism.pickup_claimed()
-            {
-                return None;
-            }
-            let entity = self.get_root_object(mechanism.id as i32)?;
-            if !entity.visible() {
-                return None;
-            }
-            let mut anchor = entity.transform().borrow().position();
-            if Vec3::sub(&anchor, position).norm2() >= 400. * 400. {
-                return None;
-            }
-            if let Some((min, max)) = cvd_entity::model_bounds(&entity)
-                .or_else(|| Self::mechanism_bounds(&entity))
-            {
-                let (min, max) = radiance::math::transform_aabb(
-                    [min.x, min.y, min.z], [max.x, max.y, max.z],
-                    entity.transform().borrow().matrix(),
-                );
-                anchor = Vec3::new((min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5, (min[2] + max[2]) * 0.5);
-            }
-            let clip = view_projection.floats().map(|row| {
-                row[0] * anchor.x + row[1] * anchor.y + row[2] * anchor.z + row[3]
-            });
-            if clip[3] <= 0. || clip[2].abs() > clip[3] {
-                return None;
-            }
-            let x = (0.5 + 0.5 * clip[0] / clip[3]) * width;
-            let y = (0.5 - 0.5 * clip[1] / clip[3]) * height;
-            let distance = (x - tap[0]).hypot(y - tap[1]);
-            (distance <= radius).then_some((mechanism.id, distance, clip[3]))
-        }).min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.2.total_cmp(&b.2)));
-        drop(camera);
-        self.interact_with_mechanism(layer, position, Some(selected?.0))
-    }
-
     // 420cd0 chooses the nearest eligible actor before the radius check.
     // A larger, farther model must not win when the nearer one fails reach.
     pub(super) fn pal3_f_target(&self, layer: usize, position: &Vec3) -> Option<u16> {
@@ -1062,6 +1012,13 @@ impl ScnScene {
         })
     }
 
+    fn chest_front(mechanism: &Mechanism, entity: &ComRc<IEntity>, center: Vec3) -> (Vec3, f32) {
+        let (width, _) = Self::interaction_size(entity);
+        let radius = width * 0.5 + 24.;
+        let (sin, cos) = mechanism.rotation().to_radians().sin_cos();
+        (Vec3::new(center.x - cos * radius, center.y, center.z + sin * radius), radius)
+    }
+
     fn interact_with_mechanism(
         &self,
         layer: usize,
@@ -1071,14 +1028,16 @@ impl ScnScene {
         if self.mechanism_input_locked() {
             return Some(None);
         }
-        let native_f = selected.is_none() && self.asset_mgr.game() == crate::GameType::PAL3;
+        let native_f = self.asset_mgr.game() == crate::GameType::PAL3;
+        // A pointer has already picked and approached one object. Keep its ID
+        // through the normal pickup/chest jobs instead of reranking neighbours.
         let choice = if native_f {
-            self.pal3_f_target(layer, position)
+            selected.or_else(|| self.pal3_f_target(layer, position))
         } else {
             None
         };
         let mut blocked_pickup = false;
-        let reach = if selected.is_some() { 400. } else { 200. };
+        let reach = 200.;
         let mut mechanisms = self.mechanisms.borrow_mut();
         let mut candidates: Vec<_> = mechanisms
             .iter_mut()
@@ -1098,7 +1057,9 @@ impl ScnScene {
                     entity.transform().borrow().position()
                 });
                 let distance = Vec3::sub(position, &anchor).norm2();
-                if native_f && (choice.is_some() || matches!(mechanism.kind, 23 | 24 | 26 | 41)) {
+                if native_f && (matches!(mechanism.kind, 23 | 24 | 26 | 41)
+                    || (selected.is_none() && choice.is_some()))
+                {
                     return (choice == Some(mechanism.id)).then_some((mechanism, distance));
                 }
                 let limit = if mechanism.kind == 31 { 100. } else { reach };
@@ -1214,11 +1175,7 @@ impl ScnScene {
                 let target = if native_f {
                     let entity = self.get_root_object(mechanism.id.into())?;
                     let center = entity.transform().borrow().position();
-                    let (width, _) = Self::interaction_size(&entity);
-                    let radius = width * 0.5 + 24.;
-                    let (sin, cos) = mechanism.rotation().to_radians().sin_cos();
-                    let front =
-                        Vec3::new(center.x - cos * radius, center.y, center.z + sin * radius);
+                    let (front, radius) = Self::chest_front(mechanism, &entity, center);
                     if Vec3::sub(&center, position).norm2() >= 600. * 600.
                         || !self
                             .nav
@@ -3117,8 +3074,7 @@ impl ScnScene {
         None
     }
 
-    pub fn test_role_trigger(&self, coord: &Vec3, exclude_role: i32) -> Option<u32> {
-        const D: f32 = 100.;
+    fn across_inn_desk(&self, proc_id: i32, offset: Vec3) -> bool {
         // On the customer side of the Xiaoyao Inn desk the centre of the
         // first walkable row is already ~110 units from the keeper. Allow
         // twelve NAV cells in front, but never reach around the side wall.
@@ -3128,13 +3084,22 @@ impl ScnScene {
             && self.name().eq_ignore_ascii_case("Q01")
             && (self.sub_name().eq_ignore_ascii_case("xn01")
                 || self.sub_name().eq_ignore_ascii_case("xn01a"));
+        inn && matches!(proc_id, 1415 | 1801)
+            && offset.z > 0.
+            && offset.x.abs() <= DESK_HALF_WIDTH
+            && offset.y.abs() <= 45.
+            && offset.norm2() <= DESK_REACH * DESK_REACH
+    }
+
+    pub fn test_role_trigger(&self, coord: &Vec3, exclude_role: i32) -> Option<u32> {
+        const D: f32 = 100.;
         let excluded = format!("ROLE_{exclude_role}");
         let player = self.mechanism_player.borrow();
         let player_layer = player.as_ref().map(|(_, layer)| *layer);
         // At the centre of the desk a guest on the right is closer than
         // the keeper. Only give the keeper priority when facing the desk
         // (-Z) in the central three cells. Turning right picks the guest.
-        let facing_desk = inn && player.as_ref().is_some_and(|(entity, _)| {
+        let facing_desk = player.as_ref().is_some_and(|(entity, _)| {
             entity.transform().borrow().matrix()[2][2] >= std::f32::consts::FRAC_1_SQRT_2
         });
         self.scene
@@ -3147,12 +3112,7 @@ impl ScnScene {
                 let proc_id = controller.proc_id();
                 let offset = Vec3::sub(coord, &role.transform().borrow().position());
                 let distance = offset.norm2();
-                let across_desk = inn
-                    && matches!(proc_id, 1415 | 1801)
-                    && offset.z > 0.
-                    && offset.x.abs() <= DESK_HALF_WIDTH
-                    && offset.y.abs() <= 45.
-                    && distance <= DESK_REACH * DESK_REACH;
+                let across_desk = self.across_inn_desk(proc_id, offset);
                 let aimed = across_desk && facing_desk && offset.x.abs() <= 18.;
                 (proc_id > 0
                     && player_layer.is_none_or(|layer| layer == controller.nav_layer())

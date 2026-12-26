@@ -132,6 +132,7 @@ fn vita_pointer_click_drag_scroll_and_touch_ownership() {
     let mut pointer = PadPointer::default();
     let mut tick = |pad, touch, valid| {
         let capture = pointer.sample(valid, pad);
+        let walk = pointer.allows_walk();
         let owns = pointer.apply(context.io_mut(), touch);
         let ui = context.frame();
         let clicked = ui.window("test")
@@ -141,7 +142,7 @@ fn vita_pointer_click_drag_scroll_and_touch_ownership() {
             .build(|| ui.button_with_size("confirm", [100., 94.]))
             .unwrap();
         let state = (capture, owns, ui.io().mouse_draw_cursor, ui.io().mouse_pos,
-            ui.is_mouse_down(MouseButton::Left), clicked, ui.io().mouse_wheel);
+            ui.is_mouse_down(MouseButton::Left), clicked, ui.io().mouse_wheel, walk);
         context.render();
         state
     };
@@ -151,11 +152,14 @@ fn vita_pointer_click_drag_scroll_and_touch_ownership() {
     assert!(!tick(idle, false, true).0);
     assert!(tick(toggle, false, true).2);
     assert!(tick(toggle, false, true).0, "hold SELECT does not toggle twice");
-    assert_eq!(tick(idle, false, true).3, [480., 272.]);
+    let centered = tick(idle, false, true);
+    assert_eq!(centered.3, [480., 272.]);
+    assert!(centered.7);
     for _ in 0..2 {
         let down = tick(press, false, true);
-        assert!(down.0 && down.4 && !down.5);
-        assert!(tick(idle, false, true).5);
+        assert!(down.0 && down.4 && !down.5 && !down.7);
+        let release = tick(idle, false, true);
+        assert!(release.5 && !release.7);
     }
     tick(press, false, true);
     let back = tick(Sample { cancel: true, ..idle }, false, true);

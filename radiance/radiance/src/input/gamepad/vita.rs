@@ -54,8 +54,10 @@ impl VitaGamepadInput {
                 ctrl.buttons &= !(SCE_CTRL_CIRCLE | SCE_CTRL_SQUARE | SCE_CTRL_TRIANGLE
                     | SCE_CTRL_LEFT | SCE_CTRL_RIGHT
                     | SCE_CTRL_UP | SCE_CTRL_DOWN | SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER);
-                ctrl.lx = 128;
-                ctrl.ly = 128;
+                if !self.pointer.borrow().allows_walk() {
+                    ctrl.lx = 128;
+                    ctrl.ly = 128;
+                }
                 ctrl.rx = 128;
                 ctrl.ry = 128;
             }

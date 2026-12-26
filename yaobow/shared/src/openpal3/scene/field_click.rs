@@ -1,0 +1,269 @@
+//! Field picking uses the same logical screen coordinates as ImGui. A pick
+//! identifies the object, never just the procedure of the nearest neighbour.
+use super::*;
+use radiance::math::Mat44;
+use std::{cmp::Reverse, collections::{BinaryHeap, HashMap}};
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ClickTarget {
+    Ground(Vec3),
+    Role(i32, i32),
+    Object(u16),
+    Item(u16, u32),
+}
+
+impl ScnScene {
+    fn click_object(m: &Mechanism) -> bool {
+        (matches!(m.kind, 24 | 26 | 41) || m.can_interact_with_gate())
+            && m.active && m.state.remaining != 0 && !m.pickup_claimed()
+            && m.state.chest.as_ref().is_none_or(|c| matches!(c.phase, ChestPhase::Closed))
+    }
+
+    pub(crate) fn click_position(&self, layer: usize, target: ClickTarget) -> Option<Vec3> {
+        let entity = match target {
+            ClickTarget::Ground(p) => return Some(p),
+            ClickTarget::Role(id, proc_id) => {
+                let e = self.get_role_entity(id)?;
+                let rc = RoleController::get_role_controller(e.clone())?;
+                let role = rc.inner::<RoleController>();
+                if role.nav_layer() != layer || !role.is_active() || role.proc_id() != proc_id {
+                    return None;
+                }
+                e
+            }
+            ClickTarget::Object(id) => {
+                self.mechanisms.borrow().iter().find(|m|
+                    m.id == id && m.layer as usize == layer && Self::click_object(m))?;
+                self.get_root_object(id.into())?
+            }
+            ClickTarget::Item(id, proc_id) => {
+                self.item_triggers.borrow().iter().find(|t|
+                    t.id == id && t.layer == layer && t.sce_proc_id == proc_id)?;
+                self.get_root_object(id.into())?
+            }
+        };
+        entity.visible().then(|| entity.transform().borrow().position())
+    }
+
+    pub(crate) fn pick_field(
+        &self, layer: usize, leader: i32, tap: [f32; 2], size: [f32; 2],
+    ) -> Option<ClickTarget> {
+        let [w, h] = size;
+        if !(0. ..w).contains(&tap[0]) || !(0. ..h).contains(&tap[1]) {
+            return None;
+        }
+        let camera = self.scene.camera();
+        let pose = camera.transform().matrix();
+        let proj = camera.projection_matrix();
+        let vp = Mat44::multiplied(proj, &Mat44::inversed(pose));
+        let mut best = None;
+        let mut score = (f32::INFINITY, f32::INFINITY);
+        let mut hit = |p: Vec3, radius: f32, z: usize, target| {
+            let Some([x, y]) = crate::scripting::sce::project_world_point(&vp, p, size) else {
+                return;
+            };
+            let depth = vp[3][0] * p.x + vp[3][1] * p.y + vp[3][2] * p.z + vp[3][3];
+            let distance = (tap[0] - x).hypot(tap[1] - y);
+            if distance <= radius && (distance, depth) < score
+                && (camera.near_clip()..=camera.far_clip()).contains(&depth)
+            {
+                score = (distance, depth);
+                best = Some((z, target));
+            }
+        };
+        for role in self.role_entities() {
+            if !role.visible() { continue; }
+            let Some(id) = role.name().strip_prefix("ROLE_").and_then(|s| s.parse::<i32>().ok())
+                else { continue };
+            if id == leader { continue; }
+            let Some(rc) = RoleController::get_role_controller(role.clone()) else { continue };
+            let ctrl = rc.inner::<RoleController>();
+            if !ctrl.is_active() || ctrl.proc_id() <= 0 { continue; }
+            let feet = role.transform().borrow().position();
+            let height = ctrl.collision_bounds().map_or(70., |(min, max)| (max.y - min.y).clamp(40., 110.));
+            for part in 0..=5 {
+                let mut p = feet;
+                p.y += height * part as f32 / 5.;
+                hit(p, (h * 0.032).clamp(10., 24.), ctrl.nav_layer(), ClickTarget::Role(id, ctrl.proc_id()));
+            }
+        }
+        let mut object = |id: u16, z, target| {
+            let Some(e) = self.get_root_object(id.into()).filter(|e| e.visible()) else { return };
+            let transform = e.transform();
+            let transform = transform.borrow();
+            let mut center = transform.position();
+            if let Some((a, b)) = Self::object_bounds(&e) {
+                let (a, b) = radiance::math::transform_aabb(
+                    [a.x, a.y, a.z], [b.x, b.y, b.z], transform.matrix(),
+                );
+                center = Vec3::new((a[0]+b[0])*0.5, (a[1]+b[1])*0.5, (a[2]+b[2])*0.5);
+            }
+            hit(center, (h * 0.045).clamp(16., 32.), z, target);
+            hit(transform.position(), 10., z, target);
+        };
+        for m in self.mechanisms.borrow().iter().filter(|m| Self::click_object(m)) {
+            object(m.id, m.layer as usize, ClickTarget::Object(m.id));
+        }
+        for t in self.item_triggers.borrow().iter().filter(|t| t.sce_proc_id != 0) {
+            object(t.id, t.layer, ClickTarget::Item(t.id, t.sce_proc_id));
+        }
+        if let Some((z, target)) = best {
+            return (z == layer).then_some(target);
+        }
+
+        // Mat44::inversed only inverts rigid transforms. Construct the view
+        // ray from the projection scale, then rotate it into world space.
+        let u = (2. * tap[0] / w - 1.) / proj[0][0];
+        let v = (1. - 2. * tap[1] / h) / proj[1][1];
+        let axis = |i: usize| pose[i][0] * u + pose[i][1] * v - pose[i][2];
+        let ray = Vec3::new(axis(0), axis(1), axis(2));
+        let eye = camera.transform().position();
+        if !ray.norm().is_finite() || ray.y >= -0.001 { return None; }
+        let at = |depth| Vec3::add(&eye, &Vec3::scalar_mul(depth, &ray));
+        let mut depth = camera.near_clip();
+        let step = (4. / ray.norm()).max(0.5);
+        // Resolve the frontmost walkable NAV surface, including other layers
+        // so a click on a bridge never targets the path underneath it.
+        while depth < camera.far_clip().min(4096.) {
+            let sample = at(depth);
+            let mut nearest = None;
+            for z in 0..self.nav.layer_count() {
+                let Some(point) = self.nav.point_at(z, &sample) else { continue };
+                let t = (point.height - eye.y) / ray.y;
+                if point.distance_to_border > 0 && t.is_finite() && (t - depth).abs() <= step
+                    && self.nav.cell_at(z, &at(t)) == self.nav.cell_at(z, &sample)
+                    && nearest.is_none_or(|(prev, _)| t < prev)
+                {
+                    nearest = Some((t, z));
+                }
+            }
+            if let Some((t, z)) = nearest {
+                return (z == layer).then(|| ClickTarget::Ground(at(t)));
+            }
+            depth += step;
+        }
+        None
+    }
+
+    fn click_reachable(&self, layer: usize, from: Vec3, target: ClickTarget, anchor: Vec3) -> bool {
+        let offset = Vec3::sub(&from, &anchor);
+        if let ClickTarget::Role(_, proc_id) = target
+            && self.across_inn_desk(proc_id, offset)
+        {
+            return true;
+        }
+        if offset.norm2() >= 10000. || offset.y.abs() > 72. {
+            return false;
+        }
+        // An object can occupy the last cells (e.g. a box or table). Do not
+        // reach across a blocked strip into a second walkable region.
+        let mut blocked = false;
+        let ignore = if let ClickTarget::Object(id) = target { Some(id) } else { None };
+        let steps = (offset.x.hypot(offset.z) / 4.).ceil().max(1.) as usize;
+        for n in 1..=steps {
+            let p = Vec3::lerp(&from, &anchor, n as f32 / steps as f32);
+            let Some((x, z)) = self.nav.cell_at(layer, &p) else { return false };
+            if self.nav.get_except(layer, x, z, ignore).is_none_or(|c| c.distance_to_border == 0) {
+                blocked = true;
+            } else if blocked {
+                return false;
+            }
+        }
+        !blocked || offset.x.hypot(offset.z) <= 64.
+    }
+
+    pub(crate) fn activate_click(&self, layer: usize, from: Vec3, target: ClickTarget) -> Option<u32> {
+        let anchor = self.click_position(layer, target)?;
+        if !self.click_reachable(layer, from, target, anchor) { return None; }
+        match target {
+            ClickTarget::Role(_, proc_id) => Some(proc_id as u32),
+            ClickTarget::Item(_, proc_id) => Some(proc_id),
+            ClickTarget::Object(id) => self.interact_with_mechanism(layer, &from, Some(id)).flatten(),
+            ClickTarget::Ground(_) => None,
+        }
+    }
+
+    pub(crate) fn click_jump(&self, layer: usize, from: Vec3, dest: Vec3) -> Option<Vec3> {
+        let delta = Vec3::sub(&dest, &from);
+        if !(24. ..=180.).contains(&delta.x.hypot(delta.z)) { return None; }
+        let landing = self.field_jump_landing(layer, from, delta)?;
+        (Vec3::sub(&landing, &dest).norm() <= 24.).then_some(landing)
+    }
+
+    // Bounded A* on the current live PAL3 grid. Only waypoints are planned
+    // here. Every actual step still goes through walk_player and field events.
+    pub(crate) fn click_route(
+        &self, layer: usize, from: Vec3, target: ClickTarget, dest: Vec3,
+    ) -> Option<VecDeque<Vec3>> {
+        // A chest opens from its authored front. Keep searching around it
+        // when the nearest stand position has no clear approach to that side.
+        let chest = if let ClickTarget::Object(id) = target
+            && let Some(m) = self.mechanisms.borrow().iter().find(|m| m.id == id && m.kind == 26)
+        {
+            let entity = self.get_root_object(id.into())?;
+            Some((id, Self::chest_front(m, &entity, dest).0))
+        } else {
+            None
+        };
+        let start = self.nav.cell_at(layer, &from)?;
+        let goal = self.nav.cell_at(layer, &dest)?;
+        let origin = self.nav_min_coord(layer);
+        let (dx, dz) = self.nav.cell_size(layer)?;
+        let point = |(x, z)| {
+            let cell = self.nav.get(layer, x, z)?;
+            (cell.distance_to_border > 0 && cell.height.is_finite()).then_some(Vec3::new(
+                origin.x + (x as f32 + 0.5) * dx, cell.height, origin.z + (z as f32 + 0.5) * dz,
+            ))
+        };
+        let mut parents = HashMap::from([(start, (start, 0))]);
+        let mut queue = BinaryHeap::from([Reverse((0, 0, start))]);
+        while let Some(Reverse((_, cost, cell))) = queue.pop() {
+            if parents[&cell].1 != cost { continue; }
+            let pos = if cell == start { from } else { point(cell)? };
+            let ground = matches!(target, ClickTarget::Ground(_));
+            let arrived = if ground {
+                cell == goal || self.click_jump(layer, pos, dest).is_some()
+            } else {
+                self.click_reachable(layer, pos, target, dest)
+                    && chest.is_none_or(|(id, front)| self.nav.chest_line_clear(layer, pos, front, id))
+            };
+            if arrived {
+                let mut route = VecDeque::new();
+                if ground && cell == goal { route.push_front(dest); }
+                // Retain turns and the first cell centre. Stopping at every
+                // 12-unit boundary makes even a straight run stutter at 30 Hz.
+                let mut cursor = cell;
+                let mut previous = None;
+                while cursor != start {
+                    let parent = parents[&cursor].0;
+                    let direction = (cursor.0 - parent.0, cursor.1 - parent.1);
+                    if previous != Some(direction) || parent == start {
+                        route.push_front(point(cursor)?);
+                    }
+                    previous = Some(direction);
+                    cursor = parent;
+                }
+                return Some(route);
+            }
+            if parents.len() >= 4096 { break; }
+            let (x, z) = cell;
+            for (i, j) in [(1,0),(-1,0),(0,1),(0,-1),(1,1),(-1,1),(1,-1),(-1,-1)] {
+                let next = (x+i, z+j);
+                let diagonal = i != 0 && j != 0;
+                let g = cost + if diagonal { 14 } else { 10 };
+                if parents.get(&next).is_some_and(|&(_, old)| old <= g) { continue; }
+                let Some(p) = point(next) else { continue };
+                if (p.y - pos.y).abs() > 45. || (diagonal &&
+                    (point((x+i,z)).is_none() || point((x,z+j)).is_none()))
+                {
+                    continue;
+                }
+                let (a, b) = ((goal.0-next.0).abs(), (goal.1-next.1).abs());
+                let estimate = 10 * a.max(b) + 4 * a.min(b);
+                parents.insert(next, (cell, g));
+                queue.push(Reverse((g + estimate, g, next)));
+            }
+        }
+        None
+    }
+}
