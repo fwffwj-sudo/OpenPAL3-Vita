@@ -24,6 +24,64 @@ fn check_layer(route: &Route, app: &str, expected: usize) {
 
 #[test]
 #[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_bishan_compass_pauses_exploration_through_the_closing_release() {
+    use radiance::imgui::MouseInput;
+    with_scene_assets(|assets, ui| {
+        crate::openpal3::ui_art::fixture::install(assets);
+        let slot = TestSlot::new();
+        let mut seed = PersistentState::new(slot.app().into());
+        seed.set_scene_name("M01".into(), "1".into());
+        seed.stats_mut().fill_all_resources(&assets.stats_data());
+        seed.try_save(1).unwrap();
+        let route =
+            Route::load_with_audio(slot.app(), assets, ui, "wg005", Default::default(), NoHooks);
+        let scene = route.manager.scene().unwrap();
+        let context = ui.imgui_context();
+        let click = || {
+            let ctx = context.context_mut();
+            let io = ctx.io();
+            let [w, h] = io.display_size;
+            let [sx, sy] = io.display_framebuffer_scale;
+            let scale = (w / 800.).min(h / 600.);
+            context
+                .mouse_input()
+                .borrow_mut()
+                .enqueue(MouseInput::Click {
+                    button: imgui::MouseButton::Left,
+                    position: Some([46. * scale * sx, (h - 56. * scale) * sy]),
+                })
+                .unwrap();
+        };
+        let tick = || route.tick(1. / 30.);
+        assert!(scene.is_active());
+        click();
+        tick();
+        assert!(!scene.is_active());
+        tick();
+        tick();
+        assert!(!scene.is_active());
+        click();
+        tick();
+        tick();
+        assert!(!scene.is_active());
+        tick();
+        assert!(scene.is_active());
+
+        route
+            .director
+            .props_mut()
+            .sce_vm
+            .global_state_mut()
+            .set_adv_input_enabled(false);
+        click();
+        tick();
+        tick();
+        assert!(scene.is_active());
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
 fn shipped_bishan_victory_publishes_the_encounter_with_the_reward() {
     check_bishan_return(false);
 }

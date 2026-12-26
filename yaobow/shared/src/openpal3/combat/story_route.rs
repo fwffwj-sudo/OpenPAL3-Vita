@@ -120,6 +120,7 @@ fn sword_route(assets: &Rc<AssetManager>, ui: &Rc<UiManager>, pick: Key, win: bo
             ui: ui.clone(),
             combat_trial: StoryBattleTrial::default(),
             encounter_rng: CombatRng::new(6),
+            map: Default::default(),
             field_jump: None,
             camera_rotation: 0.,
             layer_switch_triggered: false,

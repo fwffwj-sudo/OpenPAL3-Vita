@@ -159,6 +159,7 @@ impl AdventureDirector {
                 ui,
                 combat_trial: StoryBattleTrial::default(),
                 encounter_rng: CombatRng::new(if cfg!(test) { 6 } else { rand::random() }),
+                map: minimap::Map::default(),
                 field_jump: None,
                 camera_rotation: 0.,
                 layer_switch_triggered: false,
@@ -239,6 +240,7 @@ impl AdventureDirector {
                 ui,
                 combat_trial: StoryBattleTrial::default(),
                 encounter_rng: CombatRng::new(if cfg!(test) { 6 } else { rand::random() }),
+                map: minimap::Map::default(),
                 field_jump: None,
                 camera_rotation: 0.,
                 layer_switch_triggered: false,
@@ -432,7 +434,11 @@ impl IDirectorImpl for AdventureDirector {
     }
 }
 
+#[path = "minimap.rs"]
+mod minimap;
+
 struct AdventureDirectorProps {
+    map: minimap::Map,
     input_engine: Rc<RefCell<dyn InputEngine>>,
     scene_manager: ComRc<ISceneManager>,
     sce_vm: SceVm,
@@ -743,6 +749,15 @@ impl AdventureDirectorProps {
             return None;
         }
         if self.update_combat_trial(delta_sec) {
+            self.map = Default::default();
+            return None;
+        }
+        // Consume the entire gesture including its closing release before
+        // HUD, jump, loot, movement or trigger handling sees it.
+        if self.map_input() {
+            if let Some(scene) = self.scene_manager.scene() {
+                scene.set_active(false);
+            }
             return None;
         }
         let was_loading = self.sce_vm.is_loading();
