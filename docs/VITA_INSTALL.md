@@ -14,7 +14,7 @@
 | `SHA256SUMS.txt` | 建议下载，留在电脑 | [VPK 校验文件](https://github.com/fwffwj-sudo/OpenPAL3-Vita/releases/download/beta-68/SHA256SUMS.txt)，只校验这个安装包 |
 | 《仙剑奇侠传三》PC 本传 | 首装或缺文件时 | 从自己的正版安装目录复制。项目使用[方块游戏版](https://store.cubejoy.com/html/en/store/goodsdetail/detail81.html)作对照 |
 | VitaShell | 已安装可跳过 | [作者发布页](https://github.com/TheOfficialFloW/VitaShell/releases/tag/v2.02)中的 `VitaShell.vpk`，用于传输和安装 |
-| `libshacccg.suprx` | 掌机需要，已有可用模块可跳过 | 缺少时可用 [ShaRKBR33D](https://github.com/Rinnegatamante/ShaRKBR33D/releases/tag/v.1.2) 的 `ShaRKBR33D.vpk`，见下节 |
+| `libshacccg.suprx` | 掌机需要，已有可用模块可跳过 | [查看文件（第三方）](https://github.com/AnimMouse/SceShaccCg/blob/f9511fc20ce905704f384b3a99a17c5e97f9a92c/libshacccg.suprx) · [来源、安装与校验](#图形模块的来源与安装) |
 | `PAL3_CUBE_1000039_SHA256.txt` | 可选，留在电脑 | [方块版 355 项资源校验清单](PAL3_CUBE_1000039_SHA256.txt)，用于判断文件是否与对照样本一致 |
 
 本项目的 VPK 仅包含 `eboot.bin` 和 `sce_sys/param.sfo`。请自行准备正版数据。**无需下载** GitHub 自动生成的 Source code、旧版 VPK、上游桌面版、`yaobow-assets.zip`、Windows OpenAL 安装器或开发工具链。无需另找音乐包、影片包、汉化包或字体包。
@@ -40,8 +40,43 @@ $actual -eq $expected
 
 1. PSV 须已支持运行自制程序，并能打开 VitaShell。原厂系统无法直接安装此 VPK。若已具备自制环境但没有 VitaShell，请通过现有的自制软件管理工具安装或恢复 VitaShell。
 2. 在 VitaShell 中确认当前游戏存储分区是 `ux0:`。五个数据目录共约 **1.81 GiB**。考虑 VPK、安装展开、缓存和存档，首次安装建议在 `ux0:` 留出 **3 GiB**。
-3. 用 VitaShell 检查 `ur0:/data/libshacccg.suprx` 或 `ur0:/data/external/libshacccg.suprx`。已有可用模块即可继续，不要覆盖它。注意这里是 **`ur0:`**，下文的游戏数据放在 **`ux0:`**。
-4. 如果两处都没有，可按[下文的传输步骤](#传输和安装)先把 `ShaRKBR33D.vpk` 放进 `ux0:/vpk/`。用 VitaShell 打开并安装，保持联网，从主界面启动 [ShaRKBR33D](https://github.com/Rinnegatamante/ShaRKBR33D)，按工具提示完成，再检查上述路径。这个工具只用于准备图形模块。工具报错时先核对网络和作者说明，不要向 `PAL3` 目录放入来历不明的系统文件。
+
+### 图形模块的来源与安装
+
+**[查看 libshacccg.suprx 文件](https://github.com/AnimMouse/SceShaccCg/blob/f9511fc20ce905704f384b3a99a17c5e97f9a92c/libshacccg.suprx)** · [vitaGL 依赖说明](https://github.com/Rinnegatamante/vitaGL#prerequisites) · [vitaGL 加载模块的位置](https://github.com/Rinnegatamante/vitaGL/blob/0346b5fb3c2dbaef4cc8ab55073a4bf8dbdd2c9c/source/gxm.c#L346-L350)
+
+`libshacccg.suprx` 是来自 **PlayStation Mobile（PSM）运行库**的着色器编译器模块。OpenPAL3 Vita 用 vitaGL 绘制场景和界面，运行时通过 [vitaShaRK](https://github.com/Rinnegatamante/vitaShaRK/blob/df24065e65098b2d1ac533760109ad4367573f28/source/vitashark.c#L33-L69) 加载该模块，把着色器代码编译成掌机 GPU 能执行的程序。[vitaGL 的安装前提](https://github.com/Rinnegatamante/vitaGL#prerequisites)列出了这一依赖并链接到 [PSM 提取指南](https://cimmerian.gitbook.io/vita-troubleshooting-guide/shader-compiler/extract-libshacccg.suprx)。vitaGL 仓库和本项目的 VPK 都不附带这个二进制文件。
+
+上方文件链接指向第三方仓库 **AnimMouse/SceShaccCg** 的固定版本。该文件与本项目早期测试目录中的样本逐字节一致。这个比对可以确认文件内容，无法追溯本地副本当初的下载渠道。
+
+**先检查掌机，再决定是否安装。** 用 VitaShell 依次查看下面两个位置。已有可用模块即可跳到[原版资源清单](#原版资源清单)，不必覆盖文件或同时放两份。
+
+| 检查顺序 | 路径 |
+| --- | --- |
+| 默认位置 | `ur0:/data/libshacccg.suprx` |
+| 默认位置加载失败后尝试 | `ur0:/data/external/libshacccg.suprx` |
+
+如果两处都没有，任选一种方式。
+
+- **自动安装**　按[传输步骤](#传输和安装)将 [ShaRKBR33D.vpk](https://github.com/Rinnegatamante/ShaRKBR33D/releases/tag/v.1.2) 放进 `ux0:/vpk/`。用 VitaShell 安装，保持联网，从主界面启动 ShaRKBR33D，按提示完成后复查模块路径。
+- **手动放置已有文件**　先关闭游戏。在电脑上核对文件，再用 USB 或 FTP 将 `libshacccg.suprx` 暂存到 `ux0:/data/`。用 VitaShell 选中文件，按 △ 选择复制，切到 `ur0:/data/` 后粘贴，确认完整路径与上表第一行一致。重新启动游戏即可。模块无需像 VPK 那样安装，也无需写入 `tai/config.txt`。
+
+**注意分区**　图形模块放在 `ur0:`，原版游戏数据放在 `ux0:/data/PAL3/`。不要把模块留在游戏资源文件夹里。
+
+### 核对图形模块
+
+在文件所在目录打开 PowerShell，运行以下命令。下面的大小和 SHA-256 仅用于核对上方链接对应的样本，不要求其他已正常工作的版本必须匹配。
+
+```powershell
+(Get-Item -LiteralPath '.\libshacccg.suprx').Length
+(Get-FileHash -LiteralPath '.\libshacccg.suprx' -Algorithm SHA256).Hash
+```
+
+对照样本为 **3,407,920 字节**，SHA-256 如下。
+
+```text
+188ADB8C34C3983D63244C32D981FD7B518A8DCFD200F5886233FFACE6B5FA40
+```
 
 ## 原版资源清单
 
@@ -192,7 +227,7 @@ Write-Output "与方块版样本一致 $ok / 355"
 | --- | --- |
 | 下载后只有源码，找不到安装包 | 展开 [Beta 68 的 Assets](https://github.com/fwffwj-sudo/OpenPAL3-Vita/releases/tag/beta-68)，选后缀为 `.vpk` 的文件 |
 | VitaShell 安装失败 | 检查 `ux0:` 空间、VPK 大小和 SHA-256，确认传输结束、文件未被浏览器改为 ZIP |
-| 打开后黑屏或退回桌面 | 先保存日志，核对 `ur0:` 图形模块和 `ux0:` 目录，查看最后一条加载记录。首次加载需等待，跳过 LOGO 属正常行为 |
+| 打开后黑屏或退回桌面 | 先保存日志，核对 [`ur0:` 图形模块](#图形模块的来源与安装)和 `ux0:` 目录，查看最后一条加载记录。首次加载需等待，跳过 LOGO 属正常行为 |
 | 标题可见，开场或换图失败 | 核对 `basedata/basedata.cpk`、`scene/Q01.cpk` 及整套场景包。检查是否多套了一层文件夹、混用外传或改版数据 |
 | 没有音乐、音效或影片 | 检查系统页音量和掌机音量，再分别检查 `music/music.cpk`、`snd/*.wav`、`movie` 下两个 CPK。挂载数量不包含 WAV |
 | 快捷键没反应或点选位置不对 | 先松开 ○ 和触屏，再按 SELECT 退出光标。VitaShell 和游戏内的确认键可能不同 |

@@ -10,7 +10,7 @@
 | --- | --- |
 | 游戏程序 | [下载 Beta 68 VPK](https://github.com/fwffwj-sudo/OpenPAL3-Vita/releases/download/beta-68/OpenPAL3-Vita-beta-68.vpk) · [SHA256SUMS.txt](https://github.com/fwffwj-sudo/OpenPAL3-Vita/releases/download/beta-68/SHA256SUMS.txt) · [发布说明](https://github.com/fwffwj-sudo/OpenPAL3-Vita/releases/tag/beta-68) |
 | 游戏数据 | 自备正版 [方块游戏 PC 版《仙剑奇侠传三》](https://store.cubejoy.com/html/en/store/goodsdetail/detail81.html) 本传。对照样本为 `1000039`，其他发行版未验证。[逐文件核对](docs/VITA_INSTALL.md#核对游戏文件) |
-| 掌机环境 | 已能运行自制程序的 PSV、[VitaShell](https://github.com/TheOfficialFloW/VitaShell/releases/tag/v2.02) 和 `libshacccg.suprx`。[检查模块及缺少时的安装方法](docs/VITA_INSTALL.md#检查掌机环境) |
+| 掌机环境 | 已能运行自制程序的 PSV、[VitaShell](https://github.com/TheOfficialFloW/VitaShell/releases/tag/v2.02) 和 [`libshacccg.suprx`（第三方文件页）](https://github.com/AnimMouse/SceShaccCg/blob/f9511fc20ce905704f384b3a99a17c5e97f9a92c/libshacccg.suprx)。[模块来源与安装](docs/VITA_INSTALL.md#图形模块的来源与安装) |
 
 1. 旧 Beta 用户先备份 `ux0:/data/yaobow-beta/OpenPAL3/Save/`。首次安装建议在 `ux0:` 预留 3 GiB。
 2. 从 PC 安装目录把 **`basedata`、`scene`、`music`、`movie`、`snd` 五个文件夹整份复制**到 `ux0:/data/PAL3/`。确认能直接看到 `ux0:/data/PAL3/basedata/basedata.cpk`。保留原目录和 WAV 文件，无需解包。
