@@ -251,6 +251,42 @@ impl StoryBattleTrial {
         std::mem::take(&mut self.return_to_title)
     }
 
+    /// Issue only ordinary player commands in the desktop script route.
+    #[cfg(all(test, target_os = "windows"))]
+    pub(crate) fn play_story_frame(&mut self, defend_after_swap: bool, swapped: &mut bool) -> bool {
+        assert!(self.blocked.is_none(), "{:?}", self.blocked);
+        assert!(!self.game_over);
+        let Some(active) = self.active.as_mut() else {
+            return false;
+        };
+        let battle = active.host.commands().battle();
+        *swapped |= battle.actor(10).is_some_and(|a| a.role_id == Some(739));
+        if active.result.is_some() {
+            return active.result_panel.interactive();
+        }
+        if active.host.entry_finished() {
+            // ActiveTrial owns model updates and parks its scene between ticks.
+            // Use the same active window as draw_trial_ui for this input only.
+            let scene = active.host.arena().scene.clone();
+            let was_active = scene.is_active();
+            scene.set_active(true);
+            for slot in 0..5 {
+                if !active.host.select_source(slot) {
+                    continue;
+                }
+                if *swapped && defend_after_swap {
+                    assert!(active.host.select_defend());
+                    break;
+                }
+                if (5..ACTOR_SLOTS).any(|i| active.host.select_attack_target(i)) {
+                    break;
+                }
+            }
+            scene.set_active(was_active);
+        }
+        false
+    }
+
     pub(crate) fn take_encounter_rejection(&mut self) -> bool {
         std::mem::take(&mut self.encounter_rejected)
     }

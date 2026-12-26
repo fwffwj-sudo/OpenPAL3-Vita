@@ -1,0 +1,246 @@
+//! Real SCE branches and combat scenes. Only field traversal and staging are omitted.
+use super::*;
+use crate::openpal3::states::stats::Attributes;
+
+#[test]
+#[ignore = "requires original PAL3_ASSET_PATH, Windows scene and UI backends"]
+fn shipped_sword_to_ending() {
+    with_scene_assets(|assets, ui| {
+        for (pick, win, ending) in [
+            (Key::Num1, true, "END5"),
+            (Key::Num2, false, "END2"),
+            (Key::Num1, false, "END1"),
+        ] {
+            sword_route(assets, ui, pick, win, ending);
+        }
+    });
+}
+
+fn sword_route(assets: &Rc<AssetManager>, ui: &Rc<UiManager>, pick: Key, win: bool, ending: &str) {
+    let data = assets.stats_data();
+    let slot_dir = TestSlot::new();
+    let mut save = PersistentState::new(slot_dir.app().into());
+    save.set_global(i16::MIN, 140900);
+    for slot in 0..=4 {
+        save.party_mut().set_in_team(slot, slot != 4);
+        let level = save.stats().character(slot).unwrap().level();
+        for _ in level..99 {
+            assert!(save.advance_level(slot, &data));
+        }
+        assert!(save.stats_mut().add_base_attributes(
+            slot,
+            Attributes {
+                hp: if win { 18000 } else { 8000 },
+                attack: 5000,
+                ..Default::default()
+            },
+            &data
+        ));
+    }
+    assert!(save.add_item(6603, 1, &data));
+    save.stats_mut().fill_all_resources(&data);
+    let persistent = Rc::new(RefCell::new(save));
+    let audio = Rc::new(MatchingAudio {
+        wav: Arc::new(vec![]),
+        plays: Arc::default(),
+    });
+    let mut state = GlobalState::new(assets.clone(), audio.clone(), persistent.clone());
+    state.story_battle_mut().enable_trial();
+    let manager: ComRc<ISceneManager> = ComRc::from_object(DefaultSceneManager::new());
+    let input = Rc::new(RefCell::new(SyntheticInputBridge::new(Rc::new(
+        RefCell::new(IdleInput),
+    ))));
+    let mut vm = SceVm::new(
+        audio,
+        input.clone(),
+        ui.clone(),
+        manager.clone(),
+        assets.load_sce("m24"),
+        "m24".into(),
+        assets.clone(),
+        state,
+        None,
+        ComRc::from_object(Dialog),
+        ComRc::from_object(Hud),
+    );
+    vm.state_mut().set_fast_forward(true);
+    let movies = Rc::new(RefCell::new(Vec::new()));
+    let seen = movies.clone();
+    let keys = input.clone();
+    vm.state_mut().context_mut().command_filter = Some(Box::new(move |op, cmd| {
+        match op {
+            65 => {
+                keys.borrow().tap(pick);
+                true
+            }
+            66 => {
+                // Number keys also save on the field. Release before control returns.
+                keys.borrow().end_frame();
+                true
+            }
+            115 => {
+                seen.borrow_mut()
+                    .push(cmd.debug().split('"').nth(1).unwrap().to_owned());
+                true
+            }
+            // Camera, field actors, dialogue staging, same-map reloads, audio and FX.
+            20..=29
+            | 32
+            | 34..=37
+            | 42
+            | 62
+            | 63
+            | 67..=72
+            | 79
+            | 85
+            | 86
+            | 88
+            | 89
+            | 116
+            | 118
+            | 133..=135
+            | 142..=144
+            | 148
+            | 155
+            | 201
+            | 203
+            | 207
+            | 209
+            | 210
+            | 221
+            | 250 => false,
+            _ => true,
+        }
+    }));
+    let director = AdventureDirector {
+        props: RefCell::new(AdventureDirectorProps {
+            input_engine: input.clone(),
+            scene_manager: manager.clone(),
+            sce_vm: vm,
+            ui: ui.clone(),
+            combat_trial: StoryBattleTrial::default(),
+            encounter_rng: CombatRng::new(6),
+            field_jump: None,
+            camera_rotation: 0.,
+            layer_switch_triggered: false,
+            hazard_cooldown: 0.,
+            pending_load: None,
+            agent_bridge: None,
+        }),
+    };
+    let mut fights = 0;
+    let mut swapped = false;
+    let mut title = false;
+    let mut balance = persistent.borrow().money();
+    let dt = 1. / 30.;
+    for (scene, area, proc_id, plot) in [
+        ("m24", "6", 1004, 150100),
+        ("q08", "q08p", 1012, 150200),
+        ("q08", "q08p", 1013, 150900),
+        ("m25", "1", 1001, 151100),
+        ("m25", "3", 1004, 151100),
+    ] {
+        eprintln!("{ending} entering {scene}/{area} proc {proc_id}");
+        assert!(!title);
+        if proc_id != 1013 {
+            persistent
+                .borrow_mut()
+                .set_scene_name(scene.into(), area.into());
+            let mut props = director.props_mut();
+            props.create_scene(false);
+            props.restore_scene();
+            props
+                .sce_vm
+                .state_mut()
+                .context_mut()
+                .set_sce(Rc::new(assets.load_sce(scene)), scene.into());
+        }
+        director
+            .sce_vm_mut()
+            .global_state_mut()
+            .set_adv_input_enabled(false);
+        director.sce_vm_mut().call_proc(proc_id);
+        for frame in 0..16000 {
+            let fighting = director.is_in_combat();
+            if director
+                .props_mut()
+                .combat_trial
+                .play_story_frame(!win, &mut swapped)
+            {
+                input.borrow().tap(Key::GamePadSouth);
+            }
+            ui.update(dt, |_| {
+                // Keep fast-forward for field staging. Run the normal director
+                // tick, including the zero-delta pickup of a new SCE request.
+                assert!(director.props_mut().do_update(dt).is_none());
+                manager.update(dt);
+            });
+            input.borrow().end_frame();
+            let vm = director.sce_vm();
+            let lifecycle = vm.global_state().story_battle();
+            if !fighting && lifecycle.suspended() {
+                let req = lifecycle.current().unwrap();
+                let ids = req.enemies.map(|v| v.unwrap_or_default());
+                eprintln!("battle {ids:?} at {frame}, money {balance}");
+                assert_eq!(
+                    ids,
+                    [
+                        [0, 0, 0, 0, 0, 721],
+                        [734, 735, 736, 733, 0, 0],
+                        [0, 0, 0, 0, 0, 737],
+                        [0, 0, 0, 0, 0, 738]
+                    ][fights]
+                );
+                assert_eq!(req.settings.game_over_enabled, fights != 3);
+                assert_eq!(persistent.borrow().money(), balance);
+            }
+            if fighting && !lifecycle.suspended() {
+                let won = fights < 3 || win;
+                assert_eq!(
+                    lifecycle.script_result(),
+                    Some(won),
+                    "frame {frame}, swapped {swapped}"
+                );
+                assert!(manager.scene().unwrap().is_active());
+                let money = persistent.borrow().money();
+                eprintln!("returned {won} at {frame} money delta {}", money - balance);
+                assert_eq!(swapped, fights == 3);
+                assert_eq!(
+                    money - balance,
+                    [5000, 21600, 6000, if win { 9999 } else { 0 }][fights]
+                );
+                balance = money;
+                fights += 1;
+            }
+            title = vm.state().take_menu_exit();
+            if title || !vm.is_busy() {
+                break;
+            }
+        }
+        let vm = director.sce_vm();
+        assert!(title || !vm.is_busy(), "{:?}", vm.script_progress());
+        let p = persistent.borrow();
+        assert_eq!(p.get_global(i16::MIN), Some(plot));
+        let chosen = if pick == Key::Num1 { 1 } else { 2 };
+        assert_eq!(p.favor(chosen), 10);
+        assert_eq!(p.get_global(i16::MIN + 3 - chosen as i16), Some(-1));
+        assert!(!p.party().contains(3 - chosen));
+        let expected = match plot {
+            150100 => vec![0, chosen, 3],
+            150200 => vec![0, chosen, 3, 4],
+            _ => vec![0],
+        };
+        assert_eq!(p.party().members().collect::<Vec<_>>(), expected);
+        assert_eq!(p.money(), balance);
+    }
+    let vm = director.sce_vm();
+    assert!(title && !vm.state().take_menu_exit());
+    assert!(!vm.global_state().adv_input_enabled());
+    assert_eq!(fights, 4);
+    eprintln!("movies {:?}", movies.borrow());
+    assert!(
+        movies
+            .borrow()
+            .ends_with(&[ending.to_owned(), "END".to_owned()])
+    );
+}

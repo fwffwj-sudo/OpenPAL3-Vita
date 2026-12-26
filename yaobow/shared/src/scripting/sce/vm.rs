@@ -1544,6 +1544,9 @@ pub struct SceExecutionContext {
     sce_name: String,
     proc_stack: Vec<SceProcContext>,
     options: Option<SceExecutionOptions>,
+    // Desktop story tests decode every instruction but can omit field presentation.
+    #[cfg(test)]
+    pub(crate) command_filter: Option<Box<dyn FnMut(u16, &dyn SceCommand) -> bool>>,
 }
 
 impl SceExecutionContext {
@@ -1553,6 +1556,8 @@ impl SceExecutionContext {
             sce_name,
             proc_stack: vec![],
             options,
+            #[cfg(test)]
+            command_filter: None,
         }
     }
 
@@ -1657,7 +1662,19 @@ impl SceExecutionContext {
             }
         }
 
-        self.proc_stack.last_mut().and_then(|p| p.next_for_execution())
+        let p = self.proc_stack.last_mut()?;
+        #[cfg(test)]
+        if let Some(filter) = self.command_filter.as_mut() {
+            let start = p.program_counter;
+            let command = p.next_for_execution()?;
+            let code = &p.sce.procs[&p.proc_id].inst;
+            let opcode = u16::from_le_bytes([code[start], code[start + 1]]);
+            if !filter(opcode, command.as_ref()) {
+                return Some(Box::new(SceCommandIdle::new(0.)));
+            }
+            return Some(command);
+        }
+        p.next_for_execution()
     }
 
     fn proc_begin(&self, proc_id: u32, global_state: &mut GlobalState) {
