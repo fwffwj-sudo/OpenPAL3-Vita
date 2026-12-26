@@ -64,6 +64,7 @@ pub struct BattleUi {
     selection: Selection,
     pending: Option<BattleUiCommand>,
     prompted_source: Option<usize>,
+    wheel_press: Option<usize>,
     wheel_focus: usize,
     submenu: crate::openpal3::pad_focus::PadFocus<usize>,
     focused_target: Option<usize>,
@@ -116,6 +117,8 @@ impl BattleUi {
 
     pub fn cancel(&mut self) {
         self.target_press = None;
+        self.wheel_press = None;
+        self.focused_target = None;
         self.source = None;
         self.selection = Selection::Command;
         self.pending = None;
@@ -356,6 +359,7 @@ impl BattleUi {
         let page = art
             .as_deref()
             .and_then(|a| native::Page::new(a, ui, self.selection));
+        let _border = page.map(|_|ui.push_style_var(imgui::StyleVar::WindowBorderSize(0.)));
         let window = ui
             .window("PAL3 battle commands")
             .title_bar(false)
@@ -982,6 +986,82 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "local PAL3_ASSET_PATH"]
+    fn shipped_reference_wheel_and_hud_match_viewport_edges() {
+        use crate::openpal3::ui_art::fixture;
+        let assets = fixture::shipped();
+        let mut ctx = imgui::Context::create();
+        ctx.set_ini_filename(None);
+        let font = ctx.fonts().build_rgba32_texture();
+        let font = image::RgbaImage::from_raw(font.width, font.height, font.data.to_vec()).unwrap();
+        let mut actors = std::array::from_fn(|_| None);
+        let player = PhysicalActor::new(
+            20,
+            Attributes {
+                hp: 112,
+                mp: 41,
+                speed: 3,
+                attack: 350,
+                ..Default::default()
+            },
+            Resources {
+                hp: 112,
+                qi: 26,
+                mp: 41,
+            },
+        );
+        actors[5] = Some(player.clone());
+        actors[5].as_mut().unwrap().role_id = Some(7301);
+        actors[0] = Some(player);
+        let commands = BattleCommands::new(BattleState::new(actors, Opening::PartyReady, 1, 0));
+        let names = std::array::from_fn(|slot| format!("actor-{slot}"));
+        for ([w, h], center) in [([1280., 768.], [213., 572.]), ([960., 544.], [156., 405.])] {
+            ctx.io_mut().display_size = [w, h];
+            let mut panel = BattleUi {
+                assets: Some(assets.clone()),
+                ..Default::default()
+            };
+            for (i, (pos, down)) in [([0., 0.], false), (center, true), (center, false)]
+                .into_iter()
+                .enumerate()
+            {
+                ctx.io_mut().mouse_pos = pos;
+                ctx.io_mut().mouse_down[0] = down;
+                panel.draw_with_actor_idle(
+                    ctx.frame(),
+                    &commands,
+                    &names,
+                    [true; ACTOR_SLOTS],
+                    &[None; ACTOR_SLOTS],
+                    true,
+                    true,
+                    true,
+                    false,
+                    true,
+                    &Default::default(),
+                );
+                let data = ctx.render();
+                if i == 0 {
+                    fixture::capture("battle", data, &font);
+                    let scale = (w / 1280.).min(h / 768.);
+                    for [x, y] in [
+                        [w * 0.1, h - 99. * scale],
+                        [w * 0.1 + 9. * scale, h - 272. * scale],
+                        [w * 0.9 - 316. * scale, 14. * scale],
+                    ] {
+                        assert!(
+                            data.draw_lists()
+                                .flat_map(|l| l.vtx_buffer())
+                                .any(|v| (v.pos[0] - x).abs() < 0.1 && (v.pos[1] - y).abs() < 0.1)
+                        );
+                    }
+                }
+            }
+            assert!(panel.selection == Selection::AttackTarget);
+        }
+    }
+
+    #[test]
     #[ignore = "requires local PAL3_ASSET_PATH"]
     fn shipped_wheel_uses_cropped_tiles_and_queues_only_valid_targets() {
         let assets = crate::openpal3::ui_art::fixture::shipped();
@@ -997,7 +1077,7 @@ mod tests {
         let names = std::array::from_fn(|slot| format!("actor-{slot}"));
         let mut frame = |x: f32, y: f32, held| {
             let io = context.io_mut();
-            io.mouse_pos = [480. + (x - 400.) * 544. / 600., y * 544. / 600.];
+            io.mouse_pos = [x,y];
             io.mouse_down[0] = held;
             panel.draw_with_actor_idle(
                 context.frame(),
@@ -1023,10 +1103,10 @@ mod tests {
             panel.selection
         };
         frame(0., 0., false);
-        frame(707., 553., true);
-        assert!(frame(707., 553., false) == Selection::Command);
-        frame(707., 497., true);
-        assert!(frame(707., 497., false) == Selection::AttackTarget);
+        frame(181., 431., true);
+        assert!(frame(181., 431., false) == Selection::Command);
+        frame(156., 406., true);
+        assert!(frame(156., 406., false) == Selection::AttackTarget);
         assert!(!panel.choose_target(&commands, 0));
         assert!(panel.choose_target(&commands, 5));
         assert_eq!(
@@ -1075,13 +1155,13 @@ mod tests {
             }
             movement
         };
-        click([707., 443.], &mut panel);
+        click([111., 456.], &mut panel);
         assert!(matches!(panel.selection, Selection::Tactics(_)));
         click([664., 313.], &mut panel);
         assert!(matches!(panel.selection,Selection::Tactics(m) if m.draft().automatic));
         click([640., 437.], &mut panel);
         assert!(panel.selection == Selection::Command && panel.pending.is_none());
-        click([761., 497.], &mut panel);
+        click([111., 499.], &mut panel);
         assert!(matches!(
             panel.selection,
             Selection::Formation { held: None, .. }
@@ -1094,7 +1174,7 @@ mod tests {
         assert_eq!(click([696., 264.], &mut panel), Some((0, 0, 1)));
         click([561., 436.], &mut panel);
         assert!(panel.selection == Selection::Command);
-        click([652., 497.], &mut panel);
+        click([155., 456.], &mut panel);
         assert!(matches!(panel.selection, Selection::Protection { .. }));
         click([626., 325.], &mut panel);
         assert!(matches!(

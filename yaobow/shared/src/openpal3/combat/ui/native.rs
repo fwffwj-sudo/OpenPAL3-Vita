@@ -10,19 +10,50 @@ pub(in crate::openpal3::combat) fn tile(a: &AssetManager, name: &str) -> Option<
     a.ui_art()?.loose(a, &format!("combat/{name}"))
 }
 
-// Centers are relative to the 151x153 opaque part of control/back.
+// The reference viewport is 1280 by 768. Use its pixel pitch, but anchor
+// directly to the screen edges so wider framebuffers do not shift the HUD.
+fn hud_canvas(ui: &Ui) -> Canvas {
+    let [w, h] = ui.io().display_size;
+    let scale = (w / 1280.).min(h / 768.).max(0.001);
+    Canvas {
+        origin: [w * 0.10, h - 99. * scale],
+        scale,
+    }
+}
+
+const STRIDE: f32 = 212.;
 const BUTTONS: [(&str, &str, f32, f32); 10] = [
-    ("attack", "攻击", 76., 76.),
-    ("magic", "仙术", 38., 38.),
-    ("skill", "特技", 114., 38.),
-    ("item", "道具", 38., 114.),
-    ("defence", "防御", 114., 114.),
-    ("flee", "逃跑", 76., 132.),
-    ("ai", "战术", 76., 22.),
-    ("lineup", "换阵", 130., 76.),
-    ("protect", "援护", 21., 76.),
-    ("mj", "魔剑技", -49., 76.),
+    ("attack", "击", 76., 76.),
+    ("magic", "术", 21., 76.),
+    ("skill", "技", 76., 21.),
+    ("item", "物", 76., 132.),
+    ("defence", "防", 131., 76.),
+    ("flee", "逃", 111., 111.),
+    ("ai", "AI", 41., 41.),
+    ("lineup", "阵", 41., 111.),
+    ("protect", "援", 111., 41.),
+    ("mj", "魔剑技", 205., 76.),
 ];
+
+fn digits(ui: &Ui, a: &AssetManager, c: Canvas, center: f32, y: f32, value: i32, tint: [f32; 4]) {
+    let text = value.max(0).to_string();
+    let x = center - text.len() as f32 * 6.;
+    let draw = ui.get_background_draw_list();
+    let Some(font) = a.ui_art().and_then(|art| art.loose(a, "gbdata/number")) else {
+        draw.add_text(c.pos(x, y), tint, text);
+        return;
+    };
+    for (i, d) in text.bytes().enumerate() {
+        let d = d - b'0';
+        let (u, v) = ((d % 4) as f32 / 4., (d / 4) as f32 / 3.);
+        let l = x + 12. * i as f32;
+        draw.add_image(font.id, c.pos(l, y), c.pos(l + 12., y + 15.6))
+            .uv_min([u, v])
+            .uv_max([u + 0.25, v + 1. / 3.])
+            .col(tint)
+            .build();
+    }
+}
 
 impl BattleUi {
     pub(super) fn native_hud(
@@ -41,70 +72,73 @@ impl BattleUi {
         let Some(bar) = tile(a, "state/progbar") else {
             return false;
         };
-        let c = Canvas::new(ui);
+        let c = hud_canvas(ui);
         let battle = commands.battle();
         let mut col = 0;
         for (slot, name) in ROLES.iter().enumerate() {
             let Some(actor) = battle.actor(slot) else {
                 continue;
             };
-            let x = 6. + col as f32 * 145.;
+            let x = col as f32 * STRIDE;
             col += 1;
-            let panel = if slot == 0 {
-                "state/statepanel0"
-            } else {
-                "state/statepanel"
-            };
-            let Some(panel) = tile(a, panel) else {
+            let first = slot == 0;
+            let Some(panel) = tile(
+                a,
+                if first {
+                    "state/statepanel0"
+                } else {
+                    "state/statepanel"
+                },
+            ) else {
                 return false;
             };
-            c.paint(ui, panel, x, 495.);
+            let dx = if first { 0. } else { -13. };
+            let base = x + dx;
+            c.paint(ui, panel, x, 0.);
             if let Some(face) = tile(a, &format!("state/{name}")) {
-                c.paint(ui, face, x + 3., 500.);
+                c.paint(ui, face, base + 41., 6.);
             }
             if let Some(label) = tile(a, &format!("state/{name}name")) {
-                c.paint(ui, label, x + 108., 496.);
+                c.paint(ui, label, base + 37., 30.);
+            }
+            if first {
+                if let Some(sword) = tile(a, "state/swordbar") {
+                    c.paint(ui, sword, x + 17., 10.);
+                }
+                if let Some(charge) = actor.magic_sword_charge
+                    && charge.charge > 0.
+                    && let Some(fill) = tile(a, "state/sword")
+                {
+                    let skip = fill.size[1] * (1. - (charge.charge / 200.).clamp(0., 1.));
+                    c.paint(
+                        ui,
+                        fill.crop(0., skip, fill.size[0], fill.size[1] - skip),
+                        x + 21.,
+                        14. + skip,
+                    );
+                }
             }
             let now = actor.vitals.current;
             let max = actor.vitals.maximum;
-            for (i, (kind, value, limit)) in [
-                ("hp", now.hp, max.hp),
-                ("gp", now.qi, max.qi),
-                ("mp", now.mp, max.mp),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let y = 532. + i as f32 * 20.;
-                c.paint(ui, bar, x + 52., y);
-                if let Some(fill) = tile(a, &format!("state/progbar_{kind}")) {
-                    if value > 0 {
-                        c.paint(
-                            ui,
-                            fill.fraction(value as f32 / limit.max(1) as f32),
-                            x + 54.,
-                            y + 2.,
-                        );
-                    }
+            for (kind, value, limit, offset, y, color) in [
+                ("hp", now.hp, max.hp, 119., 19., [1., 0.76, 0.59, 1.]),
+                ("gp", now.qi, max.qi, 128., 45., [0.60, 0.88, 1., 1.]),
+                ("mp", now.mp, max.mp, 121., 73., [0.84, 0.66, 1., 1.]),
+            ] {
+                let l = base + offset;
+                c.paint(ui, bar, l, y);
+                if value > 0
+                    && let Some(fill) = tile(a, &format!("state/progbar_{kind}"))
+                {
+                    c.paint(
+                        ui,
+                        fill.fraction(value as f32 / limit.max(1) as f32),
+                        l + 2.,
+                        y + 2.,
+                    );
                 }
-                ui.get_background_draw_list().add_text(
-                    c.pos(x + 60., y - 4.),
-                    [1., 1., 0.93, 1.],
-                    value.to_string(),
-                );
+                digits(ui, a, c, l + 40., y - 10., value, color);
             }
-            let ready = !resolving && idle[slot] && next == Some(slot);
-            let status = if !actor.vitals.enabled {
-                "倒下"
-            } else if let Some(label) = actor.control_label() {
-                label
-            } else if battle.tactics[slot].automatic {
-                "自动"
-            } else if ready {
-                "可行动"
-            } else {
-                ""
-            };
             if let Some(key) = match actor.control_label() {
                 Some("定") => Some("stable"),
                 Some("封") => Some("bound"),
@@ -115,27 +149,27 @@ impl BattleUi {
                 _ => None,
             } && let Some(icon) = tile(a, &format!("state/specstate/{key}"))
             {
-                c.paint(ui, icon, x + 7., 476.);
+                c.paint(ui, icon, x + 7., 0.);
             }
-            ui.get_background_draw_list().add_text(
-                c.pos(x + 30., 476.),
-                [1., 0.91, 0.51, 1.],
-                status,
-            );
-            if c.hit(ui, x, 495., 135., 99.) {
-                ui.tooltip_text(format!(
-                    "{}  精 {}/{}  气 {}/{}  神 {}/{}",
-                    names[slot], now.hp, max.hp, now.qi, max.qi, now.mp, max.mp
-                ));
-                if ready
-                    && ui.is_mouse_clicked(imgui::MouseButton::Left)
-                    && !ui.io().want_capture_mouse
-                {
-                    self.select_source(commands, slot);
-                }
+            if self.source.is_none()
+                && !resolving
+                && idle[slot]
+                && next == Some(slot)
+                && c.hit(ui, x, 0., 207., 99.)
+                && ui.is_mouse_clicked(imgui::MouseButton::Left)
+                && !ui.io().want_capture_mouse
+            {
+                self.select_source(commands, slot);
             }
         }
-        c.paint(ui, track, 244., 24.);
+        let c = Canvas {
+            origin: [
+                ui.io().display_size[0] * 0.9 - 316. * c.scale,
+                14. * c.scale,
+            ],
+            ..c
+        };
+        c.paint(ui, track, 0., 0.);
         let data = a.stats_data();
         for slot in (0..ACTOR_SLOTS).filter(|s| Some(*s) != next).chain(next) {
             let Some(actor) = battle.actor(slot) else {
@@ -153,23 +187,17 @@ impl BattleUi {
                     .and_then(|id| data.combat_role(id))
                     .map(|def| def.model.as_str())
             });
-            let x = 264. + 272. * meter_fraction(meter);
-            let y = if slot < 5 { 21. } else { 50. };
-            if let Some(icon) = model.and_then(|m| tile(a, &format!("attacksequen/{m}"))) {
-                c.paint(ui, icon, x - icon.size[0] / 2., y - icon.size[1] / 2.);
+            // Ready marker is at 208px, where the original track turns purple.
+            let phase = meter_fraction(meter);
+            let x = if phase < 0.5 {
+                10. + phase * 396.
             } else {
-                ui.get_background_draw_list().add_text(
-                    c.pos(x - 10., y - 9.),
-                    [1., 0.84, 0.5, 1.],
-                    &names[slot],
-                );
-            }
-            if meter.held() {
-                ui.get_background_draw_list()
-                    .add_circle(c.pos(x, y), 16. * c.scale, [1., 1., 1., 0.9])
-                    .build();
-            }
-            if c.hit(ui, x - 14., y - 14., 28., 28.) {
+                208. + (phase - 0.5) * 176.
+            };
+            let y = if slot < 5 { 9. } else { 36. };
+            if let Some(icon) = model.and_then(|m| tile(a, &format!("attacksequen/{m}"))) {
+                c.paint(ui, icon, x - icon.size[0] * 0.5, y - icon.size[1] * 0.5);
+            } else if c.hit(ui, x - 12., y - 12., 24., 24.) {
                 ui.tooltip_text(&names[slot]);
             }
         }
@@ -210,8 +238,11 @@ impl BattleUi {
             protect,
             charge.is_some_and(|s| s.can_release()),
         ];
-        let c = Canvas::new(ui);
-        let (x, y) = (631., 421.);
+        let c = hud_canvas(ui);
+        let col = (0..source)
+            .filter(|&s| commands.battle().actor(s).is_some())
+            .count();
+        let (x, y) = (9. + STRIDE * col as f32, -173.);
         c.paint(ui, back, x, y);
         // The atlas and gamepad use the same admission checks. If a command
         // just became unavailable, don't redirect a confirm to its neighbour.
@@ -219,18 +250,19 @@ impl BattleUi {
         if !valid || pad.target_step != 0 {
             let step = if pad.target_step < 0 { -1 } else { 1 };
             for _ in 0..enabled.len() {
-                self.wheel_focus = (self.wheel_focus as i32 + step)
-                    .rem_euclid(enabled.len() as i32) as usize;
+                self.wheel_focus =
+                    (self.wheel_focus as i32 + step).rem_euclid(enabled.len() as i32) as usize;
                 if enabled[self.wheel_focus] {
                     break;
                 }
             }
         }
         let mut selected = None;
-        let mut hovered = false;
+        let mut hovered = None;
+        let _border = ui.push_style_var(imgui::StyleVar::WindowBorderSize(0.));
         ui.window("##pal3-command-wheel")
-            .position(c.pos(535., 412.), Condition::Always)
-            .size([264. * c.scale, 188. * c.scale], Condition::Always)
+            .position(c.pos(x - 5., y - 5.), Condition::Always)
+            .size([255. * c.scale, 163. * c.scale], Condition::Always)
             .no_decoration()
             .movable(false)
             .bg_alpha(0.)
@@ -244,10 +276,22 @@ impl BattleUi {
                     let base = tile(a, &format!("control/{key}0"));
                     let [w, h] = base.map_or([39., 39.], |b| b.size);
                     let (l, t) = (x + dx - w / 2., y + dy - h / 2.);
-                    let over = c.hit(ui, l, t, w, h);
-                    hovered |= over;
+                    let pos = c.pos(l, t);
+                    let [mx, my] = ui.io().mouse_pos;
+                    let over = c.hit(ui, l, t, w, h)
+                        && a.ui_art().is_some_and(|art| {
+                            art.hit(
+                                &format!("combat/control/{key}0"),
+                                (mx - pos[0]) / c.scale,
+                                (my - pos[1]) / c.scale,
+                            )
+                        });
+                    if over {
+                        hovered = Some(i);
+                    }
                     let focused = (cfg!(vita) || self.wheel_focus != 0)
-                        && !ui.io().mouse_draw_cursor && self.wheel_focus == i;
+                        && !ui.io().mouse_draw_cursor
+                        && self.wheel_focus == i;
                     let active = enabled[i] && self.pending.is_none();
                     let frame = if !active {
                         if i == 9 { 2 } else { 3 }
@@ -258,41 +302,21 @@ impl BattleUi {
                     } else {
                         1
                     };
-                    let pos = c.pos(l, t);
-                    ui.set_cursor_screen_pos(pos);
-                    let _disabled = ui.begin_disabled(!active);
-                    if ui.invisible_button(format!("##cmd-{key}"), [w * c.scale, h * c.scale])
-                        && active
-                    {
-                        selected = Some(i);
-                    }
                     if let Some(image) = tile(a, &format!("control/{key}{frame}")).or(base) {
                         image.paint(&ui.get_window_draw_list(), pos, [w * c.scale, h * c.scale]);
                     } else {
                         ui.get_window_draw_list()
                             .add_text(pos, [1., 1., 1., 1.], label);
                     }
-                    if over {
-                        let tip = if i == 9 {
-                            format!("魔剑技 {:.0}/200", charge.unwrap().charge)
-                        } else {
-                            label.to_owned()
-                        };
-                        ui.tooltip_text(if active {
-                            tip
-                        } else {
-                            format!("{tip}  不可用")
-                        });
-                    }
                 }
-                if !hovered && !ui.io().mouse_draw_cursor && cfg!(vita) {
-                    ui.get_window_draw_list().add_text(
-                        c.pos(553., 527.), [1., 0.95, 0.75, 1.], BUTTONS[self.wheel_focus].1,
-                    );
+                if ui.is_mouse_clicked(imgui::MouseButton::Left) {
+                    self.wheel_press = hovered.filter(|&i| enabled[i] && ui.is_window_hovered());
                 }
-                ui.set_cursor_screen_pos(c.pos(553., 558.));
-                if ui.small_button("取消") {
-                    self.cancel();
+                if ui.is_mouse_released(imgui::MouseButton::Left) {
+                    selected = self
+                        .wheel_press
+                        .take()
+                        .filter(|&i| enabled[i] && hovered == Some(i) && ui.is_window_hovered());
                 }
             });
         if selected.is_none() && self.source == Some(source) && self.pending.is_none() {

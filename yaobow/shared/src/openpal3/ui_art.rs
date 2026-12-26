@@ -13,6 +13,7 @@ use std::{cell::RefCell, collections::HashMap, rc::Rc};
 pub(crate) struct Art {
     pub cache: Rc<RefCell<ImguiTextureCache>>,
     atlas: ComRc<IPal3UiAtlas>,
+    masks: RefCell<HashMap<String, (usize, Vec<bool>)>>,
     loose: RefCell<HashMap<String, Option<ComRc<ISprite>>>>,
 }
 
@@ -26,6 +27,7 @@ impl AssetManager {
             self.art.replace(Some(Rc::new(Art {
                 cache,
                 atlas,
+                masks: Default::default(),
                 loose: Default::default(),
             })));
         }
@@ -53,18 +55,45 @@ impl Art {
         })
     }
 
+    pub fn hit(&self, name: &str, x: f32, y: f32) -> bool {
+        let masks = self.masks.borrow();
+        let Some((w, mask)) = masks.get(name) else {
+            return true;
+        };
+        let (x, y) = (x as usize, y as usize);
+        x < *w && mask.get(y * w + x).copied().unwrap_or(false)
+    }
+
     // Loose controls use power-of-two backing images with different amounts
     // of transparent padding. Only the visible rectangle is a click target.
     pub fn loose(&self, assets: &AssetManager, name: &str) -> Option<Tile> {
         if !self.loose.borrow().contains_key(name) {
             let uploader = SpriteUploader::new(&*self.cache.try_borrow().ok()?);
-            let image = if let Some(effect) = name.strip_prefix("effect/") {
+            let image = if name == "gbdata/number" {
+                assets
+                    .vfs()
+                    .read_to_end("/basedata/basedata/gbdata/number.tga")
+                    .ok()
+                    .and_then(|b| {
+                        image::load_from_memory_with_format(&b, image::ImageFormat::Tga).ok()
+                    })
+                    .map(|i| i.to_rgba8())
+            } else if let Some(effect) = name.strip_prefix("effect/") {
                 glow(assets, effect)
             } else {
                 load_visible(assets, name)
             };
             let sprite = image.and_then(|image| {
                 let (w, h) = image.dimensions();
+                if name.starts_with("combat/control/")
+                    && name.matches('/').count() == 2
+                    && name.ends_with('0')
+                {
+                    self.masks.borrow_mut().insert(
+                        name.to_owned(),
+                        (w as usize, image.pixels().map(|p| p[3] > 24).collect()),
+                    );
+                }
                 uploader.upload(image.into_raw(), w, h)
             });
             self.loose.borrow_mut().insert(name.to_owned(), sprite);
