@@ -131,7 +131,7 @@ fn additive_alpha(image: &mut image::RgbaImage) {
     }
 }
 
-fn load_visible(assets: &AssetManager, name: &str) -> Option<image::RgbaImage> {
+pub(super) fn load_visible(assets: &AssetManager, name: &str) -> Option<image::RgbaImage> {
     let bytes = assets
         .vfs()
         .read_to_end(format!("/basedata/basedata/ui/{name}.tga"))
