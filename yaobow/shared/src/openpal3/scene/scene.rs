@@ -3034,6 +3034,22 @@ impl ScnScene {
         }
     }
 
+    // In PAL3 the local doors/warps (1xx..9xx) and routes between maps
+    // (2xxx) are entered on foot. Script placement and loading a save can
+    // leave the player inside a return door, e.g. M02/102 and Q08/118.
+    // Test the whole zone, not the individual cell. Keep 1xxx events live
+    // on arrival: M23/2101 and M25/2101 intentionally start inside one.
+    pub(crate) fn walk_trigger(&self, layer: usize, from: &Vec3, to: &Vec3) -> Option<u32> {
+        let proc = self.test_nav_trigger(layer, to)?;
+        if self.nav.native
+            && matches!(proc, 100..=999 | 2000..=2999)
+            && self.test_nav_trigger(layer, from) == Some(proc)
+        {
+            return None;
+        }
+        Some(proc)
+    }
+
     pub fn test_nav_trigger(&self, layer: usize, coord: &Vec3) -> Option<u32> {
         let nav_coord = self.nav.cell_at(layer, coord)?;
 

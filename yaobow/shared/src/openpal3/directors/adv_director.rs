@@ -605,12 +605,13 @@ impl AdventureDirectorProps {
         delta_sec: f32,
         moving_direction: &Vec3,
         waypoint: Option<Vec3>,
-    ) {
+    ) -> Vec3 {
         let role = scene_manager
             .get_resolved_role(self.sce_vm.state(), -1)
             .unwrap();
         let role_controller = RoleController::get_role_controller(role.clone()).unwrap();
-        let mut position = role.transform().borrow().position();
+        let before = role.transform().borrow().position();
+        let mut position = before;
 
         let nav_layer = role_controller.inner::<RoleController>().nav_layer();
         let stride = 175. * delta_sec.clamp(0., 0.2);
@@ -650,6 +651,7 @@ impl AdventureDirectorProps {
         if !scene.treasure_mouse_active() {
             self.track_field_camera(&position);
         }
+        before
     }
 
     // Layer strips and ladders run after the frame's mechanism snapshot.
@@ -968,7 +970,9 @@ impl AdventureDirectorProps {
         } else {
             pointer = Default::default();
         }
-        self.move_role(self.scene_manager.clone(), delta_sec, &moving_direction, waypoint);
+        let before_move = self.move_role(
+            self.scene_manager.clone(), delta_sec, &moving_direction, waypoint,
+        );
 
         self.camera_rotation =
             get_camera_rotation(self.input_engine.clone(), self.camera_rotation, delta_sec);
@@ -1034,7 +1038,7 @@ impl AdventureDirectorProps {
         }
         let proc_id_opt = {
             let s = scene_rc.inner::<crate::openpal3::scene::ScnScene>();
-            s.test_nav_trigger(nav_layer, &position)
+            s.walk_trigger(nav_layer, &before_move, &position)
         };
         if let Some(proc_id) = proc_id_opt {
             debug!("New proc triggerd by nav: {}", proc_id);

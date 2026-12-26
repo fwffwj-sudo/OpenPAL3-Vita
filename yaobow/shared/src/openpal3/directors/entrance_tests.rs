@@ -1,0 +1,115 @@
+//! Field input across a pair of doors must not send the player straight back.
+use super::*;
+
+const STEPS: [(i32, i32); 4] = [(0, 1), (0, -1), (1, 0), (-1, 0)];
+
+fn approach(scene: &ScnScene, proc_id: u32, edge: (i32, i32)) -> (Vec3, i32, i32) {
+    let (x, z) = edge;
+    for r in 0..=8 {
+        for u in x - r..=x + r {
+            for v in z - r..=z + r {
+                if scene.nav().get(0, u, v).is_none_or(|c| c.distance_to_border == 0) {
+                    continue;
+                }
+                let at = field_cell(scene, u, v);
+                if scene.test_nav_trigger(0, &at).is_some() {
+                    continue;
+                }
+                for (dx, dz) in STEPS {
+                    let to = Vec3::new(at.x + 12. * dx as f32, at.y, at.z + 12. * dz as f32);
+                    let next = scene.walk_player(0, at, to);
+                    if scene.test_nav_trigger(0, &next) == Some(proc_id) {
+                        return (at, dx, dz);
+                    }
+                }
+            }
+        }
+    }
+    panic!("no footpath into {proc_id}");
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_doors_wait_until_the_player_walks_back() {
+    with_scene_assets(|assets, ui| {
+        for (map, room, edge, enter, dest, layer, back) in [
+            ("M02", "3", (14, 33), 102, "1", 0, 101),
+            ("M02", "2", (55, 107), 108, "3", 0, 107),
+            ("Q01", "yn15", (85, 4), 141, "ya", 1, 142),
+            ("Q11", "n05a", (14, 24), 110, "n04", 1, 109),
+            ("Q08", "qn09a", (11, 24), 118, "q08p", 1, 117),
+        ] {
+            eprintln!("{map}/{room} walk into {enter} -> {dest}");
+            let slot = TestSlot::new();
+            let mut seed = PersistentState::new(slot.app().into());
+            seed.stats_mut().fill_all_resources(&assets.stats_data());
+            seed.set_scene_name(map.into(), room.into());
+            let manager: ComRc<ISceneManager> = ComRc::from_object(DefaultSceneManager::new());
+            manager.push_scene(assets.load_scn(map, room));
+            let (at, dx, dz) = approach(manager.scn_scene().unwrap().inner::<ScnScene>(), enter, edge);
+            manager.pop_scene();
+            seed.set_position(at);
+            seed.try_save(1).unwrap();
+            let calls = Entrances::default();
+            let route = Route::load_with_audio(
+                slot.app(), assets, ui, "wg005", Default::default(), calls.clone(),
+            );
+            assert!(!calls.0.borrow().contains(&enter));
+            route.step_toward(dx as f32, dz as f32, 12.);
+            route.settle();
+            for _ in 0..8 {
+                route.tick(1. / 30.);
+            }
+            let trace = calls.0.borrow().clone();
+            assert_eq!(trace.iter().filter(|&&pid| pid == enter).count(), 1, "{trace:?}");
+            assert!(!trace.contains(&back), "immediate return via {back}: {trace:?}");
+            let comp = route.manager.scn_scene().unwrap();
+            let scene = comp.inner::<ScnScene>();
+            assert!(scene.sub_name().eq_ignore_ascii_case(dest));
+            assert_eq!(route.director.sce_vm().global_state().persistent_state().nav_layer(), layer);
+            let p = route.director.controlled_role_position().unwrap();
+            assert!(scene.get_distance_to_border_by_scene_coord(layer, &p) > 0.);
+            assert_eq!(scene.test_nav_trigger(layer, &p), Some(back));
+            // Loading while still inside the exit must not fire it either.
+            route.director.sce_vm().global_state().persistent_state().try_save(1).unwrap();
+            drop(comp);
+            drop(route);
+            let route = Route::load_with_audio(
+                slot.app(), assets, ui, "wg005", Default::default(), calls.clone(),
+            );
+            let comp = route.manager.scn_scene().unwrap();
+            let scene = comp.inner::<ScnScene>();
+            assert!(scene.sub_name().eq_ignore_ascii_case(dest));
+            assert!(!calls.0.borrow().contains(&back));
+            let mut path = Vec::new();
+            'exit: for (dx, dz) in STEPS {
+                let mut at = p;
+                path.clear();
+                for _ in 0..8 {
+                    let to = Vec3::new(at.x + 12. * dx as f32, at.y, at.z + 12. * dz as f32);
+                    let q = scene.walk_player(layer, at, to);
+                    if (q.x - to.x).hypot(q.z - to.z) > 0.1 || scene.test_nav_layer_trigger(layer, &q) {
+                        break;
+                    }
+                    path.push((dx as f32, dz as f32));
+                    match scene.test_nav_trigger(layer, &q) {
+                        None => break 'exit,
+                        Some(pid) if pid == back => at = q,
+                        _ => break,
+                    }
+                }
+                path.clear();
+            }
+            assert!(!path.is_empty(), "no clear path out from {p:?}");
+            for &(dx, dz) in &path {
+                route.step_toward(dx, dz, 12.);
+                assert!(!calls.0.borrow().contains(&back));
+            }
+            let outside = route.director.controlled_role_position().unwrap();
+            assert_eq!(scene.test_nav_trigger(layer, &outside), None);
+            let (dx, dz) = *path.last().unwrap();
+            route.step_toward(-dx, -dz, 12.);
+            assert_eq!(calls.0.borrow().iter().filter(|&&p| p == back).count(), 1);
+        }
+    });
+}
