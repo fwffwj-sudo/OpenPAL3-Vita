@@ -133,7 +133,7 @@ impl Nav {
             return;
         };
         let extra = match node.node_type {
-            12 | 13 | 28 | 30 | 41 => 9.,
+            12 | 13 | 25 | 28 | 30 | 41 => 9.,
             23 => 15.,
             _ => 0.,
         };
@@ -265,7 +265,7 @@ impl super::ScnScene {
         let node = self.scn_file.nodes.iter().find(|n| {
             n.index == id
                 && usize::from(n.nav_layer & 0xff) == layer
-                && matches!(n.node_type, 11 | 12 | 13 | 23 | 28 | 30)
+                && matches!(n.node_type, 11 | 12 | 13 | 23 | 25 | 28 | 30)
         })?;
         let center = if node.node_type == 11 {
             self.get_root_object(id.into())?
@@ -486,6 +486,84 @@ mod tests {
             recovered,
             BTreeMap::from([(11, 381), (12, 166), (13, 14), (23, 10), (28, 5), (30, 17)])
         );
+    }
+
+    #[test]
+    #[ignore = "requires PAL3_ASSET_PATH and scene collision models"]
+    fn shipped_dungeon_props_follow_the_switch_across_scene_restoration() {
+        use super::super::{PersistentState, ScnScene};
+        use crate::openpal3::comdef::IScnSceneComponent;
+        let assets = crate::openpal3::ui_art::fixture::shipped();
+        let rooms = "M01/2 M08/2 M08/3 M09/3 M10/4 M10/5 M15/c M15/2 M15/b M15/c1
+            M15/a M15/a1 M15/d1 M15/b1 M16/2 M17/3 M17/10 M22/2 M22/4 M22/3 M24/1";
+        let mut models = 0;
+        let mut starts_active = 0;
+        let mut off_grid = vec![];
+        let mut legal = 0;
+        for room in rooms.split_whitespace() {
+            let (name, block) = room.split_once('/').unwrap();
+            let root = assets.load_scn_deferred(name, block);
+            let comp = root.get_component(IScnSceneComponent::uuid()).unwrap()
+                .query_interface::<IScnSceneComponent>().unwrap();
+            let scene = comp.inner::<ScnScene>();
+            scene.load_objects_for_test();
+            let mut saved = PersistentState::new("obstacles".into());
+            scene.restore_mechanisms(&saved);
+            let nav = scene.nav();
+            let mut inactive = vec![];
+            for n in scene.scn_file.nodes.iter().filter(|n| scene.dungeon_obstacle(n)) {
+                let id = n.index;
+                let active = n.active != 0;
+                let entity = scene.get_root_object(id.into()).unwrap();
+                let check = |on| {
+                    assert_eq!(entity.visible(), on, "{room}/{id} visibility");
+                    assert_eq!(!nav.hidden_boxes.borrow().contains(&id), on, "{room}/{id} collision");
+                };
+                models += 1;
+                starts_active += usize::from(active);
+                check(active);
+                let footprint: Vec<_> = nav.box_cells.borrow().iter()
+                    .filter_map(|(&at, ids)| ids.contains(&id).then_some(at)).collect();
+                if footprint.is_empty() {
+                    off_grid.push((room, id));
+                }
+                scene.set_mechanism_active(id, true);
+                check(true);
+                for (layer, x, z) in footprint {
+                    assert!(nav.box_at(layer, x, z));
+                    let Some(tile) = nav.get_except(layer, x, z, Some(id))
+                        .filter(|v| v.distance_to_border > 0) else { continue };
+                    let p = scene.nav_min_coord(layer);
+                    let pos = Vec3::new(p.x + x as f32 * 12. + 6., tile.height, p.z + z as f32 * 12. + 6.);
+                    if scene.allows_saving(layer, pos) && scene.test_nav_trigger(layer, &pos).is_none()
+                        && !scene.test_nav_layer_trigger(layer, &pos) && scene.pressure_plate_at(layer, &pos).is_none() {
+                        let to = scene.restore_occupied_stand(layer, pos)
+                            .unwrap_or_else(|| panic!("stuck {room}/{id} {x},{z}"));
+                        assert!(scene.restore_occupied_stand(layer, to).is_none());
+                        legal += 1;
+                    }
+                }
+                scene.set_mechanism_active(id, false);
+                check(false);
+                scene.set_mechanism_active(id, !active);
+                inactive.push((id, active));
+            }
+            scene.snapshot_mechanisms(&mut saved);
+            for &(id, active) in &inactive {
+                scene.set_mechanism_active(id, active);
+            }
+            scene.restore_mechanisms(&saved);
+            for (id, active) in inactive {
+                assert_eq!(scene.get_root_object(id.into()).unwrap().visible(), !active);
+                assert_eq!(nav.hidden_boxes.borrow().contains(&id), active);
+            }
+            root.unload();
+        }
+        eprintln!("physical props {models}, active {starts_active}, old saves {legal}");
+        assert_eq!((models, starts_active, legal), (66, 54, 0));
+        // These projected bounds lie beyond layer 0. Do not create
+        // obstructions on the other grid just because it shares X/Z.
+        assert_eq!(off_grid, [("M15/a", 11), ("M15/a", 13), ("M15/a", 14)]);
     }
 
     #[test]

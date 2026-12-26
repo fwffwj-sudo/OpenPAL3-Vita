@@ -423,6 +423,14 @@ fn shipped_ice_party_snowball_routes_and_boss() {
             assert_eq!(scene.nav().cell_at(0, &pos), scene.nav().cell_at(0, &landing));
             assert_eq!(calls.0.borrow().iter().filter(|&&n| n == pid).count(), 1);
             assert!(!scene.mechanism_input_locked() && !route.director.sce_vm().is_busy());
+            if pid == 500 {
+                // The first avalanche closes the direct road. Use the
+                // bridges to reach the high path and descend behind it.
+                walk_to(&route, 0, Strip(81, 138));
+                let top = route.director.controlled_role_position().unwrap();
+                assert!(scene.test_nav_layer_trigger(1, &top));
+                walk_to(&route, 1, Strip(138, 5));
+            }
         }
         {
             let mut vm = route.director.sce_vm_mut();

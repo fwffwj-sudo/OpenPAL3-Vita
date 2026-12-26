@@ -99,7 +99,9 @@ A q1 q2
 e1006 !71800 @M15/1
 
 # M15, Q10 and M16. The lift changes scenes without a door event.
-e101 o11 o7
+# Ascend on the east, open the wall in the mirror room, then test the west lift.
+e101 @M15/2 o11 c193,110 c193,101 save c222,152 c222,156 @M15/3 o3 c6,153 c6,156 @M15/2
+c186,93 c186,92 o7 c52,110 c52,101 save c45,93 c45,92
 A q2
 e105 !72000 @M15/c l3 c49,16 @M15/d c139,76 @M15/b1 c43,79 @M15/c1 l37 l7 c18,10 @M15/a l4
 !72100 e2036 @Q10/Q10
@@ -160,7 +162,7 @@ e1001 !130600
 A q2
 e1006 !130700
 A q3
-e1007 !130900 s255,98 e502 s143,4 e103 e500 e501 e105 e1008
+e1007 !130900 s255,98 e502 s143,4 e103 e500 s81,138 s138,5 e501 e105 e1008
 !131000 e1009 !131001 e107 f28 @Q08/q08p
 e109 e126 e1008 e1022 e1001 e123 t1045 !131100 e124 f1 @Q16/q16 c185,246 t1001 !140200 f14 !140300 @M23/1
 e101 @M23/2 o3 o4 o5 e103 @M23/3

@@ -1103,7 +1103,9 @@ impl AdventureDirectorProps {
             } else {
                 player_forward
             };
-            if scene.enter_flower(nav_layer, position, delta_sec, false) {
+            if scene.enter_well_lift(nav_layer, position)
+                || scene.enter_flower(nav_layer, position, delta_sec, false)
+            {
                 return None;
             }
             if scene.enter_pressure_plate(nav_layer, &position) {

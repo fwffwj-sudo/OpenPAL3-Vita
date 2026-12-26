@@ -7,6 +7,8 @@ pub(crate) use field_click::ClickTarget;
 mod flowers;
 #[path = "flytrap.rs"]
 mod flytrap;
+#[path = "well.rs"]
+mod well;
 #[path = "flying_rocks.rs"]
 mod flying_rocks;
 #[path = "interaction_grid.rs"]
@@ -79,6 +81,7 @@ pub struct ScnScene {
     platform_camera: Cell<Option<(u16, Vec3)>>,
     flowers: flowers::FlowerState,
     flytraps: flytrap::Flytraps,
+    well_lifts: well::WellLifts,
     flying_rocks: flying_rocks::FlyingRocks,
     pointer_pickup_layers: BTreeMap<u16, usize>,
     save_points: Vec<(u16, usize, Vec3)>,
@@ -220,6 +223,7 @@ impl ScnScene {
             platform_camera: Cell::new(None),
             flowers: flowers::FlowerState::default(),
             flytraps: flytrap::Flytraps::default(),
+            well_lifts: well::WellLifts::default(),
             flying_rocks: flying_rocks::FlyingRocks::default(),
             pointer_pickup_layers,
             save_points,
@@ -421,7 +425,9 @@ impl ScnScene {
                 root_visibility.insert(area.id, area.active);
             }
             for gate in self.nav_triggers.borrow().iter() {
-                if Self::walk_event_kind(self.nav.native, gate.node_type) && gate.sce_proc_id != 0 {
+                if gate.node_type == ScnNodeTypes::WELL_LIFT
+                    || (Self::walk_event_kind(self.nav.native, gate.node_type) && gate.sce_proc_id != 0)
+                {
                     root_visibility.insert(gate.id, gate.active);
                 }
             }
@@ -448,6 +454,7 @@ impl ScnScene {
         self.last_nav_event.set(None);
         self.platform_camera.set(None);
         self.flytraps.reset();
+        self.well_lifts.reset();
         self.flying_rocks.reset();
         self.restore_flowers(state, skip);
         self.mechanism_procs.borrow_mut().clear();
@@ -834,8 +841,17 @@ impl ScnScene {
         found.then_some((min, max))
     }
 
+    // 42ae27: type 25's first parameter distinguishes physical
+    // obstacles from scenery (e.g. the two states of the M15 wall).
+    fn dungeon_obstacle(&self, node: &ScnNode) -> bool {
+        node.node_type == 25 && node.ladder_nav_coord1.0 == 0 && self.scene_type() == 2
+            && node.name.starts_with('_') && node.name.to_ascii_lowercase().ends_with(".pol")
+    }
+
     pub fn set_mechanism_active(&self, id: u16, active: bool) {
-        if self.nav.native && self.scn_file.nodes.iter().any(|n| n.index == id && n.node_type == 13) {
+        if self.nav.native && self.scn_file.nodes.iter()
+            .any(|n| n.index == id && (n.node_type == 13 || self.dungeon_obstacle(n)))
+        {
             self.nav.set_box_active(id, active);
             if let Some(entity) = self.get_root_object(i32::from(id)) {
                 entity.set_visible(active);
@@ -848,7 +864,7 @@ impl ScnScene {
         }
         if self.nav.native
             && let Some(gate) = self.nav_triggers.borrow_mut().iter_mut()
-                .find(|g| g.id == id && (g.node_type == ScnNodeTypes::FLYTRAP
+                .find(|g| g.id == id && (matches!(g.node_type, ScnNodeTypes::FLYTRAP | ScnNodeTypes::WELL_LIFT)
                     || (Self::walk_event_kind(self.nav.native, g.node_type) && g.sce_proc_id != 0)))
         {
             if !active && self.last_nav_event.get() == Some((usize::from(gate.layer), gate.sce_proc_id)) {
@@ -982,14 +998,14 @@ impl ScnScene {
     }
 
     pub(crate) fn carrying_player(&self) -> bool {
-        self.flying_rocks.active() || self.flytraps.active() || self.flower_ride_active()
+        self.well_lifts.active() || self.flying_rocks.active() || self.flytraps.active() || self.flower_ride_active()
             || self.mechanisms.borrow().iter().any(|m| {
                 m.active && m.transport().is_some_and(|t| t.rider.is_some() || t.approach.is_some())
             })
     }
 
     pub fn mechanism_input_locked(&self) -> bool {
-        self.flying_rocks.active() || self.flytraps.active() || self.flower_ride_active()
+        self.well_lifts.active() || self.flying_rocks.active() || self.flytraps.active() || self.flower_ride_active()
             || self.mechanisms.borrow().iter().any(|m| {
                 // 42c1c0 immediately releases waits on inactive objects.
                 if !m.active {
@@ -1511,6 +1527,7 @@ impl ScnScene {
         }
         let mut procs = self.take_mechanism_procs();
         self.advance_flytrap(delta_sec);
+        self.advance_well_lift(delta_sec);
         self.advance_rocks(delta_sec);
         if let Some(pid) = self.advance_flower(delta_sec.max(0.)) {
             procs.push(pid);
@@ -2815,7 +2832,7 @@ impl ScnScene {
     }
 
     pub(crate) fn allows_saving(&self, layer: usize, position: Vec3) -> bool {
-        !self.flying_rocks.active() && !self.flytraps.active()
+        !self.well_lifts.active() && !self.flying_rocks.active() && !self.flytraps.active()
             && !self.mechanisms.borrow().iter().any(|m| matches!(m.kind, 11 | 12) && m.action_locked())
             && (self.scene_type() != 2
             || self.save_points(layer).any(|point| Self::within_save_point(position, point)))
@@ -3995,6 +4012,9 @@ impl ScnScene {
             || obj.nav_trigger_coord_max.0 != 0
             || obj.nav_trigger_coord_max.1 != 0
         {
+            if self.nav.native && obj.node_type == ScnNodeTypes::WELL_LIFT {
+                self.well_lifts.present.set(true);
+            }
             self.nav_triggers.borrow_mut().push(SceNavTrigger {
                 id: obj.index,
                 active: !self.nav.native || obj.active != 0,
@@ -4150,7 +4170,7 @@ impl ScnScene {
                 self.register_flower(obj, p);
             }
             if self.nav.native
-                && (matches!(obj.node_type, 12 | 13 | 26 | 30 | 41)
+                && (self.dungeon_obstacle(obj) || matches!(obj.node_type, 12 | 13 | 26 | 30 | 41)
                     || (matches!(obj.node_type, 23 | 28) && obj.ladder_nav_coord1.0 == 1))
                 && let Some(bounds) = Self::object_bounds(p)
             {
@@ -4178,7 +4198,8 @@ impl ScnScene {
                 && (matches!(
                     obj.node_type,
                     5 | 7 | 8 | 11 | 12 | 13 | 15 | 16 | 19 | 22 | 23 | 24 | 26 | 28 | 29 | 30 | 31 | 33 | 34 | 40 | 41
-                ) || (Self::walk_event_kind(self.nav.native, obj.node_type) && obj.sce_proc_id != 0))
+                ) || self.dungeon_obstacle(obj)
+                    || (Self::walk_event_kind(self.nav.native, obj.node_type) && obj.sce_proc_id != 0))
             {
                 p.set_visible(obj.active != 0);
             }
@@ -4366,6 +4387,7 @@ impl ScnNodeTypes {
     pub const TRIGGER_TARGET: u16 = 22;
     pub const TRIGGER_SOURCE: u16 = 23;
     pub const FLYTRAP: u16 = 32;
+    pub const WELL_LIFT: u16 = 39;
     pub const ITEM_TRIGGER3: u16 = 33;
 
     // Elevators

@@ -983,6 +983,12 @@ impl Journey {
         for id in 501..=507 {
             assert_eq!(count("M11", id), 1, "M11/{id}");
         }
+        for id in [103, 502, 104, 105] {
+            assert_eq!(count("M15", id), 1, "M15/{id}");
+        }
+        for id in [500, 501, 502] {
+            assert_eq!(count("M22", id), 1, "M22/{id}");
+        }
         assert_eq!(count("M23", 500), 4);
         assert_eq!(count("M23", 105), 1);
         assert_eq!(count("M11", 500), 4);
@@ -1037,10 +1043,10 @@ impl Journey {
         );
         let loads = self.trace.loads.borrow();
         let expected_loads = match ending {
-            Ending::Zixuan | Ending::ZixuanMagic => 317,
-            Ending::Huaying => 318,
-            _ if reload => 324,
-            _ => 320,
+            Ending::Zixuan | Ending::ZixuanMagic => 319,
+            Ending::Huaying => 320,
+            _ if reload => 326,
+            _ => 322,
         };
         assert_eq!(loads.len(), expected_loads);
         if ending.ends_at_shushan() {
@@ -1143,7 +1149,7 @@ fn play(ending: Ending, reload: bool, stride: f32) {
                 );
             }
         }
-        assert_eq!(resumes, if reload { 14 } else { 0 });
+        assert_eq!(resumes, if reload { 16 } else { 0 });
         j.verify_end(ending, reload);
     });
 }
@@ -1423,6 +1429,69 @@ fn shipped_stealth_checkpoint_reaches_goal_after_loading() {
                     .persistent_state()
                     .hide_fight_elapsed
                     .is_none()
+            );
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
+fn shipped_well_opposite_switch_opens_the_wall_and_both_shafts_work() {
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let dir = slot.0.join(PAL3_APP_NAME);
+        let app = dir.to_str().unwrap();
+        let mut j = checkpoint(assets, ui, app, ("M15", "1", 71800, (14, 11)), |s| {
+            prepare_story_party(s, assets, 35);
+        });
+        j.stride = 175. / 30.;
+        let wall = |j: &Journey, closed: bool| {
+            let c = j.route.manager.scn_scene().unwrap();
+            let s = c.inner::<ScnScene>();
+            assert_eq!(s.get_root_object(15).unwrap().visible(), closed);
+            assert_eq!(s.get_root_object(31).unwrap().visible(), !closed);
+            assert_eq!(
+                s.nav().get(0, 127, 90).unwrap().distance_to_border == 0,
+                closed
+            );
+        };
+        step(&mut j, "e101 @M15/2");
+        wall(&j, true);
+        let here = j.at();
+        assert!(
+            j.walk(Goal::Event(105))
+                .unwrap_err()
+                .starts_with("reachable=")
+        );
+        assert_eq!(j.at(), here);
+        step(&mut j, "o11 c193,110 c193,101");
+        assert_eq!(j.layer(), 1);
+        j.resume(assets, ui, app);
+        wall(&j, true);
+        step(&mut j, "c222,152 c222,156 @M15/3 o3 c6,153 c6,156 @M15/2");
+        assert_eq!(j.layer(), 1);
+        wall(&j, false);
+        step(&mut j, "c186,93 c186,92");
+        assert_eq!(j.layer(), 0);
+        step(&mut j, "o7 c52,110 c52,101");
+        assert_eq!(j.layer(), 1);
+        j.resume(assets, ui, app);
+        wall(&j, false);
+        step(&mut j, "c45,93 c45,92");
+        assert_eq!(j.layer(), 0);
+        step(&mut j, "e105 !72000 @M15/c");
+        step(
+            &mut j,
+            "l3 c49,16 @M15/d c139,76 @M15/b1 c43,79 @M15/c1 l37 l7 c18,10 @M15/a",
+        );
+        let trace = j.trace.calls.borrow();
+        for pid in [103, 502, 104, 105] {
+            assert_eq!(
+                trace
+                    .iter()
+                    .filter(|(m, p)| m == "M15" && *p == pid)
+                    .count(),
+                1
             );
         }
     });
