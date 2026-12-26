@@ -49,7 +49,11 @@ impl SceCommand for SceCommandRolePathTo {
             let nav_layer = role_controller.inner::<RoleController>().nav_layer();
             let scn = scene_manager.scn_scene().unwrap();
             let s = scn.inner::<crate::openpal3::scene::ScnScene>();
-            s.nav_coord_to_scene_coord(nav_layer, self.nav_x, self.nav_z)
+            if self.role_id == -1 || self.role_id == state.global_state().role_controlled() {
+                s.player_script_position(nav_layer, self.nav_x, self.nav_z)
+            } else {
+                s.nav_coord_to_scene_coord(nav_layer, self.nav_x, self.nav_z)
+            }
         };
 
         let role = scene_manager

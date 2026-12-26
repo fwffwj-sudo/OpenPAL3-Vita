@@ -554,6 +554,11 @@ impl AdventureDirectorProps {
             position = stand;
             global_state.persistent_state_mut().set_position(position);
         }
+        if let Some(landing) = scn.restore_script_landing(layer, position) {
+            log::info!("PAL3 restored script landing {position:?} to {landing:?}");
+            position = landing;
+            global_state.persistent_state_mut().set_position(position);
+        }
         if let Some(ground) = scn.restore_field_height(layer, position) {
             log::info!("PAL3 restored saved height {} to {}", position.y, ground.y);
             position = ground;
@@ -1149,7 +1154,12 @@ impl AdventureDirectorProps {
             self.layer_switch_triggered = false;
         }
 
-        if !nav_layer_triggered && !self.sce_vm.is_busy() {
+        // A PAL3 layer change above already discarded the old path. A fresh
+        // click on the destination strip must survive until we walk off it,
+        // even when both sides of the stairs have a trigger (Q02/n07).
+        if (!nav_layer_triggered || (native_pal3 && self.layer_switch_triggered))
+            && !self.sce_vm.is_busy()
+        {
             self.pointer = pointer;
             if let Some(target) = arrived {
                 self.finish_field_click(scene, nav_layer, position, target);

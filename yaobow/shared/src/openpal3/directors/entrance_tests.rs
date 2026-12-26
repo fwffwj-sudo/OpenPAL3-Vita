@@ -294,6 +294,11 @@ pub(super) fn walk_to(route: &Route, layer: usize, target: WalkTarget) -> (Vec3,
         return (position(), 0., 0.);
     }
     let leaving = scene.test_nav_trigger(layer, &position());
+    // The director latches paired stairs until the player has left the
+    // landing. In Q02 the only way off the landing crosses a second
+    // cell of that same strip. Do not re-enter it from ordinary ground.
+    let on_landing = route.director.props.borrow().layer_switch_triggered
+        && scene.test_nav_layer_trigger(layer, &position());
     let mut via = HashMap::from([(start, start)]);
     let mut queue = VecDeque::from([start]);
     let goal = 'find: loop {
@@ -316,7 +321,9 @@ pub(super) fn walk_to(route: &Route, layer: usize, target: WalkTarget) -> (Vec3,
                 Cell(u, v) => !seam && next == (u, v),
             };
             if found { break 'find next; }
-            if !seam && (event.is_none() || event == leaving) {
+            let leaving_strip = on_landing && seam
+                && scene.test_nav_layer_trigger(layer, &layer_cell(scene, layer, x, z));
+            if (!seam || leaving_strip) && (event.is_none() || event == leaving) {
                 queue.push_back(next);
             }
         }

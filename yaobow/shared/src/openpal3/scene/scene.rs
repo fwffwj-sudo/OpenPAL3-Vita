@@ -3611,8 +3611,8 @@ impl ScnScene {
         layer
     }
 
-    // RoleSetPos uses the script scale, but PAL3 tests the ground in 12-unit
-    // cells. Q01/172 otherwise puts the player inside the wall beside the door.
+    // Script positions and paths use the script scale, but PAL3 tests
+    // movement in 12-unit cells. Q01/172 and Q02/1003 can end in a wall.
     // Correct only a blocked neighbour of the exact requested, walkable cell.
     pub(crate) fn player_script_position(&self, layer: usize, x: f32, z: f32) -> Vec3 {
         let pos = self.nav_coord_to_scene_coord(layer, x, z);
@@ -3629,6 +3629,31 @@ impl ScnScene {
         }
         let origin = self.nav_min_coord(layer);
         Vec3::new(origin.x + (x + 0.5) * 12., pos.y, origin.z + (z + 0.5) * 12.)
+    }
+
+    // A save immediately after Q02/1003 can contain the uncorrected end
+    // of RolePathTo(41,207). Only recover exact script endpoints, including
+    // height. Never search neighbouring ground or change floors.
+    pub(crate) fn restore_script_landing(&self, layer: usize, pos: Vec3) -> Option<Vec3> {
+        if !self.nav.native || self.nav.point_at(layer, &pos)?.distance_to_border != 0 {
+            return None;
+        }
+        let (x, z) = self.scene_coord_to_nav_coord(layer, &pos);
+        let (x, z) = (x.round(), z.round());
+        let original = self.nav_coord_to_scene_coord(layer, x, z);
+        if Vec3::sub(&pos, &original).norm2() > 0.0001 {
+            return None;
+        }
+        let corrected = self.player_script_position(layer, x, z);
+        let torso = Vec3::new(0., 24., 0.);
+        if self.nav.point_at(layer, &corrected)?.distance_to_border == 0
+            || self.walk_gates(layer).iter().any(|gate| gate.blocks_walk(
+                &Vec3::add(&pos, &torso), &Vec3::add(&corrected, &torso),
+            ))
+        {
+            return None;
+        }
+        Some(corrected)
     }
 
     pub(crate) fn move_object(&self, id: i32, delta: Vec3, duration: f32) {

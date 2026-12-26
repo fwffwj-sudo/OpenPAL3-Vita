@@ -407,3 +407,155 @@ fn shipped_lava_ghost_town_to_fire_king_and_back() {
         assert_eq!(calls.0.borrow().iter().filter(|&&pid| pid == 2048).count(), 1);
     });
 }
+
+fn climb(route: &Route, from: (i32, i32), to: (i32, i32)) {
+    walk_to(route, 0, Cell(from.0, from.1));
+    route.input.borrow().tap(Key::GamePadEast);
+    route.tick(DT);
+    route.input.borrow().end_frame();
+    assert!(route.director.props.borrow().ladder.is_some(), "{from:?}");
+    for _ in 0..720 {
+        if route.director.props.borrow().ladder.is_none() { break; }
+        route.tick(DT);
+    }
+    let comp = route.manager.scn_scene().unwrap();
+    let p = route.director.controlled_role_position().unwrap();
+    assert_eq!(comp.inner::<ScnScene>().nav().cell_at(0, &p), Some(to));
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
+fn shipped_creek_from_yuzhou_through_jiulong_to_binhua() {
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let (route, calls) = walk_into(
+            assets, ui, &slot, "Q01", "x", (194, 190), 2003, 11200,
+        );
+        route.play_story_battles(11200, &[]);
+        {
+            let mut vm = route.director.sce_vm_mut();
+            let mut state = vm.global_state_mut().persistent_state_mut();
+            prepare_story_party(&mut state, assets, 12);
+            for slot in [2, 3] { state.party_mut().set_in_team(slot, false); }
+        }
+        climb(&route, (236, 50), (230, 50));
+        for (a,b) in [((40,77), (48,76)), ((95,140),(102,144))] {
+            climb(&route, a, b);
+            climb(&route, b, a);
+        }
+        jump(&route, (178, 202), (191, 202));
+        enter(&route, 0, 103, "4");
+        enter(&route, 0, 106, "3");
+        enter(&route, 0, 102, "1");
+        jump(&route, (257, 260), (270, 260));
+        jump(&route, (366, 194), (366, 181));
+        jump(&route, (415, 119), (415, 133));
+        walk_to(&route, 0, Event(1001));
+        route.play_story_battles(20200, &[
+            [0,0,0,701,701,0], [701,701,701,0,0,0], [701,702,702,701,0,0],
+        ]);
+        let comp = route.manager.scn_scene().unwrap();
+        let scene = comp.inner::<ScnScene>();
+        assert!(scene.name().eq_ignore_ascii_case("Q02"));
+        assert!(scene.sub_name().eq_ignore_ascii_case("n07"));
+        // The warehouse rear door only reaches a balcony. Go back
+        // inside, use the stairs and leave by the upstairs door instead.
+        enter(&route, 0, 322, "q02");
+        enter(&route, 1, 321, "n07");
+        walk_to(&route, 0, Strip(85, 4));
+        {
+            let comp = route.manager.scn_scene().unwrap();
+            let scene = comp.inner::<ScnScene>();
+            let saved = || route.director.controlled_role_position().unwrap();
+            assert!(scene.test_nav_layer_trigger(1, &saved()));
+            route.manager.scene().unwrap().camera_mut().set_aspect(960. / 544.);
+            let to = layer_cell(scene, 1, 10, 3);
+            let tap = project(&route, to);
+            let size = route.ui.imgui_context().context_mut().io().display_size;
+            let pick = scene.pick_field(1, 0, tap.map(f32::floor), size);
+            assert!(matches!(pick, Some(ClickTarget::Ground(p))
+                if scene.nav().cell_at(1, &p) == Some((10,3))), "{pick:?} to {to:?}");
+            click(&route, tap);
+            for _ in 0..50 { route.tick(DT); }
+            assert_eq!(scene.nav().cell_at(1, &saved()), Some((10,3)), "stopped in strip {:?}", saved());
+        }
+        walk_to(&route, 1, Strip(13, 3));
+        walk_to(&route, 0, Cell(87, 4));
+        walk_to(&route, 0, Strip(85, 4));
+        walk_to(&route, 1, Cell(10, 3));
+        enter(&route, 1, 339, "n08");
+        enter(&route, 0, 314, "q02");
+        walk_to(&route, 1, Cell(37, 130));
+        walk_to(&route, 1, Strip(37, 131));
+        route.save();
+        drop(route);
+        let route = Route::load_with_audio(
+            slot.app(), assets, ui, "wg005", Default::default(), calls.clone(),
+        );
+        walk_to(&route, 0, Cell(140, 148));
+        // Side entry faces away from the upper path. Turn up the
+        // stairs on the next cell to reach the paired strip.
+        walk_to(&route, 0, Cell(139, 147));
+        route.step_toward(-1., 0., 12.);
+        assert_eq!(route.director.sce_vm().global_state().persistent_state().nav_layer(), 0);
+        route.step_toward(0., -1., 12.);
+        walk_to(&route, 1, Cell(37, 130));
+        walk_to(&route, 1, Strip(37, 131));
+        // The 1004 trigger encloses the approach to 1003. Its script
+        // returns without fighting until we have actually found Xuejian.
+        walk_to(&route, 0, Event(1004));
+        route.play_story_battles(20200, &[]);
+        assert!(!calls.0.borrow().contains(&1003));
+        walk_to(&route, 0, Event(1003));
+        route.play_story_battles(20201, &[]);
+        // The dialogue moves the player behind 1003. On the return
+        // pass it is now inert, just like 1004 was on approach.
+        let comp = route.manager.scn_scene().unwrap();
+        let scene = comp.inner::<ScnScene>();
+        let at = route.director.controlled_role_position().unwrap();
+        assert_eq!(scene.nav().cell_at(0, &at), Some((41, 207)));
+        assert!(scene.get_distance_to_border_by_scene_coord(0, &at) > 0.);
+        walk_to(&route, 0, Event(1003));
+        route.play_story_battles(20201, &[]);
+        walk_to(&route, 0, Event(1004));
+        route.play_story_battles(20300, &[[0,0,0,701,701,0], [0,0,0,704,704,0]]);
+        walk_to(&route, 0, Event(2007));
+        route.play_story_battles(20300, &[]);
+        let comp = route.manager.scn_scene().unwrap();
+        let scene = comp.inner::<ScnScene>();
+        assert!(scene.name().eq_ignore_ascii_case("M03"));
+        let gates: Vec<_> = calls.0.borrow().iter().copied()
+            .filter(|id| matches!(id, 1003 | 1004)).collect();
+        assert_eq!(gates, [1004, 1003, 1003, 1004]);
+        for id in [2003, 103, 106, 102, 1005, 1006, 322, 321, 339, 314, 2007] {
+            assert_eq!(calls.0.borrow().iter().filter(|&&pid| pid == id).count(), 1, "{id}");
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
+fn shipped_binhua_pre_fix_save_after_finding_xuejian_can_leave() {
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let mut seed = PersistentState::new(slot.app().into());
+        seed.set_scene_name("Q02".into(), "q02".into());
+        seed.set_global(i16::MIN, 20201);
+        let old = Vec3::new(-785.588, 2.9475374, 1254.1614);
+        seed.set_position(old);
+        seed.try_save(1).unwrap();
+        let route = Route::load_with_audio(
+            slot.app(), assets, ui, "wg005", Default::default(), Entrances::default(),
+        );
+        let comp = route.manager.scn_scene().unwrap();
+        let scene = comp.inner::<ScnScene>();
+        assert_eq!(scene.get_distance_to_border_by_scene_coord(0, &old), 0.);
+        let p = route.director.controlled_role_position().unwrap();
+        assert_eq!(scene.nav().cell_at(0, &p), Some((41, 207)));
+        assert_eq!(Vec3::sub(&p, &route.director.sce_vm().global_state().persistent_state().position()).norm(), 0.);
+        assert!(scene.restore_script_landing(0, Vec3::new(old.x - 1., old.y, old.z)).is_none());
+        assert!(scene.restore_script_landing(0, p).is_none());
+        route.step_toward(1., 0., 12.);
+        assert_eq!(scene.nav().cell_at(0, &route.director.controlled_role_position().unwrap()), Some((42, 207)));
+    });
+}
