@@ -376,6 +376,9 @@ impl ScnScene {
         if self.nav.native {
             // ObjectActive also controls invisible NAV regions. They have no
             // render entity to snapshot, e.g. the exit after the M20 boss.
+            for area in self.aabb_triggers.borrow().iter().filter(|t| t.sce_proc_id != 0) {
+                root_visibility.insert(area.id, area.active);
+            }
             for gate in self.nav_triggers.borrow().iter() {
                 if Self::walk_event_kind(self.nav.native, gate.node_type) && gate.sce_proc_id != 0 {
                     root_visibility.insert(gate.id, gate.active);
@@ -771,6 +774,11 @@ impl ScnScene {
     }
 
     pub fn set_mechanism_active(&self, id: u16, active: bool) {
+        if self.nav.native && let Some(area) = self.aabb_triggers.borrow_mut().iter_mut()
+            .find(|area| area.id == id)
+        {
+            area.active = active;
+        }
         if self.nav.native
             && let Some(gate) = self.nav_triggers.borrow_mut().iter_mut()
                 .find(|g| g.id == id && Self::walk_event_kind(self.nav.native, g.node_type) && g.sce_proc_id != 0)
@@ -3141,21 +3149,23 @@ impl ScnScene {
         false
     }
 
-    pub fn test_aabb_trigger(&self, coord: &Vec3) -> Option<u32> {
-        const R: f32 = 50.;
-        for trigger in &*self.aabb_triggers.borrow() {
-            log::debug!(
-                "Testing Aabb {:?} {:?} {:?}",
-                &trigger.aabb_coord2,
-                &trigger.aabb_coord1,
-                &coord
-            );
-            if Self::test_sphere_aabb(coord, R, &trigger.aabb_coord1, &trigger.aabb_coord2) {
-                return Some(trigger.sce_proc_id);
-            }
-        }
+    // Virtual interaction boxes have no entity to hide or pick. Keep them
+    // on their own layer and consume a single-use socket only at activation.
+    fn area_in_reach(&self, t: &SceAabbTrigger, layer: usize, coord: &Vec3) -> bool {
+        t.active && t.sce_proc_id != 0 && (!self.nav.native || t.layer == layer)
+            && Self::test_sphere_aabb(coord, 50., &t.aabb_coord1, &t.aabb_coord2)
+    }
 
-        None
+    pub(crate) fn activate_area(
+        &self, layer: usize, coord: &Vec3, selected: Option<u16>,
+    ) -> Option<u32> {
+        let mut areas = self.aabb_triggers.borrow_mut();
+        let area = areas.iter_mut().find(|t| selected.is_none_or(|id| t.id == id)
+            && self.area_in_reach(t, layer, coord))?;
+        if area.once {
+            area.active = false;
+        }
+        Some(area.sce_proc_id)
     }
 
     pub fn test_item_trigger(&self, coord: &Vec3) -> Option<u32> {
@@ -3630,9 +3640,9 @@ impl ScnScene {
             };
         }
 
-        let x = vec![aabb1.x.min(aabb2.x), aabb1.x.max(aabb2.x)];
-        let y = vec![aabb1.y.min(aabb2.y), aabb1.y.max(aabb2.y)];
-        let z = vec![aabb1.z.min(aabb2.z), aabb1.z.max(aabb2.z)];
+        let x = [aabb1.x.min(aabb2.x), aabb1.x.max(aabb2.x)];
+        let y = [aabb1.y.min(aabb2.y), aabb1.y.max(aabb2.y)];
+        let z = [aabb1.z.min(aabb2.z), aabb1.z.max(aabb2.z)];
 
         let dist =
             dist_sqr!(s.x, x[0], x[1]) + dist_sqr!(s.y, y[0], y[1]) + dist_sqr!(s.z, z[0], z[1]);
@@ -3823,6 +3833,10 @@ impl ScnScene {
             ScnNodeTypes::TRIGGER_TARGET => {}
             ScnNodeTypes::AABB_TRIGGER => {
                 self.aabb_triggers.borrow_mut().push(SceAabbTrigger {
+                    id: obj.index,
+                    layer: usize::from(obj.nav_layer),
+                    active: !self.nav.native || obj.active != 0,
+                    once: self.nav.native && obj.remaining_triggers == 1,
                     aabb_coord2: obj.aabb_trigger_coord2,
                     aabb_coord1: obj.aabb_trigger_coord1,
                     sce_proc_id: obj.sce_proc_id,
@@ -4449,6 +4463,10 @@ pub struct SceNavTrigger {
 }
 
 pub struct SceAabbTrigger {
+    id: u16,
+    layer: usize,
+    active: bool,
+    once: bool,
     aabb_coord1: Vec3,
     aabb_coord2: Vec3,
     sce_proc_id: u32,

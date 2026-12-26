@@ -1156,7 +1156,7 @@ impl AdventureDirectorProps {
         };
         if interact_pressed {
             self.pointer = Default::default();
-            if let Some(proc_id) = scene.test_aabb_trigger(&position) {
+            if let Some(proc_id) = scene.activate_area(nav_layer, &position, None) {
                 self.sce_vm.call_proc(proc_id);
                 return None;
             }

@@ -227,3 +227,51 @@ fn shipped_rare_exits_armed_disabled_and_restored() {
         assert_eq!(count, expected);
     }
 }
+
+#[test]
+#[ignore = "requires original PAL3_ASSET_PATH"]
+fn shipped_area_triggers_use_layer_active_state_and_remaining_count() {
+    let assets = crate::openpal3::ui_art::fixture::shipped();
+    for (name, block, id, pid, cell) in [
+        ("M24", "1", 52, 500, (52, 40)),
+        ("Q01", "1n04", 1, 1417, (18, 8)),
+        ("Q01", "1n04b", 2, 1417, (17, 8)),
+        ("Q01", "1n04c", 3, 1417, (17, 8)),
+        ("Q01", "1n04d", 4, 1417, (18, 8)),
+        ("Q01", "yn09a", 3, 1002, (6, 4)),
+        ("Q05", "n09", 3, 1405, (22, 12)),
+        ("Q06", "q06", 21, 629, (189, 183)),
+        ("Q08", "qn10", 2, 1043, (14, 13)),
+        ("Q08", "qn08a", 3, 1416, (8, 16)),
+        ("Q08", "qn08", 4, 1416, (8, 16)),
+    ] {
+        let core = assets.load_scn_deferred(name, block);
+        let comp = core.get_component(IScnSceneComponent::uuid()).unwrap()
+            .query_interface::<IScnSceneComponent>().unwrap();
+        let scene = comp.inner::<ScnScene>();
+        scene.load_objects_for_test();
+        let mut save = PersistentState::new("areas".into());
+        scene.restore_mechanisms(&save);
+        let pos = scene.walk_cell_center(0, cell).unwrap();
+        let target = ClickTarget::Area(id);
+        if pid == 1043 {
+            assert!(scene.activate_area(0, &pos, None).is_none());
+            assert!(scene.click_position(0, target).is_none());
+            scene.set_mechanism_active(id, true);
+        }
+        assert!(scene.activate_area(1, &pos, None).is_none());
+        assert!(scene.activate_area(0, &pos, Some(id + 1)).is_none());
+        assert!(scene.click_position(1, target).is_none());
+        let anchor = scene.click_position(0, target).unwrap();
+        assert!(scene.click_route(0, pos, target, anchor).unwrap().is_empty());
+        // Release after a script disables the box must be harmless.
+        scene.set_mechanism_active(id, false);
+        assert_eq!(scene.activate_click(0, pos, target), None);
+        scene.set_mechanism_active(id, true);
+        assert_eq!(scene.activate_click(0, pos, target), Some(pid));
+        scene.snapshot_mechanisms(&mut save);
+        scene.set_mechanism_active(id, pid == 500);
+        scene.restore_mechanisms(&save);
+        assert_eq!(scene.activate_area(0, &pos, None), (pid != 500).then_some(pid));
+    }
+}

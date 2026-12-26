@@ -11,6 +11,7 @@ pub(crate) enum ClickTarget {
     Object(u16),
     Item(u16, u32),
     Ladder(u16),
+    Area(u16),
 }
 
 impl ScnScene {
@@ -23,6 +24,12 @@ impl ScnScene {
     pub(crate) fn click_position(&self, layer: usize, target: ClickTarget) -> Option<Vec3> {
         let entity = match target {
             ClickTarget::Ground(p) => return Some(p),
+            ClickTarget::Area(id) => {
+                let areas = self.aabb_triggers.borrow();
+                let t = areas.iter().find(|t| t.id == id && t.layer == layer
+                    && t.active && t.sce_proc_id != 0)?;
+                return Some(Vec3::lerp(&t.aabb_coord1, &t.aabb_coord2, 0.5));
+            }
             ClickTarget::Ladder(id) => {
                 let ladders = self.ladder_triggers.borrow();
                 let t = ladders.iter().find(|t| t.active && t.id == id)?;
@@ -154,6 +161,20 @@ impl ScnScene {
                 hit(Vec3::new(t.position.x, y, t.position.z), radius, layer, target);
             }
         }
+        for t in self.aabb_triggers.borrow().iter().filter(|t| {
+            t.active && t.layer == layer && t.sce_proc_id != 0
+        }) {
+            let center = Vec3::lerp(&t.aabb_coord1, &t.aabb_coord2, 0.5);
+            let radius = (h * 0.04).clamp(12., 24.);
+            let target = ClickTarget::Area(t.id);
+            hit(center, radius, layer, target);
+            for x in [t.aabb_coord1.x, t.aabb_coord2.x] {
+                for z in [t.aabb_coord1.z, t.aabb_coord2.z] {
+                    let corner = Vec3::new(x, center.y, z);
+                    hit(Vec3::lerp(&center, &corner, 0.6), radius, layer, target);
+                }
+            }
+        }
         if let Some((z, target)) = best {
             return (z == layer).then_some(target);
         }
@@ -193,6 +214,10 @@ impl ScnScene {
     }
 
     fn click_reachable(&self, layer: usize, from: Vec3, target: ClickTarget, anchor: Vec3) -> bool {
+        if let ClickTarget::Area(id) = target {
+            return self.aabb_triggers.borrow().iter()
+                .any(|t| t.id == id && self.area_in_reach(t, layer, &from));
+        }
         if let ClickTarget::Ladder(id) = target {
             return self.ladder_at(layer, &from, Some(id)).is_some();
         }
@@ -228,6 +253,7 @@ impl ScnScene {
         match target {
             ClickTarget::Role(_, proc_id) => Some(proc_id as u32),
             ClickTarget::Item(_, proc_id) => Some(proc_id),
+            ClickTarget::Area(id) => self.activate_area(layer, &from, Some(id)),
             ClickTarget::Object(id) => self.interact_with_mechanism(layer, &from, Some(id)).flatten(),
             ClickTarget::Ground(_) | ClickTarget::Ladder(_) => None,
         }

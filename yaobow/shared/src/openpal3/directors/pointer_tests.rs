@@ -793,3 +793,54 @@ fn shipped_pointer_ladder_runs_the_m15_story_into_a_real_battle() {
             route.director.sce_vm().script_progress(), calls.0.borrow());
     });
 }
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
+fn shipped_pointer_area_and_circle_use_the_well_and_sword_socket() {
+    with_scene_assets(|assets, ui| {
+        for (area, room, cell, id, pid) in [
+            ("Q06", "q06", (189, 183), 21, 629),
+            ("M24", "1", (52, 40), 52, 500),
+        ] {
+            for pointer in [false, true] {
+                let slot = TestSlot::new();
+                let calls = Entrances::default();
+                let route = from_cell(&slot, assets, ui, area, room, cell, calls.clone());
+                route.director.sce_vm_mut().global_state_mut().persistent_state_mut()
+                    .set_global(i16::MIN, 150900);
+                let comp = route.manager.scn_scene().unwrap();
+                let scene = comp.inner::<ScnScene>();
+                let point = scene.click_position(0, ClickTarget::Area(id)).unwrap();
+                if pointer {
+                    let tap = project(&route, point);
+                    let display = ui.imgui_context().context_mut().io().display_size;
+                    let pick = scene.pick_field(0, 0, tap.map(f32::floor), display);
+                    assert!(matches!(pick, Some(ClickTarget::Area(t)) if t == id), "{area} {pick:?}");
+                    click(&route, tap);
+                } else {
+                    route.input.borrow().tap(Key::GamePadEast);
+                    route.tick(DT);
+                    route.input.borrow().end_frame();
+                }
+                for _ in 0..100 {
+                    if calls.0.borrow().contains(&pid) { break; }
+                    route.tick(DT);
+                }
+                assert_eq!(calls.0.borrow().iter().filter(|&&n| n == pid).count(), 1,
+                    "{area} pointer {pointer}: {:?}", calls.0.borrow());
+                route.settle();
+                if pid == 629 {
+                    let comp = route.manager.scn_scene().unwrap();
+                    let scene = comp.inner::<ScnScene>();
+                    let p = route.director.controlled_role_position().unwrap();
+                    let cell = scene.nav().cell_at(0, &p).unwrap();
+                    assert!(cell.0.abs_diff(190) <= 1 && cell.1.abs_diff(208) <= 1, "{cell:?}");
+                    assert!(!calls.0.borrow().contains(&630));
+                } else {
+                    assert!(scene.click_position(0, ClickTarget::Area(id)).is_none());
+                    assert!(!scene.get_root_object(53).unwrap().visible());
+                }
+            }
+        }
+    });
+}
