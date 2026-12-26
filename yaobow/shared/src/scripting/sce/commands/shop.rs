@@ -1,3 +1,5 @@
+mod art;
+pub(super) use art::TradeArt;
 mod deal;
 mod ledger;
 #[cfg(test)]
@@ -237,7 +239,14 @@ impl Order {
         }
     }
 
-    fn review(&mut self, ui: &Ui, state: &mut PersistentState, data: &StatsData, confirm: bool) {
+    fn review(
+        &mut self,
+        ui: &Ui,
+        state: &mut PersistentState,
+        data: &StatsData,
+        confirm: bool,
+        art: TradeArt<'_>,
+    ) {
         ui.text("核对清单");
         let mut reduce = None;
         let mut remove = None;
@@ -307,7 +316,13 @@ impl Order {
             }
             if self.mode == Mode::Gear && self.config.dk != 0 {
                 ui.same_line();
-                if ui.button("还价") {
+                if art.button(
+                    ui,
+                    "还价",
+                    "ui/assistant/communal/bdicker",
+                    "ui/assistant/communal/undicker",
+                    true,
+                ) {
                     self.dialogue = self.intro.clone();
                     self.offer = Some(0);
                 }
@@ -326,7 +341,14 @@ impl Order {
         }
     }
 
-    fn draw(&mut self, ui: &Ui, state: &mut PersistentState, data: &StatsData, keys: Keys) -> bool {
+    fn draw(
+        &mut self,
+        ui: &Ui,
+        state: &mut PersistentState,
+        data: &StatsData,
+        keys: Keys,
+        art: TradeArt<'_>,
+    ) -> bool {
         let Keys {
             confirm,
             close,
@@ -355,7 +377,17 @@ impl Order {
             let total = self.cart.total(data).unwrap_or_default();
             for tier in floor..5 {
                 let price = DealConfig::discounted_price(total, tier).unwrap_or_default();
-                if ui.button(format!("{} 折    {price} 文", tier + 5)) {
+                let discount = tier + 5;
+                let clicked = art.button(
+                    ui,
+                    &format!("{discount} 折"),
+                    &format!("ui/assistant/equip/bdk{discount}"),
+                    &format!("ui/assistant/equip/undk{discount}"),
+                    true,
+                );
+                ui.same_line();
+                ui.text(format!("{price} 文"));
+                if clicked {
                     self.bid(state, data, tier);
                     break;
                 }
@@ -366,7 +398,7 @@ impl Order {
             if close {
                 self.reviewing = false;
             } else {
-                self.review(ui, state, data, confirm);
+                self.review(ui, state, data, confirm, art);
             }
             return false;
         }
@@ -467,12 +499,7 @@ impl Order {
                 state.inventory().quantity(row),
                 self.cart.quantity(row)
             );
-            if ui
-                .selectable_config(&label)
-                .size([0., 30.])
-                .selected(i == selected)
-                .build()
-            {
+            if art.row(ui, &label, i == selected, self.mode == Mode::Sell) {
                 pick = Some(i);
             }
         }
@@ -491,14 +518,26 @@ impl Order {
             return false;
         }
         ui.same_line();
-        if ui.button("−") {
+        if art.button(
+            ui,
+            "−",
+            "ui/assistant/communal/sub",
+            "ui/assistant/communal/unsub",
+            self.quantity > 1,
+        ) {
             self.quantity = (self.quantity - 1).max(1);
         }
         ui.same_line();
         let amount = if limit > 0 { self.quantity } else { 0 };
         ui.text(format!("数量 {amount}"));
         ui.same_line();
-        if ui.button("+") {
+        if art.button(
+            ui,
+            "+",
+            "ui/assistant/communal/add",
+            "ui/assistant/communal/unadd",
+            self.quantity < limit,
+        ) {
             self.quantity = (self.quantity + 1).min(limit.max(1));
         }
         ui.same_line();
@@ -617,6 +656,7 @@ impl SceCommand for SceCommandOpenShop {
             }
         };
         let data = state.asset_mgr().stats_data();
+        let art = state.asset_mgr().ui_art();
         let mut persistent = state.global_state_mut().persistent_state_mut();
         let [w, h] = ui.io().display_size;
         let done = ui
@@ -626,7 +666,7 @@ impl SceCommand for SceCommandOpenShop {
             .flags(WindowFlags::NO_MOVE | WindowFlags::NO_RESIZE | WindowFlags::NO_COLLAPSE)
             .build(|| {
                 let _disabled = ui.begin_disabled(!ready);
-                let close = order.draw(ui, &mut persistent, &data, keys);
+                let close = order.draw(ui, &mut persistent, &data, keys, TradeArt(art.as_deref()));
                 ui.text_wrapped(&order.feedback);
                 close
             })
