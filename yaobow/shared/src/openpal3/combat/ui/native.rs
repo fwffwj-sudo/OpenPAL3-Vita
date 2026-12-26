@@ -105,6 +105,18 @@ impl BattleUi {
             } else {
                 ""
             };
+            if let Some(key) = match actor.control_label() {
+                Some("定") => Some("stable"),
+                Some("封") => Some("bound"),
+                Some("禁") => Some("forbid"),
+                Some("眠") => Some("sleep"),
+                Some("乱") => Some("chaos"),
+                Some("狂") => Some("mad"),
+                _ => None,
+            } && let Some(icon) = tile(a, &format!("state/specstate/{key}"))
+            {
+                c.paint(ui, icon, x + 7., 476.);
+            }
             ui.get_background_draw_list().add_text(
                 c.pos(x + 30., 476.),
                 [1., 0.91, 0.51, 1.],
@@ -374,5 +386,194 @@ impl BattleUi {
         {
             self.choose_target(commands, target);
         }
+    }
+}
+
+// Coordinates are relative to the visible bounds of each original panel.
+#[derive(Clone, Copy)]
+pub(super) struct Page<'a> {
+    assets: &'a AssetManager,
+    panel: Tile,
+    canvas: Canvas,
+}
+
+impl<'a> Page<'a> {
+    pub(super) fn new(assets: &'a AssetManager, ui: &Ui, selection: Selection) -> Option<Self> {
+        let key = match selection {
+            Selection::Tactics(_) => "ai",
+            Selection::Formation { .. } => "lineup",
+            Selection::Protection { .. } => "protect",
+            _ => return None,
+        };
+        let panel = tile(assets, &format!("control/{key}/back"))?;
+        let mut canvas = Canvas::new(ui);
+        canvas.origin = canvas.pos(782. - panel.size[0], 424. - panel.size[1]);
+        Some(Self {
+            assets,
+            panel,
+            canvas,
+        })
+    }
+    pub(super) fn bounds(self) -> ([f32; 2], [f32; 2]) {
+        let c = self.canvas;
+        (
+            c.pos(-4., -4.),
+            [
+                (self.panel.size[0] + 8.) * c.scale,
+                (self.panel.size[1] + 61.) * c.scale,
+            ],
+        )
+    }
+    pub(super) fn paint(self, ui: &Ui, source: usize, selection: Selection) {
+        let c = self.canvas;
+        self.panel.paint(
+            &ui.get_window_draw_list(),
+            c.origin,
+            self.panel.size.map(|d| d * c.scale),
+        );
+        if matches!(selection, Selection::Tactics(_))
+            && let Some(name) = tile(self.assets, &format!("control/ai/{}", ROLES[source]))
+        {
+            name.paint(
+                &ui.get_window_draw_list(),
+                c.pos(60., 6.),
+                name.size.map(|d| d * c.scale),
+            );
+        }
+    }
+    fn image(
+        self,
+        ui: &Ui,
+        label: &str,
+        key: &str,
+        at: [f32; 2],
+        size: [f32; 2],
+        dim: bool,
+        mark: bool,
+    ) -> bool {
+        let c = self.canvas;
+        let pos = c.pos(at[0], at[1]);
+        let size = size.map(|d| d * c.scale);
+        ui.set_cursor_screen_pos(pos);
+        let clicked = ui.invisible_button(format!("##{key}-{}", label), size);
+        let draw = ui.get_window_draw_list();
+        let end = [pos[0] + size[0], pos[1] + size[1]];
+        if !key.is_empty() {
+            if let Some(t) = tile(self.assets, &format!("control/{key}")) {
+                t.paint(&draw, pos, size);
+            } else {
+                draw.add_text(pos, [1.; 4], label);
+            }
+        }
+        if dim {
+            draw.add_rect(pos, end, [0., 0., 0., 0.43])
+                .filled(true)
+                .build();
+        }
+        if mark || ui.is_item_hovered() {
+            draw.add_rect(pos, end, [1., 0.88, 0.4, 1.])
+                .thickness(2.)
+                .build();
+        }
+        drop(draw);
+        if ui.is_item_hovered() {
+            ui.tooltip_text(label);
+        }
+        clicked
+    }
+    pub(super) fn tactic(
+        self,
+        ui: &Ui,
+        i: usize,
+        label: &str,
+        checked: bool,
+        disabled: bool,
+    ) -> bool {
+        let name = ["ai", "attack", "item", "skill", "magic", "affirmative"][i];
+        self.image(
+            ui,
+            label,
+            &format!("ai/{name}{}", u8::from(checked)),
+            [5. + 74. * (i % 2) as f32, 26. + 27. * (i / 2) as f32],
+            [72., 25.],
+            disabled,
+            false,
+        )
+    }
+    pub(super) fn protect(
+        self,
+        ui: &Ui,
+        slot: usize,
+        label: &str,
+        selected: bool,
+        enabled: bool,
+    ) -> bool {
+        let state = if !enabled { 3 } else { u8::from(selected) };
+        self.image(
+            ui,
+            label,
+            &format!("protect/{}{state}", ROLES[slot]),
+            [34. + 53. * (slot - 1) as f32, 54.],
+            [32., 32.],
+            false,
+            selected,
+        )
+    }
+    pub(super) fn place(
+        self,
+        ui: &Ui,
+        i: usize,
+        label: &str,
+        occupant: Option<usize>,
+        held: Option<usize>,
+        enabled: bool,
+    ) -> bool {
+        let [x, y] = [
+            [148., 82.],
+            [186., 155.],
+            [49., 155.],
+            [117., 196.],
+            [85., 82.],
+            [117., 133.],
+        ][i];
+        let key = occupant.map_or_else(String::new, |s| {
+            format!("lineup/{}{}", ROLES[s], if enabled { "" } else { "_d" })
+        });
+        self.image(
+            ui,
+            label,
+            &key,
+            [x - 19., y - 19.],
+            [38., 39.],
+            false,
+            held.is_some() && held == occupant,
+        )
+    }
+    pub(super) fn confirm(self, ui: &Ui, key: &str) -> bool {
+        let c = self.canvas;
+        let x = (self.panel.size[0] - 89.) * 0.5;
+        let y = self.panel.size[1] - 33.;
+        let over = c.hit(ui, x, y, 89., 25.);
+        let state = if !over {
+            0
+        } else if ui.is_mouse_down(imgui::MouseButton::Left) {
+            2
+        } else {
+            1
+        };
+        let pos = c.pos(x, y);
+        ui.set_cursor_screen_pos(pos);
+        let size = [89. * c.scale, 25. * c.scale];
+        // The hit ID must stay the same across hover, press and release.
+        let clicked = ui.invisible_button(format!("##{key}-ok"), size);
+        if let Some(t) = tile(self.assets, &format!("control/{key}/ok{state}")) {
+            t.paint(&ui.get_window_draw_list(), pos, size);
+        } else {
+            ui.get_window_draw_list().add_text(pos, [1.; 4], "确定");
+        }
+        clicked
+    }
+    pub(super) fn footer(self, ui: &Ui) {
+        ui.set_cursor_screen_pos(self.canvas.pos(8., self.panel.size[1] + 4.));
     }
 }
