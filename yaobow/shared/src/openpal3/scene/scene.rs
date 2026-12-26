@@ -537,10 +537,11 @@ impl ScnScene {
             floor.layer = mechanism.layer as usize;
             floor.rotation = rotation.to_radians();
             floor.enabled = mechanism.provides_floor();
+            floor.passable = mechanism.state.floor_passable.unwrap_or(true);
         } else if let Some((min, max)) =
             Self::mechanism_bounds(entity).or_else(|| cvd_entity::model_bounds(entity))
         {
-            if let Some(block) = self.nav.block_sizes.get(mechanism.layer as usize) {
+            if let Some(block) = self.nav.cell_size(mechanism.layer as usize) {
                 let center = Vec3::scalar_mul(0.5, &Vec3::add(&min, &max));
                 let mut size = Vec3::sub(&max, &min);
                 // Native 0x42a0d3/0x42a12a: long/cross-axis footprint adjustments.
@@ -574,6 +575,7 @@ impl ScnScene {
                         min: Vec3::sub(&center, &half),
                         max: Vec3::add(&center, &half),
                         enabled: mechanism.provides_floor(),
+                        passable: mechanism.state.floor_passable.unwrap_or(true),
                     },
                 );
             }
@@ -2207,6 +2209,8 @@ impl ScnScene {
         self.nav.nav_file.maps[layer].min_coord
     }
 
+    /// Fractional coordinates used by SCE movement and placement commands.
+    /// Ordinary PAL3 ground queries use the fixed grid in Nav::cell_at.
     pub fn nav_block_size(&self, layer: usize) -> (f32, f32) {
         self.nav.block_sizes[layer]
     }
@@ -2216,10 +2220,9 @@ impl ScnScene {
     }
 
     pub(crate) fn field_jump_landing(&self, layer: usize, from: Vec3, heading: Vec3) -> Option<Vec3> {
-        let &(dx, dz) = self.nav.block_sizes.get(layer)?;
+        let (dx, dz) = self.nav.cell_size(layer)?;
         super::field_jump::find_landing(from, heading, dx.min(dz), |position| {
-            let (x, z) = self.scene_coord_to_nav_coord(layer, position);
-            let cell = (x.floor() as i32, z.floor() as i32);
+            let cell = self.nav.cell_at(layer, position)?;
             self.nav.in_jump_area(layer, cell, 1).then_some(())?;
             self.nav.point_at(layer, position)
         })
@@ -2227,12 +2230,8 @@ impl ScnScene {
 
     /// Older saves can stand on creek cells that were treated as walkable.
     pub(crate) fn restore_jump_bank(&self, layer: usize, from: Vec3) -> Option<Vec3> {
-        let &(dx, dz) = self.nav.block_sizes.get(layer)?;
-        let (x, z) = self.scene_coord_to_nav_coord(layer, &from);
-        if !x.is_finite() || !z.is_finite() {
-            return None;
-        }
-        let (x, z) = (x.floor() as i32, z.floor() as i32);
+        let (dx, dz) = self.nav.cell_size(layer)?;
+        let (x, z) = self.nav.cell_at(layer, &from)?;
         let raw = self.nav.nav_file.maps.get(layer)?.map.get(usize::try_from(z).ok()?)?
             .get(usize::try_from(x).ok()?)?;
         if !self.nav.is_jump_gap(layer, (x, z), raw.distance_to_border) {
@@ -2241,6 +2240,7 @@ impl ScnScene {
         let (max_x, max_z) = ((156. / dx).ceil() as i32, (156. / dz).ceil() as i32);
         let mut best = None;
         let mut nearest = 156.;
+        let origin = self.nav_min_coord(layer);
         for cell_z in z - max_z..=z + max_z {
             for cell_x in x - max_x..=x + max_x {
                 if !self.nav.in_jump_area(layer, (cell_x, cell_z), 2) {
@@ -2250,7 +2250,11 @@ impl ScnScene {
                 if point.distance_to_border == 0 || (point.height - from.y).abs() > 65. {
                     continue;
                 }
-                let bank = self.nav_coord_to_scene_coord(layer, cell_x as f32 + 0.5, cell_z as f32 + 0.5);
+                let bank = Vec3::new(
+                    origin.x + (cell_x as f32 + 0.5) * dx,
+                    point.height,
+                    origin.z + (cell_z as f32 + 0.5) * dz,
+                );
                 let distance = (bank.x - from.x).hypot(bank.z - from.z);
                 if distance < nearest {
                     nearest = distance;
@@ -2262,10 +2266,18 @@ impl ScnScene {
     }
 
     pub(crate) fn walk_player(&self, layer: usize, from: Vec3, to: Vec3) -> Vec3 {
-        let Some(&(dx, dz)) = self.nav.block_sizes.get(layer) else { return from };
+        let Some((dx, dz)) = self.nav.cell_size(layer) else { return from };
         let direction = Vec3::sub(&to, &from);
         let distance = direction.x.hypot(direction.z);
-        if !distance.is_finite() || distance == 0. { return from; }
+        if !distance.is_finite() || distance == 0. {
+            return from;
+        }
+        // 0x411e00 limits one PAL3 update, before the terrain/height tests.
+        let (direction, distance) = if self.nav.native && distance > 18. {
+            (Vec3::scalar_mul(18. / distance, &direction), 18.)
+        } else {
+            (direction, distance)
+        };
         let steps = (distance / (dx.min(dz) * 0.25).max(1.)).ceil() as usize;
         let gates: Vec<_> = self.mechanisms.borrow().iter()
             .filter(|gate| gate.kind == 31 && gate.active && usize::from(gate.layer) == layer)
@@ -2279,8 +2291,11 @@ impl ScnScene {
         let torso = Vec3::new(0., 24., 0.);
         for i in 1..=steps {
             let mut candidate = Vec3::add(&from, &Vec3::scalar_mul(i as f32 / steps as f32, &direction));
-            let Some(point) = self.nav.point_at(layer, &candidate) else { break };
-            if point.distance_to_border == 0 { break; }
+            let Some(point) = self.nav.point_at(layer, &candidate)
+                .filter(|p| p.distance_to_border != 0 && p.height.is_finite())
+            else {
+                return if self.nav.native { from } else { last };
+            };
             candidate.y = point.height;
             if gates.iter().any(|gate| gate.blocks_walk(
                 &Vec3::add(&last, &torso), &Vec3::add(&candidate, &torso),
@@ -2290,16 +2305,19 @@ impl ScnScene {
                 && Some(proc_id) != start_trigger
             { break; }
         }
+        // Keep the first trigger or the last safe point before a gate. Compare
+        // only that endpoint with the step origin (0x4121c8), in actor Y space.
+        if self.nav.native && (f64::from(last.y + 1.) - f64::from(from.y + 1.)).abs() > 45. {
+            return from;
+        }
         last
     }
 
-    // PAL3 builds a separate trigger grid. Its spacing is fixed at 12
-    // (0x423670, 0x41f6c0), independent of the interpolated ground heights.
+    // The separate PAL3 trigger grid also uses 12-unit cells (0x423670, 0x41f6c0).
     pub(super) fn pressure_plate_at(&self, layer: usize, coord: &Vec3) -> Option<u16> {
         const STEP: f32 = 12.;
         let map = self.nav.nav_file.maps.get(layer)?;
-        let x = ((coord.x - map.min_coord.x) / STEP) as i32;
-        let z = ((coord.z - map.min_coord.z) / STEP) as i32;
+        let (x, z) = self.nav.cell_at(layer, coord)?;
         if x < 0 || z < 0 || x >= map.width as i32 || z >= map.height as i32 {
             return None;
         }
@@ -2322,6 +2340,7 @@ impl ScnScene {
                         min: Vec3::add(&min, &inset),
                         max: Vec3::sub(&max, &inset),
                         enabled: false, // Only reuse the rasterizer, never change the floor.
+                        passable: false,
                     },
                 ))
             }).collect()
@@ -2361,8 +2380,7 @@ impl ScnScene {
     }
 
     pub fn test_nav_trigger(&self, layer: usize, coord: &Vec3) -> Option<u32> {
-        let nav_coord = self.scene_coord_to_nav_coord(layer, coord);
-        let nav_coord = (nav_coord.0.floor() as i32, nav_coord.1.floor() as i32);
+        let nav_coord = self.nav.cell_at(layer, coord)?;
 
         // Each layer has its own NAV grid. The same cell numbers can describe
         // unrelated locations, such as the courtyard and a rooftop door.
@@ -2393,9 +2411,12 @@ impl ScnScene {
             return false;
         }
         if let Some(layer_triggers) = &self.nav.nav_file.maps[layer].layer_triggers {
-            let nav_coord = self
-                .nav
-                .round_nav_coord(layer, self.scene_coord_to_nav_coord(layer, coord));
+            let nav_coord = if self.nav.native {
+                let Some(cell) = self.nav.cell_at(layer, coord) else { return false };
+                cell
+            } else {
+                self.nav.round_nav_coord(layer, self.scene_coord_to_nav_coord(layer, coord))
+            };
             for trigger in layer_triggers {
                 if Self::test_coord_in_bound(
                     nav_coord,
@@ -3292,6 +3313,7 @@ pub struct Nav {
     floors: RefCell<BTreeMap<u16, MechanismFloor>>,
 }
 
+#[derive(Clone, Copy)]
 struct MechanismFloor {
     kind: u16,
     layer: usize,
@@ -3300,6 +3322,7 @@ struct MechanismFloor {
     min: Vec3,
     max: Vec3,
     enabled: bool,
+    passable: bool,
 }
 
 impl MechanismFloor {
@@ -3361,38 +3384,62 @@ impl MechanismFloor {
 }
 
 impl Nav {
-    fn floor_at(&self, layer: usize, position: &Vec3) -> Option<u16> {
+    /// Ground, footprint and trigger cells are 12 units apart in PAL3, even
+    /// when the map extents used by fractional SCE coordinates disagree.
+    fn cell_size(&self, layer: usize) -> Option<(f32, f32)> {
+        let &size = self.block_sizes.get(layer)?;
+        Some(if self.native { (12., 12.) } else { size })
+    }
+
+    fn cell_at(&self, layer: usize, position: &Vec3) -> Option<(i32, i32)> {
+        let origin = self.nav_file.maps.get(layer)?.min_coord;
+        let (dx, dz) = self.cell_size(layer)?;
+        if !position.x.is_finite() || !position.z.is_finite() {
+            return None;
+        }
+        let index = |value: f32, min: f32, step: f32| {
+            if self.native {
+                // PAL3 0x414350 / 0x421440 truncate towards zero. Rounding the
+                // subtraction to f32 first can put a point in the next row.
+                ((f64::from(value) - f64::from(min)) / f64::from(step)) as i32
+            } else {
+                ((value - min) / step).floor() as i32
+            }
+        };
+        Some((index(position.x, origin.x, dx), index(position.z, origin.z, dz)))
+    }
+
+    fn floor_in_cell(&self, layer: usize, x: i32, z: i32) -> Option<(u16, MechanismFloor)> {
         let map = self.nav_file.maps.get(layer)?;
-        let block = *self.block_sizes.get(layer)?;
-        let x = ((position.x - map.min_coord.x) / block.0) as i32;
-        let z = ((position.z - map.min_coord.z) / block.1) as i32;
+        let block = self.cell_size(layer)?;
         if x < 0 || z < 0 || x >= map.width as i32 || z >= map.height as i32 {
             return None;
         }
-        self.floors.borrow().iter().rev().find_map(|(id, floor)| {
+        // Use one footprint for boarding, passage and height. Do not merge
+        // the pass bit of one object with the height of another.
+        self.floors.borrow().iter().rev().find_map(|(&id, floor)| {
             (floor.enabled
                 && floor.layer == layer
                 && floor.contains_cell(x, z, &map.min_coord, block))
-            .then_some(*id)
+            .then(|| (id, *floor))
         })
     }
 
+    fn floor_at(&self, layer: usize, position: &Vec3) -> Option<u16> {
+        let (x, z) = self.cell_at(layer, position)?;
+        self.floor_in_cell(layer, x, z).map(|(id, _)| id)
+    }
+
     fn point_at(&self, layer: usize, position: &Vec3) -> Option<NavMapPoint> {
-        let map = self.nav_file.maps.get(layer)?;
-        let block = *self.block_sizes.get(layer)?;
-        if !position.x.is_finite() || !position.z.is_finite() { return None; }
-        self.get(
-            layer,
-            ((position.x - map.min_coord.x) / block.0).floor() as i32,
-            ((position.z - map.min_coord.z) / block.1).floor() as i32,
-        )
+        let (x, z) = self.cell_at(layer, position)?;
+        self.get(layer, x, z)
     }
 
     fn warehouse_guard_can_see(&self, layer: usize, from: &Vec3, to: &Vec3) -> bool {
         let Some(map) = self.nav_file.maps.get(layer) else {
             return false;
         };
-        let (step_x, step_z) = self.block_sizes[layer];
+        let Some((step_x, step_z)) = self.cell_size(layer) else { return false };
         let x = (from.x - map.min_coord.x) / step_x;
         let z = (from.z - map.min_coord.z) / step_z;
         let dx = (to.x - from.x) / step_x;
@@ -3414,7 +3461,7 @@ impl Nav {
     }
 
     fn walkable_segment_height(&self, layer: usize, from: &Vec3, to: &Vec3) -> Option<f32> {
-        let block = self.block_sizes[layer];
+        let block = self.cell_size(layer)?;
         let sample_step = (block.0.min(block.1) * 0.5).max(1.);
         let dx = to.x - from.x;
         let dz = to.z - from.z;
@@ -3441,13 +3488,7 @@ impl Nav {
             return Some(VecDeque::new());
         }
 
-        let (step_x, step_z) = self.block_sizes[layer];
-        let cell_at = |position: &Vec3| {
-            (
-                ((position.x - map.min_coord.x) / step_x).floor() as i32,
-                ((position.z - map.min_coord.z) / step_z).floor() as i32,
-            )
-        };
+        let (step_x, step_z) = self.cell_size(layer)?;
         let walkable = |(x, z)| self.get(layer, x, z).filter(|point| point.distance_to_border > 0);
         let center = |(x, z), height| {
             Vec3::new(
@@ -3456,8 +3497,8 @@ impl Nav {
                 map.min_coord.z + (z as f32 + 0.5) * step_z,
             )
         };
-        let start = cell_at(from);
-        let goal = cell_at(&target);
+        let start = self.cell_at(layer, from)?;
+        let goal = self.cell_at(layer, &target)?;
         let start_height = walkable(start)?.height;
         let exact_goal = walkable(goal).is_some_and(|point| within_height(point.height));
         // Some items are tucked behind the edge of the authored walkable area.
@@ -3576,33 +3617,30 @@ impl Nav {
                 // Native NAV cells contain separate clearance/group bytes (0x4214eb).
                 let clearance = point.distance_to_border as u8;
                 let group = (point.distance_to_border >> 8) as u8;
+                let floor = self.floor_in_cell(layer, nav_coord_x, nav_coord_z)
+                    .map(|(_, floor)| floor);
+                // 0x421020 uses terrain OR the platform's own pass bit. Keep
+                // the group-1 fallback outside lifts/movers and jump gaps.
+                let group_open = if group == 1 {
+                    !floor.is_some_and(|f| matches!(f.kind, 22 | 34))
+                        && !self.is_jump_gap(layer, (nav_coord_x, nav_coord_z), point.distance_to_border)
+                } else {
+                    self.enabled_groups.borrow().contains(&group)
+                };
                 point.distance_to_border =
-                    if self.is_jump_gap(layer, (nav_coord_x, nav_coord_z), point.distance_to_border) {
-                        0
-                    } else if group == 1 || self.enabled_groups.borrow().contains(&group) {
+                    if clearance >= 2 || group_open || floor.is_some_and(|f| f.passable) {
                         clearance.max(2) as u32
-                    } else if clearance < 2 {
-                        0
                     } else {
-                        clearance as u32
+                        0
                     };
-                for floor in self.floors.borrow().values() {
-                    if floor.enabled
-                        && floor.layer == layer
-                        && floor.contains_cell(
-                            nav_coord_x,
-                            nav_coord_z,
-                            &map.min_coord,
-                            self.block_sizes[layer],
-                        )
-                    {
-                        point.height = match floor.kind {
-                            22 | 34 => point.height.max(floor.position.y),
-                            29 => floor.position.y + 24.,
-                            _ => floor.position.y,
-                        };
-                        point.distance_to_border = point.distance_to_border.max(2);
-                    }
+                if let Some(floor) = floor {
+                    // 0x421230 samples even a non-passable platform. The raw
+                    // clearance selects whether terrain can support the actor.
+                    point.height = match floor.kind {
+                        22 | 34 if clearance >= 2 => point.height.max(floor.position.y),
+                        29 => floor.position.y + 24.,
+                        _ => floor.position.y,
+                    };
                 }
             }
             Some(point)

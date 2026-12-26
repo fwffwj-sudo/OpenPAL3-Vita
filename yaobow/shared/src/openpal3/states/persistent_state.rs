@@ -1289,6 +1289,7 @@ mod mechanism_tests {
                     switched: 1,
                     height: 25.,
                     raised: false,
+                    floor_passable: Some(false),
                     motion: Some(40.),
                     animation_time: None,
                     native: None,
@@ -1302,7 +1303,7 @@ mod mechanism_tests {
             )]),
         );
         let mut json = serde_json::to_value(&state).unwrap();
-        for field in ["native", "layer", "platform", "interaction"] {
+        for field in ["native", "layer", "platform", "interaction", "floor_passable"] {
             json["scene_mechanisms"]["m17/d1"]["8"]
                 .as_object_mut()
                 .unwrap()
@@ -1317,6 +1318,7 @@ mod mechanism_tests {
         assert_eq!(mechanism.remaining, 254);
         assert_eq!(mechanism.height, 25.);
         assert_eq!(mechanism.motion, Some(40.));
+        assert_eq!(mechanism.floor_passable, None);
         assert!(restored.mechanism_states("m18", "d1").is_none());
     }
 

@@ -23,6 +23,9 @@ pub struct MechanismState {
     pub switched: u8,
     pub height: f32,
     pub raised: bool,
+    // PAL3 +0xd1 is independent of activity, footprint and the lift's phase.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor_passable: Option<bool>,
     pub motion: Option<f32>,
     pub animation_time: Option<f32>,
     #[serde(default)]
@@ -255,6 +258,7 @@ pub struct Mechanism {
     proc_id: u32,
     mode: i32,
     persistent_switch: bool,
+    initial_floor_passable: Option<bool>,
     target_height: f32,
     path: Option<Polyline>,
     rotation: f32,
@@ -302,8 +306,16 @@ impl Mechanism {
                 node.index
             );
         }
+        // 0x42ad40 initializes the runtime flag after copying the SCN record.
+        let initial_floor_passable = match node.node_type {
+            22 | 34 if node.name == "+3" => Some(node.w24 >> 8 != 0),
+            22 => Some(node.ladder_nav_coord2.1 as u8 != 0),
+            34 => Some(true),
+            _ => None,
+        };
         Some(Self {
             id: node.index,
+            initial_floor_passable,
             kind: node.node_type,
             active: node.active != 0,
             layer,
@@ -313,6 +325,7 @@ impl Mechanism {
                 switched: node.switch_state,
                 height: node.position.y,
                 raised: false,
+                floor_passable: initial_floor_passable,
                 motion: None,
                 animation_time: None,
                 native: matches!(node.node_type, 7 | 8 | 31).then_some(NativeState {
@@ -403,6 +416,14 @@ impl Mechanism {
         let initial_hazard = self.state.hazard.clone();
         let initial_chest = self.state.chest.clone();
         self.state = state.clone();
+        // A legacy save may be loaded over a different runtime pass state.
+        // A raised lift has already reached its first stop.
+        if self.state.floor_passable.is_none() {
+            self.state.floor_passable = match self.kind {
+                22 if self.state.raised => Some(true),
+                _ => self.initial_floor_passable,
+            };
+        }
         if self.state.native.is_none() {
             self.state.native = initial_native;
         }
@@ -494,6 +515,7 @@ impl Mechanism {
     pub fn restore_raised(&mut self) {
         self.state.height = self.target_height;
         self.state.raised = true;
+        self.state.floor_passable = Some(true);
         if self.mode != 0 {
             self.layer = 1;
             self.state.layer = Some(1);
@@ -793,6 +815,10 @@ impl Mechanism {
             if arrived {
                 self.state.height = target;
                 self.state.raised = !self.state.raised;
+                // Both arrival branches of 0x426eb0 set the flag, including descent.
+                if self.kind == 22 {
+                    self.state.floor_passable = Some(true);
+                }
                 self.state.motion = None;
                 if self.mode != 0 {
                     self.layer = u16::from(self.state.raised);
@@ -966,6 +992,7 @@ mod tests {
                 switched: 0,
                 height: 10.,
                 raised: false,
+                floor_passable: None,
                 motion: None,
                 animation_time: None,
                 native: None,
@@ -980,6 +1007,7 @@ mod tests {
             proc_id: 500,
             mode: 1,
             persistent_switch: true,
+            initial_floor_passable: None,
             target_height: 40.,
             path: None,
             rotation: 0.,
