@@ -33,6 +33,15 @@ use std::time::{Duration, Instant};
 mod encounter;
 use encounter::EncounterPursuit;
 
+fn horizontal_facing_cosine(forward: &Vec3, direction: &Vec3) -> f32 {
+    let length = forward.x.hypot(forward.z) * direction.x.hypot(direction.z);
+    if length > f32::EPSILON {
+        (forward.x * direction.x + forward.z * direction.z) / length
+    } else {
+        0.
+    }
+}
+
 pub struct ScnScene {
     scene: ComRc<IScene>,
     asset_mgr: Rc<AssetManager>,
@@ -408,6 +417,10 @@ impl ScnScene {
             for node in self.scn_file.nodes.iter().filter(|n| {
                 n.node_type == 24
                     && n.ladder_nav_coord1.1 == 1
+                    && (saved.is_some_and(|records| records.contains_key(&n.index))
+                        || state
+                            .object_visibility(self.name(), self.sub_name())
+                            .is_some_and(|records| records.contains_key(&n.index)))
                     && !skip.contains(&n.index)
                     && state.inventory().quantity(n.ladder_nav_coord1.0 as u32) > 0
             }) {
