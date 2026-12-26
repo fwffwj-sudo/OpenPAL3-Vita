@@ -159,6 +159,7 @@ impl AdventureDirector {
                 ui,
                 combat_trial: StoryBattleTrial::default(),
                 encounter_rng: CombatRng::new(if cfg!(test) { 6 } else { rand::random() }),
+                map: minimap::Map::default(),
                 field_jump: None,
                 camera_rotation: 0.,
                 layer_switch_triggered: false,
@@ -239,6 +240,7 @@ impl AdventureDirector {
                 ui,
                 combat_trial: StoryBattleTrial::default(),
                 encounter_rng: CombatRng::new(if cfg!(test) { 6 } else { rand::random() }),
+                map: minimap::Map::default(),
                 field_jump: None,
                 camera_rotation: 0.,
                 layer_switch_triggered: false,
@@ -432,7 +434,11 @@ impl IDirectorImpl for AdventureDirector {
     }
 }
 
+#[path = "minimap.rs"]
+mod minimap;
+
 struct AdventureDirectorProps {
+    map: minimap::Map,
     input_engine: Rc<RefCell<dyn InputEngine>>,
     scene_manager: ComRc<ISceneManager>,
     sce_vm: SceVm,
@@ -460,23 +466,17 @@ enum SaveLoadPhase {
 
 impl AdventureDirectorProps {
     fn update_combat_trial(&mut self, delta_sec: f32) -> bool {
-        let (item_page_step, confirm_pressed) = if delta_sec > 0. {
-            let input = self.input_engine.borrow();
-            (
-                i32::from(input.get_key_state(Key::GamePadDPadDown).pressed())
-                    - i32::from(input.get_key_state(Key::GamePadDPadUp).pressed()),
-                input.get_key_state(Key::GamePadSouth).pressed(),
-            )
+        let pad = if delta_sec > 0. {
+            trial::TrialInput::read(&*self.input_engine.borrow())
         } else {
-            (0, false)
+            trial::TrialInput::default()
         };
         let active = self.combat_trial.update(
             self.sce_vm.global_state_mut(),
             &self.scene_manager,
             self.ui.ui(),
             delta_sec,
-            item_page_step,
-            confirm_pressed,
+            pad,
         );
         if self.combat_trial.take_return_to_title() {
             self.sce_vm.state().request_menu_exit();
@@ -743,6 +743,15 @@ impl AdventureDirectorProps {
             return None;
         }
         if self.update_combat_trial(delta_sec) {
+            self.map = Default::default();
+            return None;
+        }
+        // Consume the entire gesture including its closing release before
+        // HUD, jump, loot, movement or trigger handling sees it.
+        if self.map_input() {
+            if let Some(scene) = self.scene_manager.scene() {
+                scene.set_active(false);
+            }
             return None;
         }
         let was_loading = self.sce_vm.is_loading();
@@ -1095,7 +1104,6 @@ impl AdventureDirectorProps {
             let input = self.input_engine.borrow();
             input.get_key_state(Key::F).pressed()
                 || input.get_key_state(Key::GamePadEast).pressed()
-                || (cfg!(target_os = "vita") && input.get_key_state(Key::GamePadSouth).pressed())
         };
         if interact_pressed {
             let trigger_proc_id = {

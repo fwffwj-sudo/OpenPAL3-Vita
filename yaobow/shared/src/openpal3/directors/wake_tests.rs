@@ -82,7 +82,7 @@ fn director(assets: &Rc<AssetManager>, ui: &Rc<UiManager>, new_game: bool) -> bo
             manager,
             None,
             ComRc::from_object(Dialog),
-            ComRc::from_object(Hud),
+            ComRc::from_object(Hud::default()),
         );
         return true;
     }
@@ -102,7 +102,7 @@ fn director(assets: &Rc<AssetManager>, ui: &Rc<UiManager>, new_game: bool) -> bo
         None,
         1,
         ComRc::from_object(Dialog),
-        ComRc::from_object(Hud),
+        ComRc::from_object(Hud::default()),
     )
     .is_some();
     let disk = PersistentState::try_load(slot.app(), 1).unwrap();

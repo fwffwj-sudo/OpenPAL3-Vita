@@ -28,7 +28,7 @@ impl IPal3SaveSlotsImpl for TestSlots {
     }
     fn status(&self, slot: i32) -> i32 {
         match slot {
-            1 | 36 => 1,
+            1 | 4 | 36 => 1,
             2 => 2,
             _ => 0,
         }
@@ -43,7 +43,7 @@ impl IPal3SaveSlotsImpl for TestSlots {
         321
     }
     fn member_role(&self, _: i32, index: i32) -> i32 {
-        if index == 0 { 0 } else { -1 }
+        if (0..5).contains(&index) { index } else { -1 }
     }
     fn role_level(&self, _: i32, _: i32) -> i32 {
         7
@@ -57,13 +57,13 @@ mod comdef {
 
 struct TestHost(
     Option<ComRc<shared::openpal3::comdef::IPal3Service>>,
-    std::rc::Rc<std::cell::Cell<bool>>,
+    std::rc::Rc<std::cell::Cell<u64>>,
 );
-struct TestInput(std::rc::Rc<std::cell::Cell<bool>>);
+struct TestInput(std::rc::Rc<std::cell::Cell<u64>>);
 radiance_scripting::ComObject_InputService!(crate::TestInput);
 impl radiance_scripting::comdef::services::IInputServiceImpl for TestInput {
     fn key_pressed(&self, key: i32) -> bool {
-        key == 38 && self.0.get()
+        self.0.get() & (1 << key) != 0
     }
     fn key_down(&self, _: i32) -> bool {
         false
@@ -337,14 +337,32 @@ fn credits_load_eagerly_outside_manifest_only_for_pal3() {
     }
 }
 
-struct EmptyAtlas;
-shared::ComObject_Pal3UiAtlas!(crate::EmptyAtlas);
-impl IPal3UiAtlasImpl for EmptyAtlas {
-    fn has_sprite(&self, _: &str) -> bool {
-        false
+#[test]
+fn unavailable_page_does_not_advertise_a_drawable_sprite() {
+    use shared::openpal3::ui_atlas::{AtlasManifest, Pal3UiAtlas};
+    let loads = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let atlas = Pal3UiAtlas::create(
+        ComRc::from_object(CreditsLoader { loads: loads.clone(), available: false }),
+        b"t_name ui/menu/ditu.tga\nt_lib 11.tga\nt_w 800\nt_h 600\n#End\n",
+        AtlasManifest::Tli,
+    );
+    assert!(!atlas.has_sprite("ui/menu/ditu.tga"));
+    assert!(atlas.sprite("ui/menu/ditu.tga").is_none());
+    assert_eq!(&loads.borrow()[..2], &[
+        "/basedata/basedata/ui/UILib/11.tga",
+        "/basedata/basedata/ui/UILib/11.dds",
+    ]);
+}
+
+struct SaveAtlas(std::rc::Rc<std::cell::RefCell<Vec<String>>>);
+shared::ComObject_Pal3UiAtlas!(crate::SaveAtlas);
+impl IPal3UiAtlasImpl for SaveAtlas {
+    fn has_sprite(&self, name: &str) -> bool {
+        matches!(name, "ui/GameMainUI/System/cq.tga" | "ui/GameMainUI/System/cqdk.tga")
     }
-    fn sprite(&self, _: &str) -> Option<ComRc<radiance_scripting::comdef::services::ISprite>> {
-        None
+    fn sprite(&self, name: &str) -> Option<ComRc<radiance_scripting::comdef::services::ISprite>> {
+        self.0.borrow_mut().push(name.to_owned());
+        self.has_sprite(name).then(|| ComRc::from_object(Thumbnail))
     }
     fn native_width(&self) -> i32 {
         800
@@ -528,6 +546,15 @@ fn native_credits_route_scroll_fade_and_dismiss_without_click_through() {
         recorder.set_mouse_down(false);
         frame();
     }
+    // Neither PAL3 page 11 nor PAL3A buttons are available. Keep the
+    // PAL3 logo anchor on the 800px canvas and the text button fallback.
+    let partial = make(false, false);
+    recorder.calls.borrow_mut().clear();
+    host.call_void("frame", vec![partial, ui_box.clone()]).unwrap();
+    assert!(recorder.calls.borrow().iter().any(|call| matches!(call,
+        UiCall::ImageRect { x0, y0, .. } if (*x0, *y0) == (600., 223.))));
+    assert!(recorder.calls.borrow().iter().any(|call| matches!(call,
+        UiCall::TextAt { s, .. } if s == "开始游戏")));
     for unavailable in [make(false, true), make(true, false)] {
         click(&unavailable, 5);
         assert_eq!(
@@ -723,12 +750,12 @@ fn dream_routes_unlocked_movies_defers_player_creation_and_restores_cover_audio(
         pub fn thumb(index: int) -> string { dream.thumbnail(index) }
     "#).unwrap();
     let calls = std::rc::Rc::new(MovieCalls::default());
-    let escape = std::rc::Rc::new(std::cell::Cell::new(false));
+    let keys = std::rc::Rc::new(std::cell::Cell::new(0));
     let host_id = host.intern(ComRc::<
         yaobow_lib::comdef::yaobow_services::IYaobowHostContext,
     >::from_object(TestHost(
         Some(ComRc::from_object(TestPal3Service(calls.clone()))),
-        escape.clone(),
+        keys.clone(),
     )));
     let host_box = host
         .foreign_box("yaobow.comdef.yaobow_services.IYaobowHostContext", host_id)
@@ -779,6 +806,19 @@ fn dream_routes_unlocked_movies_defers_player_creation_and_restores_cover_audio(
             .unwrap()
     };
     let update = || host.call_void("update", vec![d.clone()]).unwrap();
+    let tap = |key: u32| {
+        keys.set(1 << key);
+        frame();
+        keys.set(0);
+    };
+    tap(50);
+    tap(43);
+    assert_eq!(value("mode"), Data::Int(1));
+    tap(43);
+    tap(44);
+    assert_eq!(value("mode"), Data::Int(1));
+    tap(44);
+    assert_eq!(value("mode"), Data::Int(0));
     host.call_void("open", vec![d.clone()]).unwrap();
     assert_eq!(value("mode"), Data::Int(2));
     assert_eq!(*calls.audio.borrow(), ["pause"]);
@@ -830,9 +870,9 @@ fn dream_routes_unlocked_movies_defers_player_creation_and_restores_cover_audio(
     frame();
     assert!(recorder.calls.borrow().iter().any(|c| matches!(c,
         UiCall::ImageRect { texture_com_id, x0,y0,x1,y1,.. } if *texture_com_id == -9876 && (*x0,*y0,*x1,*y1) == (480.,60.,1120.,540.))));
-    escape.set(true);
+    keys.set(1 << 38);
     frame();
-    escape.set(false);
+    keys.set(0);
     assert_eq!(value("movie"), Data::Int(0));
     assert_eq!(
         value("mode"),
@@ -885,6 +925,10 @@ fn save_browser_pages_to_slot_36_and_confirms_every_save_and_load() {
         import radiance;
         import shared.openpal3;
         import yaobow.openpal3.save_load;
+        import scripting_services;
+        pub fn controls(browser: &save_load.Browser, input: &scripting_services.IInputService) {
+            browser.read_controls(input);
+        }
         pub fn make(slots: &openpal3.IPal3SaveSlots) -> &save_load.Browser {
             let browser = save_load.make_browser();
             browser.begin(slots, false);
@@ -907,7 +951,8 @@ fn save_browser_pages_to_slot_36_and_confirms_every_save_and_load() {
     recorder.set_display_size(1600, 600);
     let ui_id = host.intern(ui);
     let slots_id = host.intern(ComRc::<IPal3SaveSlots>::from_object(TestSlots));
-    let atlas_id = host.intern(ComRc::<IPal3UiAtlas>::from_object(EmptyAtlas));
+    let drawn = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let atlas_id = host.intern(ComRc::<IPal3UiAtlas>::from_object(SaveAtlas(drawn.clone())));
     let ui = host.foreign_box("radiance.comdef.IUiHost", ui_id).unwrap();
     let slots = host
         .foreign_box("shared.openpal3.comdef.IPal3SaveSlots", slots_id)
@@ -918,8 +963,15 @@ fn save_browser_pages_to_slot_36_and_confirms_every_save_and_load() {
     let browser = host
         .call_returning_data("make", vec![slots.clone()])
         .unwrap();
+    let keys = std::rc::Rc::new(std::cell::Cell::new(0));
+    let input_id = host.intern(ComRc::<radiance_scripting::comdef::services::IInputService>::from_object(
+        TestInput(keys.clone()),
+    ));
+    let input = host.foreign_box("radiance_scripting.comdef.services.IInputService", input_id).unwrap();
+    let _roots = [&browser, &slots, &ui, &atlas, &input].map(|v| host.root(v.clone()));
     let frame = |standalone: bool, x: f64, y: f64, press: bool, release: bool, down: bool| {
         recorder.calls.borrow_mut().clear();
+        drawn.borrow_mut().clear();
         host.call_returning_data(
             "frame",
             vec![
@@ -940,6 +992,53 @@ fn save_browser_pages_to_slot_36_and_confirms_every_save_and_load() {
         assert_eq!(frame(standalone, x, y, true, false, true), Data::Int(0));
         frame(standalone, x, y, false, true, false)
     };
+    let tap = |standalone, mask, expected_action, expected_prompt| {
+        keys.set(mask);
+        host.call_void("controls", vec![browser.clone(), input.clone()]).unwrap();
+        keys.set(0);
+        assert_eq!(frame(standalone, 0., 0., false, false, false), Data::Int(expected_action));
+        assert_eq!(host.call_returning_data("confirmation", vec![browser.clone()]).unwrap(),
+            Data::Int(expected_prompt));
+    };
+    let (circle, cross, left, right, down) = (1 << 43, 1 << 44, 1 << 49, 1 << 50, 1 << 48);
+    tap(true, circle, 0, 1);
+    assert!(recorder.calls.borrow().iter().any(|call| matches!(
+        call, UiCall::TextAt { s, .. } if s.contains("○确定  ×返回")
+    )));
+    tap(true, circle, 0, 0); // default No
+    assert!(recorder.calls.borrow().iter().any(|call| matches!(
+        call, UiCall::TextAt { s, .. } if s.contains("○确定  ×取消")
+    )));
+    tap(true, circle, 0, 1);
+    tap(true, left, 0, 1);
+    tap(true, cross, 0, 0);
+    tap(true, cross, -1, 0);
+    tap(true, circle, 0, 1);
+    tap(true, left, 0, 1);
+    tap(true, circle, 1, 0);
+    tap(true, down, 0, 0);
+    tap(true, circle, 0, 0); // damaged
+    tap(true, down, 0, 0);
+    tap(true, circle, 0, 0); // empty
+    host.call_void("saving", vec![browser.clone(), slots.clone()]).unwrap();
+    tap(false, circle, 0, 1);
+    tap(false, left, 0, 1);
+    tap(false, circle | cross, 0, 0);
+    tap(false, circle, 0, 1);
+    tap(false, left, 0, 1);
+    tap(false, circle, 1, 0); // overwrite
+    tap(false, down, 0, 0);
+    tap(false, down, 0, 0);
+    tap(false, circle, 0, 3);
+    tap(false, left, 0, 3);
+    tap(false, circle, 3, 0); // new save
+    tap(false, right, 0, 0);
+    tap(false, circle, 0, 0); // empty in load mode
+    tap(false, cross, -1, 0);
+    tap(true, 1 << 47, 0, 0);
+    tap(true, 1 << 47, 0, 0);
+    tap(true, 1 << 0, 0, 1); // Space
+    tap(true, 1 << 38, 0, 0); // Escape
     frame(true, 0.0, 0.0, false, false, false);
     assert!(
         recorder.calls.borrow().iter().any(|call| matches!(call,
@@ -953,6 +1052,16 @@ fn save_browser_pages_to_slot_36_and_confirms_every_save_and_load() {
             .iter()
             .any(|c| matches!(c, UiCall::TextAt { s, .. } if s == "01:01:01"))
     );
+    assert!(drawn.borrow().iter().any(|s| s == "ui/GameMainUI/System/cq.tga"));
+    assert!(recorder.calls.borrow().iter().any(|call| matches!(call,
+        UiCall::ImageRect { x0, y0, x1, y1, .. }
+        if (*x0, *y0, *x1, *y1) == (745., 74., 809., 138.))));
+    // Slot four is dimmed. Only cq has a dark tile in this partial atlas.
+    assert!(recorder.calls.borrow().iter().any(|call| matches!(call,
+        UiCall::ImageRect { x0, y0, x1, y1, .. }
+        if (*x0, *y0, *x1, *y1) == (745., 350., 809., 414.))));
+    assert!(drawn.borrow().iter().any(|s| s == "ui/GameMainUI/System/cqdk.tga"));
+    assert_eq!(drawn.borrow().iter().filter(|s| *s == "ui/GameMainUI/System/jt.tga").count(), 2);
     assert_eq!(click(true, 200.0, 82.0), Data::Int(0));
     assert!(
         recorder.calls.borrow().iter().any(|call| matches!(call,
@@ -1218,4 +1327,71 @@ fn profile_pal3_start_menu_frames() {
     host.unroot(director_root);
     host.unroot(ui_root);
     host.unroot(host_root);
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH pointing at the local PAL3 installation"]
+fn pal3_frontend_atlas_and_faces_decode() {
+    use shared::openpal3::loaders::tli::TliDict;
+    use std::{fs::File, path::PathBuf};
+
+    let root = PathBuf::from(std::env::var_os("PAL3_ASSET_PATH").unwrap());
+    let file = File::open(root.join("basedata/basedata.cpk")).unwrap();
+    let mut cpk = packfs::cpk::CpkArchive::load(Box::new(file)).unwrap();
+    let dict = TliDict::parse(&cpk.open_str(r"ui\uilib\ui_opt.tli").unwrap().content());
+    let decode = |bytes: &[u8]| {
+        image::load_from_memory(bytes)
+            .or_else(|_| image::load_from_memory_with_format(bytes, image::ImageFormat::Tga))
+            .unwrap()
+            .to_rgba8()
+    };
+    let mut dds = 0;
+    for (lib, w, h) in dict.distinct_libs() {
+        let path = format!(r"ui\uilib\{lib}");
+        let (file, flip) = match cpk.open_str(&path) {
+            Ok(file) => (file, false),
+            Err(_) => {
+                dds += 1;
+                (cpk.open_str(&path.replace(".tga", ".dds")).unwrap(), true)
+            }
+        };
+        let mut page = decode(&file.content());
+        assert_eq!(page.dimensions(), (w, h), "{lib}");
+        if flip {
+            image::imageops::flip_vertical_in_place(&mut page);
+        }
+        for (key, e) in dict.iter().filter(|(_, e)| e.lib == lib) {
+            assert!(e.orix + e.w <= w && e.oriy + e.h <= h, "{key}");
+            if key.contains("/system/") && e.w == 64 && e.h == 64 {
+                let visible = (0..64).rev().find(|x| {
+                    (0..64).any(|y| page.get_pixel(e.orix + x, e.oriy + y)[3] != 0)
+                });
+                assert!(visible.unwrap() < 45, "{key}");
+            }
+        }
+    }
+    let size = |name: &str| {
+        let e = dict.get(name).unwrap_or_else(|| panic!("{name}"));
+        (e.w, e.h)
+    };
+    assert_eq!(size("ui/menu/ditu.tga"), (800, 600));
+    assert_eq!(size("ui/menu/jdhy/background.tga"), (800, 600));
+    assert_eq!(size("ui/menu/btn_likaiyouxi2.tga"), (225, 154));
+    assert_eq!(size("ui/gamemainui/communal/frame_line.tga"), (16, 526));
+    assert_eq!(size("ui/gamemainui/state/portrait2.tga"), (130, 283));
+    for name in ["NoSword", "NoJusticeBook"] {
+        assert_eq!(size(&format!("ui/gamemainui/communal/stpctl/{name}.tga")), (110, 50));
+    }
+    for (role, name) in ["jt", "xj", "lk", "zx", "cq"].iter().enumerate() {
+        for suffix in ["", "dk"] {
+            assert_eq!(size(&format!("ui/gamemainui/system/{name}{suffix}.tga")), (64, 64));
+        }
+        for variant in 0..3 {
+            let path = format!(r"ui\scene\face\face{role}\face0{variant}.tga");
+            let face = decode(&cpk.open_str(&path).unwrap().content());
+            assert_eq!(face.dimensions(), (64, 64));
+            assert!(face.pixels().any(|p| p[3] != 0));
+        }
+    }
+    println!("{} entries, {} pages ({dds} DDS), 15 faces", dict.len(), dict.distinct_libs().len());
 }

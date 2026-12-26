@@ -1,3 +1,4 @@
+mod native;
 mod session;
 #[cfg(test)]
 mod tests;
@@ -149,7 +150,9 @@ impl SceCommand for SceCommandAppraisal {
         let flip = pressed(Key::GamePadDPadUp) || pressed(Key::Up);
         drop(input);
         let assets = state.asset_mgr().stats_data();
-        let (click, flip_click) = self.controls(ui, &assets, ready);
+        let (click, flip_click) = self
+            .native_controls(ui, state.asset_mgr(), ready)
+            .unwrap_or_else(|| self.controls(ui, &assets, ready));
         self.spin(ui, delta, ready && (flip || flip_click));
         if ready && let Some(action) = click.or(key_action) {
             if self.session.apply_story(

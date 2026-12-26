@@ -485,6 +485,8 @@ fn negative_probabilities_draw_both_fallbacks_before_acceptance() {
 #[ignore = "requires PAL3_ASSET_PATH and a single ImGui test thread"]
 fn shipped_shop_input_replays_cancel_and_checkout_in_separate_frames() {
     let assets = assets();
+    crate::openpal3::ui_art::fixture::install(&assets);
+    let art = assets.ui_art().unwrap();
     let data = assets.stats_data();
     let sce = assets.load_sce("Q01");
     let mut state = PersistentState::new("shop".into());
@@ -498,7 +500,7 @@ fn shipped_shop_input_replays_cancel_and_checkout_in_separate_frames() {
         let exit = ui
             .window("shop-test")
             .size([800., 480.], Condition::Always)
-            .build(|| order.draw(ui, state, &data, keys))
+            .build(|| order.draw(ui, state, &data, keys, TradeArt(Some(&art))))
             .unwrap();
         assert!(imgui.render().total_vtx_count > 0);
         exit
@@ -528,6 +530,13 @@ fn shipped_shop_input_replays_cancel_and_checkout_in_separate_frames() {
     assert!(!order.chat);
     assert_eq!((state.money(), bag(&state)), (100, vec![]));
     let mut order = Order::open(cfg, &data, &state).unwrap();
+    assert!(!render(&mut order, &mut state, Keys { maximum: true, ..Default::default() }));
+    assert_eq!(order.quantity, order.mode.limit(&state, 6201));
+    assert!(!render(&mut order, &mut state, Keys { add_line: true, ..Default::default() }));
+    assert_eq!(order.cart.quantity(6201), order.mode.limit(&state, 6201));
+    assert!(!order.reviewing);
+    assert_eq!(state.money(), 100);
+    order.reset();
     assert!(!render(
         &mut order,
         &mut state,
@@ -560,8 +569,10 @@ fn shipped_shop_input_replays_cancel_and_checkout_in_separate_frames() {
     let mut order = Order::open(gear, &data, &state).unwrap();
     assert!(!render(&mut order, &mut state, confirm()));
     assert!(!render(&mut order, &mut state, Keys::default()));
-    order.offer = Some(0);
-    assert!(!render(&mut order, &mut state, Keys::default()));
+    assert!(!render(&mut order, &mut state, Keys { review: true, ..Default::default() }));
+    assert_eq!(order.offer, Some(0));
+    assert!(!render(&mut order, &mut state, Keys { vertical: 1, ..Default::default() }));
+    assert_eq!(order.tier, 1);
     assert!(!render(&mut order, &mut state, cancel()));
     assert_eq!(state.money(), 25);
 }

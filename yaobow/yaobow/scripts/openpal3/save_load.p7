@@ -32,6 +32,15 @@ pub struct Canvas(
     }
 }
 
+// Service IDs from radiance_scripting/src/services/input.rs, not SDK masks.
+pub fn pad_confirm(input: &scripting_services.IInputService) -> bool {
+    input.key_pressed(43)
+}
+
+pub fn pad_back(input: &scripting_services.IInputService) -> bool {
+    input.key_pressed(44)
+}
+
 pub struct Browser(
     pub slots: ?&openpal3.IPal3SaveSlots,
     pub saving: bool,
@@ -50,6 +59,7 @@ pub struct Browser(
     confirm_pressed: bool = false,
     back_pressed: bool = false,
     confirm_yes_selected: bool = false,
+    pad_active: bool = false,
 ) {
     pub fn begin(self: &Self, slots: &openpal3.IPal3SaveSlots, saving: bool) {
         self.slots = slots;
@@ -66,12 +76,17 @@ pub struct Browser(
     }
 
     pub fn read_controls(self: &Self, input: &scripting_services.IInputService) {
-        self.nav_step = (if input.key_pressed(48) || input.key_pressed(42) { 1 } else { 0 })
-            - (if input.key_pressed(47) || input.key_pressed(40) { 1 } else { 0 });
-        self.mode_step = (if input.key_pressed(50) || input.key_pressed(41) { 1 } else { 0 })
-            - (if input.key_pressed(49) || input.key_pressed(39) { 1 } else { 0 });
-        self.confirm_pressed = input.key_pressed(44) || input.key_pressed(0);
-        self.back_pressed = input.key_pressed(43) || input.key_pressed(38);
+        let pad_vertical = (if input.key_pressed(48) { 1 } else { 0 }) - (if input.key_pressed(47) { 1 } else { 0 });
+        let pad_horizontal = (if input.key_pressed(50) { 1 } else { 0 }) - (if input.key_pressed(49) { 1 } else { 0 });
+        self.nav_step = (if pad_vertical > 0 || input.key_pressed(42) { 1 } else { 0 })
+            - (if pad_vertical < 0 || input.key_pressed(40) { 1 } else { 0 });
+        self.mode_step = (if pad_horizontal > 0 || input.key_pressed(41) { 1 } else { 0 })
+            - (if pad_horizontal < 0 || input.key_pressed(39) { 1 } else { 0 });
+        let circle = pad_confirm(input);
+        let cross = pad_back(input);
+        self.back_pressed = cross || input.key_pressed(38);
+        self.confirm_pressed = !self.back_pressed && (circle || input.key_pressed(0));
+        if circle || cross || pad_vertical != 0 || pad_horizontal != 0 { self.pad_active = true; }
     }
 
     fn button(self: &Self, id: int, over: bool, press: bool, release: bool) -> bool {
@@ -98,7 +113,8 @@ pub struct Browser(
         let top = if standalone { 62.0 } else { 40.0 };
         let bottom = if standalone { 526.0 } else { 500.0 };
         let modal = self.confirmation > 0;
-        let background_input = !modal && !blocked;
+        if press { self.pad_active = false; }
+        let background_input = !modal && !blocked && !self.back_pressed;
         if blocked { self.held = -1; }
         self.action = 0;
         if background_input {
@@ -129,8 +145,8 @@ pub struct Browser(
                 self.saving = self.mode_step < 0 && self.save_allowed;
                 self.feedback = "";
             }
-            if self.back_pressed { self.action = -1; }
         }
+        if !modal && !blocked && self.back_pressed { self.action = -1; self.held = -1; }
         if release || blocked || modal { self.drag_active = false; }
         ui.clip_rect(rect.x, rect.y, rect.right(), rect.bottom(), () => {
             if standalone {
@@ -191,11 +207,17 @@ pub struct Browser(
                             x + 62.0, y + 12.0, 29.0, 64.0);
                         if status == 1 {
                             let names: array<string> = ["jt", "xj", "lk", "zx", "cq"];
+                            // 64px tiles have at most 45 visible columns. Keep the
+                            // fifth portrait clear of metadata starting at +312.
+                            let stride = if slots.member_role(slot, 4) >= 0 { 43.0 } else { 54.0 };
                             for i in Range(0, 5) {
                                 let role = slots.member_role(slot, i);
                                 if role >= 0 && role < 5 {
-                                    let px = x + 96.0 + (i as float) * 58.0;
-                                    c.blit(ROOT + names[role] + ".tga", px, y + 12.0, 58.0, 64.0);
+                                    let px = x + 93.0 + (i as float) * stride;
+                                    let base = ROOT + names[role];
+                                    let dark = base + "dk.tga";
+                                    let dim = variant == "0" && c.atlas.has_sprite(dark);
+                                    c.blit(if dim { dark } else { base + ".tga" }, px, y + 12.0, 64.0, 64.0);
                                     c.text(px + 10.0, y + 63.0, number(slots.role_level(slot, role)), false);
                                 }
                             }
@@ -231,6 +253,7 @@ pub struct Browser(
             c.text(140.0 + dx, bottom + 7.0,
                 if self.feedback != "" { self.feedback } else {
                     number(self.first + 1) + " - " + number(self.first + 5) + " / " + number(slots.slot_count())
+                        + if self.pad_active && !blocked { if modal { "   左右选择  ○确定  ×取消" } else { "   ○确定  ×返回" } } else { "" }
                 }, false);
             if standalone {
                 let back = background_input && inside(nx, ny, 745.0, 537.0, 56.0, 63.0);
@@ -239,15 +262,16 @@ pub struct Browser(
                 if background_input && self.button(104, back, press, release) { self.action = -1; }
             }
             if modal {
-                if self.mode_step != 0 { self.confirm_yes_selected = self.mode_step < 0; }
+                if !blocked && self.mode_step != 0 { self.confirm_yes_selected = self.mode_step < 0; }
                 let verb = if !self.saving { "读取存档 " } else {
                     if slots.status(self.confirmation) == 0 { "保存到存档 " } else { "覆盖存档 " }
                 };
-                let prompt_x = if confirmation_yes(nx, ny) || confirmation_no(nx, ny) { nx }
+                let pointer_focus = !self.pad_active && (confirmation_yes(nx, ny) || confirmation_no(nx, ny));
+                let prompt_x = if pointer_focus { nx }
                     else { if self.confirm_yes_selected { 310.0 } else { 475.0 } };
-                let prompt_y = if confirmation_yes(nx, ny) || confirmation_no(nx, ny) { ny } else { 287.0 };
+                let prompt_y = if pointer_focus { ny } else { 287.0 };
                 paint_confirmation(c, prompt_x, prompt_y, down, verb + number(self.confirmation) + "？");
-                if !blocked && (self.button(105, confirmation_yes(nx, ny), press, release)
+                if !blocked && !self.back_pressed && (self.button(105, confirmation_yes(nx, ny), press, release)
                     || (self.confirm_pressed && self.confirm_yes_selected)) {
                     self.action = self.confirmation; self.confirmation = 0;
                 }
@@ -258,6 +282,7 @@ pub struct Browser(
             }
         });
         if !down { self.held = -1; }
+        self.nav_step = 0; self.mode_step = 0;
         self.confirm_pressed = false; self.back_pressed = false;
         return self.action;
     }

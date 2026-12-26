@@ -61,7 +61,7 @@ fn sword_route(assets: &Rc<AssetManager>, ui: &Rc<UiManager>, pick: Key, win: bo
         state,
         None,
         ComRc::from_object(Dialog),
-        ComRc::from_object(Hud),
+        ComRc::from_object(Hud::default()),
     );
     vm.state_mut().set_fast_forward(true);
     let movies = Rc::new(RefCell::new(Vec::new()));
@@ -120,6 +120,7 @@ fn sword_route(assets: &Rc<AssetManager>, ui: &Rc<UiManager>, pick: Key, win: bo
             ui: ui.clone(),
             combat_trial: StoryBattleTrial::default(),
             encounter_rng: CombatRng::new(6),
+            map: Default::default(),
             field_jump: None,
             camera_rotation: 0.,
             layer_switch_triggered: false,
@@ -167,7 +168,7 @@ fn sword_route(assets: &Rc<AssetManager>, ui: &Rc<UiManager>, pick: Key, win: bo
                 .combat_trial
                 .play_story_frame(!win, &mut swapped)
             {
-                input.borrow().tap(Key::GamePadSouth);
+                input.borrow().tap(Key::GamePadEast);
             }
             ui.update(dt, |_| {
                 // Keep fast-forward for field staging. Run the normal director

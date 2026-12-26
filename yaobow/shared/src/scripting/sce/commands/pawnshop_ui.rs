@@ -1,4 +1,5 @@
 use super::pawnshop::{BUY, INVEST, MANAGEMENT, PawnshopLevels, PawnshopState, SALE};
+use super::shop::TradeArt;
 use crate::{
     GameType,
     openpal3::{loaders::stats::StatsData, states::persistent_state::PersistentState},
@@ -150,6 +151,7 @@ impl Screen {
         state: &mut PersistentState,
         data: &StatsData,
         cancel: bool,
+        art: TradeArt<'_>,
     ) -> Exit {
         let shop = &state.pawnshop;
         let flags = self.levels.flags(shop);
@@ -164,11 +166,15 @@ impl Screen {
         }
         ui.separator();
         if cancel
-            || ui.button(if self.page == Page::Main {
-                "退出"
-            } else {
-                "返回"
-            })
+            || art.pawn(
+                ui,
+                if self.page == Page::Main {
+                    "退出"
+                } else {
+                    "返回"
+                },
+                true,
+            )
         {
             return self.back(shop);
         }
@@ -181,8 +187,7 @@ impl Screen {
                     (INVEST, Page::Invest, "增资"),
                 ] {
                     ui.same_line();
-                    let _disabled = ui.begin_disabled(flags & mask == 0);
-                    if ui.button(label) {
+                    if art.pawn(ui, label, flags & mask != 0) {
                         self.page = page;
                         self.notice.clear();
                         if page == Page::Buy {
@@ -192,7 +197,7 @@ impl Screen {
                     }
                 }
                 ui.same_line();
-                if ui.button("聊天") {
+                if art.pawn(ui, "聊天", true) {
                     return Exit::Chat;
                 }
                 ui.text("投资累计达到 125000、250000、375000、500000 文时升级。");
@@ -204,16 +209,14 @@ impl Screen {
                     ui.text("目前没有可投入的现银。");
                     return Exit::Stay;
                 }
-                ui.text(format!("可投 1 至 {limit} 文"));
-                ui.slider("投资额", 0, limit, &mut self.amount);
+                art.investment(ui, limit, &mut self.amount);
                 ui.input_int("精确金额", &mut self.amount).build();
                 self.amount = self.amount.clamp(0, limit);
-                if ui.button("全部投入") {
+                if art.pawn(ui, "全部投入", true) {
                     self.amount = limit;
                 }
                 ui.same_line();
-                let _disabled = ui.begin_disabled(self.amount == 0);
-                if ui.button("确认投资") {
+                if art.pawn(ui, "确认投资", self.amount > 0) {
                     self.transact(state, data);
                 }
             }
@@ -227,14 +230,19 @@ impl Screen {
                 for &(id, price) in &self.offers {
                     let Some(item) = data.item(id) else { continue };
                     let mut chosen = self.selected.contains(&id);
-                    if ui.checkbox(
-                        format!(
-                            "{}    {price} 文    持有 {}##{id}",
-                            item.name,
-                            state.inventory().quantity(id)
-                        ),
-                        &mut chosen,
-                    ) {
+                    let label = format!(
+                        "{}    {price} 文    持有 {}##{id}",
+                        item.name,
+                        state.inventory().quantity(id)
+                    );
+                    let changed = if art.0.is_some() {
+                        let clicked = art.row(ui, &label, chosen, false);
+                        chosen ^= clicked;
+                        clicked
+                    } else {
+                        ui.checkbox(&label, &mut chosen)
+                    };
+                    if changed {
                         if chosen {
                             self.selected.push(id);
                         } else {
@@ -246,8 +254,7 @@ impl Screen {
                     }
                 }
                 ui.text(format!("合计 {total} 文"));
-                let _disabled = ui.begin_disabled(self.selected.is_empty());
-                if ui.button("确认收购") {
+                if art.pawn(ui, "确认收购", !self.selected.is_empty()) {
                     self.transact(state, data);
                 }
             }
@@ -277,8 +284,7 @@ impl Screen {
                     total += i64::from(count) * i64::from(price);
                 }
                 ui.text(format!("合计 {total} 文"));
-                let _disabled = ui.begin_disabled(self.sales.is_empty());
-                if ui.button("确认典当") {
+                if art.pawn(ui, "确认典当", !self.sales.is_empty()) {
                     self.transact(state, data);
                 }
             }
@@ -334,6 +340,7 @@ impl SceCommand for SceCommandOpenPawnshop {
             }
             ready && keys.iter().any(|&k| input.get_key_state(k).pressed())
         };
+        let art = state.asset_mgr().ui_art();
         let data = state.asset_mgr().stats_data();
         let [w, h] = ui.io().display_size;
         let exit = ui
@@ -348,6 +355,7 @@ impl SceCommand for SceCommandOpenPawnshop {
                     &mut state.global_state_mut().persistent_state_mut(),
                     &data,
                     cancel,
+                    TradeArt(art.as_deref()),
                 )
             })
             .unwrap_or(Exit::Stay);
@@ -384,6 +392,8 @@ fn shipped_pawnshop_entry_payments_merchant_and_story_markers() {
             None,
         )),
     );
+    crate::openpal3::ui_art::fixture::install(&assets);
+    let art = assets.ui_art().unwrap();
     let data = assets.stats_data();
     let sce = assets.load_sce("Q01");
     assert_eq!(
@@ -458,7 +468,7 @@ fn shipped_pawnshop_entry_payments_merchant_and_story_markers() {
         let exit = ui
             .window("pawnshop-test")
             .size([800., 480.], Condition::Always)
-            .build(|| screen.draw(ui, &mut state, &data, false))
+            .build(|| screen.draw(ui, &mut state, &data, false, TradeArt(Some(&art))))
             .unwrap();
         assert_eq!(exit, Exit::Stay);
         assert!(imgui.render().total_vtx_count > 0);

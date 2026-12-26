@@ -5,6 +5,8 @@ mod engine;
 mod gamepad;
 mod keyboard;
 mod mouse;
+#[cfg(any(vita, test))]
+pub(crate) mod pad_pointer;
 mod synthetic;
 
 use std::{cell::RefCell, rc::Rc};
@@ -105,6 +107,8 @@ pub enum Key {
     GamePadDPadLeft,
     GamePadDPadRight,
     GamePadStart,
+    GamePadL,
+    GamePadR,
     Unknown,
 }
 
@@ -171,6 +175,8 @@ impl Key {
             "gamepaddpadleft" => Self::GamePadDPadLeft,
             "gamepaddpadright" => Self::GamePadDPadRight,
             "gamepadstart" => Self::GamePadStart,
+            "gamepadl" => Self::GamePadL,
+            "gamepadr" => Self::GamePadR,
             _ => return None,
         })
     }

@@ -263,6 +263,7 @@ fn shipped_appraisal_q01_loads_all_exhibits_notes_and_ui_phases() {
             None,
         )),
     );
+    crate::openpal3::ui_art::fixture::install(&assets);
     let sce = sce_load_from_file(assets.vfs(), "/scene/Q01/Q01.sce");
     let code = &sce.procs[&1003].inst;
     for (offset, opcode) in [
@@ -314,7 +315,49 @@ fn shipped_appraisal_q01_loads_all_exhibits_notes_and_ui_phases() {
                 let ui = imgui.frame();
                 assert_eq!(cmd.controls(ui, &assets.stats_data(), ready), (None, false));
                 assert!(imgui.render().total_vtx_count > 0);
+                assert_eq!(cmd.native_controls(imgui.frame(), &assets, ready), Some((None, false)));
+                let draw = imgui.render();
+                assert!(draw.total_vtx_count > 0);
+                assert!(draw.draw_lists().flat_map(|list| list.commands()).any(|cmd| matches!(cmd,
+                    imgui::DrawCmd::Elements {cmd_params, ..} if cmd_params.texture_id.id()>100)));
             }
         }
     }
+}
+
+#[test]
+#[ignore = "local PAL3_ASSET_PATH"]
+fn shipped_appraisal_clicks_start_lens_pick_and_confirmation() {
+    let assets = crate::openpal3::ui_art::fixture::shipped();
+    let mut cmd = SceCommandAppraisal::default();
+    let mut context = imgui::Context::create();
+    context.set_ini_filename(None);
+    context.io_mut().display_size = [800., 600.];
+    context.fonts().build_rgba32_texture();
+    let mut click = |cmd: &mut SceCommandAppraisal, x, y, event| {
+        for down in [false, true, false] {
+            context.io_mut().mouse_pos = [x, y];
+            context.io_mut().mouse_down[0] = down;
+            let (choice, _) = cmd.native_controls(context.frame(), &assets, true).unwrap();
+            context.render();
+            if let Some(choice) = choice {
+                assert_eq!(choice, event);
+                assert!(!down);
+                assert!(cmd.session.act(choice, || false));
+            }
+        }
+    };
+    click(&mut cmd, 280., 355., Action::Confirm);
+    assert_eq!(cmd.session.phase, Phase::Study);
+    click(&mut cmd, 634., 564., Action::Confirm);
+    assert_eq!(cmd.session.phase, Phase::Compare);
+    click(&mut cmd, 145., 555., Action::Lens);
+    assert_eq!(cmd.session.phase, Phase::AimLens);
+    click(&mut cmd, 211., 452., Action::Side(false));
+    assert_eq!(cmd.session.phase, Phase::Inspect(false));
+    assert_eq!(cmd.session.lenses, 2);
+    click(&mut cmd, 640., 566., Action::Confirm);
+    click(&mut cmd, 211., 452., Action::Side(false));
+    click(&mut cmd, 640., 566., Action::Confirm);
+    assert_eq!(cmd.session.phase, Phase::Verdict(true));
 }

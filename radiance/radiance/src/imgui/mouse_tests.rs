@@ -1,5 +1,7 @@
 use super::*;
 
+static MOUSE_CONTEXT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn frame(
     context: &mut imgui::Context,
     mouse: &mut SyntheticMouseInput,
@@ -19,6 +21,7 @@ fn frame(
 
 #[test]
 fn synthetic_mouse_click_drag_scroll_and_reset_reach_imgui_in_order() {
+    let _lock = MOUSE_CONTEXT.lock().unwrap_or_else(|e| e.into_inner());
     let mut context = imgui::Context::create();
     context.set_ini_filename(None);
     context.io_mut().display_size = [400., 300.];
@@ -115,4 +118,68 @@ fn synthetic_mouse_click_drag_scroll_and_reset_reach_imgui_in_order() {
             .is_err()
     );
     assert!(mouse.pending.is_empty());
+}
+
+#[test]
+fn vita_pointer_click_drag_scroll_and_touch_ownership() {
+    use crate::input::pad_pointer::{PadPointer, Sample};
+    let _lock = MOUSE_CONTEXT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut context = imgui::Context::create();
+    context.set_ini_filename(None);
+    context.io_mut().display_size = [960., 544.];
+    context.io_mut().delta_time = 1. / 60.;
+    context.fonts().build_rgba32_texture();
+    let mut pointer = PadPointer::default();
+    let mut tick = |pad, touch, valid| {
+        let capture = pointer.sample(valid, pad);
+        let owns = pointer.apply(context.io_mut(), touch);
+        let ui = context.frame();
+        let clicked = ui.window("test")
+            .position([424., 218.], imgui::Condition::Always)
+            .size([130., 120.], imgui::Condition::Always)
+            .title_bar(false)
+            .build(|| ui.button_with_size("confirm", [100., 94.]))
+            .unwrap();
+        let state = (capture, owns, ui.io().mouse_draw_cursor, ui.io().mouse_pos,
+            ui.is_mouse_down(MouseButton::Left), clicked, ui.io().mouse_wheel);
+        context.render();
+        state
+    };
+    let idle = Sample::default();
+    let toggle = Sample { select: true, ..idle };
+    let press = Sample { circle: true, ..idle };
+    assert!(!tick(idle, false, true).0);
+    assert!(tick(toggle, false, true).2);
+    assert!(tick(toggle, false, true).0, "hold SELECT does not toggle twice");
+    assert_eq!(tick(idle, false, true).3, [480., 272.]);
+    for _ in 0..2 {
+        let down = tick(press, false, true);
+        assert!(down.0 && down.4 && !down.5);
+        assert!(tick(idle, false, true).5);
+    }
+    tick(press, false, true);
+    let drag = Sample { stick: [1., -1.], ..press };
+    for _ in 0..48 {
+        let held = tick(drag, true, true);
+        assert!(held.1 && held.4, "touch cannot steal an active drag");
+    }
+    let up = tick(idle, false, true);
+    assert_eq!(up.3, [959., 0.]);
+    assert!(!up.4 && !up.5);
+    let nudge = tick(Sample { arrows: [-1, 1], ..idle }, false, true);
+    assert!(nudge.3[0] < 959. && nudge.3[1] > 0.);
+    let wheel = Sample { wheel: -1, ..idle };
+    assert_eq!(tick(wheel, false, true).6, -1.);
+    assert_eq!(tick(wheel, false, true).6, 0.);
+    assert_eq!(tick(Sample { wheel: 1, ..idle }, false, true).6, 1.);
+    let handoff = tick(idle, true, true);
+    assert!(!handoff.1 && !handoff.2);
+    assert!(tick(idle, false, true).2);
+    tick(press, false, true);
+    tick(idle, false, false);
+    assert!(!tick(press, false, true).4, "resume waits for release");
+    tick(idle, false, true);
+    let off = tick(toggle, false, true);
+    assert!(!off.0 && !off.2);
+    assert!(!tick(press, false, true).0, "ordinary confirm restored");
 }

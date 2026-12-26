@@ -39,7 +39,7 @@ impl SceCommand for SceCommandDlg {
 
         let advance = state.input().get_key_state(Key::Space).pressed()
             || state.input().get_key_state(Key::GamePadEast).pressed()
-            || state.input().get_key_state(Key::GamePadSouth).pressed();
+            || (!pal3 && state.input().get_key_state(Key::GamePadSouth).pressed());
         if pal3 {
             // PAL3 polls the UI before the wait list. Use the previous
             // layout's page count. The VM defers the next fetch itself.

@@ -62,7 +62,10 @@ impl CoreInputEngine {
             last_mouse_wheel: 0.0,
             mouse_wheel: 0.0,
             keyboard: KeyboardInput,
+            #[cfg(not(vita))]
             gamepad: GamepadInput::new(),
+            #[cfg(vita)]
+            gamepad: GamepadInput::new(platform),
             mouse: MouseInput::new(),
         }));
 

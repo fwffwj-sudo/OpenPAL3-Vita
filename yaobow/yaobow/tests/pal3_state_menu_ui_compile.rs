@@ -7,6 +7,7 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use crosscom::ComRc;
+use radiance::input::{Axis, AxisState, InputEngine, Key, KeyState, SyntheticInputBridge};
 use p7::interpreter::context::Data;
 use radiance_scripting::{
     ScriptHost,
@@ -57,7 +58,8 @@ fn newly_opened_menu_leaves_one_clean_hud_frame_for_thumbnail_capture() {
     let (recorder, ui) = RecordingUiHost::create();
     recorder.set_display_size(800, 600);
     let ui_id = host.intern(ui);
-    let sprites_id = host.intern(ComRc::<ISpriteService>::from_object(TestSprites));
+    let loaded = Rc::new(RefCell::new(Vec::new()));
+    let sprites_id = host.intern(ComRc::<ISpriteService>::from_object(TestSprites(loaded.clone())));
     let atlas_id = host.intern(ComRc::<IPal3UiAtlas>::from_object(TestAtlas));
     let game_id = host.intern(Pal3MenuState::create(
         Rc::new(RefCell::new(PersistentState::new("capture-test".into()))),
@@ -77,6 +79,12 @@ fn newly_opened_menu_leaves_one_clean_hud_frame_for_thumbnail_capture() {
             ],
         )
         .unwrap();
+    for role in 0..5 {
+        for variant in 0..3 {
+            let path = format!("/basedata/basedata/ui/scene/face/face{role}/face0{variant}.tga");
+            assert!(loaded.borrow().contains(&path), "{path}");
+        }
+    }
     let frame = || {
         recorder.calls.borrow_mut().clear();
         host.call_void(
@@ -135,7 +143,7 @@ fn native_loading_screen_crops_progress_animates_and_resets_on_letterboxed_canva
     .unwrap();
     let (recorder, ui) = RecordingUiHost::create();
     let ui_id = host.intern(ui);
-    let sprites_id = host.intern(ComRc::<ISpriteService>::from_object(TestSprites));
+    let sprites_id = host.intern(ComRc::<ISpriteService>::from_object(TestSprites::default()));
     let atlas_id = host.intern(ComRc::<IPal3UiAtlas>::from_object(TestAtlas));
     let renderer = host
         .call_returning_data(
@@ -269,7 +277,7 @@ fn native_pickup_notice_centers_stacked_text_and_fades_without_a_panel() {
     let (recorder, ui) = RecordingUiHost::create();
     recorder.set_display_size(800, 600);
     let ui_id = host.intern(ui);
-    let sprites_id = host.intern(ComRc::<ISpriteService>::from_object(TestSprites));
+    let sprites_id = host.intern(ComRc::<ISpriteService>::from_object(TestSprites::default()));
     let atlas_id = host.intern(ComRc::<IPal3UiAtlas>::from_object(TestAtlas));
     let renderer = host
         .call_returning_data(
@@ -335,7 +343,7 @@ fn native_mechanism_notice_uses_shipped_note_nine_slice() {
     let (recorder, ui) = RecordingUiHost::create();
     recorder.set_display_size(800, 600);
     let ui_id = host.intern(ui);
-    let sprites_id = host.intern(ComRc::<ISpriteService>::from_object(TestSprites));
+    let sprites_id = host.intern(ComRc::<ISpriteService>::from_object(TestSprites::default()));
     let atlas_id = host.intern(ComRc::<IPal3UiAtlas>::from_object(TestAtlas));
     let renderer = host
         .call_returning_data(
@@ -650,6 +658,25 @@ fn system_audio_persists_on_release_not_during_drag() {
     std::fs::remove_file(path).unwrap();
 }
 
+struct IdleInput;
+
+impl InputEngine for IdleInput {
+    fn get_key_state(&self, _: Key) -> KeyState {
+        KeyState::default()
+    }
+    fn get_axis_state(&self, _: Axis) -> AxisState {
+        AxisState::default()
+    }
+}
+
+fn menu_pad(host: &ScriptHost) -> (Rc<RefCell<SyntheticInputBridge>>, Data) {
+    let pad = Rc::new(RefCell::new(SyntheticInputBridge::new(Rc::new(RefCell::new(IdleInput)))));
+    let service = radiance_scripting::services::input::InputService::create(pad.clone());
+    let id = host.intern(service);
+    let input = host.foreign_box("radiance_scripting.comdef.services.IInputService", id).unwrap();
+    (pad, input)
+}
+
 #[test]
 fn system_menu_keeps_slider_capture_and_requires_confirmation_to_return_to_menu() {
     let host = ScriptHost::new();
@@ -657,12 +684,14 @@ fn system_menu_keeps_slider_capture_and_requires_confirmation_to_return_to_menu(
     host.load_source(
         r#"
         import radiance;
+        import scripting_services;
         import shared.openpal3;
         import yaobow.openpal3.state_menu;
         pub fn make() -> &state_menu.MenuState { state_menu.make_menu() }
         pub fn frame(menu: &state_menu.MenuState, ui: &radiance.IUiHost,
             atlas: &openpal3.IPal3UiAtlas, game: &openpal3.IPal3MenuState,
-            x: float, y: float, press: bool, release: bool, down: bool) -> bool {
+            input: &scripting_services.IInputService, x: float, y: float, press: bool, release: bool, down: bool) -> bool {
+            menu.read_save_controls(input);
             menu.paint(ui, atlas, game, x, y, press, release, down)
         }
         "#,
@@ -677,6 +706,7 @@ fn system_menu_keeps_slider_capture_and_requires_confirmation_to_return_to_menu(
         Some(Rc::new(menu_data())),
         Arc::new(Pal3AudioMix::new(0.25, 0.75)),
     );
+    let (pad, input) = menu_pad(&host);
     let ui_id = host.intern(ui);
     let atlas_id = host.intern(ComRc::<IPal3UiAtlas>::from_object(TestAtlas));
     let game_id = host.intern(service.clone());
@@ -687,7 +717,9 @@ fn system_menu_keeps_slider_capture_and_requires_confirmation_to_return_to_menu(
             .unwrap(),
         host.foreign_box("shared.openpal3.comdef.IPal3MenuState", game_id)
             .unwrap(),
+        input,
     ];
+    let _roots: Vec<_> = inputs.iter().map(|v| host.root(v.clone())).collect();
     let frame = |x, y, press: bool, release: bool, down: bool| {
         recorder.calls.borrow_mut().clear();
         let mut args = inputs.clone();
@@ -709,7 +741,34 @@ fn system_menu_keeps_slider_capture_and_requires_confirmation_to_return_to_menu(
             .inner::<Pal3MenuState>()
             .take_requested_return_to_menu()
     };
-    click(1100.0, 570.0);
+    let tap = |key| {
+        pad.borrow().tap(key);
+        let stay = frame(0., 0., false, false, false);
+        pad.borrow().end_frame();
+        stay
+    };
+    assert_eq!(tap(Key::GamePadSouth), Data::Int(0));
+    for name in ["Prop", "Equip", "Magic", "Battle_Array", "System", "State"] {
+        assert_eq!(tap(Key::GamePadR), Data::Int(1));
+        assert!(recorder.calls.borrow().iter().any(|call| matches!(call,
+            UiCall::ImageRect { texture_com_id, .. }
+            if *texture_com_id == sprite_id(&format!("ui/GameMainUI/Communal/StpCtl/Un{name}.tga"))
+        )), "should reach {name} and skip locked tabs");
+    }
+    tap(Key::GamePadL);
+    tap(Key::GamePadNorth);
+    tap(Key::GamePadR); // A modal must keep ownership of the shoulder buttons.
+    assert_eq!(tap(Key::GamePadEast), Data::Int(1));
+    assert!(!requested_exit(), "default No");
+    click(1130.0, 490.0);
+    tap(Key::GamePadDPadLeft);
+    assert_eq!(tap(Key::GamePadSouth), Data::Int(1));
+    assert!(!requested_exit(), "cancel only dismisses the prompt");
+    click(1130.0, 490.0);
+    tap(Key::GamePadDPadLeft);
+    tap(Key::GamePadEast);
+    assert!(requested_exit());
+    tap(Key::GamePadSouth);
     frame(1108.0, 134.25, true, false, true);
     frame(1108.0, 270.75, false, false, true);
     assert_eq!(
@@ -864,10 +923,12 @@ impl ISpriteImpl for TestSprite {
     }
 }
 
-struct TestSprites;
+#[derive(Default)]
+struct TestSprites(Rc<RefCell<Vec<String>>>);
 radiance_scripting::ComObject_SpriteService!(crate::TestSprites);
 impl ISpriteServiceImpl for TestSprites {
     fn load_sprite(&self, path: &str) -> Option<ComRc<ISprite>> {
+        self.0.borrow_mut().push(path.into());
         Some(ComRc::from_object(TestSprite(sprite_id(path))))
     }
 
@@ -1155,6 +1216,7 @@ fn native_inventory_second_click_targets_reuses_and_cancels_without_consuming_in
     host.load_source(
         r#"
         import radiance;
+        import scripting_services;
         import shared.openpal3;
         import yaobow.openpal3.state_menu;
         pub fn make() -> &state_menu.MenuState { state_menu.make_menu() }
@@ -1164,7 +1226,8 @@ fn native_inventory_second_click_targets_reuses_and_cancels_without_consuming_in
         pub fn clock(menu: &state_menu.MenuState, now: int) -> bool { menu.tick(now, false) }
         pub fn frame(menu: &state_menu.MenuState, ui: &radiance.IUiHost,
             atlas: &openpal3.IPal3UiAtlas, game: &openpal3.IPal3MenuState,
-            x: float, y: float, press: bool, release: bool, down: bool) -> bool {
+            input: &scripting_services.IInputService, x: float, y: float, press: bool, release: bool, down: bool) -> bool {
+            menu.read_save_controls(input);
             menu.paint(ui, atlas, game, x, y, press, release, down)
         }
     "#,
@@ -1188,6 +1251,7 @@ fn native_inventory_second_click_targets_reuses_and_cancels_without_consuming_in
         state.add_item(42, 5, &data);
         state.add_item(43, 2, &data);
     }
+    let (pad, input) = menu_pad(&host);
     let ui_id = host.intern(ui);
     let atlas_id = host.intern(ComRc::<IPal3UiAtlas>::from_object(TestAtlas));
     let service = Pal3MenuState::create(state.clone(), Some(data.clone()));
@@ -1200,6 +1264,7 @@ fn native_inventory_second_click_targets_reuses_and_cancels_without_consuming_in
         .foreign_box("shared.openpal3.comdef.IPal3MenuState", game_id)
         .unwrap();
     let menu = host.call_returning_data("make", vec![]).unwrap();
+    let _root = host.root(input.clone());
     let frame = |x: f64, y: f64, press: bool, release: bool, down: bool| {
         recorder.calls.borrow_mut().clear();
         host.call_returning_data(
@@ -1209,6 +1274,7 @@ fn native_inventory_second_click_targets_reuses_and_cancels_without_consuming_in
                 ui.clone(),
                 atlas.clone(),
                 game.clone(),
+                input.clone(),
                 Data::Float(200. + x * 1.5),
                 Data::Float(y * 1.5),
                 Data::Int(press as i64),
@@ -1231,7 +1297,7 @@ fn native_inventory_second_click_targets_reuses_and_cancels_without_consuming_in
     let armed = || {
         recorder.calls.borrow().iter().any(|call| {
             matches!(
-                call, UiCall::TextAt { s, .. } if s == "双击队员使用（右键取消）"
+                call, UiCall::TextAt { s, .. } if s == "双击队员使用（×或右键取消）"
             )
         })
     };
@@ -1345,6 +1411,14 @@ fn native_inventory_second_click_targets_reuses_and_cancels_without_consuming_in
     assert!(!armed());
     second_click(740., 100.);
     assert_eq!(hp(), 52, "right-click cancellation prevents subsequent use");
+    second_click(300., 208.);
+    assert!(armed());
+    pad.borrow().tap(Key::GamePadSouth);
+    frame(0., 0., false, false, false);
+    pad.borrow().end_frame();
+    frame(0., 0., false, false, false);
+    assert!(!armed());
+    assert_eq!(state.borrow().inventory().quantity(42), 3);
     second_click(300., 208.);
     assert!(armed());
     for _ in 0..3 {
@@ -1550,6 +1624,17 @@ fn menu_renders_live_party_and_release_latched_inventory_equipment_navigation() 
     assert!(has_text("321"));
     assert!(has_text("升级所需经验值\n100"));
     assert!(!has_text("206/206"), "inactive Longkui must not appear");
+    for (tile, bounds) in [
+        ("Frame_Line", (1184., 44., 1200., 570.)),
+        ("HeadBk", (1085., 62., 1200., 162.)),
+        ("StpCtl/NoSword", (878., 546., 988., 596.)),
+        ("StpCtl/NoJusticeBook", (966., 546., 1076., 596.)),
+    ] {
+        let id = sprite_id(&format!("ui/GameMainUI/Communal/{tile}.tga"));
+        assert!(recorder.calls.borrow().iter().any(|call| matches!(call,
+            UiCall::ImageRect { texture_com_id, x0, y0, x1, y1, .. }
+            if *texture_com_id == id && (*x0, *y0, *x1, *y1) == bounds)), "{tile}");
+    }
     frame(580.0, 570.0, true, false, true);
     assert!(!has_text("Medicine"), "press alone must not navigate");
     frame(800.0, 400.0, false, true, false);

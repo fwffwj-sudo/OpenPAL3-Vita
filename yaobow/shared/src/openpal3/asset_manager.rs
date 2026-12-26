@@ -40,6 +40,7 @@ pub(super) fn pal3_actor_frame_delta(elapsed: f32) -> f32 {
 }
 
 pub struct AssetManager {
+    pub(crate) art: std::cell::RefCell<Option<Rc<super::ui_art::Art>>>,
     factory: Rc<dyn ComponentFactory>,
     game: GameType,
     scene_path: PathBuf,
@@ -80,6 +81,7 @@ impl AssetManager {
         game: GameType,
     ) -> Self {
         Self {
+            art: Default::default(),
             factory,
             game,
             basedata_path: PathBuf::from("/basedata/basedata"),

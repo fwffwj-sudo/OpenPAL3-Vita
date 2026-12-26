@@ -67,6 +67,8 @@ pub struct MenuState(
     magic_category: int = 0, magic_index: int = 0, sword_element: int = 0, book_category: int = 0,
     book_first: int = 0, book_selection: int = 0, book_line: int = 0,
     forge_page: int = 0, casting_spell: int = 0,
+    pad_back: bool = false, pad_confirm: bool = false, exit_yes: bool = false,
+    exit_pad: bool = false, tab_step: int = 0, exit_pressed: bool = false,
 ) {
     // Original 0x402a90: release-idle >100ms resets the cycle, not press duration.
     pub fn tick(self: &Self, now: int, down: bool) -> bool {
@@ -96,7 +98,34 @@ pub struct MenuState(
     }
 
     pub fn read_save_controls(self: &Self, input: &scripting_services.IInputService) {
-        if self.tab == 7 { self.browser.read_controls(input); }
+        self.tab_step = 0; self.exit_pressed = false;
+        if !self.exit_confirmation && self.browser.confirmation == 0 && !save_load.pad_back(input) {
+            self.tab_step = (if input.key_pressed(53) { 1 } else { 0 })
+                - (if input.key_pressed(52) { 1 } else { 0 });
+            self.exit_pressed = self.tab == 7 && input.key_pressed(46) && self.tab_step == 0;
+        }
+        if self.tab == 7 && !self.exit_confirmation {
+            self.pad_back = false; self.pad_confirm = false;
+            if !self.exit_pressed && self.tab_step == 0 { self.browser.read_controls(input); }
+            return;
+        }
+        self.pad_back = save_load.pad_back(input);
+        self.pad_confirm = !self.pad_back && save_load.pad_confirm(input);
+        if self.exit_confirmation {
+            if input.key_pressed(49) || input.key_pressed(50) {
+                self.exit_pad = true;
+                self.exit_yes = input.key_pressed(49) && !input.key_pressed(50);
+            }
+        }
+    }
+
+    fn change_tab(self: &Self, game: &openpal3.IPal3MenuState, tab: int) {
+        if self.tab == 5 { game.forge_cancel(); }
+        if self.tab == 7 { self.audio.finish(game); }
+        self.tab = tab; self.page = 0; self.item = 0; self.held = -1;
+        self.from_bag = false; self.description_first = 0;
+        self.cancel_item(); self.feedback = "";
+        if tab == 7 { self.browser.begin(game.save_slots(), game.can_save_here()); }
     }
 
     pub fn on_open(self: &Self, gameplay: &openpal3.IPal3MenuState) {
@@ -169,6 +198,26 @@ pub struct MenuState(
         let c = &Canvas(ui, atlas, rect.x, rect.y, s);
         let nx = (mx - rect.x) / s;
         let ny = (my - rect.y) / s;
+        if self.tab_step != 0 && !down && !release {
+            for step in Range(1, 8) {
+                let candidate = (self.tab + step * self.tab_step + 8) % 8;
+                if gameplay.menu_page_enabled(candidate) {
+                    self.change_tab(gameplay, candidate);
+                    break;
+                }
+            }
+            self.pad_confirm = false;
+        }
+        if self.pad_back && self.tab != 7 {
+            self.held = -1;
+            if self.using_item != 0 || self.casting_spell != 0 {
+                self.cancel_item(); self.feedback = "";
+            } else if self.tab == 5 && gameplay.sword_value(7, false) != 0 {
+                if gameplay.sword_value(7, false) == 1 { gameplay.forge_cancel(); }
+                else { gameplay.forge_confirm(false); }
+                self.feedback = "";
+            } else { return false; }
+        }
         if ui.mouse_clicked(1) || (self.using_item != 0 && !has_item_target(gameplay, self.using_item)) {
             self.cancel_item(); self.held = -1; self.feedback = "";
         }
@@ -188,8 +237,8 @@ pub struct MenuState(
                 let left = 592.0;
                 c.blit(ROOT + frames[self.tab] + "/Frame.tga", left, 18.0, 784.0 - left, 526.0);
             }
-            c.blit(COMMON + "Frame_Line.tga", 784.0, 44.0, 17.0, 526.0);
-            c.blit(COMMON + "TimeMoney.tga", if self.tab < 3 { 579.0 } else { 596.0 }, 0.0, 203.0, 64.0);
+            c.blit(COMMON + "Frame_Line.tga", 784.0, 44.0, 16.0, 526.0);
+            c.blit(COMMON + "TimeMoney.tga", if self.tab < 3 { 579.0 } else { 596.0 }, 0.0, 204.0, 64.0);
         }
 
         if gameplay.available() && self.tab != 7 {
@@ -239,7 +288,7 @@ pub struct MenuState(
                         }
                     }
                 } else if self.tab == 0 {
-                    c.blit(ROOT + "State/NoBodyFrame.tga", (i as float) * 148.0, 0.0, 147.0, 176.0);
+                    c.blit(ROOT + "State/NoBodyFrame.tga", (i as float) * 148.0, 0.0, 146.0, 176.0);
                 }
             }
             // The native layout has four visible slots; page a fifth member
@@ -275,14 +324,13 @@ pub struct MenuState(
             } else if enabled {
                 let variant = if over && down { "2" } else { if over { "1" } else { "0" } };
                 name = TOOLBAR + tabs[i] + variant + ".tga";
+            } else if i == 5 || i == 6 {
+                let locked = TOOLBAR + "No" + tabs[i] + ".tga";
+                if c.atlas.has_sprite(locked) { name = locked; }
             }
             c.blit(name, x, 546.0, 110.0, 50.0);
             if enabled && !modal && self.button(i, over, press, release) {
-                if self.tab == 5 { gameplay.forge_cancel(); }
-                self.tab = i; self.page = 0; self.item = 0;
-                self.from_bag = false; self.description_first = 0;
-                self.cancel_item(); self.feedback = "";
-                if i == 7 { self.browser.begin(gameplay.save_slots(), gameplay.can_save_here()); }
+                self.change_tab(gameplay, i);
             }
             if over && !enabled {
                 c.text(312.0, 524.0, if gameplay.available() { "尚未开启" } else { "此功能尚未实现" }, true);
@@ -313,7 +361,9 @@ pub struct MenuState(
                 if quit_over && !modal { "1" } else { "0" }
             };
             c.blit(ROOT + "System/ExitGame" + quit_variant + ".tga", 696.0, 456.0, 73.0, 75.0);
-            if !modal && self.browser.confirmation == 0 && self.button(21, quit_over, press, release) {
+            if !modal && self.browser.confirmation == 0
+                && (self.exit_pressed || self.button(21, quit_over, press, release)) {
+                self.exit_yes = false; self.exit_pad = self.exit_pressed;
                 self.exit_confirmation = true;
             }
             self.audio.paint(ui, atlas, gameplay, mx, my, press, release, down,
@@ -343,16 +393,21 @@ pub struct MenuState(
         }
         if self.exit_confirmation {
             let prompt = &save_load.Canvas(ui, atlas, rect.x, rect.y, s);
-            save_load.paint_confirmation(prompt, nx, ny, down,
+            if press { self.exit_pad = false; }
+            let focus = self.exit_pad;
+            let px = if focus { if self.exit_yes { 310.0 } else { 475.0 } } else { nx };
+            save_load.paint_confirmation(prompt, px, if focus { 287.0 } else { ny }, down,
                 "退出游戏并返回主菜单？\n未保存的进度将丢失。");
-            if exiting && self.button(22, save_load.confirmation_yes(nx, ny), press, release) {
+            if exiting && !self.pad_back && ((self.pad_confirm && self.exit_yes)
+                || self.button(22, save_load.confirmation_yes(nx, ny), press, release)) {
                 self.audio.finish(gameplay);
                 if !gameplay.request_return_to_menu() {
                     self.exit_confirmation = false;
                     self.browser.feedback = "无法返回主菜单";
                 }
             }
-            if exiting && self.button(23, save_load.confirmation_no(nx, ny), press, release) {
+            if exiting && (self.pad_back || (self.pad_confirm && !self.exit_yes)
+                || self.button(23, save_load.confirmation_no(nx, ny), press, release)) {
                 self.exit_confirmation = false;
             }
         }
@@ -662,7 +717,7 @@ pub struct MenuState(
                 c.shade(18.0, 159.0, 642.0, 183.0);
                 self.forge_values(c, game, 185.0, true);
                 c.text(31.0, 232.0, "净化将消耗一颗龙精石和全部已选材料，是否确认？", true);
-                if self.menu_control(c, nx, ny, press, release, 626, 31.0, 280.0, 110.0, "确认净化") {
+                if self.pad_confirm || self.menu_control(c, nx, ny, press, release, 626, 31.0, 280.0, 110.0, "确认净化") {
                     let ok = game.forge_confirm(true);
                     game.play_item_menu_sound(ok);
                     self.feedback = if ok { "净化完成" } else { "装备或背包已变化，请重选" };
@@ -971,7 +1026,7 @@ pub struct MenuState(
             label = if enabled { if self.from_bag { "点击装备" } else { "点击卸下" } } else { "当前无法更换" };
         } else if self.using_item != 0 {
             enabled = true;
-            label = if self.native_targeting { "双击队员使用（右键取消）" } else { "点击队员使用（点击此处取消）" };
+            label = if self.native_targeting { "双击队员使用（×或右键取消）" } else { "点击队员使用（点击此处取消）" };
         } else {
             enabled = has_item_target(game, self.item);
             if enabled { label = if scope == 2 { "点击对全队使用" } else { "点击使用" }; }
@@ -1072,7 +1127,7 @@ fn paint_character(c: &Canvas, game: &openpal3.IPal3MenuState, role: int, column
     c.blit(ROOT + "State/Shade.tga", x, 0.0, 148.0, 530.0);
     let top = if role == 2 { 32.0 } else { if role == 4 { 16.0 } else { 30.0 } };
     let height = if role == 2 { 283.0 } else { if role == 4 { 301.0 } else { 288.0 } };
-    c.blit(ROOT + "State/Portrait" + int_str(role) + ".tga", x + 10.0, top, 128.0, height);
+    c.blit(ROOT + "State/Portrait" + int_str(role) + ".tga", x + 10.0, top, if role == 2 { 130.0 } else { 128.0 }, height);
     c.text(x + 106.0, 5.0, int_str(game.role_value(role, 0)), false);
     let xs: array<float> = [72.0, 112.0, 48.0, 104.0, 36.0];
     let ys: array<float> = [344.0, 380.0, 426.0, 426.0, 380.0];
@@ -1084,7 +1139,7 @@ fn paint_character(c: &Canvas, game: &openpal3.IPal3MenuState, role: int, column
 
 fn paint_resources(c: &Canvas, game: &openpal3.IPal3MenuState, role: int, row: int, selected: bool) {
     let y = 62.0 + (row as float) * 122.0;
-    c.blit(COMMON + "HeadBk.tga", 686.0, y, 110.0, 95.0);
+    c.blit(COMMON + "HeadBk.tga", 685.0, y, 115.0, 100.0);
     let variant = if selected { "1" } else { "0" };
     c.blit(COMMON + "RoleHead" + int_str(role) + variant + ".tga", 711.0, y + 10.0, 65.0, 86.0);
     let names: array<string> = ["jt", "xj", "lk", "zx", "cq"];
@@ -1095,7 +1150,7 @@ fn paint_resources(c: &Canvas, game: &openpal3.IPal3MenuState, role: int, row: i
         let by = y + 21.0 + (i as float) * 28.0;
         let current = game.role_value(role, 3 + i);
         let maximum = game.role_value(role, 6 + i);
-        c.blit(COMMON + "Bar.tga", offsets[i], by, 85.0, 12.0);
+        c.blit(COMMON + "Bar.tga", offsets[i], by, 86.0, 12.0);
         let fraction = resource_fraction(current, maximum);
         let sp = c.atlas.sprite(COMMON + bars[i] + "_BarProgress.tga");
         if sp != null && fraction > 0.0 {

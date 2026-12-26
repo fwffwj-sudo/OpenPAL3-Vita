@@ -24,6 +24,84 @@ fn check_layer(route: &Route, app: &str, expected: usize) {
 
 #[test]
 #[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_bishan_compass_pauses_exploration_through_the_closing_release() {
+    use radiance::imgui::MouseInput;
+    with_scene_assets(|assets, ui| {
+        crate::openpal3::ui_art::fixture::install(assets);
+        let slot = TestSlot::new();
+        let mut seed = PersistentState::new(slot.app().into());
+        seed.set_scene_name("M01".into(), "1".into());
+        seed.stats_mut().fill_all_resources(&assets.stats_data());
+        seed.try_save(1).unwrap();
+        let route =
+            Route::load_with_audio(slot.app(), assets, ui, "wg005", Default::default(), NoHooks);
+        let scene = route.manager.scene().unwrap();
+        let context = ui.imgui_context();
+        let click = || {
+            let ctx = context.context_mut();
+            let io = ctx.io();
+            let [w, h] = io.display_size;
+            let [sx, sy] = io.display_framebuffer_scale;
+            let scale = (w / 800.).min(h / 600.);
+            context
+                .mouse_input()
+                .borrow_mut()
+                .enqueue(MouseInput::Click {
+                    button: imgui::MouseButton::Left,
+                    position: Some([46. * scale * sx, (h - 56. * scale) * sy]),
+                })
+                .unwrap();
+        };
+        let tick = || route.tick(1. / 30.);
+        assert!(scene.is_active());
+        click();
+        tick();
+        assert!(!scene.is_active());
+        tick();
+        tick();
+        assert!(!scene.is_active());
+        click();
+        tick();
+        tick();
+        assert!(!scene.is_active());
+        tick();
+        assert!(scene.is_active());
+
+        // Exercise each gate without ticking the VM: it would clear the
+        // synthetic dialog or start a full battle before we can check capture.
+        let assert_blocked = || {
+            click();
+            for _ in 0..2 {
+                ui.update(1. / 30., |_| {
+                    assert!(!route.director.props_mut().map_input());
+                });
+            }
+        };
+        let hud = route.director.sce_vm().state().status_renderer();
+        hud.set_menu_open(true);
+        assert_blocked();
+        hud.set_menu_open(false);
+        crate::scripting::sce::commands::SceCommandDlg::new("test".into())
+            .initialize(
+                route.manager.clone(),
+                route.director.props_mut().sce_vm.state_mut(),
+            );
+        assert_blocked();
+        {
+            let mut props = route.director.props_mut();
+            let state = props.sce_vm.global_state_mut();
+            state.set_adv_input_enabled(true);
+            let battle = state.story_battle_mut();
+            let id = battle.request([301, 0, 0, 0, 0, 0], true).unwrap();
+            battle.begin(id).unwrap();
+        }
+        assert_blocked();
+        assert!(scene.is_active());
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
 fn shipped_bishan_victory_publishes_the_encounter_with_the_reward() {
     check_bishan_return(false);
 }
@@ -482,8 +560,15 @@ fn shipped_shop_cancel_held_confirm_and_reload_apply_each_trade_once() {
         route.input.borrow().release(Key::GamePadEast);
         assert!(!frame(&mut shop));
         assert_eq!(state().battle_fields(), before);
-        route.input.borrow().tap(Key::GamePadDPadRight);
+        // Stage one unit without paying, then add another via the normal review path.
+        route.input.borrow().tap(Key::GamePadL);
         assert!(!frame(&mut shop));
+        assert_eq!(state().battle_fields(), before);
+        route.input.borrow().tap(Key::GamePadNorth);
+        assert!(!frame(&mut shop));
+        route.input.borrow().tap(Key::GamePadSouth);
+        assert!(!frame(&mut shop));
+        assert_eq!(state().battle_fields(), before);
         checkout(&mut shop);
         route.input.borrow().tap(Key::Escape);
         assert!(frame(&mut shop));
