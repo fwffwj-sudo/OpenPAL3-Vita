@@ -673,6 +673,36 @@ fn shipped_quest_objects_have_interaction_routes() {
         let scene = comp.inner::<ScnScene>();
         scene.load_objects_for_test();
         scene.restore_mechanisms(&PersistentState::new("access".into()));
+        // The censer in Penglai and the lid at Deyang now dispatch
+        // their scripts only after a push. Check the full interaction.
+        for obj in scene.scn_file.nodes.iter().filter(|n| n.node_type == 11 && n.sce_proc_id != 0) {
+            count += 1;
+            core.add_entity(actor.clone());
+            let id = obj.index;
+            let layer = usize::from(obj.nav_layer);
+            let target = ClickTarget::Object(id);
+            let anchor = scene.click_position(layer, target).unwrap();
+            let (x, z) = scene.nav.cell_at(layer, &anchor).unwrap();
+            scene.set_mechanism_player(Some((actor.clone(), layer)));
+            let start = match (map, id) {
+                ("M06", 9) => (179, 171),
+                ("Q06", 67) => (x, z - 6),
+                _ => panic!("{map}/{block} #{id}"),
+            };
+            let at = scene.walk_cell_center(layer, start).unwrap_or_else(|| panic!("{map} {start:?}"));
+            actor.transform().borrow_mut().set_position(&at);
+            assert_eq!(scene.pal3_f_target(layer, &at), Some(id), "{map}");
+            assert!(scene.click_route(layer, at, target, anchor).is_some_and(|r| r.is_empty()));
+            assert_eq!(scene.activate_click(layer, at, target), None);
+            assert!(scene.mechanism_input_locked());
+            let mut calls = Vec::new();
+            for _ in 0..180 {
+                calls.extend(scene.update_mechanisms(1. / 30.));
+                if !scene.mechanism_input_locked() { break; }
+            }
+            assert_eq!(calls, [obj.sce_proc_id], "{map}");
+            assert!(!scene.mechanism_input_locked());
+        }
         for t in scene.item_triggers.borrow().iter().filter(|t| t.sce_proc_id != 0) {
             count += 1;
             let target = ClickTarget::Item(t.id, t.sce_proc_id);

@@ -5136,7 +5136,7 @@ fn shipped_battle_arena_loads_real_ground_and_owned_actor_formation_without_worl
 
 #[test]
 fn deferred_scene_loading_installs_triggers_only_when_their_work_completes() {
-    let mut item = node(12, 11, u16::MAX);
+    let mut item = node(12, 16, u16::MAX);
     item.sce_proc_id = 500;
     let scene = scene(vec![item]);
     let position = Vec3::new(0., 10., 0.);
@@ -7921,8 +7921,25 @@ fn pickup_cancels_cleanly_when_player_disappears() {
 }
 
 #[test]
+fn pal3_crate_procedure_requires_a_completed_push() {
+    for game in [crate::GameType::PAL3, crate::GameType::PAL3A] {
+        let mut item = node(12, 11, u16::MAX);
+        item.sce_proc_id = 500;
+        item.ladder_nav_coord1 = (0, 0);
+        item.w24 = 2;
+        let scn = scene_with_nav(vec![item], "m06", NavFile {
+            version: 1, maps: vec![], unknown2: vec![],
+        }, game);
+        scn.load_objects_for_test();
+        let p = Vec3::new(0., 10., 0.);
+        cache_player(&scn, p);
+        assert_eq!(scn.test_item_trigger(&p), (game == crate::GameType::PAL3A).then_some(500));
+    }
+}
+
+#[test]
 fn scripted_item_trigger_uses_live_visible_position_proc_and_layer() {
-    let mut item = node(12, 11, u16::MAX);
+    let mut item = node(12, 16, u16::MAX);
     item.sce_proc_id = 500;
     let item_scene = scene(vec![item]);
     item_scene.load_objects_for_test();

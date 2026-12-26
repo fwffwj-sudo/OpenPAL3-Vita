@@ -972,14 +972,22 @@ fn use_item(route: &Route, id: u16, pid: u32, pointer: bool) {
     let layer = route.director.sce_vm().global_state().persistent_state().nav_layer();
     let comp = route.manager.scn_scene().unwrap();
     let scene = comp.inner::<ScnScene>();
-    let pos = scene.click_position(layer, ClickTarget::Item(id, pid))
+    let target = if scene.name().eq_ignore_ascii_case("Q06") && id == 67 {
+        ClickTarget::Object(id)
+    } else {
+        ClickTarget::Item(id, pid)
+    };
+    let pos = scene.click_position(layer, target)
         .unwrap_or_else(|| panic!("{} #{} hidden or not on L{layer}", scene.name(), id));
     if pointer {
         let tap = project(route, pos);
         let size = route.ui.imgui_context().context_mut().io().display_size;
         let picked = scene.pick_field(layer, 0, tap.map(f32::floor), size);
-        assert!(matches!(picked, Some(ClickTarget::Item(i, p)) if i == id && p == pid),
-            "{id} {pid}: {picked:?}");
+        match (target, picked) {
+            (ClickTarget::Item(..), Some(ClickTarget::Item(i, p))) if i == id && p == pid => {}
+            (ClickTarget::Object(_), Some(ClickTarget::Object(i))) if i == id => {}
+            _ => panic!("{id} {pid}: {picked:?}"),
+        }
         click(route, tap);
     } else {
         route.input.borrow().tap(Key::GamePadEast);
@@ -995,7 +1003,7 @@ fn shipped_quest_doors_kitchen_basement_and_thunder_hall() {
         for pointer in [false, true] {
             for (map, block, cell, obj, pid, dest, layer) in [
                 ("Q01", "yn07", (3, 13), 1, 138, "yn06", 0),
-                ("Q06", "q06", (166, 160), 67, 2019, "1", 1),
+                ("Q06", "q06", (166, 157), 67, 2019, "1", 1),
             ] {
                 let slot = TestSlot::new();
                 let calls = Entrances::default();
