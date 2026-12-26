@@ -8,7 +8,7 @@ fn key(route: &Route, key: Key) {
     route.tick(1. / 30.);
 }
 
-fn choose_destination(route: &Route, id: u32) {
+pub(super) fn choose_destination(route: &Route, id: u32) {
     assert!(route.director.sce_vm().world_map_open());
     route.tick(1. / 30.);
     let mask = route.director.sce_vm().global_state().persistent_state().world_destinations();

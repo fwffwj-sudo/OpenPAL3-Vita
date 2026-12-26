@@ -15,6 +15,22 @@ pub(crate) enum ClickTarget {
 }
 
 impl ScnScene {
+    // The route planner can query reach, but still has to walk up and
+    // press the button. Do not let the test interact through a wall.
+    #[cfg(test)]
+    pub(crate) fn journey_in_reach(
+        &self, layer: usize, from: Vec3, target: ClickTarget, anchor: Vec3,
+    ) -> bool {
+        if let ClickTarget::Object(id) = target
+            && self.mechanisms.borrow().iter().any(|m|
+                m.id == id && matches!(m.kind, 23 | 24 | 26 | 41))
+        {
+            return (from.x - anchor.x).hypot(from.z - anchor.z) < 95.
+                && self.pal3_f_target(layer, &from) == Some(id);
+        }
+        self.click_reachable(layer, from, target, anchor)
+    }
+
     fn click_object(m: &Mechanism) -> bool {
         (matches!(m.kind, 11 | 12 | 24 | 26 | 41) || m.can_interact_with_gate()
             || m.can_use_switch() || m.can_board())

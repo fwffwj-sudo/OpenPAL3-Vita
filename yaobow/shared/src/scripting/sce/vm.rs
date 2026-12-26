@@ -19,6 +19,13 @@ pub struct SceExecutionOptions {
 pub trait SceProcHooks {
     fn proc_begin(&self, sce_name: &str, proc_id: u32, global_state: &mut GlobalState);
     fn proc_end(&self, sce_name: &str, proc_id: u32, global_state: &mut GlobalState);
+
+    // Report the actual caller of a scene change. Several loads occur
+    // inside one cinematic, before the next field input can observe it.
+    #[cfg(test)]
+    fn scene_load(&self, _source: &str, _proc_id: u32, _offset: usize) {}
+    #[cfg(test)]
+    fn scene_ready(&self, _map: &str, _room: &str) {}
 }
 
 pub struct SceVm {
@@ -190,6 +197,18 @@ impl SceVm {
             }
             loaded = waits.remove(index).loads_scene()
                 && self.state.asset_mgr().game() == crate::GameType::PAL3;
+            #[cfg(test)]
+            if loaded && let Some(options) = &self.state.context.options {
+                use crate::openpal3::{directors::SceneManagerExtensions, scene::ScnScene};
+                // Check the actual registered room before a second load
+                // in the same cutscene can replace it.
+                if let Some(component) = self.scene_manager.scn_scene() {
+                    let scene = component.inner::<ScnScene>();
+                    for hook in &options.proc_hooks {
+                        hook.scene_ready(scene.name(), scene.sub_name());
+                    }
+                }
+            }
             if !loaded || (!waits.is_empty() && self.state.run_mode() == 1) {
                 return loaded;
             }
@@ -1869,17 +1888,23 @@ impl SceExecutionContext {
 
         let p = self.tasks[self.current].stack.last_mut()?;
         #[cfg(test)]
+        let start = p.program_counter;
+        let command = p.next_for_execution()?;
+        #[cfg(test)]
+        if command.loads_scene() && let Some(options) = &self.options {
+            for hook in &options.proc_hooks {
+                hook.scene_load(&p.source_name, p.proc_id, start);
+            }
+        }
+        #[cfg(test)]
         if let Some(filter) = self.command_filter.as_mut() {
-            let start = p.program_counter;
-            let command = p.next_for_execution()?;
             let code = &p.sce.procs[&p.proc_id].inst;
             let opcode = u16::from_le_bytes([code[start], code[start + 1]]);
             if !filter(opcode, command.as_ref()) {
                 return Some(Box::new(SceCommandIdle::new(0.)));
             }
-            return Some(command);
         }
-        p.next_for_execution()
+        Some(command)
     }
 
     fn proc_begin(&self, proc_id: u32, global_state: &mut GlobalState) {
