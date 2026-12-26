@@ -122,13 +122,11 @@ impl BattleUi {
         if actor.vitals.removed || !actor.vitals.enabled || actor.vitals.current.hp <= 0 {
             return;
         }
-        let Some((pos, _)) = head(ui, arena, slot) else {
+        let Some(([mut x, mut y], feet)) = head(ui, arena, slot) else {
             return;
         };
-        self.paint_marker(ui, pos, actor.vitals.current.hp, actor.vitals.maximum.hp);
-    }
-
-    pub(super) fn paint_marker(&self, ui: &Ui, [x, y]: [f32; 2], hp: i32, max: i32) {
+        let hp = actor.vitals.current.hp;
+        let max = actor.vitals.maximum.hp;
         let Some(assets) = self.assets.as_deref() else {
             return;
         };
@@ -137,15 +135,27 @@ impl BattleUi {
             return;
         }
         let scale = (w / 1280.).min(h / 768.);
+        // The AI page marks the acting party member above the head,
+        // offset toward the front of the stance. Keep selection reticles
+        // and their hit tests unchanged outside this page.
+        let ai = matches!(self.selection, Selection::Tactics(_)) && self.source == Some(slot);
+        let marker_scale = if ai {
+            let height = (feet[1] - y).abs().min(200. * scale);
+            x = (x - height * 0.14).max(20. * scale);
+            y = (y - height * 0.10).max(56. * scale);
+            scale * 1.75
+        } else {
+            scale
+        };
         let pointer = self.pointer.get_or_init(|| Pointer::load(assets));
         if let (Some(model), Some(tile)) = (pointer, native::tile(assets, "pointer/01")) {
-            model.paint(ui, tile.id, [x, y], scale);
+            model.paint(ui, tile.id, [x, y], marker_scale);
         }
         let _font = radiance::imgui::game_font(radiance::imgui::GameFontSize::LARGE)
             .map(|f| ui.push_font(f));
         let text = format!("{hp}/{max}");
         let [tw, th] = ui.calc_text_size(&text);
-        let gap = 13. * scale + 2.;
+        let gap = 13. * marker_scale + 2.;
         ui.get_background_draw_list().add_text(
             [
                 if x + gap + tw <= w {
@@ -153,7 +163,7 @@ impl BattleUi {
                 } else {
                     (x - gap - tw).max(0.)
                 },
-                (y - scale * 23. - th * 0.65).max(0.),
+                (y - marker_scale * 23. - th * 0.65).max(0.),
             ],
             [1.; 4],
             text,

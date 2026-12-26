@@ -395,7 +395,7 @@ impl BattleUi {
 pub(super) struct Page<'a> {
     assets: &'a AssetManager,
     panel: Tile,
-    lineup: bool,
+    footer: bool,
     canvas: Canvas,
 }
 
@@ -414,13 +414,17 @@ impl<'a> Page<'a> {
         if key == "lineup" {
             canvas = hud_canvas(ui);
             canvas.origin = canvas.pos(column(col) + 9., -254.);
+        } else if key == "ai" {
+            // AI is anchored to the first frame even when the third actor opens it.
+            canvas = hud_canvas(ui);
+            canvas.origin = canvas.pos(14., -176.);
         } else {
             canvas.origin = canvas.pos(782. - panel.size[0], 424. - panel.size[1]);
         }
         Some(Self {
             assets,
             panel,
-            lineup: key == "lineup",
+            footer: key == "protect",
             canvas,
         })
     }
@@ -430,24 +434,22 @@ impl<'a> Page<'a> {
             c.pos(-4., -4.),
             [
                 (self.panel.size[0] + 8.) * c.scale,
-                (self.panel.size[1] + if self.lineup { 8. } else { 61. }) * c.scale,
+                (self.panel.size[1] + if self.footer { 61. } else { 8. }) * c.scale,
             ],
         )
     }
     pub(super) fn paint(self, ui: &Ui, source: usize, selection: Selection) {
         let c = self.canvas;
-        self.panel.paint(
-            &ui.get_window_draw_list(),
-            c.origin,
-            self.panel.size.map(|d| d * c.scale),
-        );
-        if matches!(selection, Selection::Tactics(_))
-            && let Some(name) = tile(self.assets, &format!("control/ai/{}", ROLES[source]))
-        {
-            name.paint(
+        if matches!(selection, Selection::Tactics(_)) {
+            c.paint(ui, self.panel, 0., 0.);
+            if let Some(name) = tile(self.assets, &format!("control/ai/{}", ROLES[source])) {
+                c.paint(ui, name, 75.5 - name.size[0] * 0.5, 38. - name.size[1]);
+            }
+        } else {
+            self.panel.paint(
                 &ui.get_window_draw_list(),
-                c.pos(60., 6.),
-                name.size.map(|d| d * c.scale),
+                c.origin,
+                self.panel.size.map(|d| d * c.scale),
             );
         }
     }
@@ -487,25 +489,65 @@ impl<'a> Page<'a> {
         }
         clicked
     }
-    pub(super) fn tactic(
-        self,
-        ui: &Ui,
-        i: usize,
-        label: &str,
-        checked: bool,
-        disabled: bool,
-    ) -> bool {
-        let name = ["ai", "attack", "item", "skill", "magic", "affirmative"][i];
-        self.image(
-            ui,
-            label,
-            &format!("ai/{name}{}", u8::from(checked)),
-            [5. + 74. * (i % 2) as f32, 26. + 27. * (i / 2) as f32],
-            [72., 25.],
-            disabled,
-            false,
-        )
+    fn tactic_pos(self, i: usize) -> [f32; 2] {
+        self.canvas
+            .pos(7. + 71. * (i % 2) as f32, 39. + 25. * (i / 2) as f32)
     }
+
+    pub(super) fn tactic_hit(self, ui: &Ui, i: usize) -> bool {
+        let scale = self.canvas.scale;
+        ui.set_cursor_screen_pos(self.tactic_pos(i));
+        // The right tile paints over the last pixel of the left tile.
+        let width = if i % 2 == 0 { 71. } else { 72. };
+        ui.invisible_button(format!("##ai-switch-{i}"), [width * scale, 25. * scale])
+    }
+
+    // Paint after resolving the press so dependent switches change together.
+    // The ImGui window above this layer carries only hit targets and pad focus.
+    pub(super) fn paint_tactics(self, ui: &Ui, menu: TacticsMenu) {
+        let c = self.canvas;
+        let draft = menu.draft();
+        let draw = ui.get_background_draw_list();
+        for (i, (name, frame, fallback)) in [
+            ("attack", draft.attack, "攻击"),
+            ("item", draft.item, "物品"),
+            ("skill", draft.skill, "特技"),
+            ("magic", draft.magic, "仙术"),
+            // Unlike Lineup40, affirmative1 represents support_first=true.
+            (
+                "affirmative",
+                draft.support_first,
+                if draft.support_first {
+                    "全力"
+                } else {
+                    "慎重"
+                },
+            ),
+            (
+                "ai",
+                draft.automatic,
+                if draft.automatic { "自动" } else { "手动" },
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let pos = self.tactic_pos(i);
+            let key = format!("control/ai/{name}{}", u8::from(frame));
+            if let Some(t) = tile(self.assets, &key) {
+                t.paint(&draw, pos, t.size.map(|n| n * c.scale));
+            } else {
+                draw.add_text(pos, [1.; 4], fallback);
+            }
+        }
+    }
+
+    pub(super) fn ai_exit(self, ui: &Ui) -> bool {
+        let c = self.canvas;
+        ui.set_cursor_screen_pos(c.pos(3., 0.));
+        ui.invisible_button("##ai-back", [36. * c.scale, 36. * c.scale])
+    }
+
     pub(super) fn protect(
         self,
         ui: &Ui,
@@ -559,8 +601,11 @@ impl<'a> Page<'a> {
     }
     pub(super) fn confirm(self, ui: &Ui, key: &str) -> bool {
         let c = self.canvas;
-        let x = (self.panel.size[0] - 89.) * 0.5;
-        let y = self.panel.size[1] - 33.;
+        let (x, y) = if key == "ai" {
+            (35., 119.)
+        } else {
+            ((self.panel.size[0] - 89.) * 0.5, self.panel.size[1] - 33.)
+        };
         let over = c.hit(ui, x, y, 89., 25.);
         let state = if !over {
             0

@@ -217,6 +217,7 @@ impl BattleUi {
         if self.pending.is_some() || !commands.ready_actors().any(|i| i == source) {
             return false;
         }
+        self.submenu = Default::default();
         self.selection = Selection::Tactics(TacticsMenu::new(commands.battle().tactics[source]));
         true
     }
@@ -330,8 +331,8 @@ impl BattleUi {
             self.cancel();
         }
         if ui.is_key_pressed_no_repeat(imgui::Key::Escape) {
-            if matches!(self.selection, Selection::Formation { .. }) {
-                self.close_formation(commands);
+            if matches!(self.selection, Selection::Formation { .. } | Selection::Tactics(_)) {
+                self.back(commands);
             } else {
                 self.cancel();
             }
@@ -372,6 +373,18 @@ impl BattleUi {
         if !native {
             self.fallback_hud(ui, commands, names, actor_idle, next, resolving_action);
         }
+        let col = (0..self.source.unwrap_or(0))
+            .filter(|&s| commands.battle().actor(s).is_some())
+            .count();
+        let back_pressed = ui.is_mouse_clicked(imgui::MouseButton::Right)
+            || (native && ui.is_mouse_clicked(imgui::MouseButton::Left)
+                && !ui.io().want_capture_mouse && native::portrait_hit(ui, col));
+        let leaving_ai = matches!(self.selection, Selection::Tactics(_))
+            && self.pending.is_none() && back_pressed;
+        if leaving_ai {
+            self.back(commands);
+        }
+        let pad = if leaving_ai { &idle_pad } else { pad };
         if self.selection == Selection::Command {
             self.submenu = Default::default();
         }
@@ -390,6 +403,7 @@ impl BattleUi {
                 pad,
             )
             && !self.in_formation()
+            && !matches!(self.selection, Selection::Tactics(_))
         {
             return None;
         }
@@ -399,14 +413,7 @@ impl BattleUi {
                 self.selection,
                 Selection::AttackTarget | Selection::Recovery | Selection::PartyAction { .. }
             ) {
-                let col = (0..source)
-                    .filter(|&s| commands.battle().actor(s).is_some())
-                    .count();
-                if ui.is_mouse_clicked(imgui::MouseButton::Right)
-                    || (ui.is_mouse_clicked(imgui::MouseButton::Left)
-                        && !ui.io().want_capture_mouse
-                        && native::portrait_hit(ui, col))
-                {
+                if back_pressed {
                     self.back(commands);
                     return None;
                 }
@@ -424,13 +431,7 @@ impl BattleUi {
                 return None;
             }
         }
-        let col = (0..self.source.unwrap_or(0))
-            .filter(|&s| commands.battle().actor(s).is_some())
-            .count();
-        if self.in_formation() && (ui.is_mouse_clicked(imgui::MouseButton::Right)
-            || (native && ui.is_mouse_clicked(imgui::MouseButton::Left)
-                && !ui.io().want_capture_mouse && native::portrait_hit(ui, col)))
-        {
+        if self.in_formation() && back_pressed {
             self.close_formation(commands);
             return None;
         }
@@ -559,14 +560,16 @@ impl BattleUi {
                     if page.is_none() {
                         ui.text("战术");
                     }
+                    let _actor = ui.push_id_usize(source);
                     let draft = menu.draft();
+                    let mut toggle = None;
                     for (index, (option, label, mut checked)) in [
-                        (TacticOption::Automatic, "自动", draft.automatic),
                         (TacticOption::Attack, "攻击", draft.attack),
                         (TacticOption::Item, "道具", draft.item),
                         (TacticOption::Skill, "特技", draft.skill),
                         (TacticOption::Magic, "仙术", draft.magic),
                         (TacticOption::Aggressive, "优先进攻", !draft.support_first),
+                        (TacticOption::Automatic, "自动", draft.automatic),
                     ]
                     .into_iter()
                     .enumerate()
@@ -580,20 +583,36 @@ impl BattleUi {
                                 && !(option == TacticOption::Attack && draft.attack));
                         let _disabled = ui.begin_disabled(disabled);
                         let clicked = if let Some(page) = page {
-                            page.tactic(ui, index, label, checked, disabled)
+                            page.tactic_hit(ui, index)
                         } else {
                             ui.checkbox(format!("{label}##tactic-{index}"), &mut checked)
                         };
-                        if clicked || self.submenu.item(ui, index, !disabled) {
-                            menu.toggle(option);
+                        if self.submenu.item(ui, index, !disabled) || clicked {
+                            toggle = Some(option);
                         }
                     }
+                    if let Some(option) = toggle {
+                        menu.toggle(option);
+                    }
                     self.selection = Selection::Tactics(menu);
-                    if page.map_or_else(
+                    if let Some(page) = page {
+                        page.paint_tactics(ui, menu);
+                        if page.ai_exit(ui) && self.pending.is_none() {
+                            self.back(commands);
+                            return;
+                        }
+                    }
+                    let ok = page.map_or_else(
                         || ui.button("确定##tactics"),
                         |page| page.confirm(ui, "ai"),
-                    ) || self.submenu.item(ui, 6, self.pending.is_none()) {
+                    );
+                    if (self.submenu.item(ui, 6, self.pending.is_none()) || ok)
+                        && self.pending.is_none() && toggle.is_none()
+                    {
                         self.pending = Some(BattleUiCommand::Tactics { source, menu });
+                    }
+                    if page.is_some() {
+                        return;
                     }
                     ui.same_line();
                 } else if let Selection::Protection { mut target } = self.selection {
@@ -1345,9 +1364,9 @@ mod tests {
         };
         click([111., 456.], &mut panel);
         assert!(matches!(panel.selection, Selection::Tactics(_)));
-        click([664., 313.], &mut panel);
+        click([160., 492.], &mut panel);
         assert!(matches!(panel.selection,Selection::Tactics(m) if m.draft().automatic));
-        click([640., 437.], &mut panel);
+        click([101., 439.], &mut panel);
         assert!(panel.selection == Selection::Command && panel.pending.is_none());
         click([111., 499.], &mut panel);
         assert!(matches!(
@@ -1471,6 +1490,107 @@ mod tests {
         ui.back(&commands);
         assert_eq!(ui.apply_pending(&mut commands).unwrap(), None);
         assert!(commands.ready_actors().any(|slot| slot == 0));
+    }
+
+    #[test]
+    #[ignore = "requires local PAL3_ASSET_PATH"]
+    fn shipped_ai_focus_seam_and_private_draft() {
+        let assets = crate::openpal3::ui_art::fixture::shipped();
+        let commands = setup(false, true, false);
+        let mut panel = BattleUi {
+            assets: Some(assets.clone()),
+            ..Default::default()
+        };
+        let mut ctx = imgui::Context::create();
+        ctx.set_ini_filename(None);
+        ctx.io_mut().display_size = [1280., 768.];
+        ctx.fonts().build_rgba32_texture();
+        let names = std::array::from_fn(|slot| format!("actor-{slot}"));
+        let mut frame = |panel: &mut BattleUi, pos, down, right, step, confirm| {
+            let mut pad = super::super::trial::TrialInput::default();
+            pad.confirm = confirm;
+            pad.target_step = step;
+            ctx.io_mut().mouse_pos = pos;
+            ctx.io_mut().mouse_down[0] = down;
+            ctx.io_mut().mouse_down[1] = right;
+            panel.draw_with_actor_idle(
+                ctx.frame(),
+                &commands,
+                &names,
+                [true; ACTOR_SLOTS],
+                &[None; ACTOR_SLOTS],
+                true,
+                true,
+                true,
+                false,
+                true,
+                &pad,
+            );
+            let data = ctx.render();
+            if let Selection::Tactics(menu) = panel.selection {
+                let drawn = |name: &str| {
+                    let id = native::tile(&assets, name).unwrap().id;
+                    data.draw_lists().flat_map(|list| list.commands()).any(|cmd| {
+                        matches!(cmd, imgui::DrawCmd::Elements { cmd_params: p, .. } if p.texture_id == id)
+                    })
+                };
+                assert!(drawn("control/ai/back") && !drawn("control/back"));
+                assert!(drawn("control/ai/ok0"));
+                assert!(drawn(if panel.source == Some(0) {
+                    "control/ai/jingtian"
+                } else {
+                    "control/ai/xuejian"
+                }));
+                for (key, state) in ["attack", "item", "skill", "magic", "affirmative", "ai"]
+                    .into_iter()
+                    .zip({
+                        let t = menu.draft();
+                        [
+                            t.attack,
+                            t.item,
+                            t.skill,
+                            t.magic,
+                            t.support_first,
+                            t.automatic,
+                        ]
+                    })
+                {
+                    assert!(drawn(&format!("control/ai/{key}{}", u8::from(state))));
+                }
+            }
+        };
+        let away = [600., 300.];
+        frame(&mut panel, away, false, false, 0, false);
+        panel.wheel_focus = 6;
+        frame(&mut panel, away, false, false, 0, true);
+        assert!(matches!(panel.selection, Selection::Tactics(m) if !m.draft().automatic));
+        frame(&mut panel, away, false, false, 1, true);
+        assert!(panel.pending.is_none() && panel.submenu.focused(6));
+        frame(&mut panel, away, false, false, -1, false);
+        frame(&mut panel, away, false, false, 0, true);
+        assert!(matches!(panel.selection, Selection::Tactics(m) if m.draft().automatic));
+        for down in [false, true, false] {
+            frame(&mut panel, [220., 544.], down, false, 0, false);
+        }
+        assert!(
+            matches!(panel.selection, Selection::Tactics(m) if m.draft().item && m.draft().attack)
+        );
+        assert!(panel.select_source(&commands, 1));
+        assert!(panel.begin_tactics(&commands));
+        frame(&mut panel, away, false, false, 0, true);
+        assert!(
+            matches!(panel.selection, Selection::Tactics(m) if !m.draft().automatic && !m.draft().item)
+        );
+        frame(&mut panel, away, false, true, 0, true);
+        assert!(panel.selection == Selection::Command);
+        assert!(panel.pending.is_none());
+        frame(&mut panel, away, false, false, 0, false);
+        assert!(panel.begin_tactics(&commands));
+        frame(&mut panel, [400., 676.], false, false, 0, false);
+        frame(&mut panel, [400., 676.], true, false, 0, false);
+        assert!(panel.selection == Selection::Command);
+        assert!(panel.pending.is_none());
+        assert_eq!(commands.battle().tactics[0].to_world(), [0; 6]);
     }
 
     #[test]
