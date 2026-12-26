@@ -3250,6 +3250,26 @@ impl ScnScene {
         )
     }
 
+    // RoleSetPos uses the script scale, but PAL3 tests the ground in 12-unit
+    // cells. Q01/172 otherwise puts the player inside the wall beside the door.
+    // Correct only a blocked neighbour of the exact requested, walkable cell.
+    pub(crate) fn player_script_position(&self, layer: usize, x: f32, z: f32) -> Vec3 {
+        let pos = self.nav_coord_to_scene_coord(layer, x, z);
+        if !self.nav.native || x.fract() != 0. || z.fract() != 0. {
+            return pos;
+        }
+        let Some((cx, cz)) = self.nav.cell_at(layer, &pos) else { return pos };
+        let (tx, tz) = (x as i32, z as i32);
+        if cx.abs_diff(tx) > 1 || cz.abs_diff(tz) > 1
+            || !self.nav.get(layer, cx, cz).is_some_and(|p| p.distance_to_border == 0)
+            || !self.nav.get(layer, tx, tz).is_some_and(|p| p.distance_to_border > 0)
+        {
+            return pos;
+        }
+        let origin = self.nav_min_coord(layer);
+        Vec3::new(origin.x + (x + 0.5) * 12., pos.y, origin.z + (z + 0.5) * 12.)
+    }
+
     pub(crate) fn move_object(&self, id: i32, delta: Vec3, duration: f32) {
         let Some(entity) = self.get_root_object(id) else { return };
         self.object_motion.borrow_mut().entry(id)

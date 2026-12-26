@@ -23,6 +23,7 @@ impl SceCommand for SceCommandRoleSetPos {
         state: &mut SceState,
         _delta_sec: f32,
     ) -> bool {
+        let player = self.role_id == -1 || self.role_id == state.global_state().role_controlled();
         let position = {
             let role = scene_manager
                 .get_resolved_role(state, self.role_id)
@@ -31,7 +32,11 @@ impl SceCommand for SceCommandRoleSetPos {
             let nav_layer = role_controller.inner::<RoleController>().nav_layer();
             let scn = scene_manager.scn_scene().unwrap();
             let s = scn.inner::<crate::openpal3::scene::ScnScene>();
-            s.nav_coord_to_scene_coord(nav_layer, self.nav_x, self.nav_z)
+            if player {
+                s.player_script_position(nav_layer, self.nav_x, self.nav_z)
+            } else {
+                s.nav_coord_to_scene_coord(nav_layer, self.nav_x, self.nav_z)
+            }
         };
 
         let role = scene_manager
@@ -39,7 +44,7 @@ impl SceCommand for SceCommandRoleSetPos {
             .unwrap();
         role.transform().borrow_mut().set_position(&position);
 
-        if self.role_id == -1 || self.role_id == state.global_state().role_controlled() {
+        if player {
             state.field.snap_object();
             state.global_state_mut().persistent_state_mut().set_position(position);
         }

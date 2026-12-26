@@ -6669,6 +6669,25 @@ fn gate_nav() -> NavFile {
 }
 
 #[test]
+fn player_script_placement_only_corrects_blocked_native_neighbours() {
+    let make = |width, clearance| {
+        let mut nav = gate_nav();
+        nav.maps[0].max_coord.x = width;
+        nav.maps[0].map[0][1].distance_to_border = clearance;
+        scene_with_nav(vec![], "Q01", nav, crate::GameType::PAL3)
+    };
+    // Script scale 11 vs. native 12. Column 2 projects into blocked 1.
+    let scene = make(44., 0);
+    assert_eq!(scene.nav_coord_to_scene_coord(0, 2., 0.).x, 22.);
+    let corrected = scene.player_script_position(0, 2., 0.);
+    assert_eq!((corrected.x, corrected.z), (30., 6.));
+    assert_eq!(scene.player_script_position(0, 1., 0.).x, 11.);
+    assert_eq!(scene.player_script_position(0, 1.5, 0.).x, 16.5);
+    assert_eq!(make(44., 2).player_script_position(0, 2., 0.).x, 22.);
+    assert_eq!(make(20., 0).player_script_position(0, 2., 0.).x, 10.);
+}
+
+#[test]
 fn mechanism_gate_restores_easing_then_opens_only_m09_group_two_and_fires_link_once() {
     let mut gate = node(33, 31, 15);
     gate.ladder_nav_coord1.0 = -2;
