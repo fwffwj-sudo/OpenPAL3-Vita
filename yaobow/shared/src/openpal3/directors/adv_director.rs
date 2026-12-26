@@ -577,11 +577,10 @@ impl AdventureDirectorProps {
             position = ground;
             global_state.persistent_state_mut().set_position(position);
         }
-        // Q02's two strips overlap. A save made on the landing must
-        // retain its current layer until the player leaves that strip.
+        // A save on a landing must retain the current layer until the
+        // player leaves the strip. The two grids need not overlap (M22/4).
         self.layer_switch_triggered = global_state.asset_mgr().game() == crate::GameType::PAL3
-            && scn.test_nav_layer_trigger(layer, &position)
-            && scn.test_nav_layer_trigger((layer + 1) % 2, &position);
+            && scn.test_nav_layer_trigger(layer, &position);
         role_entity.transform().borrow_mut().set_position(&position);
         global_state.play_default_bgm();
         if global_state.asset_mgr().game() == crate::GameType::PAL3 {

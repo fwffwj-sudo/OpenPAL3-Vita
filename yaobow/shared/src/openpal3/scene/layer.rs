@@ -26,7 +26,7 @@ impl ScnScene {
                 }
                 probe.y = point.height;
                 if self.layer_exit_open(other, from, probe) {
-                    direct = Some(probe);
+                    direct = Some(self.finish_strip_entry(other, from, probe, direction));
                 }
                 break;
             }
@@ -47,6 +47,30 @@ impl ScnScene {
             return None;
         }
         Some(to)
+    }
+
+    // On offset grids a projection can stop on a one-cell lip before
+    // the return strip (M22/4). The next step then immediately switches
+    // back. Finish stepping onto the strip with the landing latch held,
+    // but only if the normal walk can reach it without crossing an event.
+    fn finish_strip_entry(&self, layer: usize, from: Vec3, at: Vec3, dir: Vec3) -> Vec3 {
+        if self.test_nav_layer_trigger(layer, &at) || self.test_nav_trigger(layer, &at).is_some() {
+            return at;
+        }
+        let step = 12. / dir.x.abs().max(dir.z.abs());
+        let next = Vec3::new(at.x + dir.x * step, at.y, at.z + dir.z * step);
+        if !self.test_nav_layer_trigger(layer, &next) {
+            return at;
+        }
+        let to = self.walk_player(layer, at, next);
+        if self.test_nav_layer_trigger(layer, &to)
+            && self.test_nav_trigger(layer, &to).is_none()
+            && self.layer_exit_open(layer, from, to)
+        {
+            to
+        } else {
+            at
+        }
     }
 
     fn layer_exit_open(&self, layer: usize, from: Vec3, to: Vec3) -> bool {

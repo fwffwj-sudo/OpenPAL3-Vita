@@ -240,6 +240,8 @@ fn shipped_progress_layer_inputs_and_immediate_reload() {
             ("M03", "1", 1, 3, 4, 1, -1),
             ("M20", "1", 1, 3, 5, 1, -1),
             ("M22", "6", 1, 473, 9, 1, 0),
+            ("M22", "4", 0, 82, 138, -1, 0),
+            ("M22", "4", 1, 42, 67, 1, 0),
             ("Q02", "Q02", 1, 37, 130, 0, 1),
         ] {
             eprintln!("cross {map}/{block} layer {layer} from {x},{z}");
@@ -288,6 +290,17 @@ fn shipped_progress_layer_inputs_and_immediate_reload() {
             let next = route.director.controlled_role_position().unwrap();
             assert!(Vec3::sub(&next, &restored).norm2() > 1., "{restored:?}");
             check_layer(&route, slot.app(), other);
+            if map == "M22" && block == "4" {
+                // The old projection landed behind the return strip.
+                // Continue across it in small steps after loading.
+                for _ in 0..3 {
+                    route.step_toward(dx, dz, 6.);
+                    check_layer(&route, slot.app(), other);
+                }
+                let comp = route.manager.scn_scene().unwrap();
+                let p = route.director.controlled_role_position().unwrap();
+                assert!(!comp.inner::<ScnScene>().test_nav_layer_trigger(other, &p));
+            }
             if map == "Q02" {
                 // Finish walking off both overlapping strips, then return.
                 route.step_toward(0., 1., 12.);
