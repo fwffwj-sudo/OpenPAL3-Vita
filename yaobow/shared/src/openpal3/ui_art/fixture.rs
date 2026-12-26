@@ -3,7 +3,7 @@ use crate::openpal3::ui_atlas::{AtlasManifest, Pal3UiAtlas};
 use radiance_scripting::services::sprite::SpriteService;
 
 mod preview;
-pub(crate) use preview::capture;
+pub(crate) use preview::{capture, capture_on};
 use preview::Images;
 
 pub(crate) fn install(assets: &AssetManager) {

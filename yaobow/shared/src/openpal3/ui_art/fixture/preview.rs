@@ -29,7 +29,12 @@ pub(crate) fn capture(name: &str, data: &DrawData, font: &RgbaImage) {
         return;
     }
     let [w, h] = data.display_size.map(|d| d as u32);
-    let mut dst = RgbaImage::from_pixel(w, h, Rgba([38, 55, 57, 255]));
+    let dst = RgbaImage::from_pixel(w, h, Rgba([38, 55, 57, 255]));
+    capture_on(name, data, font, dst);
+}
+
+pub(crate) fn capture_on(name: &str, data: &DrawData, font: &RgbaImage, mut dst: RgbaImage) {
+    let (w, h) = dst.dimensions();
     TEXTURES.with(|images| {
         let images = images.borrow();
         for list in data.draw_lists() {

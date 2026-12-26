@@ -56,9 +56,13 @@ pub(crate) fn party_battle_model(slot: usize) -> Option<&'static str> {
     ["101", "104", "106", "107", "102"].get(slot).copied()
 }
 
+mod lineup;
+
 pub struct ArenaConfig {
     mappings: SceneNames,
     positions: [Vec3; ACTOR_SLOTS],
+    radius: f32,
+    roll: f32,
     party_center: Vec3,
 }
 
@@ -112,11 +116,17 @@ impl ArenaConfig {
         for (index, position) in positions.iter_mut().enumerate() {
             *position = point("RolePos", &format!("Role{index}-"))?;
         }
+        let lineup_value = |key: &str| {
+            ini.section(Some("FiveLineup"))?.get(key)?.split(';').next()?.trim()
+                .parse::<f32>().ok().filter(|x| x.is_finite())
+        };
         // Native 0x5118e8 swaps formation entries 3 and 4, not actor identities.
         positions.swap(2, 3);
         Ok(Self {
             mappings: SceneNames::parse(mapping),
             positions,
+            radius: lineup_value("radius").filter(|r| *r > 0.).unwrap_or(207.),
+            roll: lineup_value("roll").unwrap_or(-0.5),
             party_center: point("FiveLineup", "")?,
         })
     }
@@ -187,6 +197,7 @@ pub struct BattleArena {
     pub selection: ArenaSelection,
     pub rest_positions: [Option<Vec3>; ACTOR_SLOTS],
     party_positions: [Vec3; 6],
+    lineup: lineup::Lineup,
     combined_positions: [Vec3; 6],
     enemy_positions: [Vec3; ACTOR_SLOTS - 5],
     actors: [Option<ComRc<IEntity>>; ACTOR_SLOTS],
@@ -271,6 +282,7 @@ impl BattleArena {
             selection,
             rest_positions,
             party_positions,
+            lineup: lineup::Lineup::new(config, &party_positions),
             combined_positions: config.party_positions(0),
             enemy_positions: std::array::from_fn(|i| config.positions[5 + i]),
             actors: std::array::from_fn(|_| None),
