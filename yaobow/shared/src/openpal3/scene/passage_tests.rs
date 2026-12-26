@@ -6,6 +6,44 @@ use std::path::Path;
 
 const SIDES: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
 
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and the M11/1 gate models"]
+fn shipped_stone_gates_block_independently_until_their_plates_release_them() {
+    let assets = crate::openpal3::ui_art::fixture::shipped();
+    let root = assets.load_scn_deferred("M11", "1");
+    let comp = root.get_component(IScnSceneComponent::uuid()).unwrap()
+        .query_interface::<IScnSceneComponent>().unwrap();
+    let scene = comp.inner::<ScnScene>();
+    scene.load_objects_for_test();
+    // The original footprints extend across the path on the indicated
+    // layer. Test a walkable NAV cell under each rotated stone.
+    let gates = [
+        (8, 1, (295, 498), 67), (14, 1, (490, 443), 68),
+        (20, 0, (426, 229), 80), (26, 1, (432, 114), 69),
+        (32, 0, (181, 84), 74), (38, 1, (92, 214), 71),
+        (44, 1, (367, 469), 68),
+    ];
+    let check = |opened| {
+        for (i, &(id, layer, cell, _)) in gates.iter().enumerate() {
+            assert_eq!(scene.walk_cell_center(layer, cell).is_some(), i < opened, "gate {id}");
+            assert_eq!(scene.get_root_object(id.into()).unwrap().visible(), i >= opened);
+        }
+    };
+    check(0);
+    for (i, &(id, _, _, cells)) in gates.iter().enumerate() {
+        assert_eq!(scene.nav.box_cells.borrow().values().filter(|v| v.contains(&id)).count(),
+                   cells, "gate {id}");
+        scene.set_mechanism_active(id, false);
+        check(i + 1);
+        let mut save = PersistentState::new("stone-gates".into());
+        scene.snapshot_mechanisms(&mut save);
+        scene.set_mechanism_active(id, true);
+        check(i);
+        scene.restore_mechanisms(&save);
+        check(i + 1);
+    }
+}
+
 fn exits_strip(scene: &ScnScene, layer: usize, start: Vec3) -> bool {
     let mut seen = vec![scene.nav.cell_at(layer, &start).unwrap()];
     let mut i = 0;

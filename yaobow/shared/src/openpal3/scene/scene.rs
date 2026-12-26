@@ -808,6 +808,14 @@ impl ScnScene {
     }
 
     pub fn set_mechanism_active(&self, id: u16, active: bool) {
+        // Type 30 is a separate blocker behind the animated stones. SCE
+        // 85 releases it after the plate's script has moved the scenery.
+        if self.nav.native && self.scn_file.nodes.iter().any(|n| n.index == id && n.node_type == 30) {
+            self.nav.set_box_active(id, active);
+            if let Some(entity) = self.get_root_object(i32::from(id)) {
+                entity.set_visible(active);
+            }
+        }
         if self.nav.native && let Some(area) = self.aabb_triggers.borrow_mut().iter_mut()
             .find(|area| area.id == id)
         {
@@ -4018,7 +4026,7 @@ impl ScnScene {
                 self.register_flower(obj, p);
             }
             if self.nav.native
-                && matches!(obj.node_type, 26 | 41)
+                && matches!(obj.node_type, 26 | 30 | 41)
                 && let Some(bounds) = Self::object_bounds(p)
             {
                 self.nav.register_box(obj, p, bounds);
@@ -4041,7 +4049,7 @@ impl ScnScene {
             if self.nav.native
                 && (matches!(
                     obj.node_type,
-                    5 | 7 | 8 | 11 | 15 | 16 | 19 | 22 | 23 | 24 | 26 | 28 | 29 | 31 | 33 | 34 | 40 | 41
+                    5 | 7 | 8 | 11 | 15 | 16 | 19 | 22 | 23 | 24 | 26 | 28 | 29 | 30 | 31 | 33 | 34 | 40 | 41
                 ) || (Self::walk_event_kind(self.nav.native, obj.node_type) && obj.sce_proc_id != 0))
             {
                 p.set_visible(obj.active != 0);
