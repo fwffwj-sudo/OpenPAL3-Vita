@@ -1395,8 +1395,11 @@ impl ScnScene {
                         Self::object_radius(&entity)
                     };
                     let direction = Vec3::sub(&to, position);
-                    let distance = direction.norm();
-                    let target = if distance > 0. {
+                    let distance = if native_f { direction.x.hypot(direction.z) } else { direction.norm() };
+                    // A large model can surround the player. A negative
+                    // approach would push them backwards off the path
+                    // (M17/6 #5 and M17/9 #3). Use it from here instead.
+                    let target = if distance > radius {
                         Vec3::add(
                             position,
                             &Vec3::scalar_mul((distance - radius) / distance, &direction),
@@ -2612,13 +2615,28 @@ impl ScnScene {
                 let distance = (remain.x * remain.x + remain.z * remain.z).sqrt();
                 // Original basedata/scene.txt: PWalkSpeed=100.
                 let step = 100. * delta_sec;
-                let arrived = distance <= step;
+                let mut arrived = distance <= step;
                 if distance > 0. {
                     let step = step.min(distance);
-                    position.x += remain.x * step / distance;
-                    position.z += remain.z * step / distance;
-                    if let Some(point) = self.nav.point_at(mechanism.layer as usize, &position) {
-                        position.y = point.height;
+                    let next = Vec3::new(
+                        position.x + remain.x * step / distance,
+                        position.y,
+                        position.z + remain.z * step / distance,
+                    );
+                    let layer = usize::from(mechanism.layer);
+                    if self.nav.native && layer < self.nav.layer_count() {
+                        // Approach is already in interaction range. Stop at
+                        // the last safe point if the model is over a void.
+                        if let Some(p) = self.nav.switch_step(layer, position, next) {
+                            position = p;
+                        } else {
+                            arrived = true;
+                        }
+                    } else {
+                        position = next;
+                        if let Some(point) = self.nav.point_at(layer, &position) {
+                            position.y = point.height;
+                        }
                     }
                     if let Some(controller) = &controller {
                         controller.inner::<RoleController>().walk();
@@ -4282,6 +4300,23 @@ impl Nav {
             // They restrict player movement but still allow the guard to see.
             on_patrol_edge || self.get(layer, x, z).is_some_and(|point| point.distance_to_border > 0)
         })
+    }
+
+    fn switch_step(&self, layer: usize, from: Vec3, mut to: Vec3) -> Option<Vec3> {
+        let steps = ((to.x - from.x).hypot(to.z - from.z) / 3.).ceil().max(1.) as usize;
+        let mut height = from.y;
+        for i in 1..=steps {
+            let p = Vec3::lerp(&from, &to, i as f32 / steps as f32);
+            let cell = self.point_at(layer, &p)?;
+            if cell.distance_to_border == 0 || !cell.height.is_finite()
+                || (cell.height - height).abs() > 45.
+            {
+                return None;
+            }
+            height = cell.height;
+        }
+        to.y = height;
+        Some(to)
     }
 
     fn walkable_segment_height(&self, layer: usize, from: &Vec3, to: &Vec3) -> Option<f32> {

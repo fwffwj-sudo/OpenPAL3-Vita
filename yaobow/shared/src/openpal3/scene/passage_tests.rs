@@ -282,6 +282,7 @@ fn shipped_switch_and_platform_click_routes() {
     let assets = crate::openpal3::ui_art::fixture::shipped();
     let path = std::env::var("PAL3_ASSET_PATH").unwrap();
     let mut totals = [0usize; 4];
+    let mut approaches = 0;
     let mut failures = Vec::new();
     for item in std::fs::read_dir(Path::new(&path).join("scene")).unwrap() {
         let item = item.unwrap().path();
@@ -333,10 +334,63 @@ fn shipped_switch_and_platform_click_routes() {
                     failures.push((label.clone(), anchor, nearby.first().copied()));
                 }
             }
+            approaches += check_switch_approaches(scene);
+            core.unload();
         }
     }
     assert!(failures.is_empty(), "{failures:?}");
+    assert_eq!(approaches, 40);
     assert_eq!(totals, [42, 22, 29, 5]);
+}
+
+fn check_switch_approaches(scene: &ScnScene) -> usize {
+    let ids: Vec<_> = scene.mechanisms.borrow().iter()
+        .filter(|m| m.can_use_switch() && m.mode() == 0)
+        .map(|m| (m.id, usize::from(m.layer))).collect();
+    if ids.is_empty() { return 0; }
+    let mut initial = PersistentState::new("switch".into());
+    scene.snapshot_mechanisms(&mut initial);
+    let actor = radiance::scene::CoreEntity::create("ROLE_0".into(), true);
+    scene.scene.add_entity(actor.clone());
+    for &(id, layer) in &ids {
+        scene.restore_mechanisms(&initial);
+        scene.set_mechanism_player(Some((actor.clone(), layer)));
+        let target = ClickTarget::Object(id);
+        let anchor = scene.click_position(layer, target).unwrap();
+        let (x, z) = scene.nav.cell_at(layer, &anchor).unwrap();
+        let label = format!("{}/{} #{id}", scene.name(), scene.sub_name());
+        let mut stands = Vec::new();
+        for u in x-10..=x+10 {
+            for v in z-10..=z+10 {
+                let Some(at) = scene.walk_cell_center(layer, (u, v)) else { continue };
+                if scene.click_reachable(layer, at, target, anchor) && can_step_off(scene, layer, at) {
+                    stands.push(at);
+                }
+            }
+        }
+        let distance = |p: Vec3| (p.x - anchor.x).hypot(p.z - anchor.z);
+        stands.sort_by(|a,b| distance(*a).total_cmp(&distance(*b)));
+        assert!(!stands.is_empty(), "{label}");
+        for (start, hz) in [(stands[0], 30), (*stands.last().unwrap(), 60)] {
+            scene.restore_mechanisms(&initial);
+            actor.transform().borrow_mut().set_position(&start);
+            let switched = scene.switch_state(id);
+            scene.activate_click(layer, start, target);
+            assert!(scene.mechanism_input_locked(), "{label}");
+            for _ in 0..hz*20 {
+                scene.update_mechanisms(1. / hz as f32);
+                if !scene.mechanism_input_locked() { break; }
+            }
+            assert!(!scene.mechanism_input_locked(), "wait {label}");
+            assert_ne!(scene.switch_state(id), switched, "{label}");
+            let end = actor.transform().borrow().position();
+            let current = scene.mechanisms.borrow().iter().find(|m| m.id == id).unwrap().layer;
+            let current = usize::from(current);
+            assert!(scene.get_distance_to_border_by_scene_coord(current, &end) > 0.
+                && can_step_off(scene, current, end), "{label} {hz} {start:?} -> {end:?} L{current}");
+        }
+    }
+    ids.len()
 }
 
 fn finish_ride(scene: &ScnScene, id: u16, fps: u32) -> usize {
