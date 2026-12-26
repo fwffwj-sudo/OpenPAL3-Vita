@@ -16,7 +16,8 @@ pub(crate) enum ClickTarget {
 
 impl ScnScene {
     fn click_object(m: &Mechanism) -> bool {
-        (matches!(m.kind, 24 | 26 | 41) || m.can_interact_with_gate())
+        (matches!(m.kind, 24 | 26 | 41) || m.can_interact_with_gate()
+            || m.can_use_switch() || m.can_board())
             && m.active && m.state.remaining != 0 && !m.pickup_claimed()
             && m.state.chest.as_ref().is_none_or(|c| matches!(c.phase, ChestPhase::Closed))
     }
@@ -227,14 +228,36 @@ impl ScnScene {
         {
             return true;
         }
-        if offset.norm2() >= 10000. || offset.y.abs() > 72. {
-            return false;
+        let horizontal = offset.x.hypot(offset.z);
+        // A switch's model origin can be below its floor (M17/2). The
+        // action uses horizontal range on the same NAV layer, like Circle.
+        // Platforms must be at a boardable height before the route stops.
+        let kind = if let ClickTarget::Object(id) = target {
+            let objects = self.mechanisms.borrow();
+            let Some(m) = objects.iter().find(|m| m.id == id) else { return false };
+            // The M16 flower spans an otherwise unwalkable centre. Stay
+            // within the native switch envelope and immediate-use range.
+            if m.flower_switch {
+                return self.get_root_object(id.into()).is_some_and(|obj| {
+                    Self::in_interaction_range(&obj, horizontal * horizontal)
+                        && horizontal < Self::interaction_radius(&obj) + 24.
+                });
+            }
+            Some(m.kind)
+        } else { None };
+        if horizontal >= 100. { return false; }
+        match kind {
+            Some(23) => {}
+            Some(5) if offset.y < -40. || offset.y > 72. => return false,
+            Some(5) => {}
+            _ if offset.norm2() >= 10000. || offset.y.abs() > 72. => return false,
+            _ => {}
         }
         // An object can occupy the last cells (e.g. a box or table). Do not
         // reach across a blocked strip into a second walkable region.
         let mut blocked = false;
         let ignore = if let ClickTarget::Object(id) = target { Some(id) } else { None };
-        let steps = (offset.x.hypot(offset.z) / 4.).ceil().max(1.) as usize;
+        let steps = (horizontal / 4.).ceil().max(1.) as usize;
         for n in 1..=steps {
             let p = Vec3::lerp(&from, &anchor, n as f32 / steps as f32);
             let Some((x, z)) = self.nav.cell_at(layer, &p) else { return false };
@@ -244,7 +267,7 @@ impl ScnScene {
                 return false;
             }
         }
-        !blocked || offset.x.hypot(offset.z) <= 64.
+        !blocked || horizontal <= 64.
     }
 
     pub(crate) fn activate_click(&self, layer: usize, from: Vec3, target: ClickTarget) -> Option<u32> {

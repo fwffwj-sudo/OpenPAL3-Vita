@@ -1036,9 +1036,13 @@ impl ScnScene {
             best = d2;
         }
         let (id, entity) = nearest?;
-        let (width, depth) = Self::interaction_size(&entity);
+        Self::in_interaction_range(&entity, best).then_some(id)
+    }
+
+    fn in_interaction_range(entity: &ComRc<IEntity>, distance_squared: f32) -> bool {
+        let (width, depth) = Self::interaction_size(entity);
         let radius = width.hypot(depth) * 0.5;
-        (best - radius * radius < 10000.).then_some(id)
+        distance_squared <= 435. * 435. && distance_squared - radius * radius < 10000.
     }
 
     fn object_bounds(entity: &ComRc<IEntity>) -> Option<(Vec3, Vec3)> {
@@ -1276,13 +1280,7 @@ impl ScnScene {
                 return Some(None);
             }
             if mechanism.kind == 5 {
-                let Some(state) = mechanism.transport() else {
-                    continue;
-                };
-                if mechanism.state.remaining == 0
-                    || mechanism.state.switched == 0
-                    || !matches!(state.phase, TransportPhase::Start | TransportPhase::End)
-                {
+                if !mechanism.can_board() {
                     continue;
                 }
                 let Some((player, _)) = self.mechanism_player.borrow().as_ref().cloned() else {

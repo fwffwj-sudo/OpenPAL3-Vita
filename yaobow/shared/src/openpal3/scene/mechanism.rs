@@ -616,11 +616,7 @@ impl Mechanism {
                 return Activation::Ignored;
             }
             if !scripted {
-                match self.mode {
-                    0 => return Activation::Interact,
-                    2 if self.proc_id != 0 => return Activation::Script(self.proc_id),
-                    _ => return Activation::Ignored,
-                }
+                return self.manual_switch_action();
             } else if self.mode == 0 {
                 return Activation::Ignored;
             }
@@ -951,6 +947,27 @@ impl Mechanism {
 
     pub fn activation_proc(&self) -> Option<u32> {
         (matches!(self.kind, 24 | 29 | 31 | 41) && self.proc_id != 0).then_some(self.proc_id)
+    }
+
+    fn manual_switch_action(&self) -> Activation {
+        match self.mode {
+            0 => Activation::Interact,
+            2 if self.proc_id != 0 => Activation::Script(self.proc_id),
+            _ => Activation::Ignored,
+        }
+    }
+
+    pub(super) fn can_use_switch(&self) -> bool {
+        self.kind == 23 && self.accepts_f && self.active && self.state.remaining != 0
+            && self.state.animation_time.is_none() && self.state.interaction.is_none()
+            && self.manual_switch_action() != Activation::Ignored
+    }
+
+    pub(super) fn can_board(&self) -> bool {
+        self.kind == 5 && self.active && self.state.remaining != 0 && self.state.switched != 0
+            && self.transport().is_some_and(|state| {
+                matches!(state.phase, TransportPhase::Start | TransportPhase::End)
+            })
     }
 
     pub(super) fn can_interact_with_gate(&self) -> bool {

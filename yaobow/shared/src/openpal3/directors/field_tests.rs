@@ -292,15 +292,19 @@ mod m23_tests;
 // PAL3 tests movement and layer triggers on 12-unit NAV cells. Script
 // placement uses a different scale and can miss a one-row transition.
 fn field_cell(scene: &ScnScene, x: i32, z: i32) -> Vec3 {
-    let origin = scene.nav_min_coord(0);
-    let p = scene.nav().get(0, x, z).unwrap();
+    layer_cell(scene, 0, x, z)
+}
+
+fn layer_cell(scene: &ScnScene, layer: usize, x: i32, z: i32) -> Vec3 {
+    let origin = scene.nav_min_coord(layer);
+    let p = scene.nav().get(layer, x, z).unwrap();
     assert!(p.distance_to_border > 0, "blocked cell ({x},{z})");
     let center = Vec3::new(
         origin.x + x as f32 * 12. + 6.,
         p.height,
         origin.z + z as f32 * 12. + 6.,
     );
-    assert_eq!(scene.nav().cell_at(0, &center), Some((x, z)));
+    assert_eq!(scene.nav().cell_at(layer, &center), Some((x, z)));
     center
 }
 

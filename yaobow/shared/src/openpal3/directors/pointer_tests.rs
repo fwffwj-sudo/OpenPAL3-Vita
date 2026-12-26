@@ -844,3 +844,67 @@ fn shipped_pointer_area_and_circle_use_the_well_and_sword_socket() {
         }
     });
 }
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
+fn shipped_pointer_switch_reaches_the_unlocked_m08_ladder() {
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let calls = Entrances::default();
+        let route = from_cell(&slot, assets, ui, "M08", "3", (129, 70), calls.clone());
+        // Stage only the approaches. Keep the live switches, transfers and
+        // entry procedures throughout, including the change to layer 1.
+        let press = |id: u16, target: ClickTarget, pid: u32| {
+            let comp = route.manager.scn_scene().unwrap();
+            let scene = comp.inner::<ScnScene>();
+            let root = scene.get_root_object(id.into()).unwrap();
+            assert!(root.visible(), "hidden {id} before {pid}");
+            let tap = project(&route, root.transform().borrow().position());
+            let display = ui.imgui_context().context_mut().io().display_size;
+            let picked = scene.pick_field(0, 0, tap, display);
+            assert!(matches!((target, picked),
+                (ClickTarget::Object(a), Some(ClickTarget::Object(b)))
+                | (ClickTarget::Ladder(a), Some(ClickTarget::Ladder(b))) if a == b
+            ), "{target:?} -> {picked:?}");
+            click(&route, tap);
+            for _ in 0..600 {
+                if calls.0.borrow().contains(&pid) { break; }
+                route.tick(DT);
+            }
+            route.settle();
+            assert_eq!(calls.0.borrow().iter().filter(|&&n| n == pid).count(), 1, "{pid}");
+        };
+        let door = |layer, pid, edge, dest: &str| {
+            let comp = route.manager.scn_scene().unwrap();
+            let (at, dx, dz) = super::entrance_tests::approach_on_layer(
+                comp.inner::<ScnScene>(), layer, pid, edge,
+            );
+            assert!(route.director.teleport_controlled_role(at));
+            route.step_toward(dx as f32, dz as f32, 12.);
+            route.settle();
+            assert_eq!(route.manager.scn_scene().unwrap().inner::<ScnScene>().sub_name(), dest);
+        };
+        let stand = |x, z| {
+            let comp = route.manager.scn_scene().unwrap();
+            let at = field_cell(comp.inner::<ScnScene>(), x, z);
+            assert!(route.director.teleport_controlled_role(at));
+            route.manager.scene().unwrap().camera_mut().set_aspect(960. / 544.);
+            route.tick(DT);
+        };
+        press(13, ClickTarget::Object(13), 500);
+        {
+            let comp = route.manager.scn_scene().unwrap();
+            let scene = comp.inner::<ScnScene>();
+            assert_eq!(scene.switch_state(13), 1);
+            assert!(scene.click_position(0, ClickTarget::Object(13)).is_none());
+        }
+        door(0, 108, (120, 137), "1b");
+        stand(14, 47);
+        press(2, ClickTarget::Ladder(2), 114);
+        door(1, 111, (120, 10), "2");
+        assert!(calls.0.borrow().contains(&1501));
+        stand(170, 23);
+        press(10, ClickTarget::Ladder(10), 117);
+        assert_eq!(route.manager.scn_scene().unwrap().inner::<ScnScene>().sub_name(), "4");
+    });
+}

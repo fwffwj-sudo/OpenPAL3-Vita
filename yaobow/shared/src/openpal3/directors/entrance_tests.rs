@@ -4,21 +4,27 @@ use super::*;
 pub(super) const STEPS: [(i32, i32); 4] = [(0, 1), (0, -1), (1, 0), (-1, 0)];
 
 fn approach(scene: &ScnScene, proc_id: u32, edge: (i32, i32)) -> (Vec3, i32, i32) {
+    approach_on_layer(scene, 0, proc_id, edge)
+}
+
+pub(super) fn approach_on_layer(
+    scene: &ScnScene, layer: usize, proc_id: u32, edge: (i32, i32),
+) -> (Vec3, i32, i32) {
     let (x, z) = edge;
     for r in 0..=8 {
         for u in x - r..=x + r {
             for v in z - r..=z + r {
-                if scene.nav().get(0, u, v).is_none_or(|c| c.distance_to_border == 0) {
+                if scene.nav().get(layer, u, v).is_none_or(|c| c.distance_to_border == 0) {
                     continue;
                 }
-                let at = field_cell(scene, u, v);
-                if scene.test_nav_trigger(0, &at).is_some() {
+                let at = layer_cell(scene, layer, u, v);
+                if scene.test_nav_trigger(layer, &at).is_some() {
                     continue;
                 }
                 for (dx, dz) in STEPS {
                     let to = Vec3::new(at.x + 12. * dx as f32, at.y, at.z + 12. * dz as f32);
-                    let next = scene.walk_player(0, at, to);
-                    if scene.test_nav_trigger(0, &next) == Some(proc_id) {
+                    let next = scene.walk_player(layer, at, to);
+                    if scene.test_nav_trigger(layer, &next) == Some(proc_id) {
                         return (at, dx, dz);
                     }
                 }
