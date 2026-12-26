@@ -302,6 +302,38 @@ fn shipped_progress_layer_inputs_and_immediate_reload() {
 
 #[test]
 #[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_warehouse_ladder_repeated_confirm_does_not_restart_the_wait() {
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let calls = Entrances::default();
+        let route = pointer_tests::from_cell(
+            &slot, assets, ui, "Q01", "yn12", (114, 18), calls.clone(),
+        );
+        // The ladder script waits for one second with field input still
+        // enabled. A second press used to push a fresh invocation every time.
+        for frame in 0..1200 {
+            if frame % 4 == 0 {
+                route.input.borrow().tap(Key::GamePadEast);
+            }
+            route.tick(1. / 30.);
+            route.input.borrow().end_frame();
+            if !route.director.is_loading() && !route.director.sce_vm().is_busy()
+                && calls.0.borrow().contains(&155)
+            {
+                break;
+            }
+        }
+        assert_eq!(calls.0.borrow().iter().filter(|&&id| id == 155).count(), 1);
+        assert!(!route.director.sce_vm().is_busy());
+        let comp = route.manager.scn_scene().unwrap();
+        let scene = comp.inner::<ScnScene>();
+        assert_eq!(scene.sub_name(), "ya");
+        assert_eq!(route.director.sce_vm().global_state().persistent_state().nav_layer(), 1);
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
 fn shipped_script_ladders_reach_their_destination_once() {
     with_scene_assets(|assets, ui| {
         for (map, block, layer, x, z, pid, dest, target_layer) in [

@@ -814,6 +814,7 @@ impl AdventureDirectorProps {
             }
             return None;
         }
+        let script_was_busy = self.sce_vm.is_busy();
         let free_before = self.field_pointer_enabled();
         if self.update_combat_trial(delta_sec) {
             self.map = Default::default();
@@ -1172,7 +1173,10 @@ impl AdventureDirectorProps {
             input.get_key_state(Key::F).pressed()
                 || input.get_key_state(Key::GamePadEast).pressed()
         };
-        if interact_pressed {
+        // The same confirm edge must not dismiss a dialogue AND start a
+        // fresh field action. Q01/155 waits before its scene transfer and
+        // leaves input enabled. Re-entering it can prevent the transfer.
+        if interact_pressed && (!native_pal3 || (!script_was_busy && !self.sce_vm.is_busy())) {
             self.pointer = Default::default();
             if let Some(proc_id) = scene.activate_area(nav_layer, &position, None) {
                 self.sce_vm.call_proc(proc_id);
