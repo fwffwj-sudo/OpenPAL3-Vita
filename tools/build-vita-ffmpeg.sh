@@ -1,10 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-sdk=$(cygpath -m "${PAL3_NATIVE_SDK:?}")
-tool_dir=$(cygpath -u "${PAL3_TOOL_DIR:?}")
-ffmpeg_prefix=$(cygpath -m "$tool_dir/ffmpeg-vita")
-export PATH="$(cygpath -u "$PAL3_NATIVE_SDK")/bin:$PATH"
+if [[ $(uname -s) == Linux ]]; then
+    sdk=${PAL3_NATIVE_SDK:?}
+    tool_dir=${PAL3_TOOL_DIR:?}
+    ffmpeg_prefix=$tool_dir/ffmpeg-vita
+    export PATH="$sdk/bin:$PATH"
+else
+    sdk=$(cygpath -m "${PAL3_NATIVE_SDK:?}")
+    tool_dir=$(cygpath -u "${PAL3_TOOL_DIR:?}")
+    ffmpeg_prefix=$(cygpath -m "$tool_dir/ffmpeg-vita")
+    export PATH="$(cygpath -u "$PAL3_NATIVE_SDK")/bin:$PATH"
+fi
 
 cd "$tool_dir/ffmpeg-7.1.1"
 ./configure \
