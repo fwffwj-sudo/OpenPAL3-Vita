@@ -15,7 +15,7 @@
 | 手里的包有多新 | [Beta 63](VITA_BETA_B0.md#beta-63) 对应标签 `beta-63`，标题 ID `PAL3V0002`，版本 `00.63` | Beta 62 实机日志适用于修改前的程序。新按键、受击长帧和待机均需重测 |
 | 最新源码能否编译 | Windows 隔离副本通过 288 项常规战斗、48 项状态、9 项脚本、30 项战斗资源和 1 项场地测试。Vita 主程序已打包，测试代码通过编译检查 | 选跑的资源用例与常规测试分列。桌面未启用 FFmpeg，掌机音画、显存和按键待测 |
 | 普通遇敌能否进入 | [地图入口](../yaobow/shared/src/openpal3/directors/adv_director.rs)在脚本空闲、游戏为 PAL3 且满足 Vita Beta 构建或试验开关时检查遇敌。956 条配置覆盖 114 种敌人，已通过初始状态、普攻、特殊回合和法术配置检查 | 需逐场确认碰触、先手、模型、实际出招、退场与地图刷新。配置数不能换算成打通场数 |
-| 剧情战能否进入 | [剧情指令 80](../yaobow/shared/src/scripting/sce/commands/combat.rs)直接进战。21 个脚本的 30 个过程共 43 处调用，已在固定场地逐处核对脚本发起、阵容、条件和等待。M15、M24、M25 有受控胜负样本 | 逐场验证自然触发、结算回图和读档续行 |
+| 剧情战能否进入 | [剧情指令 80](../yaobow/shared/src/scripting/sce/commands/combat.rs)直接进战。21 个脚本的 30 个过程共 43 处调用，已在固定场地逐处核对脚本发起与等待，并在 27 个对应场景完成[受控结算与回图](VITA_BETA_B0.md#全图双向输入与剧情战结算) | 逐场验证自然触发、结算回图和读档续行 |
 | 敌方行动对齐到哪里 | [12 组 354,696 次决策](PAL3_ENEMY_ORDERS.md)在指定输入下的指令、目标、随机抽取和末态与原版一致。多人按整轮扫描核对随机流 | 统计只覆盖选定输入。指令入队后遇到死亡、增援、换形或换位，仍需逐帧核对目标和命中 |
 
 开发分支已删除剧情战开关。新档、读档直接执行[剧本战斗](../yaobow/shared/src/scripting/sce/commands/combat.rs)。重点复核[战斗生命周期](../yaobow/shared/src/openpal3/combat/lifecycle.rs)在前后两场之间清除临时规则，剧情只使用上场实际战果。已发行 Beta 68 的操作见[安装指南](https://github.com/fwffwj-sudo/OpenPAL3-Vita/blob/vita-pal3-beta/docs/VITA_INSTALL.md)。

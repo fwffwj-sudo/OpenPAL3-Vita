@@ -20,7 +20,7 @@ PC 只有在 `0x512F40` 返回成功后才会切换到 UI 6。SCE 80 的等待�
 
 PC 普通接触路径 `0x417794` 起要求三维距离严格小于双方半径之和。距离小于 12 时普通开局。达到 12 后双方各调 `0x41BA10`，在距离不超过 500 时判断朝向和指向对方的三维单位向量的点积是否严格大于 0。只有玩家面对敌人时传 1，只有敌人面对玩家时传 2，两者相同则传 0。Vita 的 [scene.rs](../yaobow/shared/src/openpal3/scene/scene.rs) 取最近可达的接触角色，[timeline.rs](../yaobow/shared/src/openpal3/combat/timeline.rs) 以水平方向余弦的 +0.5 和 −0.5 为界。举例说，距离 15、两个点积分别为 0.3 和 −0.3、无高差且已触发接触时，PC 传 1，Vita 判普通。另有 `0x5330B7` 不传对象且立即清 `+278h` 的独立路径，不能套用普通碰触的回图时点。
 
-开发分支在新档和读档中直接处理 80、82、83、131。[get_combat.rs](../yaobow/shared/src/scripting/sce/commands/get_combat.rs) 按最近一次实际结果处理 132，PAL3 在没有战果时返回 0。43 处进战和 M25 胜负分支的测试见[回归记录](VITA_BETA_B0.md#beta-68-后续剧情战与机关排查)。
+开发分支在新档和读档中直接处理 80、82、83、131。[get_combat.rs](../yaobow/shared/src/scripting/sce/commands/get_combat.rs) 按最近一次实际结果处理 132，PAL3 在没有战果时返回 0。见[43 处进战与结算](VITA_BETA_B0.md#全图双向输入与剧情战结算)与[M25 胜负分支](VITA_BETA_B0.md#beta-68-后续剧情战与机关排查)。
 
 ## 2. 终局判定与结果发布
 
