@@ -351,6 +351,7 @@ mod openpal3 {
                 s.nav.nav_file.maps[0].map[1][x].distance_to_border = 1;
             }
             let wall = s.field_jump_landing(0, start, east);
+            assert!(wall.is_none(), "group 0 wall must stop a jump");
             eprintln!(
                 "Directional jump X | trigger={:?}, short bank={:?}, group 0={:?}",
                 over_trigger.map(|v| v.x), short.map(|v| v.x), wall.map(|v| v.x)

@@ -13,17 +13,18 @@ pub(super) fn contains_cell(
 }
 
 /// A field jump spans a short NAV gap and lands on the first continuous bank.
-/// The caller only samples points within the map's jump areas.
+/// Only sample authored regions. A true flag identifies a NAV group
+/// inside the gap. An unmarked wall or void alone never enables a jump.
 pub(super) fn find_landing(
     from: Vec3,
     heading: Vec3,
     cell_size: f32,
-    sample: impl Fn(&Vec3) -> Option<NavMapPoint>,
+    sample: impl Fn(&Vec3) -> Option<(NavMapPoint, bool)>,
 ) -> Option<Vec3> {
     let distance = heading.x.hypot(heading.z);
     if !distance.is_finite()
         || distance < 0.01
-        || sample(&from)?.distance_to_border == 0
+        || sample(&from)?.0.distance_to_border == 0
     {
         return None;
     }
@@ -35,19 +36,21 @@ pub(super) fn find_landing(
         .find_map(|angle: f32| {
             let (z, x) = (heading + angle.to_radians()).sin_cos();
             let mut gap_start = None;
+            let mut marked = false;
             let mut bank_start = None;
-            for index in 1..=(156. / step) as usize {
+            for index in 1..=(168. / step) as usize {
                 let distance = index as f32 * step;
                 let mut point = Vec3::new(from.x + x * distance, from.y, from.z + z * distance);
-                let nav = sample(&point)?;
+                let (nav, marker) = sample(&point)?;
                 if nav.distance_to_border == 0 {
                     if bank_start.is_some() {
                         return None;
                     }
+                    marked |= marker;
                     gap_start.get_or_insert(distance);
                 } else if let Some(gap_start) = gap_start {
                     let start = *bank_start.get_or_insert(distance);
-                    if start - gap_start < step * 1.5
+                    if !marked || start - gap_start < step * 1.5
                         || !nav.height.is_finite()
                         || (nav.height - from.y).abs() > 65.
                     {
@@ -119,17 +122,20 @@ mod tests {
             if point.x > 100. || point.z.abs() > 16. {
                 None
             } else if (20. ..60.).contains(&point.x) {
-                Some(GAP)
+                Some((GAP, true))
             } else {
-                Some(BANK)
+                Some((BANK, false))
             }
         };
         let landing = find_landing(from, Vec3::EAST, 12., sample).unwrap();
         assert_eq!(landing.y, BANK.height);
         assert!(landing.x >= 72.);
         assert!(find_landing(landing, Vec3::new(-1., 0., 0.), 12., sample).is_some());
+        assert!(find_landing(from, Vec3::EAST, 12., |p| {
+            sample(p).map(|(point, _)| (point, false))
+        }).is_none());
         assert!(find_landing(from, Vec3::BACK, 12., sample).is_none());
-        assert!(find_landing(from, Vec3::EAST, 12., |_| Some(BANK)).is_none());
+        assert!(find_landing(from, Vec3::EAST, 12., |_| Some((BANK, false))).is_none());
         assert!(find_landing(from, Vec3::EAST, 12., |point| {
             if point.x >= 66. { None } else { sample(point) }
         }).is_none());

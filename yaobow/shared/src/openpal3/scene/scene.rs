@@ -149,7 +149,8 @@ impl ScnScene {
             vec![]
         };
         let mut nav = Nav::new(nav_file, asset_mgr.game() == crate::GameType::PAL3);
-        if nav.native && cpk_name.eq_ignore_ascii_case("M01") {
+        // Type 44 defines a launch region on its own NAV layer, in any field.
+        if nav.native {
             nav.jump_areas.extend(scn_file.nodes.iter().filter_map(|node| {
                 (node.node_type == ScnNodeTypes::FIELD_JUMP_AREA && node.active != 0)
                     .then_some((
@@ -2726,6 +2727,16 @@ impl ScnScene {
         self.nav.point_at(layer, coord).map_or(0., |point| point.distance_to_border as f32)
     }
 
+    fn walk_gates(&self, layer: usize) -> Vec<OrientedBox> {
+        self.mechanisms.borrow().iter()
+            .filter(|gate| gate.kind == 31 && gate.active && usize::from(gate.layer) == layer)
+            .filter_map(|gate| {
+                let entity = self.get_root_object(i32::from(gate.id))?;
+                let (min, max) = Self::mechanism_bounds(&entity)?;
+                Some(OrientedBox::from_bounds(min, max, entity.transform().borrow().matrix(), 1.))
+            }).collect()
+    }
+
     pub(crate) fn field_jump_landing(
         &self,
         layer: usize,
@@ -2736,33 +2747,52 @@ impl ScnScene {
             return Some(landing);
         }
         let (dx, dz) = self.nav.cell_size(layer)?;
-        super::field_jump::find_landing(from, heading, dx.min(dz), |position| {
-            let cell = self.nav.cell_at(layer, position)?;
-            self.nav.in_jump_area(layer, cell, 1).then_some(())?;
-            self.nav.point_at(layer, position)
-        })
+        let landing = super::field_jump::find_landing(from, heading, dx.min(dz), |position| {
+            let (x, z) = self.nav.cell_at(layer, position)?;
+            if !self.nav.in_jump_area(layer, (x, z), 1) {
+                return None;
+            }
+            let point = self.nav.get(layer, x, z)?;
+            if point.distance_to_border != 0 {
+                return Some((point, false));
+            }
+            // A blocked walkable cell (e.g. a chest) cannot create a jump.
+            let flags = self.nav.nav_file.maps[layer].map[z as usize][x as usize].distance_to_border;
+            if flags as u8 >= 2 || self.nav.blocked_by_box(layer, x, z, None) {
+                return None;
+            }
+            Some((point, (flags >> 8) as u8 != 0))
+        })?;
+        let torso = Vec3::new(0., 24., 0.);
+        let start = Vec3::add(&from, &torso);
+        let end = Vec3::add(&landing, &torso);
+        if self.walk_gates(layer).iter().any(|gate| gate.blocks_walk(&start, &end)) {
+            return None;
+        }
+        Some(landing)
     }
 
-    /// Older saves can stand on creek cells that were treated as walkable.
+    // An old save can be on the creek floor, over 120 units below both
+    // banks in M02. Rank exits by 3D distance on this NAV layer. The
+    // broader M20 basin needs a larger repair radius than a normal jump.
     pub(crate) fn restore_jump_bank(&self, layer: usize, from: Vec3) -> Option<Vec3> {
         let (dx, dz) = self.nav.cell_size(layer)?;
         let (x, z) = self.nav.cell_at(layer, &from)?;
         let raw = self.nav.nav_file.maps.get(layer)?.map.get(usize::try_from(z).ok()?)?
             .get(usize::try_from(x).ok()?)?;
-        if !self.nav.is_jump_gap(layer, (x, z), raw.distance_to_border) {
+        if !self.nav.is_jump_gap(layer, raw.distance_to_border)
+            || self.nav.get(layer, x, z)?.distance_to_border != 0
+        {
             return None;
         }
-        let (max_x, max_z) = ((156. / dx).ceil() as i32, (156. / dz).ceil() as i32);
-        let mut best = None;
-        let mut nearest = 156.;
         let origin = self.nav_min_coord(layer);
-        for cell_z in z - max_z..=z + max_z {
-            for cell_x in x - max_x..=x + max_x {
-                if !self.nav.in_jump_area(layer, (cell_x, cell_z), 2) {
-                    continue;
-                }
+        let mut best = None;
+        let mut nearest = f32::INFINITY;
+        const RADIUS: i32 = 24;
+        for cell_z in z - RADIUS..=z + RADIUS {
+            for cell_x in x - RADIUS..=x + RADIUS {
                 let Some(point) = self.nav.get(layer, cell_x, cell_z) else { continue };
-                if point.distance_to_border == 0 || (point.height - from.y).abs() > 65. {
+                if point.distance_to_border == 0 || !point.height.is_finite() {
                     continue;
                 }
                 let bank = Vec3::new(
@@ -2770,8 +2800,12 @@ impl ScnScene {
                     point.height,
                     origin.z + (cell_z as f32 + 0.5) * dz,
                 );
-                let distance = (bank.x - from.x).hypot(bank.z - from.z);
-                if distance < nearest {
+                let distance = Vec3::sub(&bank, &from).norm2();
+                if distance < nearest && [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().any(|(i, j)| {
+                    self.nav.get(layer, cell_x + i, cell_z + j).is_some_and(|p| {
+                        p.distance_to_border != 0 && (p.height - bank.y).abs() <= 45.
+                    })
+                }) {
                     nearest = distance;
                     best = Some(bank);
                 }
@@ -2794,13 +2828,7 @@ impl ScnScene {
             (direction, distance)
         };
         let steps = (distance / (dx.min(dz) * 0.25).max(1.)).ceil() as usize;
-        let gates: Vec<_> = self.mechanisms.borrow().iter()
-            .filter(|gate| gate.kind == 31 && gate.active && usize::from(gate.layer) == layer)
-            .filter_map(|gate| {
-                let entity = self.get_root_object(i32::from(gate.id))?;
-                let (min, max) = Self::mechanism_bounds(&entity)?;
-                Some(OrientedBox::from_bounds(min, max, entity.transform().borrow().matrix(), 1.))
-            }).collect();
+        let gates = self.walk_gates(layer);
         let start_trigger = self.test_nav_trigger(layer, &from);
         let mut last = from;
         let torso = Vec3::new(0., 24., 0.);
@@ -4139,8 +4167,8 @@ impl Nav {
         })
     }
 
-    fn is_jump_gap(&self, layer: usize, cell: (i32, i32), flags: u32) -> bool {
-        (flags as u8) < 2 && (flags >> 8) as u8 == 1 && self.in_jump_area(layer, cell, 2)
+    fn is_jump_gap(&self, layer: usize, flags: u32) -> bool {
+        (flags as u8) < 2 && (flags >> 8) as u8 == 1 && self.jump_areas.iter().any(|a| a.0 == layer)
     }
 
     pub fn get(&self, layer: usize, nav_coord_x: i32, nav_coord_z: i32) -> Option<NavMapPoint> {
@@ -4170,10 +4198,12 @@ impl Nav {
                 let floor = self.floor_in_cell(layer, nav_coord_x, nav_coord_z)
                     .map(|(_, floor)| floor);
                 // 0x421020 uses terrain OR the platform's own pass bit. Keep
-                // the group-1 fallback outside lifts/movers and jump gaps.
+                // the legacy fallback only on layers without jump regions.
+                // A ravine continues beyond its launch rectangles. Both
+                // stick movement and A* must reject even its outer edges.
                 let group_open = if group == 1 {
                     !floor.is_some_and(|f| matches!(f.kind, 22 | 34))
-                        && !self.is_jump_gap(layer, (nav_coord_x, nav_coord_z), point.distance_to_border)
+                        && !self.is_jump_gap(layer, point.distance_to_border)
                 } else {
                     self.enabled_groups.borrow().contains(&group)
                 };
@@ -4322,6 +4352,10 @@ pub enum LadderTestResult {
 #[cfg(test)]
 #[path = "mechanism_tests/loot_oracle.rs"]
 mod loot_oracle;
+
+#[cfg(test)]
+#[path = "jump_tests.rs"]
+mod jump_tests;
 
 #[cfg(test)]
 #[path = "ladder_tests.rs"]
