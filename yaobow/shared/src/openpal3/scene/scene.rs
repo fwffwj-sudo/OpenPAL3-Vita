@@ -761,6 +761,10 @@ impl ScnScene {
     pub fn set_mechanism_active(&self, id: u16, active: bool) {
         if self.nav.native && let Some(ladder) = self.ladder_triggers.borrow_mut().iter_mut().find(|l| l.id == id) {
             ladder.active = active;
+            // Object visibility is also the persisted switch for a ladder.
+            if let Some(entity) = self.get_root_object(i32::from(id)) {
+                entity.set_visible(active);
+            }
         }
         if let Some(mechanism) = self.mechanisms.borrow_mut().iter_mut().find(|m| m.id == id) {
             mechanism.set_active(active);
@@ -3300,6 +3304,27 @@ impl ScnScene {
         None
     }
 
+    // Scripted ladders have no NAV endpoints. Their declared layer can
+    // differ from the usable level (M08/1A), so use the model's vertical
+    // span to reject unrelated floors above and below the same XZ.
+    fn script_ladder_in_reach(&self, ladder: &LadderTrigger, coord: &Vec3) -> bool {
+        let p = ladder.position;
+        if (p.x - coord.x).hypot(p.z - coord.z) >= 100. {
+            return false;
+        }
+        if !self.nav.native {
+            return true;
+        }
+        let Some(entity) = self.get_root_object(i32::from(ladder.id)) else { return false };
+        let Some((a, b)) = Self::object_bounds(&entity) else {
+            return (p.y - coord.y).abs() <= 45.;
+        };
+        let (min, max) = radiance::math::transform_aabb(
+            [a.x, a.y, a.z], [b.x, b.y, b.z], entity.transform().borrow().matrix(),
+        );
+        coord.y >= min[1] - 45. && coord.y <= max[1] + 45.
+    }
+
     pub fn test_ladder(&self, layer: usize, coord: &Vec3) -> Option<LadderTestResult> {
         let here = self.nav.cell_at(layer, coord)?;
         let mut nearest = None;
@@ -3309,9 +3334,7 @@ impl ScnScene {
                 continue;
             }
             if ladder.sce_proc_id != 0 {
-                let mut position = ladder.position;
-                position.y = coord.y;
-                if Vec3::sub(coord, &position).norm2() < 100. * 100. {
+                if self.script_ladder_in_reach(ladder, coord) {
                     return Some(LadderTestResult::SceProc(ladder.sce_proc_id));
                 }
                 continue;
@@ -3755,7 +3778,7 @@ impl ScnScene {
             if self.asset_mgr.game() == crate::GameType::PAL3
                 && matches!(
                     obj.node_type,
-                    5 | 7 | 8 | 11 | 16 | 19 | 22 | 23 | 24 | 26 | 28 | 29 | 31 | 33 | 34 | 41
+                    5 | 7 | 8 | 11 | 15 | 16 | 19 | 22 | 23 | 24 | 26 | 28 | 29 | 31 | 33 | 34 | 40 | 41
                 )
             {
                 p.set_visible(obj.active != 0);

@@ -302,6 +302,94 @@ fn shipped_progress_layer_inputs_and_immediate_reload() {
 
 #[test]
 #[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_script_ladders_reach_their_destination_once() {
+    with_scene_assets(|assets, ui| {
+        for (map, block, layer, x, z, pid, dest, target_layer) in [
+            ("M02", "3", 0, 4, 29, 105, "4", 0),
+            ("M08", "1a", 1, 99, 41, 115, "1b", 0),
+            ("M08", "1a", 1, 17, 47, 113, "1b", 0),
+            ("M08", "1b", 0, 14, 47, 114, "1a", 1),
+            ("M08", "1b", 0, 98, 42, 116, "1a", 1),
+            ("M08", "4", 0, 120, 70, 118, "2", 0),
+            ("M08", "2", 0, 170, 23, 117, "4", 0),
+            ("Q01", "yn12", 0, 121, 19, 155, "ya", 1),
+        ] {
+            eprintln!("ladder {map}/{block} layer {layer} via {pid}");
+            let slot = TestSlot::new();
+            let mut seed = PersistentState::new(slot.app().into());
+            seed.set_scene_name(map.into(), block.into());
+            seed.stats_mut().fill_all_resources(&assets.stats_data());
+            seed.set_nav_layer(layer);
+            let manager: ComRc<ISceneManager> = ComRc::from_object(DefaultSceneManager::new());
+            manager.push_scene(assets.load_scn(map, block));
+            {
+                let component = manager.scn_scene().unwrap();
+                let scene = component.inner::<ScnScene>();
+                let origin = scene.nav_min_coord(layer);
+                let floor = scene.nav().get(layer, x, z).unwrap();
+                assert!(floor.distance_to_border > 0);
+                seed.set_position(Vec3::new(
+                    origin.x + (x as f32 + 0.5) * 12.,
+                    floor.height,
+                    origin.z + (z as f32 + 0.5) * 12.,
+                ));
+            }
+            manager.pop_scene();
+            seed.try_save(1).unwrap();
+            let calls = Entrances::default();
+            let route = Route::load_with_audio(
+                slot.app(), assets, ui, "wg005", Default::default(), calls.clone(),
+            );
+            let press = || {
+                route.input.borrow().tap(Key::GamePadEast);
+                route.tick(1. / 30.);
+                route.input.borrow().end_frame();
+            };
+            if pid == 117 {
+                // M08/2 starts locked. Its entry script checks switch 13 in
+                // M08/3. A save/load before using that switch must not open it.
+                route.director.sce_vm_mut().call_proc(1501);
+                route.tick(1. / 30.);
+                press();
+                assert!(!calls.0.borrow().contains(&pid));
+                manager.push_scene(assets.load_scn("M08", "3"));
+                manager.scn_scene().unwrap().inner::<ScnScene>().snapshot_mechanisms(&mut seed);
+                manager.pop_scene();
+                let mut switches = seed.mechanism_states("M08", "3").unwrap().clone();
+                switches.get_mut(&13).unwrap().switched = 1;
+                route.director.sce_vm_mut().global_state_mut().persistent_state_mut()
+                    .set_mechanism_states("M08", "3", switches);
+                route.director.sce_vm_mut().call_proc(1501);
+                route.tick(1. / 30.);
+            }
+            assert!(!calls.0.borrow().contains(&pid));
+            press();
+            for _ in 0..1200 {
+                if !route.director.sce_vm().is_busy() {
+                    break;
+                }
+                route.tick(1. / 30.);
+            }
+            assert_eq!(calls.0.borrow().iter().filter(|&&p| p == pid).count(), 1);
+            assert!(!route.director.sce_vm().is_busy());
+            let component = route.manager.scn_scene().unwrap();
+            let scene = component.inner::<ScnScene>();
+            assert!(scene.name().eq_ignore_ascii_case(map));
+            assert!(scene.sub_name().eq_ignore_ascii_case(dest));
+            check_layer(&route, slot.app(), target_layer);
+            let p = route.director.controlled_role_position().unwrap();
+            assert!(scene.get_distance_to_border_by_scene_coord(target_layer, &p) > 0., "{p:?}");
+            assert!([(12., 0.), (-12., 0.), (0., 12.), (0., -12.)].into_iter().any(|(i, j)| {
+                let to = Vec3::new(p.x + i, p.y, p.z + j);
+                let next = scene.walk_player(target_layer, p, to);
+                Vec3::sub(&p, &next).norm2() > 1.
+            }), "no exit from {p:?}");
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
 fn shipped_script_layer_only_tracks_the_controlled_role() {
     use crate::scripting::sce::commands::{SceCommandRoleCtrl, SceCommandRoleSetPos};
 

@@ -38,6 +38,23 @@ fn shipped_all_ladders() {
             scene.load_objects_for_test();
             scene.restore_mechanisms(&PersistentState::new("ladder-audit".into()));
             assert_eq!(scene.ladder_triggers.borrow().len(), nodes);
+            // An inactive ladder can have a loaded model. Saving its
+            // default visibility used to turn it on after re-entry.
+            let flags = || scene.ladder_triggers.borrow().iter()
+                .map(|l| (l.id, l.active)).collect::<Vec<_>>();
+            let before = flags();
+            let mut save = PersistentState::new("ladder-round-trip".into());
+            scene.snapshot_mechanisms(&mut save);
+            scene.restore_mechanisms(&save);
+            assert_eq!(flags(), before, "restored {name}/{block}");
+            for &(id, active) in &before {
+                scene.set_mechanism_active(id, !active);
+                scene.snapshot_mechanisms(&mut save);
+                scene.set_mechanism_active(id, active);
+                scene.restore_mechanisms(&save);
+                assert!(flags().contains(&(id, !active)), "{name}/{block}/{id}");
+                scene.set_mechanism_active(id, active);
+            }
             for i in 0..nodes {
                 let (id, active, pos, layer, proc_id, cells) = {
                     let triggers = scene.ladder_triggers.borrow();
@@ -50,6 +67,16 @@ fn shipped_all_ladders() {
                     let triggers = || matches!(scene.test_ladder(layer, &pos),
                         Some(LadderTestResult::SceProc(p)) if p == proc_id);
                     assert_eq!(triggers(), active, "{label}");
+                    let wrong_floor = match label.as_str() {
+                        "M08/1A/6" => Some((0, (13, 35))),
+                        "M08/1B/3" => Some((1, (100, 32))),
+                        _ => None,
+                    };
+                    if let Some((l, cell)) = wrong_floor {
+                        let point = scene.walk_cell_center(l, cell).unwrap();
+                        assert!(!matches!(scene.test_ladder(l, &point),
+                            Some(LadderTestResult::SceProc(p)) if p == proc_id), "{label}");
+                    }
                     scene.set_mechanism_active(id, !active);
                     assert_eq!(triggers(), !active, "{label}");
                     scene.set_mechanism_active(id, active);
