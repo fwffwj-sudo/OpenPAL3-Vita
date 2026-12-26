@@ -287,9 +287,6 @@ interface IPal3MenuState: IUnknown {
     int handbook_enemy(int category, int index);
     &str handbook_name(int id);
     &str handbook_description(int id);
-    // Opt in to the experimental PAL3 story battle driver for this session.
-    bool battle_trial_enabled();
-    void set_battle_trial_enabled(bool enabled);
     // 0 before meeting, 1 following, 2 in a scripted scene, 3 temporarily away.
     int huaying_status();
     // Script unlocks for the Sword (5) and JusticeBook (6) toolbar pages.

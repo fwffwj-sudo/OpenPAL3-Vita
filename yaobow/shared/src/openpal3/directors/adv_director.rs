@@ -137,8 +137,7 @@ impl AdventureDirector {
                 .fill_all_resources(&asset_mgr.stats_data());
         }
         let p_state = Rc::new(RefCell::new(p_state));
-        let mut global_state = GlobalState::new(asset_mgr.clone(), audio_engine.clone(), p_state);
-        trial::enable_requested(&mut global_state);
+        let global_state = GlobalState::new(asset_mgr.clone(), audio_engine.clone(), p_state);
         let mut sce_vm = SceVm::new(
             audio_engine.clone(),
             input_engine.clone(),
@@ -212,12 +211,11 @@ impl AdventureDirector {
         }
 
         let show_loading = asset_mgr.game() == crate::GameType::PAL3;
-        let mut global_state = GlobalState::new(
+        let global_state = GlobalState::new(
             asset_mgr.clone(),
             audio_engine.clone(),
             Rc::new(RefCell::new(p_state)),
         );
-        trial::enable_requested(&mut global_state);
 
         let mut sce_vm = SceVm::new(
             audio_engine.clone(),
@@ -1038,7 +1036,7 @@ impl AdventureDirectorProps {
         let beta_encounters = false;
         let encounters_enabled = !self.sce_vm.is_busy()
             && self.sce_vm.state().asset_mgr().game() == crate::GameType::PAL3
-            && (beta_encounters || self.sce_vm.global_state().story_battle().trial_enabled());
+            && beta_encounters;
         let scene = scene_rc.inner::<crate::openpal3::scene::ScnScene>();
         scene.step_patrols(delta_sec, encounters_enabled);
         let items = self

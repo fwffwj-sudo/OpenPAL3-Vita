@@ -449,8 +449,6 @@ impl SceState {
     /// when the player has control (no SCE proc running).
     pub fn render_status(&mut self, delta_sec: f32, scene_manager: ComRc<ISceneManager>) {
         let renderer = self.status_renderer.clone();
-        self.menu_state
-            .set_battle_trial_enabled(self.global_state.story_battle().trial_enabled());
         let menu = self.menu_state.clone();
         let menu = menu.inner::<crate::openpal3::menu_state::Pal3MenuState>();
         menu.set_save_allowed(self.can_save_here(&scene_manager));
@@ -580,11 +578,6 @@ impl SceState {
             }
             drew_scene_title
         }).unwrap_or(false);
-        let trial_enabled = self.menu_state.battle_trial_enabled();
-        if trial_enabled != self.global_state.story_battle().trial_enabled() {
-            log::info!("PAL3 story combat trial enabled={trial_enabled}");
-            self.global_state.story_battle_mut().set_trial_enabled(trial_enabled);
-        }
         if menu.take_earth_pearl_request() {
             self.call_proc(return_proc);
             self.global_state.set_adv_input_enabled(false);
