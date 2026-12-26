@@ -280,6 +280,34 @@ impl VertexBuffer {
         update(data);
     }
 
+    /// Vita's baked actors use XYZ followed by UV. Check the three layouts
+    /// once per mesh instead of looking up each attribute for each vertex.
+    #[cfg(any(vitagl, test))]
+    pub(crate) fn interpolate_xyz_uv(&mut self, left: &Self, right: &Self, t: f32) -> bool {
+        let format = VertexComponents::POSITION | VertexComponents::TEXCOORD;
+        if self.components() != format || left.components() != format || right.components() != format
+            || self.layout.size() != 20 || self.layout.get_offset(VertexComponents::TEXCOORD) != Some(12)
+            || self.count != left.count || self.count != right.count
+        {
+            return false;
+        }
+        if t == 0. {
+            self.data.copy_from_slice(&left.data);
+            return true;
+        }
+        let src = left.data.as_chunks::<20>().0.iter().zip(right.data.as_chunks::<20>().0);
+        for (out, (a, b)) in self.data.as_chunks_mut::<20>().0.iter_mut().zip(src) {
+            for offset in [0, 4, 8] {
+                let x = f32::from_ne_bytes(a[offset..offset + 4].try_into().unwrap());
+                let y = f32::from_ne_bytes(b[offset..offset + 4].try_into().unwrap());
+                out[offset..offset + 4].copy_from_slice(&(x * (1. - t) + y * t).to_ne_bytes());
+            }
+            // The reference sampler takes UV from the left key even when t == 1.
+            out[12..].copy_from_slice(&a[12..]);
+        }
+        true
+    }
+
     pub fn data(&self) -> &[u8] {
         &self.data
     }
@@ -363,5 +391,38 @@ impl VertexBuffer {
         }
 
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vita_pose_matches_the_scalar_sampler_at_keys_and_between_keys() {
+        let format = VertexComponents::POSITION | VertexComponents::TEXCOORD;
+        let mut left = VertexBuffer::new(format, 257);
+        let mut right = left.clone();
+        for i in 0..left.count() {
+            let x = i as f32 / 7. - 11.;
+            left.set_data(i, Some(&Vec3::new(x, x * 2., -x)), None, Some(&Vec2::new(x, 0.5)), None);
+            right.set_data(i, Some(&Vec3::new(-x, x + 1., x)), None, Some(&Vec2::new(0., 1.)), None);
+        }
+        let mut out = right.clone();
+        for t in [0., 0.01, 0.25, 0.5, 0.83, 1.] {
+            assert!(out.interpolate_xyz_uv(&left, &right, t));
+            for i in 0..left.count() {
+                let expected = Vec3::lerp(left.position(i).unwrap(), right.position(i).unwrap(), t);
+                let p = out.position(i).unwrap();
+                let uv = out.tex_coord(i).unwrap();
+                let src = left.tex_coord(i).unwrap();
+                assert_eq!([p.x, p.y, p.z], [expected.x, expected.y, expected.z]);
+                assert_eq!([uv.x, uv.y], [src.x, src.y]);
+            }
+        }
+        let lit = VertexBuffer::new(format | VertexComponents::NORMAL, left.count());
+        let short = VertexBuffer::new(format, 1);
+        assert!(!out.interpolate_xyz_uv(&left, &lit, 0.5));
+        assert!(!out.interpolate_xyz_uv(&left, &short, 0.5));
     }
 }
