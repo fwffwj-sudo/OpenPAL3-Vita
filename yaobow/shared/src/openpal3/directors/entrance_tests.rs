@@ -195,3 +195,71 @@ fn shipped_m22_slope_continues_to_the_party_reunion() {
         }
     });
 }
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
+fn shipped_rare_exits_zhenjiang_guild_hall_stairs() {
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let (route, calls) = walk_into(assets, ui, &slot, "Q03", "n03", (2, 27), 443, 0);
+        route.settle();
+        let comp = route.manager.scn_scene().unwrap();
+        let scene = comp.inner::<ScnScene>();
+        assert!(scene.sub_name().eq_ignore_ascii_case("n05"));
+        assert_eq!(calls.0.borrow().iter().filter(|&&n| n == 443).count(), 1);
+        assert!(!calls.0.borrow().contains(&444));
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
+fn shipped_rare_exits_penglai_trap_floor_transfers() {
+    with_scene_assets(|assets, ui| {
+        for (proc_id, edge) in [(113, (12, 63)), (115, (207, 34)), (116, (200, 54))] {
+            let slot = TestSlot::new();
+            let (route, calls) = walk_into(assets, ui, &slot, "M06", "2", edge, proc_id, 0);
+            route.settle();
+            let comp = route.manager.scn_scene().unwrap();
+            let scene = comp.inner::<ScnScene>();
+            assert!(scene.sub_name().eq_ignore_ascii_case("3"));
+            assert_eq!(calls.0.borrow().iter().filter(|&&n| n == proc_id).count(), 1);
+            assert!(scene.get_distance_to_border_by_scene_coord(0,
+                &route.director.controlled_role_position().unwrap()) > 0.);
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
+fn shipped_rare_exits_ice_runout_hides_the_blocking_snowball() {
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let calls = Entrances::default();
+        let mut seed = PersistentState::new(slot.app().into());
+        seed.stats_mut().fill_all_resources(&assets.stats_data());
+        seed.set_scene_name("M22".into(), "3".into());
+        seed.set_global(i16::MIN, 130600);
+        seed.set_nav_layer(1);
+        let manager: ComRc<ISceneManager> = ComRc::from_object(DefaultSceneManager::new());
+        manager.push_scene(assets.load_scn("M22", "3"));
+        let comp = manager.scn_scene().unwrap();
+        let scene = comp.inner::<ScnScene>();
+        let base = scene.nav_min_coord(1);
+        let height = scene.nav().get(1, 167, 141).unwrap().height;
+        seed.set_position(Vec3::new(base.x + 167.5 * 12., height, base.z + 141.5 * 12.));
+        seed.try_save(1).unwrap();
+        manager.pop_scene();
+        let route = Route::load_with_audio(
+            slot.app(), assets, ui, "wg005", Default::default(), calls.clone(),
+        );
+        let comp = route.manager.scn_scene().unwrap();
+        let scene = comp.inner::<ScnScene>();
+        let ball = scene.get_root_object(25).unwrap();
+        assert!(ball.visible());
+        route.step_toward(1., 0., 12.);
+        route.settle();
+        assert_eq!(calls.0.borrow().iter().filter(|&&n| n == 502).count(), 1);
+        assert!(!ball.visible());
+        assert!(!route.director.sce_vm().is_busy());
+    });
+}

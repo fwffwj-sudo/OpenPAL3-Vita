@@ -377,7 +377,7 @@ impl ScnScene {
             // ObjectActive also controls invisible NAV regions. They have no
             // render entity to snapshot, e.g. the exit after the M20 boss.
             for gate in self.nav_triggers.borrow().iter() {
-                if matches!(gate.node_type, 0 | 14) && gate.sce_proc_id != 0 {
+                if Self::walk_event_kind(self.nav.native, gate.node_type) && gate.sce_proc_id != 0 {
                     root_visibility.insert(gate.id, gate.active);
                 }
             }
@@ -773,7 +773,7 @@ impl ScnScene {
     pub fn set_mechanism_active(&self, id: u16, active: bool) {
         if self.nav.native
             && let Some(gate) = self.nav_triggers.borrow_mut().iter_mut()
-                .find(|g| g.id == id && matches!(g.node_type, 0 | 14) && g.sce_proc_id != 0)
+                .find(|g| g.id == id && Self::walk_event_kind(self.nav.native, g.node_type) && g.sce_proc_id != 0)
         {
             if !active && self.last_nav_event.get() == Some((usize::from(gate.layer), gate.sce_proc_id)) {
                 self.last_nav_event.set(None);
@@ -3082,6 +3082,13 @@ impl ScnScene {
         Some(id)
     }
 
+    // Do not treat every node with a callback as a portal: many callbacks
+    // belong to switches or actors. PAL3 also has walk-on trap floors (6),
+    // an ice runout (35) and the flagged exit at the guild stairs (0x100).
+    fn walk_event_kind(native: bool, kind: u16) -> bool {
+        matches!(kind, 0 | 14) || (native && matches!(kind, 6 | 35 | 0x100))
+    }
+
     pub fn test_nav_trigger(&self, layer: usize, coord: &Vec3) -> Option<u32> {
         let nav_coord = self.nav.cell_at(layer, coord)?;
 
@@ -3092,7 +3099,7 @@ impl ScnScene {
             .iter()
             .find(|trigger| {
                 trigger.active
-                    && matches!(trigger.node_type, 0 | 14)
+                    && Self::walk_event_kind(self.nav.native, trigger.node_type)
                     && trigger.layer as usize == layer
                     && trigger.sce_proc_id != 0
                     && Self::test_coord_in_bound(
@@ -3843,7 +3850,7 @@ impl ScnScene {
                 && (matches!(
                     obj.node_type,
                     5 | 7 | 8 | 11 | 15 | 16 | 19 | 22 | 23 | 24 | 26 | 28 | 29 | 31 | 33 | 34 | 40 | 41
-                ) || (matches!(obj.node_type, 0 | 14) && obj.sce_proc_id != 0))
+                ) || (Self::walk_event_kind(self.nav.native, obj.node_type) && obj.sce_proc_id != 0))
             {
                 p.set_visible(obj.active != 0);
             }

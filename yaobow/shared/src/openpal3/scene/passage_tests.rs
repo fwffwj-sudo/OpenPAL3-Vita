@@ -184,3 +184,46 @@ fn shipped_progress_scripted_exit_locks_survive_restore() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires original PAL3_ASSET_PATH"]
+fn shipped_rare_exits_armed_disabled_and_restored() {
+    let assets = crate::openpal3::ui_art::fixture::shipped();
+    for (name, block, kind, expected) in [
+        ("M06", "2", 6, 15), ("Q03", "n03", 0x100, 1), ("M22", "3", 35, 1),
+    ] {
+        let core = assets.load_scn_deferred(name, block);
+        let comp = core.get_component(IScnSceneComponent::uuid()).unwrap()
+            .query_interface::<IScnSceneComponent>().unwrap();
+        let scene = comp.inner::<ScnScene>();
+        scene.load_objects_for_test();
+        let mut saved = PersistentState::new("exits".into());
+        scene.restore_mechanisms(&saved);
+        let mut count = 0;
+        for n in &scene.scn_file.nodes {
+            if n.node_type != kind || n.sce_proc_id == 0 { continue; }
+            let layer = usize::from(n.nav_layer);
+            let (x1, z1) = n.nav_trigger_coord_min;
+            let (x2, z2) = n.nav_trigger_coord_max;
+            let point = (x1..=x2).find_map(|x| {
+                (z1..=z2).find_map(|z| scene.walk_cell_center(layer, (x, z)))
+            }).unwrap();
+            let check = |active| {
+                assert_eq!(scene.test_nav_trigger(layer, &point),
+                    if active { Some(n.sce_proc_id) } else { None },
+                    "{name}/{block} node {}", n.index);
+            };
+            check(true);
+            scene.set_mechanism_active(n.index, false);
+            check(false);
+            scene.snapshot_mechanisms(&mut saved);
+            scene.set_mechanism_active(n.index, true);
+            check(true);
+            scene.restore_mechanisms(&saved);
+            check(false);
+            scene.set_mechanism_active(n.index, true);
+            count += 1;
+        }
+        assert_eq!(count, expected);
+    }
+}

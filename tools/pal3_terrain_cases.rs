@@ -379,7 +379,7 @@ mod openpal3 {
             let west = Vec3::new(-1., 0., 0.);
             assert_eq!(s.field_jump_landing(0, landing, west).unwrap().x, 6.);
             s.nav_triggers.borrow_mut().push(SceNavTrigger {
-                nav_coord_min: (1, 1), nav_coord_max: (1, 1),
+                id: 1, active: true, nav_coord_min: (1, 1), nav_coord_max: (1, 1),
                 node_type: 0, layer: 0, sce_proc_id: 200,
             });
             let stopped = s.walk_player(0, start, end);
