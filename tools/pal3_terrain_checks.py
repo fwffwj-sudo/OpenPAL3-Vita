@@ -47,7 +47,8 @@ def harness():
     src = {
         "vector": "#[derive(Clone, Copy, Debug)]\n" + extract(vec, "pub struct Vec3 {") + "impl Vec3 {\n"
         + methods(vec, "new new_zeros add sub scalar_mul norm norm2 dot cross lerp") + "}\n",
-        "point": "#[derive(Clone, Copy, Debug)]\n" + extract(loader, "pub struct NavMapPoint {"),
+        "point": "#[derive(Clone, Copy, Debug)]\n" + extract(loader, "pub struct NavMapPoint {")
+        + extract(loader, "pub struct NavLayerTrigger {"),
         "nav": extract(scene, "pub struct Nav {") + "#[derive(Clone, Copy)]\n"
         + extract(scene, "struct MechanismFloor {")
         + methods(grid, "polygon_edge_hit extended_round rounded_quotient")
@@ -55,10 +56,13 @@ def harness():
         "flowers": extract(flowers, "struct Flower {") + extract(flowers, "impl Flower {")
         + "impl Nav {\n" + methods(flowers, "apply_flower_floor") + "}\n"
         + "impl ScnScene {\n" + methods(flowers, "lift_at lift_landing") + "}\n",
-        "sampling": methods(nav, "new get get_except cell_size cell_at point_at floor_in_cell floor_at in_jump_area is_jump_gap walkable_segment_height")
+        "sampling": methods(nav, "new get get_except cell_size cell_at point_at floor_in_cell floor_at in_jump_area is_jump_gap walkable_segment_height layer_count round_nav_coord")
         + methods(grid, "blocked_by_box object_cell"),
         "walking": methods(scene, "walk_player nav_min_coord nav_block_size scene_coord_to_nav_coord "
-                                  "test_nav_trigger test_coord_in_bound walk_gates field_jump_landing"),
+                                  "test_nav_trigger test_coord_in_bound walk_gates field_jump_landing "
+                                  "test_nav_layer_trigger walk_cell_center restore_field_height")
+        + methods((SCENE / "layer.rs").read_text(encoding="utf-8"),
+                  "layer_landing layer_exit_open paired_strip"),
         "landing": (SCENE / "field_jump.rs").read_text(encoding="utf-8").split("pub(crate) struct FieldJump")[0],
         "collision": collision.split("#[cfg(test)]")[0],
     }

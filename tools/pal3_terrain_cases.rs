@@ -36,7 +36,7 @@ mod openpal3 {
 
     pub mod scene {
         use super::collision::OrientedBox;
-        use super::loaders::nav_loader::NavMapPoint;
+        use super::loaders::nav_loader::{NavLayerTrigger, NavMapPoint};
         use crate::math::{Mat44, Vec3};
         use std::cell::RefCell;
         use std::collections::{BTreeMap, HashSet};
@@ -45,6 +45,7 @@ mod openpal3 {
             maps: Vec<Map>,
         }
         struct Map {
+            layer_triggers: Option<Vec<NavLayerTrigger>>,
             min_coord: Vec3,
             max_coord: Vec3,
             width: u32,
@@ -99,6 +100,7 @@ mod openpal3 {
 
         fn flat() -> ScnScene {
             let layers = (0..2).map(|_| Map {
+                layer_triggers: None,
                 min_coord: Vec3::new_zeros(),
                 max_coord: Vec3::new(288., 0., 48.),
                 width: 23,
@@ -198,6 +200,7 @@ mod openpal3 {
             ];
             let mut scene = flat();
             let map = Map {
+                layer_triggers: None,
                 min_coord: Vec3::new(-1838.7451, 103.23551, -1755.972),
                 max_coord: Vec3::new(1305.0052, 488.37512, 1770.2952),
                 width: 261,
@@ -284,7 +287,48 @@ mod openpal3 {
             assert_eq!(scene.walk_player(0, start, mid).x, 49.5);
         }
 
+        fn layer_controls() {
+            let mut s = flat();
+            let start = Vec3::new(35.5, 50., 18.);
+            let east = Vec3::new(1., 0., 0.);
+            let trigger = |x| Some(vec![NavLayerTrigger {
+                nav_coord_min: (x, 1),
+                nav_coord_max: (x, 1),
+            }]);
+            s.nav.nav_file.maps[0].layer_triggers = trigger(3);
+            s.nav.nav_file.maps[1].layer_triggers = trigger(9);
+            for row in &mut s.nav.nav_file.maps[1].map {
+                for p in &mut row[..9] {
+                    p.distance_to_border = 0;
+                }
+            }
+            // A long frame can straddle a whole 12-unit strip.
+            let at = s.walk_player(0, start, Vec3::new(53.5, 50., 18.));
+            assert!(s.test_nav_layer_trigger(0, &at), "skipped switch at X={}", at.x);
+            let landing = s.layer_landing(0, at, east).unwrap();
+            assert_eq!(s.nav.cell_at(1, &landing), Some((9, 1)));
+            assert!(s.layer_landing(0, start, east).is_none());
+            assert!(s.layer_landing(0, at, Vec3::new_zeros()).is_none());
+            assert!(s.layer_landing(0, at, Vec3::new(-1., 0., 0.)).is_none());
+            s.mechanisms.borrow_mut().push(Gate { id: 7, kind: 31, layer: 0, active: true });
+            assert!(s.layer_landing(0, at, east).is_none());
+            s.mechanisms.borrow_mut()[0].layer = 1;
+            assert!(s.layer_landing(0, at, east).is_none());
+            s.mechanisms.borrow_mut()[0].active = false;
+            s.nav.nav_file.maps[1].map[1][9].height = 96.;
+            assert!(s.layer_landing(0, at, east).is_none());
+            s.nav.nav_file.maps[1].map[1][9].height = 95.;
+            assert_eq!(s.layer_landing(0, at, east).unwrap().y, 95.);
+            s.nav.nav_file.maps[1].layer_triggers = None;
+            assert!(s.layer_landing(0, at, east).is_none());
+            assert!(s.restore_field_height(0, Vec3::new(42., 5., 18.)).is_none());
+            assert_eq!(s.restore_field_height(0, Vec3::new(42., 4., 18.)).unwrap().y, 50.);
+            assert!(s.restore_field_height(1, Vec3::new(42., 4., 18.)).is_none());
+            eprintln!("layer strip, heading, doors on both layers, height and restore checks passed");
+        }
+
         pub fn controls() {
+            layer_controls();
             measured_boundaries();
             step_and_grid_controls();
             let mut s = flat();

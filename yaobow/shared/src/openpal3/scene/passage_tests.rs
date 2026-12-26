@@ -1,0 +1,142 @@
+//! Exercise layer strips with actual PAL3 ground cells and restored objects.
+use super::*;
+use crate::openpal3::comdef::IScnSceneComponent;
+use mini_fs::StoreExt;
+use std::path::Path;
+
+const SIDES: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+
+fn exits_strip(scene: &ScnScene, layer: usize, start: Vec3) -> bool {
+    let mut seen = vec![scene.nav.cell_at(layer, &start).unwrap()];
+    let mut i = 0;
+    while i < seen.len() {
+        let (x, z) = seen[i];
+        let from = scene.walk_cell_center(layer, (x, z)).unwrap();
+        if !scene.test_nav_layer_trigger(layer, &from) {
+            return true;
+        }
+        for (dx, dz) in SIDES {
+            let next = (x + dx, z + dz);
+            if !seen.contains(&next)
+                && let Some(to) = scene.walk_cell_center(layer, next)
+                && scene.nav.cell_at(layer, &scene.walk_player(layer, from, to)) == Some(next)
+            {
+                seen.push(next);
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+#[test]
+#[ignore = "requires original PAL3_ASSET_PATH"]
+fn shipped_progress_layer_routes() {
+    let assets = crate::openpal3::ui_art::fixture::shipped();
+    let path = std::env::var("PAL3_ASSET_PATH").unwrap();
+    let (mut packs, mut scenes, mut multi, mut maps) = (0, 0, 0, 0);
+    let (mut strips, mut cells, mut entries, mut crossings) = (0, 0, 0, 0);
+    let mut missing = vec![];
+    let mut unsafe_landings = vec![];
+    for item in std::fs::read_dir(Path::new(&path).join("scene")).unwrap() {
+        let item = item.unwrap().path();
+        if !item.extension().is_some_and(|e| e.eq_ignore_ascii_case("cpk")) {
+            continue;
+        }
+        let name = item.file_stem().unwrap().to_str().unwrap();
+        packs += 1;
+        for file in assets.vfs().entries(format!("/scene/{name}")).unwrap() {
+            let file = file.unwrap();
+            let path = Path::new(&file.name);
+            if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("scn")) {
+                continue;
+            }
+            let block = path.file_stem().unwrap().to_str().unwrap();
+            scenes += 1;
+            let core = assets.load_scn_deferred(name, block);
+            let component = core.get_component(IScnSceneComponent::uuid()).unwrap()
+                .query_interface::<IScnSceneComponent>().unwrap();
+            let scene = component.inner::<ScnScene>();
+            if scene.nav.layer_count() < 2 {
+                continue;
+            }
+            multi += 1;
+            assert_eq!(scene.nav.layer_count(), 2);
+            let before = strips;
+            for (layer, map) in scene.nav.nav_file.maps.iter().enumerate() {
+                let Some(triggers) = &map.layer_triggers else { continue };
+                let other = 1 - layer;
+                for (n, t) in triggers.iter().enumerate() {
+                    let (x1, z1) = t.nav_coord_min;
+                    let (x2, z2) = t.nav_coord_max;
+                    if (x1, z1, x2, z2) == (0, 0, 0, 0) {
+                        continue;
+                    }
+                    if strips == before {
+                        scene.load_objects_for_test();
+                        scene.restore_mechanisms(&PersistentState::new("passage-audit".into()));
+                    }
+                    strips += 1;
+                    let mut reached = false;
+                    for z in z1..=z2 {
+                        for x in x1..=x2 {
+                            let Some(p) = scene.walk_cell_center(layer, (x, z)) else { continue };
+                            cells += 1;
+                            assert!(scene.layer_landing(layer, p, Vec3::new_zeros()).is_none());
+                            // These approaches previously found an unrelated
+                            // path 84-212 units below the bridge.
+                            let wrong_way = match (name.to_ascii_lowercase().as_str(), block, layer, x, z) {
+                                ("m03", "1", 1, 6, 3) | ("m20", "1", 1, 4, 4) => Some(Vec3::new(0., 0., 1.)),
+                                ("m22", "6", 1, 474, 5) => Some(Vec3::new(-1., 0., 0.)),
+                                _ => None,
+                            };
+                            if let Some(dir) = wrong_way {
+                                assert!(scene.layer_landing(layer, p, dir).is_none());
+                            }
+                            assert!(scene.test_nav_layer_trigger(layer, &p));
+                            for (dx, dz) in SIDES.into_iter().chain([(1, 1), (1, -1), (-1, 1), (-1, -1)]) {
+                                let Some(start) = scene.walk_cell_center(layer, (x - dx, z - dz)) else {
+                                    continue;
+                                };
+                                if scene.test_nav_layer_trigger(layer, &start) {
+                                    continue;
+                                }
+                                let at = scene.walk_player(layer, start, p);
+                                if !scene.test_nav_layer_trigger(layer, &at) {
+                                    continue;
+                                }
+                                entries += 1;
+                                let dir = Vec3::new(dx as f32, 0., dz as f32);
+                                let dir = Vec3::scalar_mul(1. / dir.norm(), &dir);
+                                let Some(dest) = scene.layer_landing(layer, at, dir) else { continue };
+                                let q = scene.nav.point_at(other, &dest).unwrap();
+                                if q.distance_to_border == 0 || q.height != dest.y
+                                    || (q.height - at.y).abs() > 45.
+                                    || !exits_strip(scene, other, dest)
+                                {
+                                    unsafe_landings.push(format!(
+                                        "{name}/{block} {layer} ({x},{z}) via {dx},{dz} from {} to {} on {}",
+                                        at.y, dest.y, q.height
+                                    ));
+                                } else {
+                                    reached = true;
+                                    crossings += 1;
+                                }
+                            }
+                        }
+                    }
+                    if !reached {
+                        missing.push(format!("{name}/{block} layer {layer} strip {n}"));
+                    }
+                }
+            }
+            maps += usize::from(strips > before);
+        }
+    }
+    eprintln!("{packs} packs, {scenes} scenes, {multi} dual, {maps} maps, {strips} strips, {cells} cells, {entries} entries, {crossings} crossings");
+    assert_eq!(entries, 1861);
+    assert_eq!((packs, scenes, multi, maps, strips, cells), (41, 533, 43, 28, 116, 665));
+    assert!(unsafe_landings.is_empty(), "{} unsafe: {:?}", unsafe_landings.len(),
+            &unsafe_landings[..unsafe_landings.len().min(5)]);
+    assert!(missing.is_empty(), "no safe entry: {missing:?}");
+}

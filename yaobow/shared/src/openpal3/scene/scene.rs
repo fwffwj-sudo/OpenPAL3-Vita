@@ -1,3 +1,5 @@
+#[path = "layer.rs"]
+mod layer;
 #[path = "field_click.rs"]
 mod field_click;
 pub(crate) use field_click::ClickTarget;
@@ -2830,6 +2832,11 @@ impl ScnScene {
         let steps = (distance / (dx.min(dz) * 0.25).max(1.)).ceil() as usize;
         let gates = self.walk_gates(layer);
         let start_trigger = self.test_nav_trigger(layer, &from);
+        // A PAL3 step may span 18 units while a layer strip can be just
+        // 12 units wide. Retain its first contact if the endpoint misses it.
+        let stop_on_strip = self.nav.native && self.nav.layer_count() > 1
+            && !self.test_nav_layer_trigger(layer, &from)
+            && !self.test_nav_layer_trigger(layer, &Vec3::add(&from, &direction));
         let mut last = from;
         let torso = Vec3::new(0., 24., 0.);
         for i in 1..=steps {
@@ -2844,6 +2851,9 @@ impl ScnScene {
                 &Vec3::add(&last, &torso), &Vec3::add(&candidate, &torso),
             )) { break; }
             last = candidate;
+            if stop_on_strip && self.test_nav_layer_trigger(layer, &candidate) {
+                break;
+            }
             if let Some(proc_id) = self.test_nav_trigger(layer, &candidate)
                 && Some(proc_id) != start_trigger
             { break; }
@@ -3048,7 +3058,7 @@ impl ScnScene {
     }
 
     pub fn test_nav_layer_trigger(&self, layer: usize, coord: &Vec3) -> bool {
-        if self.nav.layer_count() <= 1 {
+        if self.nav.layer_count() <= 1 || layer >= self.nav.layer_count() {
             return false;
         }
         if let Some(layer_triggers) = &self.nav.nav_file.maps[layer].layer_triggers {
@@ -3059,15 +3069,10 @@ impl ScnScene {
                 self.nav.round_nav_coord(layer, self.scene_coord_to_nav_coord(layer, coord))
             };
             for trigger in layer_triggers {
-                if Self::test_coord_in_bound(
-                    nav_coord,
-                    (trigger.nav_coord_min, trigger.nav_coord_max),
-                )
-                /*|| Self::test_coord_in_bound(
-                    nav_coord.1,
-                    (trigger.nav_coord_min, trigger.nav_coord_max),
-                ) */
-                {
+                if self.nav.native && trigger.nav_coord_min == (0, 0) && trigger.nav_coord_max == (0, 0) {
+                    continue;
+                }
+                if Self::test_coord_in_bound(nav_coord, (trigger.nav_coord_min, trigger.nav_coord_max)) {
                     return true;
                 }
             }
@@ -3223,9 +3228,9 @@ impl ScnScene {
         }
     }
 
-    // The ladder endpoints are walk cells. SCE's fractional scale and cell
+    // Ladder endpoints and layer strips are walk cells. SCE scale and cell
     // corner can both put the actor in the previous row of the live NAV.
-    fn ladder_endpoint(&self, layer: usize, (x, z): (i32, i32)) -> Option<Vec3> {
+    fn walk_cell_center(&self, layer: usize, (x, z): (i32, i32)) -> Option<Vec3> {
         let point = self.nav.get(layer, x, z)?;
         if point.distance_to_border == 0 || !point.height.is_finite() {
             return None;
@@ -3284,7 +3289,7 @@ impl ScnScene {
         for ladder in self.ladder_triggers.borrow().iter().filter(|l| l.sce_proc_id == 0) {
             let Some(ends) = self.ladder_cells(ladder) else { continue };
             for (l, cell) in ends {
-                if l == layer && let Some(center) = self.ladder_endpoint(l, cell) {
+                if l == layer && let Some(center) = self.walk_cell_center(l, cell) {
                     let old = self.nav_coord_to_scene_coord(l, cell.0 as f32, cell.1 as f32);
                     if Vec3::sub(&pos, &old).norm2() < 0.01 {
                         return Some(center);
@@ -3317,12 +3322,12 @@ impl ScnScene {
                 if layer != source || here.0.abs_diff(start.0).saturating_add(here.1.abs_diff(start.1)) > 7 {
                     continue;
                 }
-                let Some(entry) = self.ladder_endpoint(source, start) else { continue };
+                let Some(entry) = self.walk_cell_center(source, start) else { continue };
                 let distance = Vec3::sub(coord, &entry).norm2();
                 if distance >= best || (coord.y - entry.y).abs() > 45. {
                     continue;
                 }
-                let Some(landing) = self.ladder_endpoint(target, end) else { continue };
+                let Some(landing) = self.walk_cell_center(target, end) else { continue };
                 if self.nav.check_connectivity(layer, here, start) {
                     best = distance;
                     nearest = Some(LadderTestResult::Traverse { id: ladder.id, entry, landing, layer: target });
@@ -4379,3 +4384,7 @@ mod jump_tests;
 #[cfg(test)]
 #[path = "ladder_tests.rs"]
 mod ladder_tests;
+
+#[cfg(test)]
+#[path = "passage_tests.rs"]
+mod passage_tests;

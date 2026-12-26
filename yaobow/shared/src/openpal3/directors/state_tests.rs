@@ -8,6 +8,7 @@ impl SceProcHooks for NoHooks {
     fn proc_end(&self, _: &str, _: u32, _: &mut GlobalState) {}
 }
 
+#[track_caller]
 fn check_layer(route: &Route, app: &str, expected: usize) {
     let vm = route.director.sce_vm();
     let entity = route.manager.get_resolved_role(vm.state(), -1).unwrap();
@@ -224,6 +225,78 @@ fn shipped_layer_transition_is_saved_before_the_next_tick() {
             [restored.x, restored.y, restored.z],
             [landing.x, landing.y, landing.z]
         );
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_progress_layer_inputs_and_immediate_reload() {
+    with_scene_assets(|assets, ui| {
+        // M11's diagonal seam in both directions, three overpasses and
+        // an overlapping pair of strips that used to switch while idle.
+        for (map, block, layer, x, z, dx, dz) in [
+            ("m11", "1", 0, 158, 352, 1, 0),
+            ("m11", "1", 1, 204, 370, -1, 0),
+            ("M03", "1", 1, 3, 4, 1, -1),
+            ("M20", "1", 1, 3, 5, 1, -1),
+            ("M22", "6", 1, 473, 9, 1, 0),
+            ("Q02", "Q02", 1, 37, 130, 0, 1),
+        ] {
+            eprintln!("cross {map}/{block} layer {layer} from {x},{z}");
+            let slot = TestSlot::new();
+            let mut seed = PersistentState::new(slot.app().into());
+            seed.set_scene_name(map.into(), block.into());
+            seed.stats_mut().fill_all_resources(&assets.stats_data());
+            seed.set_nav_layer(layer);
+            let start = {
+                let manager: ComRc<ISceneManager> = ComRc::from_object(DefaultSceneManager::new());
+                manager.push_scene(assets.load_scn(map, block));
+                let component = manager.scn_scene().unwrap();
+                let scene = component.inner::<ScnScene>();
+                let origin = scene.nav_min_coord(layer);
+                let y = scene.nav().get(layer, x, z).unwrap().height;
+                Vec3::new(origin.x + (x as f32 + 0.5) * 12., y, origin.z + (z as f32 + 0.5) * 12.)
+            };
+            seed.set_position(start);
+            seed.try_save(1).unwrap();
+            let load = || Route::load_with_audio(
+                slot.app(), assets, ui, "wg005", Default::default(), NoHooks,
+            );
+            let route = load();
+            let (dx, dz) = (dx as f32, dz as f32);
+            route.step_toward(dx, dz, dx.hypot(dz) * 12.);
+            let other = 1 - layer;
+            check_layer(&route, slot.app(), other);
+            let landing = route.director.controlled_role_position().unwrap();
+            let component = route.manager.scn_scene().unwrap();
+            let scene = component.inner::<ScnScene>();
+            let (u, v) = scene.nav().cell_at(other, &landing).unwrap();
+            let floor = scene.nav().get(other, u, v).unwrap();
+            assert!(floor.distance_to_border > 0);
+            assert_eq!(landing.y, floor.height);
+            assert!((landing.y - start.y).abs() <= 45.);
+            drop(component);
+            drop(route);
+            let route = load();
+            for _ in 0..3 {
+                route.tick(1. / 30.);
+            }
+            check_layer(&route, slot.app(), other);
+            let restored = route.director.controlled_role_position().unwrap();
+            assert_eq!(Vec3::sub(&restored, &landing).norm2(), 0.);
+            route.step_toward(dx, dz, 6.);
+            let next = route.director.controlled_role_position().unwrap();
+            assert!(Vec3::sub(&next, &restored).norm2() > 1., "{restored:?}");
+            check_layer(&route, slot.app(), other);
+            if map == "Q02" {
+                // Finish walking off both overlapping strips, then return.
+                route.step_toward(0., 1., 12.);
+                route.step_toward(1., 0., 12.);
+                check_layer(&route, slot.app(), other);
+                route.step_toward(-1., -1., 12. * std::f32::consts::SQRT_2);
+                check_layer(&route, slot.app(), layer);
+            }
+        }
     });
 }
 

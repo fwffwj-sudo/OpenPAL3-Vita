@@ -62,16 +62,16 @@ fn shipped_all_ladders() {
                 if !active {
                     if label == "Q01/YA/43" {
                         assert_eq!(a, b);
-                        assert!(scene.ladder_endpoint(a.0, a.1).is_none());
+                        assert!(scene.walk_cell_center(a.0, a.1).is_none());
                         continue;
                     }
                     assert_eq!(label, "M06/1/3");
-                    let p = scene.ladder_endpoint(a.0, a.1).unwrap();
+                    let p = scene.walk_cell_center(a.0, a.1).unwrap();
                     assert!(scene.test_ladder(a.0, &p).is_none());
                     scene.set_mechanism_active(id, true);
                 }
                 for ((source, from), (target, to)) in [(a, b), (b, a)] {
-                    let start = scene.ladder_endpoint(source, from).expect(&label);
+                    let start = scene.walk_cell_center(source, from).expect(&label);
                     let Some(LadderTestResult::Traverse { id: hit, layer, landing, .. }) =
                         scene.test_ladder(source, &start)
                     else { panic!("unusable {label} from {source}/{from:?}") };
@@ -94,7 +94,7 @@ fn shipped_all_ladders() {
                     }
                 }
                 if label == "M11/2/3" {
-                    let start = scene.ladder_endpoint(a.0, a.1).unwrap();
+                    let start = scene.walk_cell_center(a.0, a.1).unwrap();
                     let stone = scene.nav.floors.borrow_mut().remove(&47).unwrap();
                     assert!(scene.test_ladder(a.0, &start).is_none());
                     scene.nav.floors.borrow_mut().insert(47, stone);

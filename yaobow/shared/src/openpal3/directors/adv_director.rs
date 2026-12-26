@@ -537,22 +537,28 @@ impl AdventureDirectorProps {
             saved.set_nav_layer(layer);
             saved.restore_facing(&mut role_entity.transform().borrow_mut());
         }
+        let layer = role.inner::<RoleController>().nav_layer();
         let mut position = global_state.persistent_state().position();
-        if let Some(center) = scn.restore_ladder_landing(role.inner::<RoleController>().nav_layer(), position) {
+        if let Some(center) = scn.restore_ladder_landing(layer, position) {
             log::info!("PAL3 restored legacy ladder position {position:?} to {center:?}");
             position = center;
             global_state.persistent_state_mut().set_position(position);
         }
-        if let Some(bank) = scn.restore_jump_bank(role.inner::<RoleController>().nav_layer(), position) {
+        if let Some(bank) = scn.restore_jump_bank(layer, position) {
             log::info!("PAL3 restored legacy creek position {position:?} to {bank:?}");
             position = bank;
             global_state.persistent_state_mut().set_position(position);
         }
-        if let Some(ground) = scn.restore_field_height(role.inner::<RoleController>().nav_layer(), position) {
+        if let Some(ground) = scn.restore_field_height(layer, position) {
             log::info!("PAL3 restored saved height {} to {}", position.y, ground.y);
             position = ground;
             global_state.persistent_state_mut().set_position(position);
         }
+        // Q02's two strips overlap. A save made on the landing must
+        // retain its current layer until the player leaves that strip.
+        self.layer_switch_triggered = global_state.asset_mgr().game() == crate::GameType::PAL3
+            && scn.test_nav_layer_trigger(layer, &position)
+            && scn.test_nav_layer_trigger((layer + 1) % 2, &position);
         role_entity.transform().borrow_mut().set_position(&position);
         global_state.play_default_bgm();
         if global_state.asset_mgr().game() == crate::GameType::PAL3 {
@@ -805,6 +811,7 @@ impl AdventureDirectorProps {
         // update a no-op, so NPC patrols, role animations and world
         // transforms all hold their pose; we also skip the world sim
         // below so movement/triggers stop too.
+        let native_pal3 = self.sce_vm.state().asset_mgr().game() == crate::GameType::PAL3;
         let adv_enabled = self.sce_vm.global_state().adv_input_enabled();
         #[cfg(target_os = "vita")]
         if adv_enabled
@@ -861,7 +868,6 @@ impl AdventureDirectorProps {
             }
             scene.update_treasure_mouse(delta_sec);
             let hazard = scene.update_hazard_damage(delta_sec, &mut self.hazard_cooldown);
-            let native_pal3 = self.sce_vm.state().asset_mgr().game() == crate::GameType::PAL3;
             let rewards = scene.take_pickup_rewards();
             let chest_rewards = scene.take_chest_rewards();
             let notices = scene.take_mechanism_notices();
@@ -1040,7 +1046,7 @@ impl AdventureDirectorProps {
         #[cfg(not(vita))]
         let beta_encounters = false;
         let encounters_enabled = !self.sce_vm.is_busy()
-            && self.sce_vm.state().asset_mgr().game() == crate::GameType::PAL3
+            && native_pal3
             && beta_encounters;
         let scene = scene_rc.inner::<crate::openpal3::scene::ScnScene>();
         scene.step_patrols(delta_sec, encounters_enabled);
@@ -1090,39 +1096,17 @@ impl AdventureDirectorProps {
             }
         }
 
-        let nav_layer_triggered = {
-            let s = scene_rc.inner::<crate::openpal3::scene::ScnScene>();
-            s.test_nav_layer_trigger(nav_layer, &position)
-        };
+        let nav_layer_triggered = scene.test_nav_layer_trigger(nav_layer, &position);
         if nav_layer_triggered {
-            if !self.layer_switch_triggered {
-                let layer = {
-                    let e = self
-                        .scene_manager
-                        .get_resolved_role(self.sce_vm.state(), -1)
-                        .unwrap();
-                    let r = RoleController::get_role_controller(e).unwrap();
-                    r.inner::<RoleController>().nav_layer()
-                };
-                let new_layer = (layer + 1) % 2;
-
-                let mut test_coord = position;
-                let mut d = 0.0;
-                for _i in 0..50 {
-                    d = {
-                        let s = scene_rc.inner::<crate::openpal3::scene::ScnScene>();
-                        s.get_distance_to_border_by_scene_coord(new_layer, &test_coord)
-                    };
-                    if d > 0.0 {
-                        break;
-                    }
-
-                    test_coord = Vec3::add(&test_coord, &moving_direction);
-                }
-
-                if d > 0.0 {
-                    self.place_field_player(test_coord, true);
-                    self.layer_switch_triggered = true;
+            if !self.layer_switch_triggered
+                && (!native_pal3 || !self.sce_vm.is_busy())
+                && let Some(landing) = scene.layer_landing(nav_layer, position, moving_direction)
+            {
+                self.place_field_player(landing, true);
+                self.layer_switch_triggered = true;
+                if native_pal3 {
+                    self.track_field_camera(&landing);
+                    return None;
                 }
             }
         } else {
