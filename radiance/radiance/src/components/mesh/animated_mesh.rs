@@ -18,7 +18,42 @@ use super::{
 };
 
 type VertexSampler = dyn Fn(f32, bool, usize, &mut VertexBuffer);
-type AttachmentSampler = dyn Fn(&str, f32) -> Option<Mat44>;
+pub type AttachmentSampler = dyn Fn(&str, f32) -> Option<Mat44>;
+
+/// Immutable source frames only. Playback state, event cursors, alpha and
+/// render buffers remain per entity. The caller can keep a weak cache.
+#[derive(Default)]
+pub struct MorphClip {
+    pub targets: Vec<MorphTarget>,
+    /// Only baked actors opt in. Procedural samplers can escape keyframe bounds.
+    pub deferred_bounds: Option<([f32; 3], [f32; 3])>,
+    pub hold_time: f32,
+    pub events: Vec<AnimationEvent>,
+    pub model_bounds: Option<(Vec3, Vec3)>,
+    pub attachments: Option<Rc<AttachmentSampler>>,
+}
+
+impl std::ops::Deref for MorphClip {
+    type Target = [MorphTarget];
+
+    fn deref(&self) -> &Self::Target {
+        &self.targets
+    }
+}
+
+#[cfg(any(vitagl, test))]
+pub(crate) struct PendingMorph {
+    pub clip: Rc<MorphClip>,
+    pub time: f32,
+    pub index: usize,
+}
+
+#[cfg(any(vitagl, test))]
+impl PendingMorph {
+    pub fn apply(&self, buffer: RefMut<VertexBuffer>) {
+        AnimatedMeshComponent::write_pose(&self.clip, self.time, self.index, buffer);
+    }
+}
 
 pub struct AnimatedMeshComponent {
     entity: ComRc<IEntity>,
@@ -41,7 +76,7 @@ pub enum MorphAnimationState {
 }
 
 struct AnimatedMeshComponentProps {
-    morph_targets: Vec<MorphTarget>,
+    morph_targets: Rc<MorphClip>,
     model_bounds: Option<(Vec3, Vec3)>,
     morph_animation_state: MorphAnimationState,
     last_time: f32,
@@ -67,7 +102,7 @@ impl AnimatedMeshComponent {
             rendering: RefCell::new(Weak::new()),
             rendered_time: Cell::new(0.),
             props: RefCell::new(AnimatedMeshComponentProps {
-                morph_targets: vec![],
+                morph_targets: Rc::default(),
                 model_bounds: None,
                 morph_animation_state: MorphAnimationState::NotStarted,
                 last_time: 0.,
@@ -231,7 +266,23 @@ impl AnimatedMeshComponent {
     }
 
     pub fn set_morph_targets(&self, morph_targets: Vec<MorphTarget>, hold_time: f32) {
-        self.props_mut().morph_targets = morph_targets;
+        self.install_frames(Rc::new(MorphClip {
+            targets: morph_targets,
+            hold_time,
+            ..Default::default()
+        }));
+    }
+
+    pub fn set_shared_clip(&self, clip: Rc<MorphClip>) {
+        self.props_mut().model_bounds = clip.model_bounds;
+        self.props_mut().attachment_sampler = clip.attachments.clone();
+        self.set_animation_events(clip.events.clone());
+        self.install_frames(clip);
+    }
+
+    fn install_frames(&self, clip: Rc<MorphClip>) {
+        let hold_time = clip.hold_time;
+        self.props_mut().morph_targets = clip;
         self.props_mut().morph_animation_state = MorphAnimationState::Playing;
         self.props_mut().hold_time = hold_time;
         self.reset_morph_last_time();
@@ -263,21 +314,22 @@ impl AnimatedMeshComponent {
         &self,
         anim_timestamp: f32,
         g_index: usize,
+        vertex_buffer: RefMut<VertexBuffer>,
+    ) {
+        Self::write_pose(&self.props().morph_targets, anim_timestamp, g_index, vertex_buffer);
+    }
+
+    fn write_pose(
+        frames: &[MorphTarget],
+        anim_timestamp: f32,
+        g_index: usize,
         mut vertex_buffer: RefMut<VertexBuffer>,
     ) {
-        let props = self.props();
-        let (frame_index, next_frame_index, percentile) =
-            match Self::resolve_frame(&props.morph_targets, anim_timestamp) {
-                Some(v) => v,
-                None => return,
-            };
-
-        let target = &props.morph_targets.get(frame_index).unwrap().geometries;
-        let next_target = &props
-            .morph_targets
-            .get(next_frame_index)
-            .unwrap()
-            .geometries;
+        let Some((i, next, percentile)) = Self::resolve_frame(frames, anim_timestamp) else {
+            return;
+        };
+        let target = &frames[i].geometries;
+        let next_target = &frames[next].geometries;
 
         // for (t, nt) in target.iter().zip(next_target) {
         let t = target.get(g_index);
@@ -451,6 +503,20 @@ impl AnimatedMeshComponent {
         let looping = self.props().loop_playback;
 
         for i in 0..objects.len() {
+            // The current clock, events and attachment sampler already advanced.
+            // Keep only the newest pose until this object actually passes culling.
+            #[cfg(vitagl)]
+            if sampler.is_none()
+                && let Some(ro) = objects[i].as_vitagl()
+                && let Some(bounds) = self.props().morph_targets.deferred_bounds
+            {
+                ro.queue_pose(PendingMorph {
+                    clip: self.props().morph_targets.clone(),
+                    time: timestamp,
+                    index: i,
+                }, bounds);
+                continue;
+            }
             let ro = objects[i].as_dyn();
             ro.update_vertices(&|mut vb: RefMut<VertexBuffer>| {
                 if let Some(sampler) = &sampler {
@@ -581,32 +647,21 @@ fn resolve_frame_at(
     timestamps: impl IntoIterator<Item = f32>,
     anim_timestamp: f32,
 ) -> Option<(usize, usize, f32)> {
-    let timestamps: Vec<f32> = timestamps.into_iter().collect();
-    if timestamps.is_empty() {
-        return None;
+    // Avoid allocating a timestamp vector per mesh per frame.
+    let mut times = timestamps.into_iter();
+    let mut left = times.next()?;
+    let mut index = 0;
+    let time = anim_timestamp.max(0.);
+    for right in times {
+        if right > time {
+            let span = right - left;
+            let blend = if span > 0. { ((time - left) / span).clamp(0., 1.) } else { 0. };
+            return Some((index, index + 1, blend));
+        }
+        left = right;
+        index += 1;
     }
-
-    let last_index = timestamps.len() - 1;
-    let length = timestamps[last_index];
-    let anim_timestamp = anim_timestamp.clamp(0., length);
-
-    let frame_index = timestamps
-        .iter()
-        .position(|&t| t > anim_timestamp)
-        .map(|i| i.saturating_sub(1))
-        .unwrap_or(last_index);
-
-    let next_frame_index = (frame_index + 1) % timestamps.len();
-    let span = timestamps[next_frame_index] - timestamps[frame_index];
-    let percentile = if span > 0. {
-        (anim_timestamp - timestamps[frame_index]) / span
-    } else {
-        // Final keyframe (next wrapped to 0) or coincident timestamps: hold
-        // the current frame exactly instead of extrapolating.
-        0.
-    };
-
-    Some((frame_index, next_frame_index, percentile))
+    Some((index, 0, 0.))
 }
 
 #[cfg(test)]

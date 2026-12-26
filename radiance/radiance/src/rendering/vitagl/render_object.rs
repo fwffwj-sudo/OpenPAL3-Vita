@@ -7,9 +7,11 @@ use crate::{
 };
 
 use super::material::VitaGLMaterial;
+use crate::components::mesh::animated_mesh::PendingMorph;
 
 pub struct VitaGLRenderObject {
     buffers: [u32; 2],
+    pending: RefCell<Option<PendingMorph>>,
     vertices: RefCell<VertexBuffer>,
     material: Rc<VitaGLMaterial>,
     indices: Vec<u32>,
@@ -22,6 +24,7 @@ pub struct VitaGLRenderObject {
 
 impl RenderObject for VitaGLRenderObject {
     fn update_vertices(&self, updater: &dyn Fn(RefMut<VertexBuffer>)) {
+        self.pending.take();
         updater(self.vertices.borrow_mut());
         self.bounds.set(None);
         unsafe {
@@ -96,6 +99,7 @@ impl VitaGLRenderObject {
         let bounds = if host_dynamic { None } else { vertices.aabb_min_max() };
         Ok(Self {
             buffers,
+            pending: RefCell::default(),
             vertices: RefCell::new(vertices),
             material,
             indices,
@@ -109,6 +113,19 @@ impl VitaGLRenderObject {
             ]),
             model_alpha: Cell::new(1.),
         })
+    }
+
+    pub(crate) fn queue_pose(&self, pose: PendingMorph, bounds: ([f32; 3], [f32; 3])) {
+        self.pending.replace(Some(pose));
+        self.bounds.set(Some(bounds));
+    }
+
+    pub(super) fn upload_visible_pose(&self) {
+        if let Some(pose) = self.pending.take() {
+            let bounds = self.bounds.get();
+            self.update_vertices(&|vb| pose.apply(vb));
+            self.bounds.set(bounds);
+        }
     }
 
     pub fn uv_xform(&self) -> [f32; 4] {

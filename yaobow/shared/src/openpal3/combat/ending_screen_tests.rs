@@ -120,6 +120,11 @@ fn run_m02(w: u32, h: u32, skip: bool) {
         let draw = ctx.render();
         let files = paths.borrow();
         if frame == 0 {
+            for key in ["305/z1.mv3", "305/z3.mv3", "305/b.mv3", "305/g.mv3"] {
+                let opens = files.iter()
+                    .filter(|p| p.replace('\\', "/").ends_with(key)).count();
+                assert!(opens <= 1, "reopened shared clip {key} {opens} times");
+            }
             for key in [
                 "flexcam.dat",
                 "lang.txt",

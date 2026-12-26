@@ -23,6 +23,7 @@ pub use mechanism::MechanismState;
 pub(crate) use msh_actor::create_animation_from_msh;
 #[cfg(test)]
 pub(crate) use role_controller::actor_animation_tests::{alpha_test_factory, blink_melee_fixture};
+pub(crate) use role_controller::load_mv3_clip;
 pub use role_controller::{
     RoleAnimationRepeatMode, RoleController, RoleState, create_animated_mesh_from_mv3,
     create_mv3_entity,

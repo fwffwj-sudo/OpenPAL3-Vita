@@ -31,7 +31,7 @@ use super::loaders::sce_loader::sce_load_from_file;
 use super::loaders::scn_loader::try_scn_load_from_file;
 use super::loaders::stats::StatsData;
 use super::scene::ScnScene;
-use super::scene::create_animated_mesh_from_mv3;
+use radiance::components::mesh::animated_mesh::MorphClip;
 use super::scene::create_entity_from_cvd_model;
 use super::scene::create_mv3_entity;
 
@@ -57,6 +57,7 @@ pub struct AssetManager {
     combat_effect_links: OnceCell<Rc<EffectLinks>>,
     combat_effect_catalog: OnceCell<Rc<EffectCatalog>>,
     combat_cameras: OnceCell<[Option<fileformats::pal3::camera::CameraTrack>; 3]>,
+    actor_clips: std::cell::RefCell<std::collections::HashMap<PathBuf, std::rc::Weak<MorphClip>>>,
     combat_labels: OnceCell<(GainLabels, RewardLabels)>,
     #[cfg(target_os = "vita")]
     ground_cache: std::cell::RefCell<Option<CachedGround>>,
@@ -101,6 +102,7 @@ impl AssetManager {
             combat_effect_catalog: OnceCell::new(),
             combat_cameras: OnceCell::new(),
             combat_labels: OnceCell::new(),
+            actor_clips: Default::default(),
             #[cfg(target_os = "vita")]
             ground_cache: std::cell::RefCell::new(None),
         }
@@ -491,6 +493,17 @@ impl AssetManager {
         None
     }
 
+    fn actor_clip(&self, path: &std::path::Path) -> anyhow::Result<Rc<MorphClip>> {
+        if let Some(clip) = self.actor_clips.borrow().get(path).and_then(std::rc::Weak::upgrade) {
+            return Ok(clip);
+        }
+        let clip = super::scene::load_mv3_clip(&self.factory, &self.vfs, path)?;
+        let mut clips = self.actor_clips.borrow_mut();
+        clips.retain(|_, clip| clip.strong_count() > 0);
+        clips.insert(path.to_owned(), Rc::downgrade(&clip));
+        Ok(clip)
+    }
+
     pub fn load_role_anim(
         &self,
         entity: ComRc<IEntity>,
@@ -504,7 +517,12 @@ impl AssetManager {
             .join(action_name)
             .with_extension("mv3");
 
-        let animation = create_animated_mesh_from_mv3(entity.clone(), &self.factory, &self.vfs, &path)
+        let animation = self.actor_clip(&path)
+            .map(|clip| {
+                let mesh = AnimatedMeshComponent::new(entity.clone(), self.factory.clone());
+                mesh.set_shared_clip(clip);
+                ComRc::from_object(mesh)
+            })
             .or_else(|_| {
                 let folder = path.parent().ok_or_else(|| anyhow::anyhow!("Missing actor folder"))?;
                 super::scene::create_animation_from_msh(

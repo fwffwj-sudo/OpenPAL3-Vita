@@ -11,6 +11,7 @@ use radiance::comdef::{
     IEntityExt, IStaticMeshComponent,
 };
 use radiance::components::mesh::event::AnimationEvent;
+use radiance::components::mesh::animated_mesh::MorphClip;
 use radiance::components::mesh::{
     AnimatedMeshComponent, Geometry, MorphAnimationState, MorphTarget, StaticMeshComponent,
     TexCoord,
@@ -665,6 +666,17 @@ pub fn create_animated_mesh_from_mv3<P: AsRef<Path>>(
     vfs: &MiniFs,
     path: P,
 ) -> anyhow::Result<ComRc<IAnimatedMeshComponent>> {
+    let clip = load_mv3_clip(component_factory, vfs, path)?;
+    let animated_mesh = AnimatedMeshComponent::new(entity, component_factory.clone());
+    animated_mesh.set_shared_clip(clip);
+    Ok(ComRc::from_object(animated_mesh))
+}
+
+pub(crate) fn load_mv3_clip<P: AsRef<Path>>(
+    component_factory: &Rc<dyn ComponentFactory>,
+    vfs: &MiniFs,
+    path: P,
+) -> anyhow::Result<Rc<MorphClip>> {
     let mv3file = read_mv3(&mut Cursor::new(vfs.read_to_end(&path)?))?;
     let mut frames = vec![];
 
@@ -702,12 +714,12 @@ pub fn create_animated_mesh_from_mv3<P: AsRef<Path>>(
         .map(|f| f.timestamp)
         .collect();
 
-    let mut morph_targets: Vec<MorphTarget> = Vec::<MorphTarget>::with_capacity(frames.len());
+    let mut frames: Vec<_> = frames.into_iter().map(Vec::into_iter).collect();
+    let mut morph_targets = Vec::with_capacity(anim_timestamps.len());
     for frame_index in 0..mv3file.models[0].frame_count as usize {
-        let mut geometries = vec![];
-        for mesh_index in 0..frames.len() {
-            geometries.push(frames[mesh_index][frame_index].clone());
-        }
+        let geometries = frames.iter_mut()
+            .map(|mesh| mesh.next().ok_or_else(|| anyhow::anyhow!("Missing MV3 frame")))
+            .collect::<anyhow::Result<Vec<_>>>()?;
 
         morph_targets.push(MorphTarget::new(
             geometries,
@@ -729,11 +741,33 @@ pub fn create_animated_mesh_from_mv3<P: AsRef<Path>>(
         ));
     }
 
-    let animated_mesh = AnimatedMeshComponent::new(entity, component_factory.clone());
+    // Bound the actual packed vertex positions over all frames. Every
+    // interpolated pose lies inside their union. Never cull by the idle pose
+    // or the gameplay collision box, which need not contain moving limbs.
+    #[cfg(any(target_os = "vita", test))]
+    let deferred_bounds = {
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        for v in mv3file.models.iter().flat_map(|m| &m.frames).flat_map(|f| &f.vertices) {
+            for (i, x) in [v.x, v.y, v.z].into_iter().enumerate() {
+                let x = x as f32 * 0.01562;
+                lo[i] = lo[i].min(x - 0.01);
+                hi[i] = hi[i].max(x + 0.01);
+            }
+        }
+        lo[0].is_finite().then_some((lo, hi))
+    };
+    let mut clip = MorphClip {
+        #[cfg(any(target_os = "vita", test))]
+        deferred_bounds,
+        targets: morph_targets,
+        events,
+        hold_time,
+        ..Default::default()
+    };
     if !mv3file.unknown_data.is_empty() {
         match super::actor_tags::ActorTags::decode(&mv3file.unknown_data) {
-            Ok(tags) => animated_mesh
-                .set_attachment_sampler(Rc::new(move |name, time| tags.sample(name, time))),
+            Ok(tags) => clip.attachments = Some(Rc::new(move |name, time| tags.sample(name, time))),
             Err(error) => log::warn!(
                 "MV3 attachments unavailable in {}: {error:#}",
                 path.as_ref().display()
@@ -753,12 +787,9 @@ pub fn create_animated_mesh_from_mv3<P: AsRef<Path>>(
             max.y = max.y.max(model.aabb_max[1]);
             max.z = max.z.max(-model.aabb_min[2]);
         }
-        animated_mesh.set_model_bounds((min, max));
+        clip.model_bounds = Some((min, max));
     }
-    animated_mesh.set_morph_targets(morph_targets, hold_time);
-    animated_mesh.set_animation_events(events);
-
-    Ok(ComRc::from_object(animated_mesh))
+    Ok(Rc::new(clip))
 }
 
 #[cfg(test)]
@@ -2171,7 +2202,7 @@ fn create_geometry_frames(
         geometries.push(Geometry::new(
             &vertices[i],
             Some(&normals[i]),
-            &vec![texcoord[i].clone()],
+            std::slice::from_ref(&texcoord[i]),
             indices.clone(),
             material.clone(),
         ))

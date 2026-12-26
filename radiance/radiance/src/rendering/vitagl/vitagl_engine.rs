@@ -111,6 +111,7 @@ impl RenderingEngine for VitaGLRenderingEngine {
                 if model_alpha == 0. {
                     continue;
                 }
+                obj.upload_visible_pose();
                 if cull_backfaces != material.culls_backfaces() {
                     cull_backfaces = material.culls_backfaces();
                     unsafe {

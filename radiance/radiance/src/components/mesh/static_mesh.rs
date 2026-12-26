@@ -195,6 +195,33 @@ mod tests {
         calls: Rc<RefCell<Vec<Option<([f32; 3], f32)>>>>,
     }
 
+    #[test]
+    fn deferred_pose_uses_latest_timestamp_and_separate_buffers() {
+        use crate::math::Vec3;
+        use crate::components::mesh::{MorphTarget, animated_mesh::{MorphClip, PendingMorph}};
+        let factory = Rc::new(ClipFactory { calls: Default::default() });
+        let targets = [0., 1.].into_iter().map(|t| MorphTarget::new(
+            vec![Geometry::new(&[Vec3::new(t * 8., 0., 0.)], None, &[], vec![0],
+                crate::rendering::MaterialDef::builder(ShaderProgram::Pal3Actor).build())],
+            t, factory.clone(),
+        )).collect();
+        let clip = Rc::new(MorphClip { targets, ..Default::default() });
+        let buffer = || RefCell::new(clip.targets[0].geometries[0].vertices.clone());
+        let a = buffer();
+        let b = buffer();
+        let queue = RefCell::new(None);
+        for time in [0.125, 0.25, 0.75] {
+            queue.replace(Some(PendingMorph { clip: clip.clone(), time, index: 0 }));
+        }
+        assert_eq!(a.borrow().position(0).unwrap().x, 0.);
+        queue.take().unwrap().apply(a.borrow_mut());
+        assert_eq!(a.borrow().position(0).unwrap().x, 6.);
+        PendingMorph { clip: clip.clone(), time: 1., index: 0 }.apply(b.borrow_mut());
+        assert_eq!(b.borrow().position(0).unwrap().x, 8.);
+        assert_eq!(a.borrow().position(0).unwrap().x, 6.);
+        assert_eq!(clip.targets[0].geometries[0].vertices.position(0).unwrap().x, 0.);
+    }
+
     struct ClipObject(Rc<RefCell<Vec<Option<([f32; 3], f32)>>>>);
 
     impl RenderObject for ClipObject {
