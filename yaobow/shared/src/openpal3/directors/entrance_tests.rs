@@ -272,7 +272,16 @@ fn shipped_rare_exits_ice_runout_hides_the_blocking_snowball() {
 
 // Use the 12-unit movement grid. Re-plan after each event because
 // falling bridges and consumed triggers change the legal route.
-fn walk_to_region(route: &Route, layer: usize, proc_id: u32, strip: Option<(i32, i32)>) -> (Vec3, f32, f32) {
+#[derive(Clone, Copy, Debug)]
+pub(super) enum WalkTarget {
+    Event(u32),
+    Strip(i32, i32),
+    Cell(i32, i32),
+}
+
+use WalkTarget::*;
+
+pub(super) fn walk_to(route: &Route, layer: usize, target: WalkTarget) -> (Vec3, f32, f32) {
     use std::collections::{HashMap, VecDeque};
     let comp = route.manager.scn_scene().unwrap();
     let scene = comp.inner::<ScnScene>();
@@ -281,12 +290,15 @@ fn walk_to_region(route: &Route, layer: usize, proc_id: u32, strip: Option<(i32,
     assert!(!route.director.sce_vm().global_state().pass_through_wall());
     assert_eq!(current(), layer);
     let start = scene.nav().cell_at(layer, &position()).unwrap();
+    if matches!(target, Cell(x, z) if (x, z) == start) {
+        return (position(), 0., 0.);
+    }
     let leaving = scene.test_nav_trigger(layer, &position());
     let mut via = HashMap::from([(start, start)]);
     let mut queue = VecDeque::from([start]);
     let goal = 'find: loop {
         let Some((x, z)) = queue.pop_front() else {
-            panic!("no route from {start:?} on L{layer} to {proc_id} / {strip:?}");
+            panic!("no route from {start:?} on L{layer} to {target:?}");
         };
         let y = scene.nav().get(layer, x, z).unwrap().height;
         for (dx, dz) in STEPS {
@@ -298,9 +310,12 @@ fn walk_to_region(route: &Route, layer: usize, proc_id: u32, strip: Option<(i32,
             let event = scene.test_nav_trigger(layer, &center);
             let seam = scene.test_nav_layer_trigger(layer, &center);
             via.insert(next, (x, z));
-            if (event == Some(proc_id) && proc_id != 0) || (seam && strip == Some(next)) {
-                break 'find next;
-            }
+            let found = match target {
+                Event(id) => event == Some(id),
+                Strip(u, v) => seam && next == (u, v),
+                Cell(u, v) => !seam && next == (u, v),
+            };
+            if found { break 'find next; }
             if !seam && (event.is_none() || event == leaving) {
                 queue.push_back(next);
             }
@@ -310,7 +325,7 @@ fn walk_to_region(route: &Route, layer: usize, proc_id: u32, strip: Option<(i32,
     while *path.last().unwrap() != start {
         path.push(via[path.last().unwrap()]);
     }
-    eprintln!("{} L{layer} {start:?} -> {goal:?} ({proc_id}), {} cells", scene.sub_name(), path.len() - 1);
+    eprintln!("{} L{layer} {start:?} -> {goal:?} ({target:?}), {} cells", scene.sub_name(), path.len() - 1);
     let mut last = (position(), 0., 0.);
     for &(x, z) in path.iter().rev().skip(1) {
         let d = Vec3::sub(&layer_cell(scene, layer, x, z), &position());
@@ -321,7 +336,11 @@ fn walk_to_region(route: &Route, layer: usize, proc_id: u32, strip: Option<(i32,
             assert_eq!(scene.nav().cell_at(layer, &position()), Some((x, z)), "to {goal:?}");
         }
     }
-    if strip.is_some() { assert_ne!(current(), layer, "strip {goal:?}"); }
+    match target {
+        Strip(..) => assert_ne!(current(), layer, "strip {goal:?}"),
+        Cell(..) => assert_eq!(scene.nav().cell_at(layer, &position()), Some(goal)),
+        Event(_) => {}
+    }
     last
 }
 
@@ -363,18 +382,18 @@ fn shipped_ice_party_snowball_routes_and_boss() {
             }
         };
         play(1001, 130600, "3");
-        walk_to_region(&route, 0, 1006, None);
+        walk_to(&route, 0, Event(1006));
         play(1006, 130700, "3");
-        walk_to_region(&route, 0, 1007, None);
+        walk_to(&route, 0, Event(1007));
         play(1007, 130900, "3");
-        walk_to_region(&route, 0, 0, Some((255, 98)));
-        walk_to_region(&route, 1, 502, None);
+        walk_to(&route, 0, Strip(255, 98));
+        walk_to(&route, 1, Event(502));
         play(502, 130900, "3");
-        walk_to_region(&route, 1, 0, Some((143, 4)));
-        walk_to_region(&route, 0, 103, None);
+        walk_to(&route, 1, Strip(143, 4));
+        walk_to(&route, 0, Event(103));
         play(103, 130900, "4");
         for pid in [500, 501] {
-            let (at, dx, dz) = walk_to_region(&route, 0, pid, None);
+            let (at, dx, dz) = walk_to(&route, 0, Event(pid));
             play(pid, 130900, "4");
             let comp = route.manager.scn_scene().unwrap();
             let scene = comp.inner::<ScnScene>();
@@ -403,19 +422,19 @@ fn shipped_ice_party_snowball_routes_and_boss() {
             let mut state = vm.global_state_mut().persistent_state_mut();
             prepare_story_party(&mut state, assets, 75);
         }
-        walk_to_region(&route, 0, 105, None);
+        walk_to(&route, 0, Event(105));
         play(105, 130900, "5");
         if !calls.0.borrow().contains(&1008) {
-            walk_to_region(&route, 0, 1008, None);
+            walk_to(&route, 0, Event(1008));
         }
         play(1008, 130900, "5");
         route.play_story_battles(131000, &[[0, 0, 0, 0, 0, 721]]);
-        walk_to_region(&route, 0, 1009, None);
+        walk_to(&route, 0, Event(1009));
         route.play_story_battles(131001, &[
             [0, 0, 0, 0, 0, 726], [0, 0, 0, 0, 0, 727],
         ]);
         assert_eq!(calls.0.borrow().iter().filter(|&&n| n == 1009).count(), 1);
-        walk_to_region(&route, 0, 107, None);
+        walk_to(&route, 0, Event(107));
         for _ in 0..4 { route.tick(1. / 30.); }
         assert!(route.director.sce_vm().world_map_open());
         assert_eq!(calls.0.borrow().iter().filter(|&&n| n == 107).count(), 1);

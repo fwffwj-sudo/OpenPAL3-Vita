@@ -8,7 +8,7 @@ use pad_pointer::{PadPointer, Sample};
 
 const DT: f32 = 1. / 30.;
 
-fn project(route: &Route, p: Vec3) -> [f32; 2] {
+pub(super) fn project(route: &Route, p: Vec3) -> [f32; 2] {
     let scene = route.manager.scene().unwrap();
     let camera = scene.camera();
     let vp = Mat44::multiplied(camera.projection_matrix(), &Mat44::inversed(camera.transform().matrix()));
@@ -677,7 +677,7 @@ fn shipped_pit_routes_m06_use_the_incense_burner_instead_of_walking_through_it()
     });
 }
 
-fn from_cell(slot: &TestSlot, assets: &Rc<AssetManager>, ui: &Rc<UiManager>, map: &str,
+pub(super) fn from_cell(slot: &TestSlot, assets: &Rc<AssetManager>, ui: &Rc<UiManager>, map: &str,
              block: &str, cell: (i32, i32), calls: Entrances) -> Route {
     let world = assets.load_scn_deferred(map, block);
     let comp = world.get_component(crate::openpal3::comdef::IScnSceneComponent::uuid())

@@ -6279,19 +6279,36 @@ fn native_hazards_share_strict_cooldown_and_disabled_hammer_keeps_phase_and_heig
 
 pub(crate) struct UnusedFactory;
 
-struct UnusedRenderObject(std::cell::RefCell<VertexBuffer>);
+struct UnusedRenderObject {
+    vertices: std::cell::RefCell<VertexBuffer>,
+    actor: bool,
+    alpha: std::cell::Cell<f32>,
+}
 
 impl radiance::rendering::RenderObject for UnusedRenderObject {
     fn update_vertices(&self, update: &dyn Fn(std::cell::RefMut<VertexBuffer>)) {
-        update(self.0.borrow_mut());
+        update(self.vertices.borrow_mut());
     }
 
     fn local_aabb(&self) -> Option<([f32; 3], [f32; 3])> {
-        self.0.borrow().aabb_min_max()
+        self.vertices.borrow().aabb_min_max()
+    }
+
+    fn set_alpha_override(&self, alpha: Option<f32>) -> bool {
+        if alpha.is_some_and(|value| !value.is_finite() || !self.actor) {
+            return false;
+        }
+        self.alpha.set(alpha.unwrap_or(1.).clamp(0., 1.));
+        true
     }
 }
 
 impl ComponentFactory for UnusedFactory {
+    // Blink travel during a real boss fight uses the actor-only VitaGL contract.
+    fn supports_alpha_override(&self, material: &MaterialDef) -> bool {
+        material.program() == radiance::rendering::ShaderProgram::Pal3Actor
+    }
+
     fn create_texture(&self, _: &TextureDef) -> Box<dyn Texture> {
         unreachable!()
     }
@@ -6312,12 +6329,14 @@ impl ComponentFactory for UnusedFactory {
         &self,
         vertices: VertexBuffer,
         _: Vec<u32>,
-        _: &MaterialDef,
+        material: &MaterialDef,
         _: bool,
     ) -> RenderObjectHandle {
-        RenderObjectHandle::from_dyn(Rc::new(UnusedRenderObject(std::cell::RefCell::new(
-            vertices,
-        ))))
+        RenderObjectHandle::from_dyn(Rc::new(UnusedRenderObject {
+            vertices: std::cell::RefCell::new(vertices),
+            actor: self.supports_alpha_override(material),
+            alpha: std::cell::Cell::new(1.),
+        }))
     }
     fn create_rendering_component(&self, objects: Vec<RenderObjectHandle>) -> RenderingComponent {
         let mut component = RenderingComponent::new();
