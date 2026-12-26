@@ -571,7 +571,9 @@ fn load_cover_art(
     atlas: &openpal3.IPal3UiAtlas,
     cloud_names: box<array<string>>,
 ) -> &CoverArt {
-    let pal3a = !atlas.has_sprite(BTN_QIANCHENYIMENG_BASE + "0.tga");
+    // A missing PAL3 page 11 must not switch the remaining art to PAL3A.
+    let pal3a = !atlas.has_sprite(BTN_QIANCHENYIMENG_BASE + "0.tga")
+        && atlas.has_sprite(BTN_A_XINDEGUSHI_BASE + "0.tga");
     let qcym = if pal3a { BTN_A_QIANCHENYIMENG_BASE } else { BTN_QIANCHENYIMENG_BASE };
     let bbty = if pal3a { BTN_A_BABITONGYOU_BASE } else { BTN_BABITONGYOU_BASE };
     let xdgs = if pal3a { BTN_A_XINDEGUSHI_BASE } else { BTN_XINDEGUSHI_BASE };
@@ -660,7 +662,8 @@ fn paint_cover_button(
         ui.text_at_size(rect.x + 48.0 * scale, rect.y + 12.0 * scale, 20.0 * scale,
             0.98, 0.91, 0.69, 1.0, label);
     } else {
-        ui.image_rect(image.texture, rect.x, rect.y, rect.right(), rect.bottom(),
+        // The pressed exit tile is one pixel taller than its normal hit area.
+        ui.image_rect(image.texture, rect.x, rect.y, rect.x + image.w * scale, rect.y + image.h * scale,
             image.u0, image.v0, image.u1, image.v1);
     }
     if hovered && held && press == gui.NO_PRESS {

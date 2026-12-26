@@ -119,7 +119,8 @@ pub struct[openpal3.IPal3StatusRenderer] Pal3StatusRendererImpl(
         if over {
             variant = if down { 2 } else { 1 };
         }
-        let face = self.faces[role * 3 + variant];
+        let mut face = self.faces[role * 3 + variant];
+        if face == null { face = self.faces[role * 3]; }
 
         // Draw the HUD dial first so the full-screen menu (drawn below)
         // composites OVER it — the menu owns the screen while open.
@@ -288,7 +289,8 @@ pub fn make_pal3_status_renderer(
     let mut faces: array<?&scripting_services.ISprite> = [];
     for role in Range(0, 5) {
         for variant in Range(0, 3) {
-            faces.push(sprites.load_sprite(face + "face" + digits[role] + "/face" + digits[role] + digits[variant] + ".tga"));
+            // The directory selects the role. Every directory starts at face00.
+            faces.push(sprites.load_sprite(face + "face" + digits[role] + "/face0" + digits[variant] + ".tga"));
         }
     }
     return &Pal3StatusRendererImpl(sprites, atlas, bk, hp, mp, note, faces, state_menu.make_menu(),

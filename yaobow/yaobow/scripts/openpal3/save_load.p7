@@ -191,11 +191,17 @@ pub struct Browser(
                             x + 62.0, y + 12.0, 29.0, 64.0);
                         if status == 1 {
                             let names: array<string> = ["jt", "xj", "lk", "zx", "cq"];
+                            // 64px tiles have at most 45 visible columns. Keep the
+                            // fifth portrait clear of metadata starting at +312.
+                            let stride = if slots.member_role(slot, 4) >= 0 { 43.0 } else { 54.0 };
                             for i in Range(0, 5) {
                                 let role = slots.member_role(slot, i);
                                 if role >= 0 && role < 5 {
-                                    let px = x + 96.0 + (i as float) * 58.0;
-                                    c.blit(ROOT + names[role] + ".tga", px, y + 12.0, 58.0, 64.0);
+                                    let px = x + 93.0 + (i as float) * stride;
+                                    let base = ROOT + names[role];
+                                    let dark = base + "dk.tga";
+                                    let dim = variant == "0" && c.atlas.has_sprite(dark);
+                                    c.blit(if dim { dark } else { base + ".tga" }, px, y + 12.0, 64.0, 64.0);
                                     c.text(px + 10.0, y + 63.0, number(slots.role_level(slot, role)), false);
                                 }
                             }

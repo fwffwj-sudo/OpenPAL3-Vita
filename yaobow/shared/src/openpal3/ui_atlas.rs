@@ -123,11 +123,11 @@ impl Pal3UiAtlas {
 fn load_page(sprites: &ComRc<ISpriteService>, lib: &str) -> Option<ComRc<IAtlasPage>> {
     let primary = format!("{}{}", UILIB_DIR, lib);
     let page = sprites.load_atlas_page(&primary).or_else(|| {
-        let lower = primary.to_ascii_lowercase();
-        lower
-            .strip_suffix(".tga")
-            .map(|stem| format!("{}.dds", stem))
-            .and_then(|dds| sprites.load_atlas_page(&dds))
+        let (stem, extension) = primary.rsplit_once('.')?;
+        if !extension.eq_ignore_ascii_case("tga") {
+            return None;
+        }
+        sprites.load_atlas_page(&format!("{stem}.dds"))
     });
     if page.is_none() {
         log::warn!("Pal3UiAtlas: atlas page {} failed to load", primary);
@@ -137,7 +137,9 @@ fn load_page(sprites: &ComRc<ISpriteService>, lib: &str) -> Option<ComRc<IAtlasP
 
 impl IPal3UiAtlasImpl for Pal3UiAtlas {
     fn has_sprite(&self, name: &str) -> bool {
-        self.tli.get(name).is_some()
+        self.tli
+            .get(name)
+            .is_some_and(|entry| self.page_for(&entry.lib).is_some())
             || (name.replace('\\', "/").eq_ignore_ascii_case(CREDITS_SPRITE)
                 && self.credits.is_some())
     }

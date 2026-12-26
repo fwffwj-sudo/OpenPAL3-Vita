@@ -188,8 +188,8 @@ pub struct MenuState(
                 let left = 592.0;
                 c.blit(ROOT + frames[self.tab] + "/Frame.tga", left, 18.0, 784.0 - left, 526.0);
             }
-            c.blit(COMMON + "Frame_Line.tga", 784.0, 44.0, 17.0, 526.0);
-            c.blit(COMMON + "TimeMoney.tga", if self.tab < 3 { 579.0 } else { 596.0 }, 0.0, 203.0, 64.0);
+            c.blit(COMMON + "Frame_Line.tga", 784.0, 44.0, 16.0, 526.0);
+            c.blit(COMMON + "TimeMoney.tga", if self.tab < 3 { 579.0 } else { 596.0 }, 0.0, 204.0, 64.0);
         }
 
         if gameplay.available() && self.tab != 7 {
@@ -239,7 +239,7 @@ pub struct MenuState(
                         }
                     }
                 } else if self.tab == 0 {
-                    c.blit(ROOT + "State/NoBodyFrame.tga", (i as float) * 148.0, 0.0, 147.0, 176.0);
+                    c.blit(ROOT + "State/NoBodyFrame.tga", (i as float) * 148.0, 0.0, 146.0, 176.0);
                 }
             }
             // The native layout has four visible slots; page a fifth member
@@ -275,6 +275,9 @@ pub struct MenuState(
             } else if enabled {
                 let variant = if over && down { "2" } else { if over { "1" } else { "0" } };
                 name = TOOLBAR + tabs[i] + variant + ".tga";
+            } else if i == 5 || i == 6 {
+                let locked = TOOLBAR + "No" + tabs[i] + ".tga";
+                if c.atlas.has_sprite(locked) { name = locked; }
             }
             c.blit(name, x, 546.0, 110.0, 50.0);
             if enabled && !modal && self.button(i, over, press, release) {
@@ -1072,7 +1075,7 @@ fn paint_character(c: &Canvas, game: &openpal3.IPal3MenuState, role: int, column
     c.blit(ROOT + "State/Shade.tga", x, 0.0, 148.0, 530.0);
     let top = if role == 2 { 32.0 } else { if role == 4 { 16.0 } else { 30.0 } };
     let height = if role == 2 { 283.0 } else { if role == 4 { 301.0 } else { 288.0 } };
-    c.blit(ROOT + "State/Portrait" + int_str(role) + ".tga", x + 10.0, top, 128.0, height);
+    c.blit(ROOT + "State/Portrait" + int_str(role) + ".tga", x + 10.0, top, if role == 2 { 130.0 } else { 128.0 }, height);
     c.text(x + 106.0, 5.0, int_str(game.role_value(role, 0)), false);
     let xs: array<float> = [72.0, 112.0, 48.0, 104.0, 36.0];
     let ys: array<float> = [344.0, 380.0, 426.0, 426.0, 380.0];
@@ -1084,7 +1087,7 @@ fn paint_character(c: &Canvas, game: &openpal3.IPal3MenuState, role: int, column
 
 fn paint_resources(c: &Canvas, game: &openpal3.IPal3MenuState, role: int, row: int, selected: bool) {
     let y = 62.0 + (row as float) * 122.0;
-    c.blit(COMMON + "HeadBk.tga", 686.0, y, 110.0, 95.0);
+    c.blit(COMMON + "HeadBk.tga", 685.0, y, 115.0, 100.0);
     let variant = if selected { "1" } else { "0" };
     c.blit(COMMON + "RoleHead" + int_str(role) + variant + ".tga", 711.0, y + 10.0, 65.0, 86.0);
     let names: array<string> = ["jt", "xj", "lk", "zx", "cq"];
@@ -1095,7 +1098,7 @@ fn paint_resources(c: &Canvas, game: &openpal3.IPal3MenuState, role: int, row: i
         let by = y + 21.0 + (i as float) * 28.0;
         let current = game.role_value(role, 3 + i);
         let maximum = game.role_value(role, 6 + i);
-        c.blit(COMMON + "Bar.tga", offsets[i], by, 85.0, 12.0);
+        c.blit(COMMON + "Bar.tga", offsets[i], by, 86.0, 12.0);
         let fraction = resource_fraction(current, maximum);
         let sp = c.atlas.sprite(COMMON + bars[i] + "_BarProgress.tga");
         if sp != null && fraction > 0.0 {
