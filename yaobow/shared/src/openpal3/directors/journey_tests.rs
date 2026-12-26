@@ -1,5 +1,5 @@
 //! Follow the main quest through the field director, starting at init/51.
-//! Two routes never reload. The third only reloads its own in-game saves
+//! The route exercising recovery only reloads its own in-game saves
 //! at the "save" markers. Starting battle stats and presentation are
 //! adapted for this desktop test.
 //!
@@ -54,14 +54,14 @@ struct Journey {
     trace: Trace,
     fights: Vec<([u32; 6], bool)>,
     ended: bool,
-    favor_snow: bool,
+    defend_final: bool,
     barriers: usize,
     hammer_hp: Option<i32>,
     stride: f32,
 }
 
 impl Journey {
-    fn start(assets: &Rc<AssetManager>, ui: &Rc<UiManager>, app: &str, favor_snow: bool) -> Self {
+    fn start(assets: &Rc<AssetManager>, ui: &Rc<UiManager>, app: &str, defend_final: bool) -> Self {
         let manager: ComRc<ISceneManager> = ComRc::from_object(DefaultSceneManager::new());
         let input = Rc::new(RefCell::new(SyntheticInputBridge::new(Rc::new(
             RefCell::new(IdleInput),
@@ -111,17 +111,17 @@ impl Journey {
             input,
             ui: ui.clone(),
         };
-        Self::from_route(route, trace, favor_snow)
+        Self::from_route(route, trace, defend_final)
     }
 
-    fn from_route(route: Route, trace: Trace, favor_snow: bool) -> Self {
+    fn from_route(route: Route, trace: Trace, defend_final: bool) -> Self {
         Self::install_filter(&route, &trace);
         Self {
             route,
             trace,
             fights: vec![],
             ended: false,
-            favor_snow,
+            defend_final,
             barriers: 0,
             hammer_hp: None,
             stride: 18.,
@@ -145,7 +145,7 @@ impl Journey {
                     recorder.movies.borrow_mut().push(movie);
                     return false;
                 }
-                65 => {
+                65 | 76 if op == 65 || !recorder.choices.borrow().is_empty() => {
                     let key = recorder
                         .choices
                         .borrow_mut()
@@ -154,7 +154,7 @@ impl Journey {
                     eprintln!("choice {key:?} {}", cmd.debug());
                     input.borrow().tap(key);
                 }
-                66 => input.borrow().end_frame(),
+                66 | 77 => input.borrow().end_frame(),
                 _ => {}
             }
             true
@@ -310,7 +310,7 @@ impl Journey {
                 fighting = Some((ids, req.settings));
             }
             let confirm = if combat {
-                let defend = self.favor_snow && fighting.as_ref().unwrap().0[5] == 738;
+                let defend = self.defend_final && fighting.as_ref().unwrap().0[5] == 738;
                 r.director
                     .props_mut()
                     .combat_trial
@@ -337,7 +337,7 @@ impl Journey {
                 if ids == [0, 0, 0, 0, 0, 738] {
                     assert!(!settings.game_over_enabled && !settings.must_fail);
                     assert!(swapped, "final battle did not switch to 739");
-                    assert_eq!(won, !self.favor_snow);
+                    assert_eq!(won, !self.defend_final);
                 } else {
                     assert_eq!(won, !settings.must_fail, "{ids:?}");
                 }
@@ -871,15 +871,93 @@ const INDIRECT: [(&str, &str, &str); 19] = [
     ("Q12/1003+1814", "M24/6", "110800 M24/6 L0"),
 ];
 
+// The earlier dream, the sword and Chonglou's result are independent.
+// Keep the choice of the sword separate from the heroine leading in Q12.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ending {
+    Xuejian,
+    Longkui,
+    Zixuan,
+    ZixuanMagic,
+    Huaying,
+    Reunion,
+    ReunionMagic,
+}
+
+impl Ending {
+    fn movie(self) -> &'static str {
+        match self {
+            Self::Xuejian => "END1",
+            Self::Longkui => "END2",
+            Self::Zixuan | Self::ZixuanMagic => "END3",
+            Self::Huaying => "END4",
+            Self::Reunion | Self::ReunionMagic => "END5",
+        }
+    }
+
+    fn ends_at_shushan(self) -> bool {
+        matches!(self, Self::Zixuan | Self::ZixuanMagic | Self::Huaying)
+    }
+
+    fn magic_sword(self) -> bool {
+        matches!(
+            self,
+            Self::Longkui | Self::ZixuanMagic | Self::Huaying | Self::ReunionMagic
+        )
+    }
+
+    fn snow_first(self) -> bool {
+        matches!(self, Self::Longkui | Self::ReunionMagic)
+    }
+
+    fn defend(self) -> bool {
+        matches!(self, Self::Xuejian | Self::Longkui)
+    }
+
+    // A line without a tag runs in every walkthrough.
+    fn includes(self, tag: &str, reload: bool) -> Option<bool> {
+        Some(match tag {
+            "L" => !self.snow_first(),
+            "S" => self.snow_first(),
+            "R" => reload,
+            "A" => self.ends_at_shushan(),
+            "H" => self == Self::Huaying,
+            "M" => self.magic_sword(),
+            "F" => !self.ends_at_shushan(),
+            _ => return None,
+        })
+    }
+}
+
 impl Journey {
-    fn verify_end(&self, reload: bool) {
+    fn verify_end(&self, ending: Ending, reload: bool) {
         assert!(self.ended && self.trace.choices.borrow().is_empty() && self.hammer_hp.is_none());
-        assert_eq!(self.stage(), 151100);
+        assert_eq!(
+            self.stage(),
+            if ending.ends_at_shushan() {
+                150600
+            } else {
+                151100
+            }
+        );
         assert_eq!(self.barriers, 51);
-        assert_eq!(self.fights.len(), 39);
+        assert_eq!(
+            self.fights.len(),
+            if ending.ends_at_shushan() { 38 } else { 39 }
+        );
         assert_eq!(
             self.fights.last(),
-            Some(&([0, 0, 0, 0, 0, 738], !self.favor_snow))
+            Some(&(
+                [
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    if ending.ends_at_shushan() { 737 } else { 738 }
+                ],
+                !ending.defend()
+            ))
         );
         let losses: Vec<_> = self
             .fights
@@ -888,7 +966,7 @@ impl Journey {
             .collect();
         assert_eq!(
             losses,
-            if self.favor_snow {
+            if ending.defend() {
                 vec![726, 738]
             } else {
                 vec![726]
@@ -896,7 +974,7 @@ impl Journey {
         );
         let calls = self.trace.calls.borrow();
         let count = |name: &str, id| calls.iter().filter(|(s, i)| s == name && *i == id).count();
-        assert_eq!(count("Q01", 2003), if self.favor_snow { 2 } else { 1 });
+        assert_eq!(count("Q01", 2003), if ending.snow_first() { 2 } else { 1 });
         assert_eq!(count("Q01", 1420), 1);
         assert_eq!(count("Q13", 1413), 1);
         assert_eq!(count("M06", 500), usize::from(reload));
@@ -911,33 +989,79 @@ impl Journey {
         for id in [500, 506, 507, 505] {
             assert_eq!(count("M24", id), 1, "M24/{id}");
         }
-        for (map, a, b) in [
-            ("M21", 1001, 1002),
-            ("M24", 1005, 1006),
-            ("Q08", 1024, 1025),
-            ("M25", 1002, 1003),
-            ("M25", 1005, 1006),
-        ] {
+        let pair = |map, a, b, second: bool| {
             assert_eq!(
                 (count(map, a), count(map, b)),
-                if self.favor_snow { (0, 1) } else { (1, 0) },
+                if second { (0, 1) } else { (1, 0) },
                 "{map}/{a}/{b}"
             );
+        };
+        pair("M21", 1001, 1002, ending.snow_first());
+        pair("M24", 1005, 1006, ending.magic_sword());
+        pair("Q08", 1024, 1025, ending.magic_sword());
+        assert_eq!(count("Q08", 1026), 1);
+        let huaying = ending == Ending::Huaying;
+        let zixuan = ending.ends_at_shushan() && !huaying;
+        pair("Q08", 1027, 1028, !zixuan);
+        assert_eq!(count("Q08", 1029), usize::from(!ending.ends_at_shushan()));
+        let vm = self.route.director.sce_vm();
+        let state = vm.global_state().persistent_state();
+        let favor = [1, 2, 3, 5].map(|id| state.favor(id));
+        eprintln!("final favor {favor:?}");
+        if huaying {
+            for (name, pid, n, flag) in [
+                ("Q03", 1102, 1, -32757),
+                ("Q05", 1301, 2, -32751),
+                ("Q09", 1302, 1, -32745),
+            ] {
+                assert_eq!(count(name, pid), n);
+                assert_eq!(state.get_global(flag), Some(1));
+            }
+            assert_eq!(favor[3], 60);
+            assert!(favor[0..3].iter().all(|v| *v < favor[3]));
         }
-        let end = if self.favor_snow { "END2" } else { "END5" };
+        if zixuan {
+            assert!([favor[0], favor[1], favor[3]].iter().all(|v| *v < favor[2]));
+        }
+        if ending.ends_at_shushan() {
+            assert!(!calls.iter().any(|(s, _)| s == "M25"));
+        } else {
+            pair("M25", 1002, 1003, ending.magic_sword());
+            pair("M25", 1005, 1006, ending.defend());
+        }
+        let end = ending.movie();
         let movies = self.trace.movies.borrow();
         assert!(
             movies.ends_with(&[end.to_string(), "END".into()]),
             "{movies:?}"
         );
         let loads = self.trace.loads.borrow();
-        assert_eq!(loads.len(), if reload { 324 } else { 320 });
+        let expected_loads = match ending {
+            Ending::Zixuan | Ending::ZixuanMagic => 317,
+            Ending::Huaying => 318,
+            _ if reload => 324,
+            _ => 320,
+        };
+        assert_eq!(loads.len(), expected_loads);
+        if ending.ends_at_shushan() {
+            let (site, room) = loads.last().unwrap();
+            assert_eq!(
+                site,
+                match ending {
+                    Ending::Zixuan => "Q08/1027+4614",
+                    Ending::ZixuanMagic => "Q08/1027+1105",
+                    Ending::Huaying => "Q08/1028+5110",
+                    _ => unreachable!(),
+                }
+            );
+            assert_eq!(room, if huaying { "Q08/HN01A" } else { "Q08/Q08" });
+        }
         assert!(loads.iter().all(|(_, target)| !target.is_empty()));
         let mut seen = 0;
         for (index, (source, target, _)) in INDIRECT.iter().copied().enumerate() {
             let expected = match index + 1 {
-                7 | 19 => !self.favor_snow,
-                16 | 18 => self.favor_snow,
+                7 | 19 => !ending.snow_first(),
+                16 | 18 => ending.snow_first(),
                 _ => true,
             };
             let mut matches = loads.iter().filter(|(site, _)| site == source);
@@ -959,28 +1083,30 @@ impl Journey {
     }
 }
 
-fn play(favor_snow: bool, reload: bool, stride: f32) {
+fn play(ending: Ending, reload: bool, stride: f32) {
     with_scene_assets(|assets, ui| {
         let slot = TestSlot::new();
         // Keep the actual game identity even though the parent is temporary.
         let dir = slot.0.join(PAL3_APP_NAME);
         let app = dir.to_str().unwrap();
-        let mut j = Journey::start(assets, ui, app, favor_snow);
+        let mut j = Journey::start(assets, ui, app, ending.defend());
         j.stride = stride;
         eprintln!("stick update limit {stride} units, field speed 175 units per second");
         j.advance();
         let mut resumes = 0;
         for (line_no, line) in include_str!("journey.txt").lines().enumerate() {
             let mut tokens = line.split_whitespace().peekable();
-            match tokens.peek().copied() {
-                None | Some("#") => continue,
-                Some("L") if favor_snow => continue,
-                Some("S") if !favor_snow => continue,
-                Some("R") if !reload => continue,
-                Some("L" | "S" | "R") => {
-                    tokens.next();
+            let Some(first) = tokens.peek().copied() else {
+                continue;
+            };
+            if first == "#" {
+                continue;
+            }
+            if let Some(included) = ending.includes(first, reload) {
+                if !included {
+                    continue;
                 }
-                _ => {}
+                tokens.next();
             }
             for token in tokens {
                 assert!(!j.ended, "unexpected title return before {token}");
@@ -1018,27 +1144,57 @@ fn play(favor_snow: bool, reload: bool, stride: f32) {
             }
         }
         assert_eq!(resumes, if reload { 14 } else { 0 });
-        j.verify_end(reload);
+        j.verify_end(ending, reload);
     });
 }
 
 #[test]
 #[ignore = "requires PAL3_ASSET_PATH and desktop ImGui, long story traversal"]
 fn shipped_journey_longkui_to_end5() {
-    play(false, false, 175. / 30.);
+    play(Ending::Reunion, false, 175. / 30.);
 }
 
 #[test]
 #[ignore = "requires PAL3_ASSET_PATH and desktop ImGui, long story traversal"]
 fn shipped_journey_snow_to_end2() {
-    play(true, false, 175. / 60.);
+    play(Ending::Longkui, false, 175. / 60.);
 }
 
 #[test]
 #[ignore = "requires PAL3_ASSET_PATH and desktop ImGui, long story traversal with in-game saves"]
 fn shipped_journey_resumes_to_end5() {
     // Also cover the native 18-unit step cap on a slower device.
-    play(false, true, 18.);
+    play(Ending::Reunion, true, 18.);
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui, long story traversal"]
+fn shipped_journey_xuejian_to_end1() {
+    play(Ending::Xuejian, false, 18.);
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui, long story traversal"]
+fn shipped_journey_zixuan_to_end3() {
+    play(Ending::Zixuan, false, 18.);
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui, long story traversal"]
+fn shipped_journey_zixuan_magic_to_end3() {
+    play(Ending::ZixuanMagic, false, 18.);
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui, long story traversal"]
+fn shipped_journey_huaying_to_end4() {
+    play(Ending::Huaying, false, 18.);
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui, long story traversal"]
+fn shipped_journey_magic_to_end5() {
+    play(Ending::ReunionMagic, false, 18.);
 }
 
 // Focused regression cases may start from a fixture. Never seed a
