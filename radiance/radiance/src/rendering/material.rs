@@ -779,18 +779,25 @@ impl Pal3ActorMaterialDef {
         get_reader: impl FnOnce(&str) -> Option<R>,
         sampler: SamplerDef,
     ) -> MaterialDef {
-        let texture =
-            TextureStore::get_or_update(texture_name, || match get_reader(texture_name) {
-                Some(mut r) => {
-                    let mut buf = Vec::new();
-                    r.read_to_end(&mut buf).unwrap();
-                    image::load_from_memory(&buf)
-                        .or_else(|_| image::load_from_memory_with_format(&buf, ImageFormat::Tga))
-                        .and_then(|img| Ok(img.to_rgba8()))
-                        .ok()
+        let texture = TextureStore::get_or_update(texture_name, || {
+            let mut buf = Vec::new();
+            get_reader(texture_name)?.read_to_end(&mut buf).ok()?;
+            let mut pixels = image::load_from_memory(&buf)
+                .or_else(|_| image::load_from_memory_with_format(&buf, ImageFormat::Tga))
+                .ok()?
+                .into_rgba8();
+            // Wan Cheng's 239.tga carries color but has an unused, zero
+            // alpha byte throughout. Repair before coverage classification
+            // and premultiplication. Leave replacement skins with a mask alone.
+            if texture_name.replace('\\', "/").to_ascii_lowercase().ends_with("/role/239/239.tga")
+                && pixels.pixels().all(|p| p.0[3] == 0)
+            {
+                for pixel in pixels.pixels_mut() {
+                    pixel.0[3] = 255;
                 }
-                _ => None,
-            });
+            }
+            Some(pixels)
+        });
 
         MaterialDef::builder(ShaderProgram::Pal3Actor)
             .debug_name("pal3_actor_material")
