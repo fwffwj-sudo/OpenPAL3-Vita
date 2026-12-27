@@ -15,6 +15,10 @@ use std::collections::BTreeMap;
 pub(crate) struct SceneRoles {
     players: [Option<Role>; 5],
     actors: Vec<Option<Role>>,
+    // Missing in checkpoints that predate signed NPC headings. Leave
+    // unbound legacy checkpoints unmarked until we can compare live poses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    npc_facing_version: Option<u8>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -42,6 +46,7 @@ enum Role {
         entity: ComRc<IEntity>,
         controller: ComRc<IRoleController>,
         guard: bool,
+        stationary_npc: bool,
     },
 }
 
@@ -94,6 +99,7 @@ impl Role {
                 entity,
                 controller,
                 guard,
+                ..
             } => {
                 let role = controller.inner::<RoleController>();
                 let transform = entity.transform();
@@ -118,14 +124,30 @@ impl Role {
         }
     }
 
-    fn apply(&self, pose: Pose, max_layer: usize) {
+    fn apply(&self, pose: Pose, max_layer: usize, legacy: bool) {
         let Self::Live {
-            entity, controller, guard, ..
+            entity, controller, guard, stationary_npc, ..
         } = self
         else {
             return;
         };
         let role = controller.inner::<RoleController>();
+        // Beta 76 and older reflected the X component of the initial
+        // heading. Compare before applying any saved movement or script
+        // changes. A conversation can rotate a role without moving it.
+        let mirrored_spawn = legacy
+            && *stationary_npc
+            && role.proc_id() == pose.procedure
+            && role.nav_layer() == pose.layer
+            && {
+                let transform = entity.transform();
+                let spawn = transform.borrow();
+                Vec3::sub(&spawn.position(), &pose.position).norm() < 0.001
+                    && facing(&spawn).is_some_and(|angle| {
+                        let delta = (pose.facing_degrees + angle + 180.).rem_euclid(360.) - 180.;
+                        delta.abs() < 0.001
+                    })
+            };
         if role.is_active() != pose.active {
             role.set_active(pose.active);
         }
@@ -137,15 +159,21 @@ impl Role {
         let transform = entity.transform();
         let mut transform = transform.borrow_mut();
         transform.set_position(&pose.position);
-        face(&mut transform, pose.facing_degrees);
+        if !mirrored_spawn {
+            face(&mut transform, pose.facing_degrees);
+        }
     }
 }
 
 impl SceneRoles {
     pub(crate) fn bind(entities: Vec<ComRc<IEntity>>, source: &[ScnRole]) -> Self {
         let mut guards = [false; 256];
-        for role in source.iter().filter(|r| r.is_warehouse_patrol()) {
-            guards[usize::from(role.index)] = true;
+        let mut stationary = [false; 256];
+        for role in source {
+            let i = usize::from(role.index);
+            guards[i] = role.is_warehouse_patrol();
+            stationary[i] = role.index > 5 && !guards[i]
+                && role.encounter_palette().is_none() && role.patrol_path.len() < 2;
         }
         let mut by_id = entities
             .into_iter()
@@ -159,6 +187,7 @@ impl SceneRoles {
                         entity,
                         controller,
                         guard: guards[usize::from(id)],
+                        stationary_npc: stationary[usize::from(id)],
                     },
                 ))
             })
@@ -167,6 +196,7 @@ impl SceneRoles {
         // optional Huaying actor (5) is handled by the existing story state.
         Self {
             players: std::array::from_fn(|i| by_id.remove(&(i as u8))),
+            npc_facing_version: Some(1),
             actors: source
                 .iter()
                 .map(|role| by_id.remove(&role.index))
@@ -187,7 +217,7 @@ impl SceneRoles {
             }
             for (to, from) in live.iter().zip(previous) {
                 if let (Some(to), Some(from)) = (to, from) {
-                    to.apply(from.pose(), layer_count.saturating_sub(1));
+                    to.apply(from.pose(), layer_count.saturating_sub(1), saved.npc_facing_version.is_none());
                 }
             }
         };

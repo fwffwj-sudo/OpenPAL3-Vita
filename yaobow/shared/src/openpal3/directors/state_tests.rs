@@ -716,6 +716,59 @@ fn shipped_script_control_hands_off_pose_but_loading_keeps_the_saved_player() {
 
 #[test]
 #[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_penglai_npc_headings_and_legacy_turns() {
+    with_scene_assets(|assets, _| {
+        for (room, expected) in [
+            ("Q04", &[(23, 96_f32), (24, 94.), (25, 0.), (19, -27.)][..]),
+            ("N01", &[(11, 315.)][..]),
+            ("N03", &[(11, 315.)][..]),
+        ] {
+            let manager: ComRc<ISceneManager> = ComRc::from_object(DefaultSceneManager::new());
+            manager.push_scene(assets.load_scn("Q04", room));
+            let comp = manager.scn_scene().unwrap();
+            let scene = comp.inner::<ScnScene>();
+            let check = |id, degrees: f32| {
+                let actor = scene.get_role_entity(id).unwrap();
+                let m = *actor.transform().borrow().matrix();
+                let (x, z) = degrees.to_radians().sin_cos();
+                assert!((m[0][2] + x).abs() < 0.00001, "{room} #{id} X");
+                assert!((m[2][2] + z).abs() < 0.00001, "{room} #{id} Z");
+            };
+            let mut state = PersistentState::new("OpenPAL3".into());
+            state.set_scene_name("Q04".into(), room.into());
+            scene.bind_current_roles(&mut state);
+            let mut old = serde_json::to_value(&state).unwrap();
+            old["current_roles"].as_object_mut().unwrap().remove("npc_facing_version");
+            for &(id, degrees) in expected {
+                check(id, degrees);
+                let row = old["current_roles"]["actors"].as_array_mut().unwrap().iter_mut()
+                    .find(|r| r["id"] == id).unwrap();
+                row["facing_degrees"] = (-degrees).rem_euclid(360.).into();
+            }
+            let mut migrated: PersistentState = serde_json::from_value(old.clone()).unwrap();
+            scene.bind_current_roles(&mut migrated);
+            for &(id, degrees) in expected {
+                check(id, degrees);
+            }
+            if room == "N03" {
+                // A new save can legitimately turn Shangfengzi to 45°.
+                let mut current = serde_json::to_value(&migrated).unwrap();
+                current["current_roles"]["actors"][0]["facing_degrees"] = 45.into();
+                let mut saved: PersistentState = serde_json::from_value(current).unwrap();
+                scene.bind_current_roles(&mut saved);
+                check(11, 45.);
+                // The legacy checkpoint after Q04/1002 already faces the party.
+                old["current_roles"]["actors"][0]["facing_degrees"] = 252.6.into();
+                let mut turned: PersistentState = serde_json::from_value(old).unwrap();
+                scene.bind_current_roles(&mut turned);
+                check(11, 252.6);
+            }
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
 fn shipped_script_turn_adds_degrees_to_each_absolute_direction() {
     use crate::scripting::sce::commands::{SceCommandRoleSetFace, SceCommandRoleTurnFace};
 
@@ -728,7 +781,7 @@ fn shipped_script_turn_adds_degrees_to_each_absolute_direction() {
             Route::load_with_audio(slot.app(), assets, ui, "wg005", Default::default(), NoHooks);
         ui.update(1. / 30., |frame| {
             let mut vm = route.director.sce_vm_mut();
-            for role in -1..5 {
+            for role in (-1..5).chain([11]) {
                 let actor = route.manager.get_resolved_role(vm.state(), role).unwrap();
                 for direction in 0..8 {
                     for turn in [-450, -90, -45, -17, 0, 45, 90, 450] {

@@ -4399,16 +4399,16 @@ impl ScnScene {
             } else {
                 self.get_height(layer, nav_coord)
             };
-            let encounter = self.asset_mgr.game() == crate::GameType::PAL3
-                && role.encounter_palette().is_some();
+            let pal3 = self.asset_mgr.game() == crate::GameType::PAL3;
+            let encounter = pal3 && role.encounter_palette().is_some();
             {
                 let transform = entity.transform();
                 let mut pose = transform.borrow_mut();
                 pose.set_position(&Vec3::new(role.position_x, height, role.position_z));
-                if encounter {
-                    // 0x416620. Preserve the sign of the tiny orthogonal
-                    // component at 90 degrees. Patrol and SCE updates
-                    // subsequently replace this initial basis.
+                if pal3 {
+                    // 0x417040 -> 0x416620 sets every field role's forward
+                    // to (sin θ, 0, cos θ), i.e. the negative third column.
+                    // Keep the signed residual at 90° for contact tests.
                     let [x, _, z] = contact::map_forward(role.facing);
                     let mut matrix = *pose.matrix();
                     matrix[0][0] = -z;
