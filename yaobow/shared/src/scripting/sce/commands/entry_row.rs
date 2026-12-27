@@ -19,10 +19,22 @@ use radiance::{
     comdef::{IEntity, IEntityExt, ISceneExt, ISceneManager},
     input::{Axis, Key},
     math::{Mat44, Vec3},
+    scene::Camera,
 };
 use std::fmt;
 
 const BOAT: &str = "/basedata/basedata/SubGame/Row/Q17/Q17/Q17.POL";
+
+// The PC camera follows the pivot at height 168 and distance 260
+// (0x5353a0). The 4:3 FOV is calibrated to an 8.7% hull width on Vita.
+const ROW_FOV43: f32 = 44.;
+
+fn follow_boat(camera: &mut Camera, p: &Vec3) {
+    camera
+        .transform_mut()
+        .set_position(&Vec3::new(p.x, p.y + 168., p.z - 260.))
+        .look_at(p);
+}
 
 #[derive(Clone)]
 pub struct SceCommandEntryRow {
@@ -127,7 +139,7 @@ impl SceCommand for SceCommandEntryRow {
             {
                 owner.inner::<RoleController>().set_active(false);
             }
-            root.camera_mut().set_fov43(50f32.to_radians());
+            root.camera_mut().set_fov43(ROW_FOV43.to_radians());
             log::info!(
                 "PAL3 rowing begin {}/{} model={}",
                 self.map,
@@ -228,7 +240,7 @@ impl LootNotices {
         }
         let list = ui.get_foreground_draw_list();
         let line = ui.text_line_height();
-        let mut y = 44. + line;
+        let mut y = 34. + line;
         for (text, left) in self.0.iter().take(Self::ROWS) {
             let alpha = (left * 3.).min(1.);
             let width = ui.calc_text_size(text)[0];
@@ -528,13 +540,7 @@ impl Leg {
                 .rotate_axis_angle_local(&Vec3::UP, self.dx.atan2(self.dz))
                 .set_position(&p);
         }
-        manager
-            .scene()
-            .unwrap()
-            .camera_mut()
-            .transform_mut()
-            .set_position(&Vec3::new(p.x, p.y + 450., p.z - 365.))
-            .look_at(&Vec3::new(p.x, p.y, p.z + 165.));
+        follow_boat(&mut manager.scene().unwrap().camera_mut(), &p);
     }
 
     fn draw(&self, ui: &Ui, river: bool, section: usize, count: usize, score: &Score) {
@@ -556,50 +562,86 @@ impl Leg {
         };
         let progress = ((self.position.z - START_Z) / self.course_length).clamp(0., 1.);
         let label = format!(
-            "{name}  {section}/{count}   {:.0}%    耐久 {}/{MAX_HP}    宝箱 {}    撞损 {}",
+            "{name}  {section}/{count}   {:.0}%    宝箱 {}    撞损 {}",
             (progress * 100.).floor(),
-            score.hp, score.chests, score.bumps
+            score.chests, score.bumps
         );
-        let wide = ui.calc_text_size(&label)[0].max(w * 0.32);
-        list.add_rect([14., 12.], [38. + wide, 36. + line], ink)
+        let wide = ui.calc_text_size(&label)[0];
+        list.add_rect([14., 12.], [38. + wide, 26. + line], ink)
             .filled(true)
             .build();
         list.add_text([26., 19.], ivory, label);
-        let y = 25. + line;
-        list.add_rect([26., y], [26. + wide, y + 4.], [0.25, 0.35, 0.39, 1.])
+        // The hull pivot projects to screen centre even while steering.
+        let (cx, cy) = (0.5 * w, 0.5 * h);
+        let value = format!("{}/{MAX_HP}", score.hp);
+        let tx = (cx - 0.5 * ui.calc_text_size(&value)[0]).round();
+        let ty = (cy - 0.5 * line - 1.).round();
+        list.add_text([tx + 1., ty + 1.], ink, &value);
+        list.add_text([tx, ty], [0.28, 1., 1., 1.], value);
+        let half = (0.045 * w).round();
+        let bar = (cy + 0.024 * h).round();
+        list.add_rect([cx - half, bar - 5.], [cx + half, bar + 5.], ink)
             .filled(true)
             .build();
-        list.add_rect(
-            [26., y],
-            [26. + wide * score.hp as f32 / MAX_HP as f32, y + 4.],
-            if score.hp < 250 {
-                [1., 0.36, 0.27, 1.]
+        let fill = (half - 4.) * 2. * score.hp as f32 / MAX_HP as f32;
+        let start = cx - half + 4.;
+        if fill > 0. {
+            let color = if score.hp < 250 {
+                [1., 0.31, 0.23, 1.]
             } else {
-                jade
-            },
-        )
-        .filled(true)
-        .build();
+                [1., 0.63, 0.42, 1.]
+            };
+            list.add_rect([start, bar - 3.], [start + fill, bar + 3.], color)
+                .filled(true)
+                .build();
+            list.add_line([start, bar - 3.], [start + fill, bar - 3.], ivory).build();
+        }
+        for side in [-1., 1.] {
+            let x = cx + side * (half - 2.);
+            list.add_line([x, bar - 3.], [x, bar + 3.], jade).thickness(2.).build();
+        }
         if self.hull.is_none() {
-            let (x, y) = (0.5 * w, 0.73 * h);
+            let (x, y) = (cx, 0.67 * h);
             list.add_triangle([x, y - 14.], [x - 10., y + 11.], [x + 10., y + 11.], gold)
                 .filled(true)
                 .build();
         }
         let message = match self.phase {
-            Phase::Ready => "左右操舵，反向回舵，船心对准宝箱     按○启航",
-            Phase::Sunk => "船已损毁     ○从头再来     □辅助重航",
-            Phase::Stuck => "船只搁浅     ○从头再来     □辅助重航",
+            Phase::Ready => "左右操舵，反向回舵，船心对准宝箱",
+            Phase::Sunk => "船已损毁",
+            Phase::Stuck => "船只搁浅",
             Phase::Sailing if score.assisted => "辅助航行中",
             Phase::Sailing if self.blocked > 0 => "碰撞，反向回舵",
             Phase::Sailing => return,
         };
-        let width = ui.calc_text_size(message)[0];
+        // The Vita font atlas omits the circle and square glyphs.
+        let buttons: &[&str] = match self.phase {
+            Phase::Ready => &["启航"],
+            Phase::Sunk | Phase::Stuck => &["从头再来", "辅助重航"],
+            Phase::Sailing => &[],
+        };
+        let label = ui.calc_text_size(message)[0];
+        let width = buttons.iter().fold(label, |w, text| {
+            w + 2.4 * line + ui.calc_text_size(text)[0]
+        });
         let (x, y) = ((w - width) * 0.5, h - 44. - line);
         list.add_rect([x - 16., y - 9.], [x + width + 16., y + line + 9.], ink)
             .filled(true)
             .build();
         list.add_text([x, y], gold, message);
+        let mut end = x + label;
+        for (index, text) in buttons.iter().enumerate() {
+            let (cx, cy, radius) = (end + 1.65 * line, y + 0.5 * line, line * 0.32);
+            if index == 0 {
+                list.add_circle([cx, cy], radius, gold).thickness(2.).build();
+            } else {
+                list.add_rect([cx - radius, cy - radius], [cx + radius, cy + radius], gold)
+                    .thickness(2.).build();
+            }
+            let left = end + 2.4 * line;
+            list.add_text([left, y], gold, text);
+            end = left + ui.calc_text_size(text)[0];
+        }
     }
 }
 

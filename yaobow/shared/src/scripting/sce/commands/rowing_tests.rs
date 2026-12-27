@@ -1,6 +1,44 @@
 use super::*;
 
 #[test]
+#[ignore = "requires PAL3_ASSET_PATH"]
+fn shipped_rowing_camera_frames_hull_on_vita() {
+    use common::store_ext::StoreExt2;
+    use crate::scripting::sce::project_world_point;
+    let assets = crate::openpal3::ui_art::fixture::shipped();
+    let bytes = assets.vfs().read_to_end(BOAT).unwrap();
+    let model = fileformats::pol::read_pol(&mut std::io::Cursor::new(bytes)).unwrap();
+    let mut camera = Camera::new();
+    camera.set_aspect(960. / 544.);
+    camera.set_fov43(ROW_FOV43.to_radians());
+    follow_boat(&mut camera, &Vec3::new(0., 0., 0.));
+    let vp = Mat44::multiplied(
+        camera.projection_matrix(),
+        &Mat44::inversed(camera.transform().matrix()),
+    );
+    for degree in -45..=45 {
+        let yaw = degree as f32;
+        let (s, c) = yaw.to_radians().sin_cos();
+        let (mut left, mut top, mut right, mut bottom) = (960f32, 544f32, 0f32, 0f32);
+        for vertex in model.meshes.iter().flat_map(|m| &m.vertices) {
+            let v = &vertex.position;
+            let p = Vec3::new(v.x * c + v.z * s, v.y, v.z * c - v.x * s);
+            let [x, y] = project_world_point(&vp, p, [960., 544.]).unwrap();
+            left = left.min(x);
+            right = right.max(x);
+            top = top.min(y);
+            bottom = bottom.max(y);
+        }
+        assert!(left > 380. && right < 580. && top > 290. && bottom < 450.);
+        if degree == 0 {
+            // Reference crop spans ~111 of 1280 pixels, including the canopy.
+            assert!((81.0..=85.0).contains(&(right - left)));
+            assert!((360.0..=369.0).contains(&((top + bottom) * 0.5)));
+        }
+    }
+}
+
+#[test]
 fn rowing_loot_keeps_each_receipt_visible_for_three_seconds() {
     let mut notices = LootNotices::default();
     notices.push(vec!["a".into(), "b".into()]);
