@@ -1834,6 +1834,23 @@ impl SceExecutionContext {
         self.tasks.iter().any(|t| !t.stack.is_empty())
     }
 
+    // Op 127 returns to the Q17 frame before the concurrently submitted
+    // arrival has walked off the ship. The destination owns that walk.
+    pub(super) fn landing_owns_input(&self) -> bool {
+        self.task().stack.last().is_some_and(|p| {
+            p.source_name.eq_ignore_ascii_case("q17")
+                && matches!(p.proc_id, 1004 | 1006)
+                && self.tasks.iter().any(|task| {
+                    task.stack.iter().any(|arrival| {
+                        arrival.proc_id == 1601
+                            && arrival.source_name.eq_ignore_ascii_case(&self.sce_name)
+                            && (self.sce_name.eq_ignore_ascii_case("q03")
+                                || self.sce_name.eq_ignore_ascii_case("m06"))
+                    })
+                })
+        })
+    }
+
     /// Name of the SCE module currently being executed (e.g. `"q01"`,
     /// `"init"`). Stable across the whole script's lifetime; flipped by
     /// [`Self::set_sce`] when the engine switches scenes.

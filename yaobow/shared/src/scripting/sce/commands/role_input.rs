@@ -16,6 +16,12 @@ impl SceCommand for SceCommandRoleInput {
         state: &mut SceState,
         _delta_sec: f32,
     ) -> bool {
+        // The Q17 caller finishes its own fade while the landing task
+        // still has the camera. Its trailing RoleInput(1) must not start
+        // walking triggers on top of that task's scripted path.
+        if self.enable_input != 0 && state.context().landing_owns_input() {
+            return true;
+        }
         state
             .global_state_mut()
             .set_adv_input_enabled(self.enable_input != 0);
