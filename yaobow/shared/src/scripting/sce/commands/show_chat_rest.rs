@@ -1,6 +1,6 @@
 use super::{SceCommandDlg, SceCommandFadeIn, SceCommandFadeOut, shop::DealConfig};
 use crate::{
-    openpal3::ui_art::Art,
+    openpal3::{loaders::stats::StatsData, states::persistent_state::PersistentState, ui_art::Art},
     scripting::sce::{SceCommand, SceState},
 };
 use crosscom::ComRc;
@@ -29,6 +29,25 @@ struct Inn {
 }
 
 impl Inn {
+    // PC 0x44b1b4 checks the quoted room price once, before the welcome.
+    fn affordable(&self, saved: &PersistentState) -> bool {
+        saved.money() >= self.price
+    }
+
+    // 0x44b2d7..0x44b346: only the two outer resource slots of current
+    // members are refilled. Payment and plot changes occur under black.
+    fn settle(&self, saved: &mut PersistentState, data: &StatsData) {
+        for stat in [0, 2] {
+            saved.restore_attribute(6, stat, data);
+        }
+        saved.add_money(-self.price);
+        match saved.get_global(i16::MIN) {
+            Some(11101) => saved.set_global(i16::MIN, 11200),
+            Some(120301) => saved.set_global(i16::MIN, 120302),
+            _ => {}
+        }
+    }
+
     fn parse(text: &str) -> Option<Self> {
         let config = DealConfig::parse(text);
         let line = |key: &str| config.fields.get(key).map(|s| s.replace("\\n", "\n"));
@@ -51,6 +70,7 @@ enum Phase {
     // Short records have the same text in DealScript but no SCE callbacks.
     Line(SceCommandDlg, bool),
     Night(SceCommandFadeOut),
+    Asleep { elapsed_ms: f64 },
     Morning(SceCommandFadeIn),
 }
 
@@ -243,7 +263,7 @@ impl SceCommand for SceCommandShowChatRest {
                     self.phase = Phase::Choose;
                     return false;
                 }
-                if state.global_state().persistent_state().money() < inn.price {
+                if !inn.affordable(&state.global_state().persistent_state()) {
                     log::info!("PAL3 inn {} refused, charge=0", self.config_file);
                     return self.callback(state, self.not_enough_money_proc, inn.refused.clone(), false);
                 }
@@ -257,22 +277,16 @@ impl SceCommand for SceCommandShowChatRest {
             }
             Phase::Night(fade) => {
                 if fade.update(scene, ui, state, dt) {
-                    // Same party selectors as Q01/1417: restore Jing and Shen.
+                    self.phase = Phase::Asleep { elapsed_ms: 0. };
+                }
+            }
+            Phase::Asleep { elapsed_ms } => {
+                // 0x44b2b2 uses unsigned elapsed milliseconds > 1000.
+                *elapsed_ms += f64::from(dt.max(0.)) * 1000.;
+                if state.fast_forward() || *elapsed_ms >= 1001. {
                     let data = state.asset_mgr().stats_data();
-                    let mut saved = state.global_state_mut().persistent_state_mut();
-                    for stat in [0, 2] {
-                        saved.restore_attribute(6, stat, &data);
-                    }
-                    saved.add_money(-inn.price);
+                    inn.settle(&mut state.global_state_mut().persistent_state_mut(), &data);
                     log::info!("PAL3 inn {} rest charge={}", self.config_file, inn.price);
-                    // The inn advances these two nights itself (0x44b326).
-                    // The scripts only test the new value on the way out:
-                    // Q01/398 selects daylight, Q13/1002 opens the ghost route.
-                    match saved.get_global(i16::MIN) {
-                        Some(11101) => saved.set_global(i16::MIN, 11200),
-                        Some(120301) => saved.set_global(i16::MIN, 120302),
-                        _ => {}
-                    }
                     self.phase = Phase::Morning(SceCommandFadeIn::new());
                 }
             }
@@ -304,6 +318,60 @@ end";
         assert_eq!((inn.price, inn.chat), (73, 41));
         assert_eq!(inn.offer, "掌柜：\n请进");
         assert!(Inn::parse(&record.replace("73", "-1")).is_none());
+    }
+
+    // Same masks, prices, balances and story inputs as tools/pal3_inn_probe.py.
+    #[test]
+    #[ignore = "requires PAL3_ASSET_PATH"]
+    fn shipped_inn_settlement_matches_pc_party_matrix() {
+        let assets = crate::openpal3::ui_art::fixture::shipped();
+        let data = assets.stats_data();
+        let script = assets.shop_config(r"DealScript\rest\q01rest.txt").unwrap();
+        let mut inn = Inn::parse(&script).unwrap();
+        assert_eq!(inn.price, 50);
+        let mut seed = PersistentState::new("inn-matrix".into());
+        for role in 0..5 {
+            for (stat, value) in [(0, role), (1, 7 + role), (2, 4 + role)] {
+                assert!(seed.stats_mut().set_script_resource(role, stat, value));
+            }
+            assert!(seed.stats_mut().set_poison(role, role as usize, 3 + role as u8));
+        }
+        for mask in 1..32 {
+            for role in 0..5 {
+                seed.party_mut().set_in_team(role, mask & (1 << role) != 0);
+            }
+            for price in [50, 73] {
+                inn.price = price;
+                for funds in [price - 1, price, 500] {
+                    for (story, next) in [
+                        (10600, 10600), (11101, 11200), (120301, 120302), (121200, 121200),
+                    ] {
+                        let mut saved = seed.clone();
+                        saved.add_money(funds);
+                        saved.set_global(i16::MIN, story);
+                        assert_eq!(inn.affordable(&saved), funds >= price);
+                        if inn.affordable(&saved) {
+                            inn.settle(&mut saved, &data);
+                        }
+                        let paid = funds >= price;
+                        assert_eq!(saved.money(), if paid { funds - price } else { funds });
+                        assert_eq!(saved.get_global(i16::MIN), Some(if paid { next } else { story }));
+                        for role in 0..5 {
+                            let old = seed.stats().character(role).unwrap();
+                            let now = saved.stats().character(role).unwrap();
+                            let mut expected = old.current();
+                            if paid && mask & (1 << role) != 0 {
+                                let max = seed.stats().attributes(role, &data).unwrap();
+                                expected.hp = max.hp;
+                                expected.mp = max.mp;
+                            }
+                            assert_eq!(now.current(), expected, "mask={mask} role={role}");
+                            assert_eq!(now.poisons(), old.poisons());
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
