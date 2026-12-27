@@ -283,6 +283,8 @@ impl SceProcHooks for Entrances {
     fn proc_end(&self, _: &str, _: u32, _: &mut GlobalState) {}
 }
 
+#[path = "encamp_tests.rs"]
+mod encamp_tests;
 #[path = "dock_tests.rs"]
 mod dock_tests;
 #[path = "m16_tests.rs"]
