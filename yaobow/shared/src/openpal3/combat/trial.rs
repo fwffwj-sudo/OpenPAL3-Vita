@@ -413,6 +413,8 @@ impl StoryBattleTrial {
                         timing.phase,
                     );
                     self.timing = BattleTiming::default();
+                    #[cfg(vita)]
+                    super::effect_instances::log_heap("enter", 0);
                     self.active = Some(trial);
                 }
                 Err(error)
@@ -436,6 +438,8 @@ impl StoryBattleTrial {
                 self.return_to_title |= self.game_over;
                 self.session = active.host.commands().party_session();
                 self.active = None;
+                #[cfg(vita)]
+                super::effect_instances::log_heap("returned", 0);
                 let return_ms = start.elapsed().as_millis();
                 self.timing.over_50ms += usize::from(return_ms >= 50);
                 log::info!(
@@ -3608,6 +3612,145 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires PAL3_ASSET_PATH; CPU scenes and controlled enemy-first order"]
+    fn shipped_binhua_repeated_fire_returns_to_the_same_scene() {
+        use crate::openpal3::combat::timeline::READY_THRESHOLD;
+        let _ui = TRIAL_UI.lock().unwrap_or_else(|error| error.into_inner());
+        let assets = Rc::new(AssetManager::new(
+            Rc::new(UnusedFactory),
+            Rc::new(packfs::init_virtual_fs(
+                std::env::var("PAL3_ASSET_PATH").unwrap(),
+                None,
+            )),
+        ));
+        crate::openpal3::ui_art::fixture::install(&assets);
+        let data = assets.stats_data();
+        let catalog = assets.combat_effect_catalog();
+        let persistent = Rc::new(RefCell::new(PersistentState::new("OpenPAL3".into())));
+        let mut state = GlobalState::new(assets.clone(), Rc::new(SilentAudio), persistent.clone());
+        let scenes: ComRc<ISceneManager> = ComRc::from_object(DefaultSceneManager::new());
+        let adventure = assets.load_scn("q02", "q02");
+        scenes.push_scene(adventure.clone());
+        adventure.set_active(true);
+        let mut context = imgui::Context::create();
+        context.set_ini_filename(None);
+        context.io_mut().display_size = [800., 600.];
+        context.fonts().build_rgba32_texture();
+        persistent.borrow_mut().party_mut().set_in_team(1, true);
+        for _ in 0..39 {
+            for slot in 0..2 {
+                assert!(persistent.borrow_mut().advance_level(slot, &data));
+            }
+        }
+        let mut driver = StoryBattleTrial::default();
+        let mut warm = None;
+        let art = assets.ui_art().unwrap();
+        for pass in 0..6 {
+            persistent
+                .borrow_mut()
+                .stats_mut()
+                .fill_all_resources(&data);
+            let refs = Rc::strong_count(&catalog);
+            state.request_story_battle([0, 0, 0, 701, 701, 0]).unwrap();
+            let mut queued = false;
+            let mut paid = false;
+            let mut visible = false;
+            let mut mp = 0;
+            let mut attacks = 0;
+            for _ in 0..9000 {
+                let mut enter = false;
+                if let Some(active) = driver.active.as_mut() {
+                    active.host.arena().scene.set_active(true);
+                    let host = &mut active.host;
+                    if host.entry_finished() && !queued {
+                        mp = host.commands().battle().actor(9).unwrap().vitals.current.mp;
+                        let timeline = host
+                            .commands_mut_for_test()
+                            .battle_mut_for_test()
+                            .timeline_mut();
+                        for slot in [0, 1, 8] {
+                            timeline.hold_actor(slot, true);
+                        }
+                        timeline.set_progress(9, READY_THRESHOLD, 0, false);
+                        host.queue_enemy_spell_for_test(
+                            9,
+                            210,
+                            SpellTargets::Group(std::array::from_fn(|slot| slot < 2)),
+                        );
+                        queued = true;
+                    }
+                    visible |= Rc::strong_count(&catalog) > refs;
+                    if queued
+                        && !paid
+                        && host.commands().battle().actor(9).unwrap().vitals.current.mp < mp
+                    {
+                        paid = true;
+                        let timeline = host
+                            .commands_mut_for_test()
+                            .battle_mut_for_test()
+                            .timeline_mut();
+                        for slot in [0, 1, 8] {
+                            timeline.hold_actor(slot, false);
+                        }
+                    }
+                    if active.result.is_some() {
+                        assert_eq!(active.result.as_ref().unwrap().0, BattleOutcome::Victory);
+                        enter = active.result_panel.interactive() && !active.result_panel.confirmed;
+                    } else if paid && !host.has_pending_presentations() {
+                        let source = host.commands().ready_actors().find(|&slot| slot < 2);
+                        if let Some(source) = source
+                            && host.select_source(source)
+                        {
+                            let target = (8..=9)
+                                .find(|&slot| {
+                                    host.commands().battle().actor(slot).is_some_and(|a| {
+                                        a.vitals.enabled && a.vitals.current.hp > 0
+                                    })
+                                })
+                                .unwrap();
+                            assert!(host.select_attack_target(target));
+                            attacks += 1;
+                        }
+                    }
+                }
+                context.io_mut().add_key_event(imgui::Key::Enter, enter);
+                // This headless test has no ImguiUiFrameRenderer to advance deferred frees.
+                art.cache.borrow_mut().advance_frame();
+                driver.update(
+                    &mut state,
+                    &scenes,
+                    context.frame(),
+                    1. / 60.,
+                    TrialInput::default(),
+                );
+                context.render();
+                assert!(driver.blocked.is_none(), "{:?}", driver.blocked);
+                if driver.active.is_none() && !state.story_battle().suspended() {
+                    break;
+                }
+                scenes.scene().unwrap().update(1. / 60.);
+            }
+            // Let the final settlement texture batch age past the three-frame grace period.
+            for _ in 0..4 {
+                art.cache.borrow_mut().advance_frame();
+            }
+            eprintln!(
+                "Binhua pass {pass}: queued={queued} paid={paid} visual={visible} attacks={attacks} catalog_refs={} asset_refs={}",
+                Rc::strong_count(&catalog),
+                Rc::strong_count(&assets)
+            );
+            assert!(queued && paid && visible && attacks > 0);
+            assert!(driver.active.is_none() && !state.story_battle().suspended());
+            assert_eq!(state.story_battle().script_result(), Some(true));
+            assert!(adventure.is_active() && std::ptr::eq(&*scenes.scene().unwrap(), &*adventure));
+            assert_eq!(Rc::strong_count(&catalog), refs);
+            let count = Rc::strong_count(&assets);
+            assert_eq!(*warm.get_or_insert(count), count);
+        }
+        scenes.unload_all_scenes();
+    }
+
+    #[test]
     #[ignore = "requires original assets via PAL3_ASSET_PATH; CPU scenes, not GPU rendering"]
     fn shipped_trial_fights_settles_once_and_restores_the_original_scene() {
         use radiance::input::Key::{GamePadEast, GamePadSouth};
@@ -3820,7 +3963,7 @@ mod tests {
                                 .timeline_mut();
                             timeline.hold_actor(10, true);
                             timeline.set_progress(5, READY_THRESHOLD, 0, false);
-                            active.host.queue_enemy_spell_for_test(5, 207);
+                            active.host.queue_enemy_spell_for_test(5, 207, SpellTargets::Single(0));
                             cast_queued = true;
                         }
                         if cast_queued

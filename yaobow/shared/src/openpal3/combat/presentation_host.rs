@@ -1728,6 +1728,7 @@ mod tests {
                     "double_hit",
                     "death",
                     "death_at_effect",
+                    "disabled_at_effect",
                 ] {
                     let mut host = casting_host(assets.clone(), source);
                     let profile = EnemyAiProfile::from_role(data.combat_role(706).unwrap());
@@ -1742,7 +1743,7 @@ mod tests {
                     let mut poisoned = false;
                     let mut callback_start = None;
                     for _ in 0..1200 {
-                        if variant == "death_at_effect"
+                        if matches!(variant, "death_at_effect" | "disabled_at_effect")
                             && !injected
                             && callback_start.is_some_and(|start| {
                                 let next = (host.elapsed + host.cast_effects.scaled_delta(1. / 60.))
@@ -1772,8 +1773,15 @@ mod tests {
                                     .resolve_physical(0, source)
                                     .unwrap();
                             }
-                            // Keep the stale enabled flag. Group 6 owns
-                            // the reaction and does not run at damage time.
+                            // PC 0x500220 checks +242 before it checks cancellation.
+                            // Compare lethal damage before and after the separate
+                            // disable scan (COMBAT_ENEMY_TERMINAL, interrupt_live).
+                            let caster = host.commands.battle_mut_for_test()
+                                .actor_mut_for_test(source);
+                            assert!(caster.vitals.enabled);
+                            if variant == "disabled_at_effect" {
+                                caster.vitals.enabled = false;
+                            }
                             injected = true;
                         }
                         let step = host.advance(1. / 60.).unwrap_or_else(|error| {
@@ -1847,12 +1855,12 @@ mod tests {
                         host.commands.spell_action(id),
                         Err(CommandError::UnknownAction)
                     );
-                    assert_eq!(
-                        effects,
-                        usize::from(!variant.starts_with("death")),
-                        "{source}/{spell}/{variant}"
-                    );
-                    assert_eq!(poisoned, !variant.starts_with("death"));
+                    if variant.ends_with("_at_effect") {
+                        assert!(injected, "{source}/{spell}/{variant}");
+                    }
+                    let hits = !matches!(variant, "death" | "disabled_at_effect");
+                    assert_eq!(effects, usize::from(hits), "{source}/{spell}/{variant}");
+                    assert_eq!(poisoned, hits);
                     assert!(starts > 0);
                     assert_eq!(
                         host.commands
@@ -2392,7 +2400,12 @@ impl BattlePresentationHost {
     }
 
     #[cfg(test)]
-    pub(super) fn queue_enemy_spell_for_test(&mut self, source: usize, spell: u32) {
+    pub(super) fn queue_enemy_spell_for_test(
+        &mut self,
+        source: usize,
+        spell: u32,
+        targets: super::magic::SpellTargets,
+    ) {
         let (data, _) = self.trial_casting.as_ref().unwrap();
         let role = self
             .commands
@@ -2408,7 +2421,7 @@ impl BattlePresentationHost {
                     source,
                     &profile,
                     spell,
-                    super::magic::SpellTargets::Single(0),
+                    targets,
                     data,
                 )
                 .unwrap(),
