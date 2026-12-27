@@ -211,6 +211,7 @@ fn shipped_floating_chests_use_model_cells_and_survive_retry() {
     let assets = assets();
     let mut save = PersistentState::new("OpenPAL3".into());
     let mut money = 0;
+    let data = assets.stats_data();
     for (map, section, count) in [
         ("M04", "1", 7), ("M04", "2", 6), ("M05", "1", 8),
         ("M05", "2", 9), ("M05", "3", 10),
@@ -232,7 +233,21 @@ fn shipped_floating_chests_use_model_cells_and_survive_retry() {
                 assert_eq!(scene.collect_floating_chests(pos), 0);
                 assert!(!scene.nav().box_at(0, x, z));
                 let reward = (node.ladder_nav_coord1.0, node.ladder_nav_coord2.0);
-                assert_eq!(scene.take_pickup_rewards(), [reward]);
+                let grants = scene.take_pickup_rewards();
+                assert_eq!(grants, [reward]);
+                let (rows, sounds) = crate::openpal3::states::pickup::PickupSource::FloatingChest
+                    .apply(&mut save, &data, grants);
+                let mut expected = Vec::new();
+                if reward.0 > 0 {
+                    let name = &data.item(reward.0 as u32).unwrap().name;
+                    expected.push(format!("获得 {name} ×1"));
+                }
+                if reward.1 > 0 {
+                    expected.push(format!("得到{}文钱", reward.1));
+                }
+                assert!(!expected.is_empty(), "{map}/{section} {reward:?}");
+                assert_eq!(rows, expected);
+                assert_eq!(sounds, rows.len());
                 money += reward.1;
             }
             scene.snapshot_mechanisms(&mut save);
@@ -246,4 +261,5 @@ fn shipped_floating_chests_use_model_cells_and_survive_retry() {
         });
     }
     assert_eq!(money, 820);
+    assert_eq!(save.money(), money);
 }

@@ -1,5 +1,19 @@
 use super::*;
 
+#[test]
+fn rowing_loot_keeps_each_receipt_visible_for_three_seconds() {
+    let mut notices = LootNotices::default();
+    notices.push(vec!["a".into(), "b".into()]);
+    notices.advance(1.);
+    notices.push(vec!["c".into(), "d".into()]);
+    notices.advance(2.);
+    assert_eq!(notices.0, [("c".into(), 1.), ("d".into(), 3.)]);
+    notices.advance(1.);
+    assert_eq!(notices.0, [("d".into(), 2.)]);
+    notices.advance(2.);
+    assert!(notices.0.is_empty());
+}
+
 fn water(depth: u32) -> NavMap {
     NavMap {
         layer_triggers: None,

@@ -5,6 +5,7 @@ pub mod magic;
 pub mod party;
 pub(crate) mod pawnshop;
 pub mod persistent_state;
+pub(crate) mod pickup;
 mod save_file;
 pub(crate) mod scene_roles;
 pub mod stats;

@@ -1,6 +1,6 @@
 //! SCE 127 owns the controls until the last stretch of water. The SCE
 //! callback, not this controller, loads the destination and advances story.
-use super::SceCommandLoadScene;
+use super::{SceCommandLoadScene, SceCommandPlaySound};
 use crate::{
     GameType,
     openpal3::{
@@ -9,6 +9,7 @@ use crate::{
         loaders::nav_loader::{NavMap, NavMapPoint},
         loaders::pol::try_create_entity_from_pol_model,
         scene::{RoleController, ScnScene},
+        states::pickup::PickupSource,
     },
     scripting::sce::{SceCommand, SceState},
 };
@@ -31,6 +32,7 @@ pub struct SceCommandEntryRow {
     section: usize,
     leg: Option<Box<Leg>>,
     score: Score,
+    loot: LootNotices,
 }
 
 impl fmt::Debug for SceCommandEntryRow {
@@ -57,6 +59,7 @@ impl SceCommandEntryRow {
             section: 1,
             leg: None,
             score: Score::new(rand::random()),
+            loot: LootNotices::default(),
         }
     }
 }
@@ -142,14 +145,32 @@ impl SceCommand for SceCommandEntryRow {
         let input = Controls::read(state);
         let component = manager.scn_scene().unwrap();
         let scene = component.inner::<ScnScene>();
+        let before = self.score.chests;
         let outcome = scene.rowing_map().map_or(Outcome::Invalid, |map| {
             leg.advance(map, input, dt, &mut self.score, |p| {
                 scene.collect_floating_chests(p)
             })
         });
+        if self.score.chests != before {
+            // The field HUD is suspended throughout op127. Drain the actual
+            // grants here, before a section change can freeze the director.
+            let rewards = scene.take_pickup_rewards();
+            let data = state.asset_mgr().stats_data();
+            let (rows, sounds) = PickupSource::FloatingChest.apply(
+                &mut state.global_state_mut().persistent_state_mut(),
+                &data,
+                rewards,
+            );
+            log::info!("PAL3 rowing loot {}/{} {rows:?}", self.map, self.section);
+            self.loot.push(rows);
+            for _ in 0..sounds {
+                SceCommandPlaySound::new("wa006".into(), 1).initialize(manager.clone(), state);
+            }
+        }
         leg.place(&manager);
         if outcome == Outcome::Playing {
             leg.draw(ui, river, self.section, count, &self.score);
+            self.loot.draw(ui, dt);
             return false;
         }
 
@@ -179,6 +200,52 @@ impl SceCommand for SceCommandEntryRow {
         }
         self.loader = SceCommandLoadScene::new(self.map.into(), self.section.to_string());
         false
+    }
+}
+
+// Keep the receipt with the voyage, across legs and retries. Only visible
+// lines age, so collecting several rewards together cannot hide one.
+#[derive(Clone, Default)]
+struct LootNotices(Vec<(String, f32)>);
+
+impl LootNotices {
+    const ROWS: usize = 3;
+
+    fn push(&mut self, lines: Vec<String>) {
+        self.0.extend(lines.into_iter().map(|line| (line, 3.)));
+    }
+
+    fn advance(&mut self, dt: f32) {
+        for (_, left) in self.0.iter_mut().take(Self::ROWS) {
+            *left -= dt.max(0.);
+        }
+        self.0.retain(|(_, left)| *left > 0.);
+    }
+
+    fn draw(&mut self, ui: &Ui, dt: f32) {
+        if self.0.is_empty() {
+            return;
+        }
+        let list = ui.get_foreground_draw_list();
+        let line = ui.text_line_height();
+        let mut y = 44. + line;
+        for (text, left) in self.0.iter().take(Self::ROWS) {
+            let alpha = (left * 3.).min(1.);
+            let width = ui.calc_text_size(text)[0];
+            list.add_rect(
+                [14., y],
+                [40. + width, y + line + 14.],
+                [0.025, 0.085, 0.115, 0.9 * alpha],
+            )
+            .filled(true)
+            .build();
+            list.add_rect([14., y], [17., y + line + 14.], [0.34, 0.91, 0.79, alpha])
+                .filled(true)
+                .build();
+            list.add_text([27., y + 7.], [1., 0.86, 0.5, alpha], text);
+            y += line + 18.;
+        }
+        self.advance(dt);
     }
 }
 

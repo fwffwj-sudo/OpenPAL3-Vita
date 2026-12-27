@@ -11,9 +11,8 @@ use crate::{
             trial::{self, StoryBattleTrial},
         },
         directors::SceneManagerExtensions,
-        loaders::stats::StatsData,
         scene::{FieldJump, LadderTestResult, RoleAnimationRepeatMode, RoleController, ScnScene},
-        states::{global_state::GlobalState, persistent_state::PersistentState},
+        states::{global_state::GlobalState, persistent_state::PersistentState, pickup::PickupSource},
     },
     scripting::sce::vm::{SceExecutionOptions, SceVm},
     utils::{get_camera_rotation, get_moving_direction},
@@ -43,41 +42,6 @@ pub struct AdventureDirector {
 #[path = "field_tests.rs"]
 mod field_tests;
 
-fn apply_pickup_rewards(
-    persistent: &mut PersistentState,
-    data: &StatsData,
-    rewards: Vec<(i32, i32)>,
-) -> (Vec<String>, usize) {
-    let mut notices = vec![];
-    let mut gain_sounds = 0;
-    for (item_id, money) in rewards {
-        if item_id != 0 {
-            let granted = persistent.grant_world_item(item_id, data);
-            log::info!("PAL3 world pickup item {item_id}: granted={granted}");
-            if granted {
-                notices.push(format!("得到{}", data.item(item_id as u32).unwrap().name));
-                gain_sounds += 1;
-            }
-        }
-        if money != 0 {
-            let before = persistent.money();
-            persistent.add_money(money);
-            let after = persistent.money();
-            let delta = after - before;
-            log::info!("PAL3 world pickup money: {money}, actual change: {delta}");
-            if after == 0 {
-                notices.push("失去所有钱".into());
-            } else if delta < 0 {
-                notices.push(format!("失去{}文钱", -delta));
-            } else {
-                notices.push(format!("得到{delta}文钱"));
-                gain_sounds += 1;
-            }
-        }
-    }
-    (notices, gain_sounds)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -96,7 +60,7 @@ mod tests {
             state.add_money(-state.money());
             state.add_money(balance);
             let (notices, count) =
-                apply_pickup_rewards(&mut state, &data, vec![(42, amount), (-1, 0), (0, 0)]);
+                PickupSource::Field.apply(&mut state, &data, vec![(42, amount), (-1, 0), (0, 0)]);
             assert_eq!(
                 notices,
                 vec![
@@ -110,7 +74,7 @@ mod tests {
         }
         let mut state = PersistentState::new("OpenPAL3".into());
         assert_eq!(
-            apply_pickup_rewards(&mut state, &data, vec![(-1, 0), (123456, 0)]),
+            PickupSource::Field.apply(&mut state, &data, vec![(-1, 0), (123456, 0)]),
             (vec![], 0)
         );
     }
@@ -980,7 +944,7 @@ impl AdventureDirectorProps {
                 }
                 if let Some(data) = &stats_data {
                     (reward_notices, reward_sound_count) =
-                        apply_pickup_rewards(&mut persistent, data, rewards);
+                        PickupSource::Field.apply(&mut persistent, data, rewards);
                 }
                 for reward in chest_rewards {
                     if reward.experience != 0 {
