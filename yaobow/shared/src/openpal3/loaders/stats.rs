@@ -13,6 +13,7 @@ pub struct StatsData {
     magic: BTreeMap<u32, MagicDefinition>,
     combat_roles: BTreeMap<u32, RoleDefinition>,
     combined_actions: Vec<CombinedActionDefinition>,
+    formulas: BTreeMap<u32, Vec<u32>>,
 }
 
 impl StatsData {
@@ -52,6 +53,7 @@ impl StatsData {
             magic,
             combat_roles,
             combined_actions: read_combined_actions(database)?,
+            formulas: fileformats::pal3::gdb::read_formulas(database)?,
         })
     }
 
@@ -64,6 +66,10 @@ impl StatsData {
             .iter()
             .position(|&threshold| threshold as u32 > experience as u32)
             .unwrap_or(100) as i32
+    }
+
+    pub(crate) fn formula(&self, product: u32) -> Option<&[u32]> {
+        self.formulas.get(&product).map(Vec::as_slice)
     }
 
     pub fn item(&self, id: u32) -> Option<&ItemDefinition> {
@@ -151,6 +157,7 @@ pub(crate) fn test_data() -> StatsData {
         magic: BTreeMap::new(),
         combat_roles: BTreeMap::new(),
         combined_actions: vec![],
+        formulas: BTreeMap::new(),
     }
 }
 

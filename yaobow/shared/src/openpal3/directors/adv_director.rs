@@ -244,6 +244,9 @@ impl AdventureDirector {
         // don't draw curtain when loading a save
         sce_vm.state_mut().set_curtain(0.);
         sce_vm.state_mut().try_call_proc_by_name(&format!("_{scene_name}_{sub_scene_name}"));
+        if native_pal3 {
+            sce_vm.recover_escort_lesson();
+        }
 
         let director = Self {
             props: RefCell::new(AdventureDirectorProps {

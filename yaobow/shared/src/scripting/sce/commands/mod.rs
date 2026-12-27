@@ -7,6 +7,8 @@ mod camera_rotate;
 mod camera_set;
 mod cmp;
 mod combat;
+mod recipe;
+pub use recipe::SceCommandRecipe;
 mod dlg;
 mod dlg_face;
 mod dlg_sel;

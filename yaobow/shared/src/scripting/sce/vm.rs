@@ -45,6 +45,18 @@ impl SceVm {
         self.state.context.waits().any(|cmd| cmd.world_map_open())
     }
 
+    pub(crate) fn recover_escort_lesson(&mut self) {
+        // Before Beta 72, Q03/441 set the completion flag after ignoring
+        // op 111. Replay just the choice, without replaying the story.
+        let state = self.global_state().persistent_state();
+        let pending = state.get_global(-32758) == Some(1)
+            && !state.formulas.contains_key(&6223);
+        drop(state);
+        if pending {
+            self.state.context.task_mut().waits.push(Box::new(SceCommandRecipe::new(6223)));
+        }
+    }
+
     pub(crate) fn open_world_map(&mut self) {
         if !self.is_busy() && self.state.asset_mgr().game() == crate::GameType::PAL3 {
             self.state.context.task_mut().waits.push(Box::new(SceCommandSwitchRs::new(13)));
@@ -903,10 +915,7 @@ impl SceProcContext {
             }
             109 => command!(self, SceCommandMenuEnable::Sword(value: i32)),
             110 => command!(self, SceCommandMenuEnable::Handbook(value: i32)),
-            111 => {
-                // Specify_Compos
-                nop_command!(self, Specify_Compos, i32)
-            }
+            111 => command!(self, SceCommandRecipe, product: i32),
             112 => Some(Box::new(SceCommandUnavailableActivity::Cave)),
             113 => {
                 // Start_HideFight

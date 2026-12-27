@@ -293,6 +293,13 @@ interface IPal3MenuState: IUnknown {
     bool skip_field_battles();
     void set_skip_field_battles(bool skip);
     // Script unlocks for the Sword (5) and JusticeBook (6) toolbar pages.
+    int formula_item(int index);
+    int formula_learner(int product);
+    int formula_practice(int product);
+    int formula_chance(int product);
+    int formula_ingredient(int product, int index);
+    int bag_quantity(int item);
+    int compound_item(int product);
     bool menu_page_enabled(int page);
     // Field teaching result for the inventory confirmation. Zero for non-books.
     int book_skill(int id);

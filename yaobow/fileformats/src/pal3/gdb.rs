@@ -312,8 +312,7 @@ pub struct ItemDefinition {
     pub weapon_condition_flags: [bool; 23],
 }
 
-/// Read common metadata and stat effects from the compiled database's item block.
-pub fn read_items(bytes: &[u8]) -> io::Result<Vec<ItemDefinition>> {
+fn item_records(bytes: &[u8]) -> io::Result<&[u8]> {
     let invalid = || io::Error::new(ErrorKind::InvalidData, "Invalid PAL3 GDB item block");
     if bytes.len() < 0xa0 || !bytes.starts_with(MAGIC) {
         return Err(invalid());
@@ -326,7 +325,32 @@ pub fn read_items(bytes: &[u8]) -> io::Result<Vec<ItemDefinition>> {
     if offset < 0xa0 {
         return Err(invalid());
     }
-    let records = bytes.get(offset..end).ok_or_else(invalid)?;
+    bytes.get(offset..end).ok_or_else(invalid)
+}
+
+/// An ingredient names up to two partners and the result in its last
+/// three words. Mirrored rows describe the same recipe. Preserve repeats.
+pub fn read_formulas(bytes: &[u8]) -> io::Result<std::collections::BTreeMap<u32, Vec<u32>>> {
+    let mut recipes = std::collections::BTreeMap::new();
+    for row in item_records(bytes)?.chunks_exact(ITEM_SIZE) {
+        let word = |i: usize| u32::from_le_bytes(row[i..i + 4].try_into().unwrap());
+        let product = word(796);
+        if product != 0 && word(788) != 0 {
+            let mut ingredients = vec![word(0), word(788)];
+            if word(792) != 0 {
+                ingredients.push(word(792));
+            }
+            ingredients.sort_unstable();
+            recipes.entry(product).or_insert(ingredients);
+        }
+    }
+    Ok(recipes)
+}
+
+/// Read common metadata and stat effects from the compiled database's item block.
+pub fn read_items(bytes: &[u8]) -> io::Result<Vec<ItemDefinition>> {
+    let invalid = || io::Error::new(ErrorKind::InvalidData, "Invalid PAL3 GDB item block");
+    let records = item_records(bytes)?;
     let text = |bytes: &[u8]| {
         let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
         crate::utils::to_gbk_string(&bytes[..end]).map_err(|_| invalid())

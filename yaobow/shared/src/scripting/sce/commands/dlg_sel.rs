@@ -36,6 +36,18 @@ impl SceCommand for SceCommandDlgSel {
         state: &mut SceState,
         _delta_sec: f32,
     ) -> bool {
+        let Some(selection) = self.choose(ui, state) else {
+            return false;
+        };
+        state.context_mut().current_proc_context_mut().set_dlgsel(selection as i32);
+        true
+    }
+}
+
+impl SceCommandDlgSel {
+    // A recipe lesson also uses this picker, but must not overwrite
+    // the script's previous dialogue result or require a caller frame.
+    pub(super) fn choose(&mut self, ui: &Ui, state: &SceState) -> Option<usize> {
         let [window_width, window_height] = ui.io().display_size;
         let input = state.input();
         let pressed = |key| input.get_key_state(key).pressed();
@@ -105,26 +117,16 @@ impl SceCommand for SceCommandDlgSel {
             .or(confirmed)
             // Preserve the agent's existing choice under fast-forward.
             .or_else(|| state.fast_forward().then_some(0));
-        let Some(selection) = selection else {
-            return false;
-        };
-        state
-            .context_mut()
-            .current_proc_context_mut()
-            .set_dlgsel(selection as i32);
+        let selection = selection?;
         #[cfg(target_os = "vita")]
         log::info!(
             "PAL3 selected dialogue option {} of {}",
             selection + 1,
             self.list.len()
         );
-        true
+        Some(selection)
     }
 
-    fn initialize(&mut self, _scene_manager: ComRc<ISceneManager>, _state: &mut SceState) {}
-}
-
-impl SceCommandDlgSel {
     pub fn new(mut list: Vec<String>) -> Self {
         list.reverse();
         Self {

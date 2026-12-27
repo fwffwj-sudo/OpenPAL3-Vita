@@ -758,6 +758,37 @@ impl IPal3MenuStateImpl for Pal3MenuState {
         }
     }
 
+    fn formula_item(&self, index: i32) -> i32 {
+        self.state.borrow().formulas.keys().nth(index as usize).copied().unwrap_or(0) as i32
+    }
+
+    fn formula_learner(&self, product: i32) -> i32 {
+        self.state.borrow().formulas.get(&(product as u32)).map_or(-1, |f| f.learner)
+    }
+
+    fn formula_practice(&self, product: i32) -> i32 {
+        self.state.borrow().formulas.get(&(product as u32)).map_or(0, |f| i32::from(f.practice))
+    }
+
+    fn formula_chance(&self, product: i32) -> i32 {
+        self.state.borrow().formula_chance(product as u32)
+    }
+
+    fn formula_ingredient(&self, product: i32, index: i32) -> i32 {
+        self.data.as_ref().and_then(|data| data.formula(product as u32))
+            .and_then(|parts| parts.get(index as usize)).copied().unwrap_or(0) as i32
+    }
+
+    fn bag_quantity(&self, item: i32) -> i32 {
+        self.state.borrow().inventory().quantity(item as u32)
+    }
+
+    fn compound_item(&self, product: i32) -> i32 {
+        use rand::Rng;
+        let Some(data) = &self.data else { return -1 };
+        self.state.borrow_mut().compound(data, product as u32, rand::thread_rng().gen_range(0..100))
+    }
+
     fn menu_page_enabled(&self, page: i32) -> bool {
         self.available() && match page {
             0..=4 | 7 => true,
