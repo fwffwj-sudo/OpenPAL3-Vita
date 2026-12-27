@@ -1,6 +1,6 @@
 # OpenPAL3 Vita 安装与使用指南
 
-适用 **PS Vita · Beta 68 · 00.68 · PAL3V0002**。本版为公开预发布，尚未验证完整通关。[返回首页](../README.md) · [本版变更与实机复测](VITA_BETA_B0.md#beta-68)
+适用 **PS Vita · Beta 69 · 00.69 · PAL3V0002**。本版为公开预发布，仍需验证掌机从新档到片尾的完整流程。[返回首页](../README.md) · [本版变更与实机复测](VITA_BETA_B0.md#beta-69)
 
 - **第一次安装**　按顺序完成[下载](#下载清单)、[检查环境](#检查掌机环境)、[准备原版数据](#原版资源清单)、[传输和安装](#传输和安装)、[首次启动](#首次启动和操作)。
 - **已有旧 Beta**　先看[升级和存档](#升级和存档)。能正常使用的完整数据可以沿用。
@@ -10,8 +10,8 @@
 
 | 内容 | 何时需要 | 下载或取得方法 |
 | --- | --- | --- |
-| `OpenPAL3-Vita-beta-68.vpk` | 所有人 | [下载 VPK](https://github.com/fwffwj-sudo/OpenPAL3-Vita/releases/download/beta-68/OpenPAL3-Vita-beta-68.vpk)（16,114,231 字节）。也可以在 [Beta 68 发布页](https://github.com/fwffwj-sudo/OpenPAL3-Vita/releases/tag/beta-68)展开 Assets |
-| `SHA256SUMS.txt` | 建议下载，留在电脑 | [VPK 校验文件](https://github.com/fwffwj-sudo/OpenPAL3-Vita/releases/download/beta-68/SHA256SUMS.txt)，只校验这个安装包 |
+| `OpenPAL3-Vita-beta-69.vpk` | 所有人 | [下载 VPK](https://github.com/fwffwj-sudo/OpenPAL3-Vita/releases/download/beta-69/OpenPAL3-Vita-beta-69.vpk)（16,204,790 字节）。也可以在 [Beta 69 发布页](https://github.com/fwffwj-sudo/OpenPAL3-Vita/releases/tag/beta-69)展开 Assets |
+| `SHA256SUMS.txt` | 建议下载，留在电脑 | [VPK 校验文件](https://github.com/fwffwj-sudo/OpenPAL3-Vita/releases/download/beta-69/SHA256SUMS.txt)，只校验这个安装包 |
 | 《仙剑奇侠传三》PC 本传 | 首装或缺文件时 | 从自己的正版安装目录复制。项目使用[方块游戏版](https://store.cubejoy.com/html/en/store/goodsdetail/detail81.html)作对照 |
 | VitaShell | 已安装可跳过 | [作者发布页](https://github.com/TheOfficialFloW/VitaShell/releases/tag/v2.02)中的 `VitaShell.vpk`，用于传输和安装 |
 | `libshacccg.suprx` | 掌机需要，已有可用模块可跳过 | [查看文件（第三方）](https://github.com/AnimMouse/SceShaccCg/blob/f9511fc20ce905704f384b3a99a17c5e97f9a92c/libshacccg.suprx) · [来源、安装与校验](#图形模块的来源与安装) |
@@ -25,15 +25,15 @@
 
 ```powershell
 $expected = ((Get-Content -LiteralPath '.\SHA256SUMS.txt' -TotalCount 1) -split '\s+')[0]
-$actual = (Get-FileHash -LiteralPath '.\OpenPAL3-Vita-beta-68.vpk' -Algorithm SHA256).Hash
+$actual = (Get-FileHash -LiteralPath '.\OpenPAL3-Vita-beta-69.vpk' -Algorithm SHA256).Hash
 $actual
 $actual -eq $expected
 ```
 
-应显示 `True`，且结果与下列 SHA-256 一致，大小写不限。若不一致，请确认两个文件都来自 Beta 68 并重新下载，先不要安装。
+应显示 `True`，且结果与下列 SHA-256 一致，大小写不限。若不一致，请确认两个文件都来自 Beta 69 并重新下载，先不要安装。
 
 ```text
-84a864285216889e84ffc0b52999251b1175e2aae28180f77e405c6fc4e10f6a
+7a871bde7d3bb7a0bdc9f61392ad4cf465329200c55264ed477cace4c7ddf8ad
 ```
 
 ## 检查掌机环境
@@ -129,7 +129,7 @@ $actual -eq $expected
 ```text
 ux0:/
 ├── vpk/
-│   └── OpenPAL3-Vita-beta-68.vpk
+│   └── OpenPAL3-Vita-beta-69.vpk
 └── data/
     └── PAL3/
         ├── basedata/
@@ -150,7 +150,7 @@ ux0:/
 ```
 
 1. 确认 `ux0:/data/PAL3/basedata/basedata.cpk` 这一完整路径存在。若是 `PAL3/PAL3/basedata` 或 `PAL3/1000039/basedata`，请把五个目录移到正确层级。原版数据不要放进 `ux0:/app/PAL3V0002/`。
-2. 打开 `ux0:/vpk/OpenPAL3-Vita-beta-68.vpk`，使用 VitaShell 屏幕提示的确认键，核对文件后确认安装，等待完成。不要解压 VPK。
+2. 打开 `ux0:/vpk/OpenPAL3-Vita-beta-69.vpk`，使用 VitaShell 屏幕提示的确认键，核对文件后确认安装，等待完成。不要解压 VPK。
 3. 回到 LiveArea，打开 **OpenPAL3 Vita Beta**。保留 `ux0:/data/PAL3/`。安装成功并验证启动后，可删除 `ux0:/vpk/` 中这份安装包以释放空间。
 
 ## 首次启动和操作
@@ -164,7 +164,7 @@ ux0:/
 | 操作 | 按键 |
 | --- | --- |
 | 探索 | 左摇杆移动，右摇杆转镜头，○ 调查或推进对话，△ 跳跃。靠近梯口按一次 ○，动作结束后走开。迷宫有指南针时按 L 开关地图 |
-| 菜单 | START 开关菜单，L/R 换页，方向键选择，○ 确认，× 后退。客栈选住宿后核对费用，再按 ○ 才付款 |
+| 菜单 | START 开关菜单，L/R 换页，系统页按 □ 切换免遇敌，方向键选择，○ 确认，× 后退。客栈选住宿后核对费用，再按 ○ 确认，淡出后结算 |
 | 触屏和光标 | 前触屏点地面、人物或物品。SELECT 切换光标，右摇杆移动，方向键微调，○ 点击或按住拖动，L/R 滚动。× 可停止点选移动 |
 | 战斗 | 方向键选命令，○ 进入，再选目标并确认。× 退回，□ 快捷攻击，△ 防御，R 重复，L 取消自动，结算按 ○ 继续 |
 
@@ -172,8 +172,10 @@ ux0:/
 
 ### 剧情战与版本区别
 
-- **开发分支**　[`reverse/main`](https://github.com/fwffwj-sudo/OpenPAL3-Vita/tree/reverse/main) 从 [`16cb0d20`](https://github.com/fwffwj-sudo/OpenPAL3-Vita/commit/16cb0d20) 起移除测试开关。新档、读档都由剧情直接触发战斗，结算后根据实际结果继续，不需要操作系统页。[剧情战与机关回归](https://github.com/fwffwj-sudo/OpenPAL3-Vita/blob/reverse/main/docs/VITA_BETA_B0.md#beta-68-后续剧情战与机关排查)。
-- **已发布的 Beta 68 VPK**　该安装包仍有旧开关。使用该版本时，请在触发前另存一槽，按 START，用 L/R 切到系统页，启用「剧情战斗测试」，读档后再核对。普通遇敌不受此项影响。
+- **Beta 69**　新档和读档都自动触发剧情战，按战果继续。要测试剧情，按 **START → L/R 到「系统」→ □**，或直接点页底「免遇敌」。显示「开」时地图怪物仍可见、可巡逻，停止追击，接触不进战。再按一次恢复。机关、潜入、剧情战和首领战仍按原条件执行。
+- **保存设置**　新游戏和没有此字段的旧档默认关闭。切换后即刻生效，下一次保存时写入该槽。未保存就读档时以读入的槽为准。探索时 □ 仍用于存档点，战斗时 □ 仍为快捷攻击。
+- **跑图提示**　夜间竹林结束后，景天、雪见到渝州逍遥客栈找掌柜，确认住宿，扣 50 文。等天亮离店再去九龙坡。免遇敌不补经验、等级或金钱，剧情战吃力时可关闭后练级。
+- **仅旧版 Beta 68**　该安装包仍有旧开关。使用该版本时，请在触发前另存一槽，按 START，用 L/R 切到系统页，启用「剧情战斗测试」，读档后再核对。普通遇敌不受此项影响。
 - **旧存档**　若旧版已经跳过某场剧情战，请从触发前的存档复测。更新代码不会重放已经执行过的剧情。
 
 ## 升级和存档
@@ -185,9 +187,9 @@ ux0:/
 | 两版共用的正版数据 | `ux0:/data/PAL3/` |
 | Beta 本次运行日志 | `ux0:/data/pal3-vita-beta.log`，重启前导出 |
 
-- **从旧 Beta 升级**　关游戏，把整个 Beta 存档目录复制到电脑，按旧版本分开留存。Beta 68 仍用 `PAL3V0002`，可直接覆盖安装。无需卸载、逐版升级或重传完整数据。先用旧档核对地图、金钱和物品，另存空槽并重读，保留原备份。
+- **从旧 Beta 升级**　关游戏，把整个 Beta 存档目录复制到电脑，按旧版本分开留存。Beta 69 仍用 `PAL3V0002`，可直接覆盖安装。无需卸载、逐版升级或重传完整数据。先用旧档核对地图、金钱和物品，另存空槽并重读，保留原备份。
 - **从 Alpha 迁移**　Alpha 的 `PAL3V0001` 可以共存。首次运行 Beta 后关游戏，必要时建好 Beta 的 `Save` 目录。将 Alpha 的一个 `数字.json` 复制到 Beta 的 `Save` 下同名空槽，避免覆盖已有存档。不要移动原件。打开 Beta 读档核对，再另存新槽。
-- **需要回退**　先导出新进度，保留独立副本。[Beta 64](https://github.com/fwffwj-sudo/OpenPAL3-Vita/releases/tag/beta-64) 与 Beta 68 使用相同标题 ID，不能作为两个 Beta 并存。回退请使用旧版对应的存档备份，新档向下兼容性未验证。
+- **需要回退**　先导出新进度，保留独立副本。[Beta 68](https://github.com/fwffwj-sudo/OpenPAL3-Vita/releases/tag/beta-68) 与 Beta 69 使用相同标题 ID，不能作为两个 Beta 并存。回退请使用旧版对应的存档备份，新档向下兼容性未验证。
 
 ## 核对游戏文件
 
@@ -229,21 +231,22 @@ Write-Output "与方块版样本一致 $ok / 355"
 
 | 现象 | 优先检查 |
 | --- | --- |
-| 下载后只有源码，找不到安装包 | 展开 [Beta 68 的 Assets](https://github.com/fwffwj-sudo/OpenPAL3-Vita/releases/tag/beta-68)，选后缀为 `.vpk` 的文件 |
+| 下载后只有源码，找不到安装包 | 展开 [Beta 69 的 Assets](https://github.com/fwffwj-sudo/OpenPAL3-Vita/releases/tag/beta-69)，选后缀为 `.vpk` 的文件 |
 | VitaShell 安装失败 | 检查 `ux0:` 空间、VPK 大小和 SHA-256，确认传输结束、文件未被浏览器改为 ZIP |
 | 打开后黑屏或退回桌面 | 先保存日志，核对 [`ur0:` 图形模块](#图形模块的来源与安装)和 `ux0:` 目录，查看最后一条加载记录。首次加载需等待，跳过 LOGO 属正常行为 |
 | 标题可见，开场或换图失败 | 核对 `basedata/basedata.cpk`、`scene/Q01.cpk` 及整套场景包。检查是否多套了一层文件夹、混用外传或改版数据 |
 | 没有音乐、音效或影片 | 检查系统页音量和掌机音量，再分别检查 `music/music.cpk`、`snd/*.wav`、`movie` 下两个 CPK。挂载数量不包含 WAV |
 | 快捷键没反应或点选位置不对 | 先松开 ○ 和触屏，再按 SELECT 退出光标。VitaShell 和游戏内的确认键可能不同 |
 | 看不到旧档或误启动 Alpha | 检查图标和日志构建号，确认存档在 Beta 的 `Save` 下，未多套 `Save/Save`。不要改名导入 PC 存档 |
-| 遇敌前有加载画面，或者剧情战没出现 | Beta 68 会分批准备战斗资源。剧情战请先[核对版本](#剧情战与版本区别)，开发分支直接按剧情触发。仍有异常时保留触发前存档和日志 |
+| 碰到野怪没有战斗 | 看「系统」页的「免遇敌」是否为开。关掉后退出菜单，在探索状态重试。读档会恢复该槽的设置 |
+| 剧情战没出现或过夜后没天亮 | 先[核对版本与触发顺序](#剧情战与版本区别)，再保留触发前的存档和日志。Beta 69 准备战斗时会短暂保留地图画面 |
 
 ### 日志与反馈
 
 退出后、再次启动前，把 `ux0:/data/pal3-vita-beta.log` 复制到电脑。可搜索下面两段文字，时间戳可能不同。
 
 ```text
-OpenPAL3 Vita beta build 68
+OpenPAL3 Vita beta build 69
 vita: mounted 45 archives from ux0:/data/PAL3
 ```
 
