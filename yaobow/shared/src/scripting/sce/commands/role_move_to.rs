@@ -36,11 +36,10 @@ impl SceCommand for SceCommandRoleMoveTo {
     ) -> bool {
         const SPEED: f32 = 175.;
 
-        let role = scene_manager
-            .get_resolved_role(state, self.role_id)
-            .unwrap();
-
-        let role_controller = RoleController::get_role_controller(role).unwrap();
+        let Some(role) = scene_manager.get_resolved_role(state, self.role_id) else {
+            return true;
+        };
+        let role_controller = RoleController::get_role_controller(role.clone()).unwrap();
         let to = {
             let nav_layer = role_controller.inner::<RoleController>().nav_layer();
             let scn = scene_manager.scn_scene().unwrap();
@@ -52,13 +51,10 @@ impl SceCommand for SceCommandRoleMoveTo {
             }
         };
 
-        let role = scene_manager
-            .get_resolved_role(state, self.role_id)
-            .unwrap();
         let position = role.transform().borrow().position();
         let step = SPEED * delta_sec;
         let remain = Vec3::sub(&to, &position);
-        let completed = state.fast_forward() || remain.norm() < step;
+        let completed = state.fast_forward() || remain.norm() <= step;
         let new_position = if completed {
             to
         } else {
@@ -68,10 +64,12 @@ impl SceCommand for SceCommandRoleMoveTo {
             )
         };
 
-        role.transform()
-            .borrow_mut()
-            .look_at(&Vec3::new(to.x, position.y, to.z))
-            .set_position(&new_position);
+        {
+            let transform = role.transform();
+            let mut pose = transform.borrow_mut();
+            super::Direction::face_target(&mut pose, to, false);
+            pose.set_position(&new_position);
+        }
 
         if completed {
             role_controller.inner::<RoleController>().idle();

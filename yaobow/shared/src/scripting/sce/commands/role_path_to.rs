@@ -59,7 +59,7 @@ impl SceCommand for SceCommandRolePathTo {
         }
         let step = speed * delta_sec;
         let remain = Vec3::sub(&to, &position);
-        let completed = state.fast_forward() || remain.norm() < step;
+        let completed = state.fast_forward() || remain.norm() <= step;
         let new_position = if completed {
             to
         } else {
@@ -78,15 +78,12 @@ impl SceCommand for SceCommandRolePathTo {
             return true;
         }
 
-        let mut look_at = Vec3::new(to.x, position.y, to.z);
-        if self.run == 2 {
-            look_at = Vec3::add(&position, &Vec3::sub(&position, &to));
+        {
+            let transform = role.transform();
+            let mut pose = transform.borrow_mut();
+            super::Direction::face_target(&mut pose, to, self.run == 2);
+            pose.set_position(&new_position);
         }
-
-        role.transform()
-            .borrow_mut()
-            .look_at(&look_at)
-            .set_position(&new_position);
 
         if completed {
             role_controller.inner::<RoleController>().idle();

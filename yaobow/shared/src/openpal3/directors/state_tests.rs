@@ -1367,6 +1367,93 @@ fn shipped_load_scene_commits_the_destination_layer_before_the_first_field_tick(
 
 #[test]
 #[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_scripted_facing_survives_overlaps_backward_steps_and_handoffs() {
+    use crate::scripting::sce::commands::{
+        SceCommandRoleCtrl, SceCommandRoleFaceRole, SceCommandRoleMoveBack, SceCommandRoleMoveTo,
+        SceCommandRolePathOut, SceCommandRolePathTo, SceCommandRoleSetFace, SceCommandRoleSetPos,
+        SceCommandRoleTurnFace,
+    };
+
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let mut seed = PersistentState::new(slot.app().into());
+        seed.set_scene_name("M01".into(), "3".into());
+        seed.try_save(1).unwrap();
+        let load =
+            || Route::load_with_audio(slot.app(), assets, ui, "wg005", Default::default(), NoHooks);
+        let route = load();
+        let actor = |id| {
+            route.manager.get_resolved_role(route.director.sce_vm().state(), id).unwrap()
+        };
+        let run = |cmd: &mut dyn SceCommand, dt: f32| {
+            cmd.initialize(route.manager.clone(), route.director.sce_vm_mut().state_mut());
+            let cmd = RefCell::new(cmd);
+            ui.update(1. / 30., |frame| {
+                assert!(cmd.borrow_mut().update(
+                    route.manager.clone(),
+                    frame,
+                    route.director.sce_vm_mut().state_mut(),
+                    dt,
+                ));
+            });
+        };
+        let check = |id, x: f32, z: f32| {
+            let pose = *actor(id).transform().borrow().matrix();
+            assert!((-pose[0][2] - x).abs() < 0.00001);
+            assert!((-pose[2][2] - z).abs() < 0.00001);
+            assert!((pose[1][1] - 1.).abs() < 0.00001);
+        };
+        run(&mut SceCommandRoleSetPos::new(-1, 39, 94), 0.);
+        run(&mut SceCommandRoleMoveTo::new(-1, 40, 95, 0), 1.);
+        run(&mut SceCommandRoleSetFace::new(-1, 2), 0.);
+        let at = actor(0).transform().borrow().position();
+        let offset = |id, x, y, z| {
+            let position = Vec3::add(&at, &Vec3::new(x, y, z));
+            actor(id).transform().borrow_mut().set_position(&position);
+        };
+
+        // An exact alias, a stacked speaker on another floor and repeated
+        // destinations have no new yaw. The following turn must still work.
+        run(&mut SceCommandRoleFaceRole::new(-1, 0), 0.);
+        check(0, 1., 0.);
+        offset(1, 0., 40., 0.);
+        run(&mut SceCommandRoleFaceRole::new(0, 1), 0.);
+        check(-1, 1., 0.);
+        run(&mut SceCommandRoleMoveTo::new(0, 40, 95, 0), 0.);
+        run(&mut SceCommandRolePathTo::new(-1, 40, 95, 1), 0.);
+        run(&mut SceCommandRoleTurnFace::new(0, 90), 0.);
+        check(-1, 0., -1.);
+
+        offset(11, -30., 100., 40.);
+        run(&mut SceCommandRoleFaceRole::new(-1, 11), 0.);
+        run(&mut SceCommandRoleFaceRole::new(11, -1), 0.);
+        // Q05/1006 +4235 and +4459 contain 210(11, -180).
+        run(&mut SceCommandRoleSetFace::new(11, -180), 0.);
+        check(0, -0.6, 0.8);
+        check(11, 0.6, -0.8);
+        run(&mut SceCommandRoleSetPos::new(11, 39, 95), 0.);
+        run(&mut SceCommandRolePathOut::new(11, 39, 95, 0), 0.);
+        check(11, 0.6, -0.8);
+
+        // Walk backwards down a slope, step back along local +Z and
+        // transfer control without introducing pitch into the new leader.
+        offset(0, -12., 16., 0.);
+        run(&mut SceCommandRolePathTo::new(-1, 40, 95, 2), 0.25);
+        check(-1, -1., 0.);
+        run(&mut SceCommandRoleMoveBack::new(-1, 8.), 0.);
+        let moved = actor(0).transform().borrow().position();
+        assert_eq!([moved.x, moved.y, moved.z], [at.x + 8., at.y, at.z]);
+        run(&mut SceCommandRoleCtrl::new(1), 0.);
+        run(&mut SceCommandRoleFaceRole::new(1, -1), 0.);
+        check(-1, -1., 0.);
+        check_layer(&route, slot.app(), 0);
+        drop(route);
+        check_heading(&load(), [-1., 0.]);
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
 fn shipped_scripted_walk_and_run_publish_only_the_players_destination() {
     use crate::scripting::sce::commands::{
         SceCommandRoleMoveTo, SceCommandRolePathTo, SceCommandRoleSetPos,

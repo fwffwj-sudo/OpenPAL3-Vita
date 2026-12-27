@@ -153,10 +153,29 @@ pub use stop_music::SceCommandStopMusic;
 pub use team::SceCommandTeam;
 pub use testgoto::SceCommandTestGoto;
 
-use radiance::math::Vec3;
+use radiance::math::{Transform, Vec3};
 
 struct Direction;
 impl Direction {
+    fn face_target(pose: &mut Transform, target: Vec3, backwards: bool) {
+        let at = pose.position();
+        // TeamOpen may stack actors. A repeated waypoint or a different
+        // floor at the same XZ also gives no yaw. Looking at our own
+        // position would zero all three basis vectors, including up.
+        let mut aim = Vec3::new(target.x, at.y, target.z);
+        if backwards {
+            aim.x = at.x + (at.x - target.x);
+            aim.z = at.z + (at.z - target.z);
+        }
+        // PAL3 0x416550 compares the horizontal length against 0x56a9d4.
+        // Reuse that tolerance at the end of scripted movement as well.
+        const MIN_DISTANCE: f32 = 0.005;
+        let (dx, dz) = (aim.x - at.x, aim.z - at.z);
+        if dx * dx + dz * dz >= MIN_DISTANCE * MIN_DISTANCE {
+            pose.look_at(&aim);
+        }
+    }
+
     const NORTH: Vec3 = Vec3 {
         x: 0.,
         y: 0.,
@@ -198,5 +217,20 @@ impl Direction {
         z: -1.,
     };
 }
+#[test]
+fn role_yaw_uses_the_pc_horizontal_distance_threshold() {
+    let mut pose = Transform::new();
+    for dx in [0., 0.00499, -0.00499] {
+        Direction::face_target(&mut pose, Vec3::new(dx, 50., 0.), false);
+        assert_eq!(pose.matrix()[2][2], 1.);
+    }
+    Direction::face_target(&mut pose, Vec3::new(0.005, -50., 0.), false);
+    assert_eq!(pose.matrix()[0][2], -1.);
+    assert_eq!(pose.matrix()[1][1], 1.);
+    Direction::face_target(&mut pose, Vec3::new(12., -16., 0.), true);
+    assert_eq!(pose.matrix()[0][2], 1.);
+    assert_eq!(pose.matrix()[1][1], 1.);
+}
+
 mod appraisal;
 pub use appraisal::SceCommandAppraisal;
