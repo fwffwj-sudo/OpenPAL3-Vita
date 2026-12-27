@@ -344,6 +344,74 @@ impl DeferredGroundPol {
     }
 }
 
+// One static backdrop per field visit. The renderer owns immutable mesh data.
+// Actors, scene transforms, camera, effects and command state are never reused.
+#[derive(Default)]
+pub(crate) struct BattleGround {
+    cached: Option<(String, Rc<radiance::rendering::RenderingComponent>)>,
+}
+
+impl BattleGround {
+    pub(crate) fn load(
+        &mut self,
+        factory: &dyn ComponentFactory,
+        vfs: &MiniFs,
+        path: &str,
+    ) -> anyhow::Result<ComRc<IEntity>> {
+        use radiance::comdef::IEntityExt;
+        let entity = CoreEntity::create("battle-ground".into(), true);
+        if let Some((key, rendering)) = &self.cached
+            && key == path
+        {
+            entity.set_rendering_component(Some(rendering.clone()));
+            log::info!("PAL3 battle ground reused {path}");
+            return Ok(entity);
+        }
+        self.cached = None;
+        let start = std::time::Instant::now();
+        let (geometry, _) = load_pol_model(vfs, path)?;
+        let mut objects = Vec::with_capacity(geometry.len());
+        let mut bytes = 0usize;
+        let mut textures = std::collections::HashSet::new();
+        for mesh in geometry {
+            if mesh.indices.is_empty() {
+                continue;
+            }
+            for texture in mesh.material.textures() {
+                if textures.insert(texture.cache_key().to_owned()) {
+                    bytes += texture.with_image(|img| {
+                        img.map_or(0, |i| {
+                            i.width().max(8) as usize * i.height().max(8) as usize * 4
+                        })
+                    });
+                }
+            }
+            bytes += 2 * (mesh.vertices.data().len() + mesh.indices.len() * 4);
+            // Move the buffers rather than keeping a second CPU copy alive
+            // on a static mesh component for the duration of combat.
+            objects.push(factory.create_render_object(
+                mesh.vertices,
+                mesh.indices,
+                &mesh.material,
+                false,
+            ));
+        }
+        let rendering = Rc::new(factory.create_rendering_component(objects));
+        // Binhua's z20 uses about 10.4 MiB by the field renderer's estimate.
+        // Keep only this visit's latest backdrop and evict it before the next load.
+        if bytes <= 12 * 1024 * 1024 {
+            self.cached = Some((path.to_owned(), rendering.clone()));
+        }
+        log::info!(
+            "PAL3 battle ground {path} ms={} estimated_bytes={bytes} cached={}",
+            start.elapsed().as_millis(),
+            self.cached.is_some()
+        );
+        entity.set_rendering_component(Some(rendering));
+        Ok(entity)
+    }
+}
+
 pub(crate) fn load_battle_weapon(
     vfs: &MiniFs,
     model: &str,

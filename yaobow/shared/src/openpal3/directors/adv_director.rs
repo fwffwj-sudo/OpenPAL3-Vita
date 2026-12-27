@@ -452,6 +452,7 @@ impl IDirectorImpl for AdventureDirector {
         let state = props.sce_vm.global_state_mut();
         state.stop_combat_travel_sounds();
         state.end_battle_bgm(false);
+        state.asset_mgr().battle_ground.take();
     }
 }
 

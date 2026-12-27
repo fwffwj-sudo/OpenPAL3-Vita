@@ -11,7 +11,6 @@ use radiance::{
 
 use crate::openpal3::{
     asset_manager::AssetManager,
-    loaders::pol::try_create_entity_from_pol_model,
     scene::{RoleAnimationRepeatMode, RoleController},
 };
 
@@ -253,14 +252,11 @@ impl BattleArena {
         let party_positions = config.party_positions(selection.element);
         let rest_positions = config.placed_positions(formation, &party_positions)?;
         let path = format!("/basedata/basedata/cbScene/{0}/{0}.pol", selection.name,);
-        let ground = try_create_entity_from_pol_model(
-            &assets.component_factory(),
-            assets.vfs(),
-            &path,
-            "battle-ground".into(),
-            true,
-        )
-        .with_context(|| format!("Loading battle arena {}", selection.name))?;
+        let ground = assets
+            .battle_ground
+            .borrow_mut()
+            .load(&*assets.component_factory(), assets.vfs(), &path)
+            .with_context(|| format!("Loading battle arena {}", selection.name))?;
         // The POL loader keeps raw vertices. Match the reflected X/Z of
         // combat camera and RolePos table on the verified deck and clearing.
         if selection.name.eq_ignore_ascii_case("z05") || selection.name.eq_ignore_ascii_case("z08") {

@@ -59,6 +59,7 @@ pub struct AssetManager {
     combat_cameras: OnceCell<[Option<fileformats::pal3::camera::CameraTrack>; 3]>,
     actor_clips: std::cell::RefCell<std::collections::HashMap<PathBuf, std::rc::Weak<MorphClip>>>,
     combat_labels: OnceCell<(GainLabels, RewardLabels)>,
+    pub(super) battle_ground: std::cell::RefCell<super::loaders::pol::BattleGround>,
     #[cfg(target_os = "vita")]
     ground_cache: std::cell::RefCell<Option<CachedGround>>,
 }
@@ -102,6 +103,7 @@ impl AssetManager {
             combat_effect_catalog: OnceCell::new(),
             combat_cameras: OnceCell::new(),
             combat_labels: OnceCell::new(),
+            battle_ground: Default::default(),
             actor_clips: Default::default(),
             #[cfg(target_os = "vita")]
             ground_cache: std::cell::RefCell::new(None),
@@ -279,6 +281,7 @@ impl AssetManager {
     ) -> anyhow::Result<ComRc<IScene>> {
         use anyhow::Context;
         let scn_name = self.resolve_scene_block(cpk_name, scn_name);
+        self.battle_ground.take();
         let scene_path = self.scn_path(cpk_name, scn_name);
         let scn_file = try_scn_load_from_file(&self.vfs, &scene_path, self.game)
             .with_context(|| format!("opening {}", scene_path.display()))?;
