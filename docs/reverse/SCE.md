@@ -260,3 +260,22 @@ python -B "$q/verify.py"
 ```
 
 集成一起带入首轮调度及本轮的 22、62、221、角色时钟、表情投影和开场测试。`openpal3/scene/role_controller.rs` 在脚本动作和普通播放间切换时钟，须联测战斗、场景卸载和其他模型。脚本扫描 22 有 3,980 处，62 有 10,120 处，221 有 1,705 处，未逐条验证。下轮从 +839 的路径、+895 的首次分歧和 +943 的 4 号表情接入，与地形核对格心和逆换算，再核对场景视角。未验证连续主线、完整画面及音频、PAL3A 实机或 Vita，本轮未构建 Vita。
+
+## 剧情人物朝向核对
+
+2026-12-27 · PAL-06 · `fix/pal3-field-facing` · PAL3 1.04 · 桌面及原版离线核对
+
+- `189b5c14` 处理八方向越界。原版 23（`0x436190`）与 210（`0x436130`）只接受 0–7。Q05/1006 的 +4235、+4459 均让 11 号人物执行 210(11, −180)，应保留原向。24 在 `0x4362b1` 把有符号角度加到当前朝向。
+- `1153f6f6` 处理同位与倒退。209 在 `0x416550` 比较水平距离，小于 0.005 时保留原方向，正好 0.005 时转向。花楹当目标使用角色 +0xa0 的位置，移植版由 HyFly 写入同一实体。将相同保护用于 20、201、214 的移动终点，避免朝向基向量归零。M09/1001 的 +290 和 +944 两次令 12 号走到 (52,17)。M10/1004 的 +1000 先将领队放在 (62,49)，1005 的 +86 再走向同一格。Q07/1001 的 +126 展开队伍，+584 和 +688 要求两名尚未单独走位的队友互相转身。
+- 当前加载的 41 个场景脚本及 init 共 78,631 条指令。按 20、23、24、201、208、209、210、214 顺序有 1,134、2,030、129、130、19、2,645、965、48 个调用点。每一条在五位领队下分别输入原版处理函数，共 35,500 次。角色使用合成坐标，命令独立设置初始朝向。直接转向及后退的方向分量最大误差小于 0.000001，209 的同位数依领队顺序为 0、246、190、128、78。另测四个距离边界和 200 组“−17°、204 交接、+90°、保存、读回”。[交接与角色存档](STATE.md)另有 5×5 人物与两层的记录。
+- 20、201、214 只核对送给原版路径函数的角色、目标格和动作号。208 核对方向与后退终点。移植版 214 仍将 17 条步行动作按跑步处理，208 仍立即后退，211/212 的队伍展开和收拢尚未实现。这些差异要另测站位与时序。本轮未覆盖每条分支的完整动画、镜头遮挡、战斗、巡逻、PAL3A 或 Vita 真机。
+
+复跑需要桌面测试环境和私有 [PC 观察记录](../PAL3_PC_LOOP.md)。`PAL3_ASSET_PATH` 与 `P3ROOT` 指向本地 1.04 安装，`P3OUT` 指向含 `analysis/loop_cpu.py` 的观察工程，`P3RAW` 指向含 `title01/exports.json` 的缓存。使用集成树的 `shipped_story_heading_operands` 导出参数，工具核对原版处理程序与计算值。额外运行两项场景测试以核对移植版实体和读档。
+
+```powershell
+$env:PAL3_SCE_FACING_TSV = Join-Path $PWD 'target/facing.tsv'
+cargo test --locked --offline -p shared --lib shipped_story_heading_operands -- --ignored
+python -B tools/pal3_sce_facing_check.py
+cargo test --locked --offline -p shared --lib shipped_script_turn_adds_degrees_to_each_absolute_direction -- --ignored
+cargo test --locked --offline -p shared --lib shipped_scripted_facing_survives_overlaps_backward_steps_and_handoffs -- --ignored
+```
