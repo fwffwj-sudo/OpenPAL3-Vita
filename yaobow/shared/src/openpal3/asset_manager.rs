@@ -72,6 +72,39 @@ struct CachedGround {
     ground: PreparedGround,
 }
 
+// A room can temporarily replace the street without discarding the one
+// prepared parent map. Only known small interiors may cross a CPK boundary.
+#[cfg(any(test, target_os = "vita"))]
+fn retain_parent_ground(parent_cpk: &str, parent: &str, cpk: &str, base: &str) -> bool {
+    let base = base.to_ascii_lowercase();
+    if parent_cpk == "q03" && parent == "q03" {
+        // Zhenjiang has unprefixed interiors, and the departure cabin is
+        // in the ship archive. The town is reloaded for the exterior shot.
+        if cpk.eq_ignore_ascii_case("q17") && base == "n03" {
+            return true;
+        }
+        if cpk.eq_ignore_ascii_case("q03") && matches!(base.as_str(), "n03" | "n12") {
+            return true;
+        }
+    }
+    parent_cpk.eq_ignore_ascii_case(cpk)
+        && base.strip_prefix(parent).is_some_and(|room| {
+            room.starts_with('n') && room.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
+        })
+}
+
+#[test]
+fn ground_cache_keeps_only_the_parent_during_short_room_visits() {
+    for (cpk, room) in [("Q03", "n12"), ("Q03", "N03"), ("q17", "N03")] {
+        assert!(retain_parent_ground("q03", "q03", cpk, room));
+    }
+    for (cpk, room) in [("M05", "1"), ("Q17", "q17"), ("Q03", "Q03"), ("Q17", "N04")] {
+        assert!(!retain_parent_ground("q03", "q03", cpk, room));
+    }
+    assert!(retain_parent_ground("q01", "b", "Q01", "bn06"));
+    assert!(!retain_parent_ground("q01", "b", "Q17", "N03"));
+}
+
 impl AssetManager {
     pub fn new(factory: Rc<dyn ComponentFactory>, vfs: Rc<MiniFs>) -> Self {
         Self::new_for_game(factory, vfs, GameType::PAL3)
@@ -598,17 +631,15 @@ impl AssetManager {
     pub(crate) fn cached_ground(&self, cpk: &str, base: &str, is_night: bool) -> Option<PreparedGround> {
         let mut cache = self.ground_cache.borrow_mut();
         let cached = cache.as_ref()?;
-        if cached.cpk.eq_ignore_ascii_case(cpk) {
-            if cached.base.eq_ignore_ascii_case(base) && cached.is_night == is_night {
-                log::info!("vita: reusing prepared ground {cpk}/{base}");
-                return Some(cached.ground.clone());
-            }
-            // A room such as bn06 can return to its parent area b.
-            if base.to_ascii_lowercase().strip_prefix(&cached.base)
-                .is_some_and(|room| room.starts_with('n') && room.as_bytes().get(1).is_some_and(u8::is_ascii_digit))
-            {
-                return None;
-            }
+        if cached.cpk.eq_ignore_ascii_case(cpk)
+            && cached.base.eq_ignore_ascii_case(base) && cached.is_night == is_night
+        {
+            log::info!("vita: reusing prepared ground {cpk}/{base}");
+            return Some(cached.ground.clone());
+        }
+        if retain_parent_ground(&cached.cpk, &cached.base, cpk, base) {
+            log::info!("vita: retaining {}/{} ground during {cpk}/{base}", cached.cpk, cached.base);
+            return None;
         }
         cache.take();
         None
