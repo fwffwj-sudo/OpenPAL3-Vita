@@ -67,6 +67,7 @@ pub use pawnshop_ui::SceCommandOpenPawnshop;
 mod shop;
 mod start_hidefight;
 mod stop_music;
+mod team;
 mod testgoto;
 
 pub use _let::SceCommandLet;
@@ -145,6 +146,7 @@ pub use show_chat_rest::SceCommandShowChatRest;
 pub use shop::SceCommandOpenShop;
 pub use start_hidefight::{SceCommandGiveCloth, SceCommandStartHideFight};
 pub use stop_music::SceCommandStopMusic;
+pub use team::SceCommandTeam;
 pub use testgoto::SceCommandTestGoto;
 
 use radiance::math::Vec3;

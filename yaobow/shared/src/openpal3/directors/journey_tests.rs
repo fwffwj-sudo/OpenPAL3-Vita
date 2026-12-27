@@ -1531,3 +1531,76 @@ fn shipped_well_opposite_switch_opens_the_wall_and_both_shafts_work() {
         }
     });
 }
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
+fn shipped_dadukou_rest_stages_xuejian_and_returns_control() {
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let dir = slot.0.join(PAL3_APP_NAME);
+        let j = checkpoint(
+            assets,
+            ui,
+            dir.to_str().unwrap(),
+            ("M03", "1", 20300, (11, 34)),
+            |seed| {
+                seed.party_mut().set_in_team(1, true);
+                seed.skip_field_battles = true;
+            },
+        );
+        j.walk(Goal::Event(1001)).unwrap();
+        let r = &j.route;
+        let scene = r.manager.scn_scene().unwrap();
+        let xue = scene.inner::<ScnScene>().get_role_entity(1).unwrap();
+        assert!(!xue.visible());
+
+        // Observe the original commands without injecting a menu choice or
+        // skipping the walk. At 60 Hz the old origin-to-bank path took 2260 frames.
+        let dialogue = Rc::new(std::cell::Cell::new(false));
+        let seen = dialogue.clone();
+        {
+            let mut vm = r.director.sce_vm_mut();
+            vm.state_mut().context_mut().command_filter = Some(Box::new(move |op, _| {
+                if op == 62 {
+                    seen.set(true);
+                }
+                true
+            }));
+        }
+        let mut opened = None;
+        for frame in 0..(60 * 10) {
+            r.tick(1. / 60.);
+            if opened.is_none() && xue.visible() {
+                assert!(!r.director.sce_vm().global_state().adv_input_enabled());
+                assert!(Vec3::sub(&xue.transform().borrow().position(), &j.position()).norm() < 4.);
+                opened = Some(frame);
+            }
+            if dialogue.get() {
+                let frames = frame - opened.expect("TeamOpen must stage Xuejian before dialogue");
+                assert!(
+                    (60..=100).contains(&frames),
+                    "bank walk took {frames} frames"
+                );
+                break;
+            }
+        }
+        assert!(dialogue.get(), "no dialogue at {}", j.at());
+        assert!(xue.visible());
+        for frame in 0..(30 * 180) {
+            if frame % 9 == 0 {
+                r.input.borrow().tap(Key::GamePadEast);
+            }
+            r.tick(DT);
+            r.input.borrow().end_frame();
+            if !r.director.sce_vm().is_busy() {
+                break;
+            }
+        }
+        assert_eq!(j.stage(), 20500);
+        let vm = r.director.sce_vm();
+        assert!(!vm.is_busy());
+        assert!(vm.global_state().adv_input_enabled());
+        assert!(!xue.visible());
+        assert!(vm.global_state().persistent_state().party().contains(1));
+    });
+}

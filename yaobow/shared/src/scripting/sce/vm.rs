@@ -672,14 +672,8 @@ impl SceProcContext {
                 // RoleTurnFace
                 command!(self, SceCommandRoleTurnFace, role_id: i32, degree: i32)
             }
-            25 => {
-                // TeamOpen
-                nop_command!(self, TeamOpen)
-            }
-            26 => {
-                // TeamClose
-                nop_command!(self, TeamClose)
-            }
+            25 => Some(Box::new(SceCommandTeam::Open)),
+            26 => Some(Box::new(SceCommandTeam::Close)),
             27 => {
                 // RoleInput
                 command!(self, SceCommandRoleInput, enable_input: i32)
