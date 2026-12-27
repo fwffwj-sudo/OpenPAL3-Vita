@@ -1073,22 +1073,28 @@ impl ScnScene {
         std::mem::take(&mut *self.mechanism_procs.borrow_mut())
     }
 
-    // Rowing reaches a floating chest by hull contact. Use the same
-    // one-shot flag, scene snapshot and reward queue as a field pickup,
-    // without dispatching a walking approach for the hidden player.
+    // 0x533831 -> 0x420a90 dispatches event 10 to the one object
+    // covering the hull center. A type-41 pickup uses its rotated model
+    // footprint, independently of the four water probes at the corners.
     pub(crate) fn collect_floating_chests(&self, hull: Vec3) -> usize {
-        let mut count = 0;
-        for m in self.mechanisms.borrow_mut().iter_mut() {
-            if m.kind == 41 && m.active && !m.pickup_claimed()
-                && (m.position.x - hull.x).abs() <= 44.
-                && (m.position.z - hull.z).abs() <= 56.
-            {
-                self.claim_pickup(m);
-                self.apply_mechanism_pose(m, false);
-                count += 1;
-            }
+        let Some((x, z)) = self.nav.cell_at(0, &hull) else {
+            return 0;
+        };
+        let cells = self.nav.box_cells.borrow();
+        let Some(&id) = cells.get(&(0, x, z)).and_then(|ids| ids.last()) else {
+            return 0;
+        };
+        drop(cells);
+        let mut mechanisms = self.mechanisms.borrow_mut();
+        let Some(m) = mechanisms.iter_mut().find(|m| m.id == id) else {
+            return 0;
+        };
+        if m.kind != 41 || !m.active || m.pickup_claimed() {
+            return 0;
         }
-        count
+        self.claim_pickup(m);
+        self.apply_mechanism_pose(m, false);
+        1
     }
 
     pub fn take_pickup_rewards(&self) -> Vec<(i32, i32)> {

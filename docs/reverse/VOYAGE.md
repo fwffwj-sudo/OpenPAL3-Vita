@@ -62,3 +62,9 @@
 两处主线恢复依据自然流程顺序，手改主线值或诊断跳章也会满足条件。其余授予不从主线进度推断。七项 51 都是 GDB 中类型 0 的战斗特技，4106 另有正常战后升级 58 级的途径，沿用既有战后学习规则。51 本身已校验角色和技能，重复写入保留进度。物品书、混合仙术和锻造不经过 111 或 51。
 
 Windows 执行 `cargo test --locked --offline -p shared --lib -- --ignored shipped_lesson_ shipped_zhenjiang_vendor_escort_lesson_and_old_slot all_93_party_actions_hit_once_and_release_their_group shipped_skill_ --test-threads=1` 六项通过。扫描出的 15 条命令在受控队伍执行两遍，核对技能归属、可见等级、学习上限、临时存读和已有使用次数；另测七项补选、分支排除及主线边界。战斗单独通过 93 项动作和特技页回归，使用受控战斗状态。另跑 `cargo test --locked --offline -p yaobow --test pal3_state_menu_ui_compile -- --test-threads=1` 通过 17 项。未自然走遍所有支线，未在同一自然档串联七次授技和施放。
+
+## 水面宝箱
+
+PC 1.04 的 0x533831 调用 0x420a90，按船心减地图原点、除 12 截整，0x4209f0 取该格物件索引，非 0xff 时向 0x424c20 派发事件 10。0x4209a2 → 0x42ad40 的 0x29 分支经 0x42a010、0x421d10 处理模型顶面及朝向。0x426b7e 置状态 1，0x429917 处理物品和钱，物件失活。0x532f60 检查角色接触，另属一条路径。
+
+沿用场景已有的旋转模型占格、奖励队列和一次性快照。删除船心周围 ±44、±56 的固定矩形。船角查水域与船心查宝箱独立。Windows 资产测试 `shipped_floating_chests_use_model_cells_and_survive_retry` 逐段加载 M04 的 7、6 箱和 M05 的 8、9、10 箱，共 40 箱，其中 4 个钱箱合计 820。核验旧矩形边角不会误领、中心入格领取、重复接触及同地图重载不再发奖。普通容器回归 `shipped_container_contact_sound_reward_and_footprint` 同时通过。这组检查到奖励队列，未在自然航行中逐个收齐。

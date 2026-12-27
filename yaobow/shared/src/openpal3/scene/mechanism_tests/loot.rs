@@ -204,3 +204,46 @@ fn shipped_owned_antique_overrides_stale_visibility_on_load() {
         });
     }
 }
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH; all five sailing maps"]
+fn shipped_floating_chests_use_model_cells_and_survive_retry() {
+    let assets = assets();
+    let mut save = PersistentState::new("OpenPAL3".into());
+    let mut money = 0;
+    for (map, section, count) in [
+        ("M04", "1", 7), ("M04", "2", 6), ("M05", "1", 8),
+        ("M05", "2", 9), ("M05", "3", 10),
+    ] {
+        let scn = crate::openpal3::loaders::scn_loader::scn_load_from_file(
+            assets.vfs(), format!("/scene/{map}/{section}.scn"), crate::GameType::PAL3,
+        );
+        let boxes: Vec<_> = scn.nodes.iter().filter(|n| n.node_type == 41).collect();
+        assert_eq!(boxes.len(), count);
+        with_scene(&assets, map, section, |scene| {
+            for node in &boxes {
+                let pos = node.position;
+                let (x, z) = scene.nav().cell_at(0, &pos).unwrap();
+                assert!(scene.nav().box_at(0, x, z), "{map}/{section} #{}", node.index);
+                // Just inside the old 44 x 56 proximity test, off the footprint.
+                let miss = Vec3::new(pos.x + 43., pos.y, pos.z + 55.);
+                assert_eq!(scene.collect_floating_chests(miss), 0);
+                assert_eq!(scene.collect_floating_chests(pos), 1);
+                assert_eq!(scene.collect_floating_chests(pos), 0);
+                assert!(!scene.nav().box_at(0, x, z));
+                let reward = (node.ladder_nav_coord1.0, node.ladder_nav_coord2.0);
+                assert_eq!(scene.take_pickup_rewards(), [reward]);
+                money += reward.1;
+            }
+            scene.snapshot_mechanisms(&mut save);
+        });
+        with_scene(&assets, map, section, |scene| {
+            scene.restore_mechanisms(&save);
+            for node in &boxes {
+                assert_eq!(scene.collect_floating_chests(node.position), 0);
+            }
+            assert!(scene.take_pickup_rewards().is_empty());
+        });
+    }
+    assert_eq!(money, 820);
+}
