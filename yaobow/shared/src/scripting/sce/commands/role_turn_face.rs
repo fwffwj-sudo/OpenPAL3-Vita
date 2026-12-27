@@ -22,10 +22,8 @@ impl SceCommand for SceCommandRoleTurnFace {
         _delta_sec: f32,
     ) -> bool {
         // PAL3 0x4362b1 adds to the heading saved at actor +0x21f0.
-        // For the five player models, south + 90 must match RoleSetFace(2).
-        let radians = if state.asset_mgr().game() == crate::GameType::PAL3
-            && (-1..=4).contains(&self.role_id)
-        {
+        // South + 90 must match RoleSetFace(2) for actors and players alike.
+        let radians = if state.asset_mgr().game() == crate::GameType::PAL3 {
             self.degree.to_radians()
         } else {
             -self.degree.to_radians()
