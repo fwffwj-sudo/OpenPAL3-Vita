@@ -1273,6 +1273,118 @@ fn step(j: &mut Journey, seq: &str) {
     }
 }
 
+fn watch_actor_visibility(
+    j: &Journey,
+    map: &'static str,
+    room: &'static str,
+    id: i32,
+) -> Rc<RefCell<Vec<bool>>> {
+    let states = Rc::new(RefCell::new(Vec::new()));
+    let observed = states.clone();
+    let manager = j.route.manager.clone();
+    let mut vm = j.route.director.sce_vm_mut();
+    let filter = &mut vm.state_mut().context_mut().command_filter;
+    let mut prior = filter.take().unwrap();
+    *filter = Some(Box::new(move |op, command| {
+        if let Some(c) = manager.scn_scene() {
+            let scene = c.inner::<ScnScene>();
+            if scene.name().eq_ignore_ascii_case(map) && scene.sub_name().eq_ignore_ascii_case(room)
+            {
+                let visible = scene.get_role_entity(id).unwrap().visible();
+                let mut flags = observed.borrow_mut();
+                if flags.last() != Some(&visible) {
+                    flags.push(visible);
+                }
+            }
+        }
+        prior(op, command)
+    }));
+    states
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
+fn shipped_first_action_can_still_introduce_a_hidden_actor() {
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let dir = slot.0.join(PAL3_APP_NAME);
+        let mut j = checkpoint(
+            assets,
+            ui,
+            dir.to_str().unwrap(),
+            ("Q05", "Q05", 60800, (40, 149)),
+            |s| {
+                for id in [1, 2] {
+                    s.party_mut().set_in_team(id, true);
+                }
+            },
+        );
+        // Q05/511 +174 introduces #4 with an action, without a preceding
+        // RoleActive(4, 1). +7206 dismisses him at the end of the scene.
+        let states = watch_actor_visibility(&j, "Q05", "N06", 4);
+        step(&mut j, "e511 !60802");
+        assert_eq!(*states.borrow(), [false, true, false]);
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
+fn shipped_penglai_dismissed_actor_stays_offstage_through_dialogue_and_reload() {
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let dir = slot.0.join(PAL3_APP_NAME);
+        let app = dir.to_str().unwrap();
+        let mut j = checkpoint(assets, ui, app, ("Q04", "Q04", 21300, (56, 147)), |seed| {
+            for id in [1, 3] {
+                seed.party_mut().set_in_team(id, true);
+            }
+        });
+        // Record actual scene changes between VM commands. In particular,
+        // +2523 must still reveal B21 before +2651 dismisses it. An end-only
+        // check would miss both a suppressed entrance and a brief reappearance.
+        let changes = watch_actor_visibility(&j, "Q04", "N03", 13);
+        step(&mut j, "e431 !21400");
+        assert_eq!(*changes.borrow(), [false, true, false]);
+        let check = |j: &Journey| {
+            let comp = j.route.manager.scn_scene().unwrap();
+            let scene = comp.inner::<ScnScene>();
+            assert!(scene.sub_name().eq_ignore_ascii_case("N03"));
+            assert!(scene.get_role_entity(11).unwrap().visible());
+            for id in 12..=14 {
+                let actor = scene.get_role_entity(id).unwrap();
+                assert!(!actor.visible(), "unexpected actor {id}");
+                let role = RoleController::get_role_controller(actor).unwrap();
+                assert!(!role.inner::<RoleController>().is_active());
+            }
+            assert!(j.route.director.sce_vm().global_state().adv_input_enabled());
+        };
+        for next in ["t1002 !21401", "t1002 !21500", "e436 @Q04/Q04P"] {
+            check(&j);
+            // Recreate a Beta 77 save that still contains the dismissed model.
+            let comp = j.route.manager.scn_scene().unwrap();
+            let entity = comp.inner::<ScnScene>().get_role_entity(13).unwrap();
+            let role = RoleController::get_role_controller(entity).unwrap();
+            role.inner::<RoleController>().set_active(true);
+            j.route
+                .director
+                .sce_vm()
+                .global_state()
+                .persistent_state()
+                .try_save(1)
+                .unwrap();
+            drop(role);
+            drop(comp);
+            drop(j);
+            let trace = Trace::default();
+            let route =
+                Route::load_with_audio(app, assets, ui, "wg005", Default::default(), trace.clone());
+            j = Journey::from_route(route, trace, false);
+            check(&j);
+            step(&mut j, next);
+        }
+    });
+}
+
 #[test]
 #[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
 fn shipped_penglai_entry_roles_follow_the_story_and_answer_both_inputs() {

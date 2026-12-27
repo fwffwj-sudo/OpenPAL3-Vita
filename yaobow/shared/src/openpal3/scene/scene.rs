@@ -403,9 +403,22 @@ impl ScnScene {
                     }
                 }
             }
+            let stage = state.get_global(i16::MIN);
+            // Beta 77 and earlier could save the dismissed B21 after
+            // Q04/431 +4957. Repair only the free-roam stages in N03.
+            if self.name().eq_ignore_ascii_case("Q04")
+                && self.sub_name().eq_ignore_ascii_case("N03")
+                && matches!(stage, Some(21400 | 21401 | 21500))
+                && let Some(entity) = self.get_role_entity(13)
+                && let Some(role) = RoleController::get_role_controller(entity)
+            {
+                let actor = role.inner::<RoleController>();
+                if actor.model_name().eq_ignore_ascii_case("b21") {
+                    actor.set_script_active(false);
+                }
+            }
             // Older saves captured an open party because TeamClose was ignored.
             // Only repair free-roam stages immediately following a verified close.
-            let stage = state.get_global(i16::MIN);
             let closed = (self.name().eq_ignore_ascii_case("Q02")
                 && self.sub_name().eq_ignore_ascii_case("q02")
                 && matches!(stage, Some(20201 | 20300)))

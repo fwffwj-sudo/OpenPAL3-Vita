@@ -92,6 +92,7 @@ pub struct RoleController {
     running_anim_name: RefCell<Option<String>>,
     anim_repeat_mode: RefCell<RoleAnimationRepeatMode>,
     is_active: RefCell<bool>,
+    dismissed_by_script: Cell<bool>,
     state: RefCell<RoleState>,
     auto_play_idle: RefCell<bool>,
     nav_layer: RefCell<usize>,
@@ -154,6 +155,7 @@ impl RoleController {
             running_anim_name: RefCell::new(None),
             anim_repeat_mode: RefCell::new(RoleAnimationRepeatMode::Repeat(1)),
             is_active: RefCell::new(false),
+            dismissed_by_script: Cell::new(false),
             state: RefCell::new(RoleState::Idle),
             auto_play_idle: RefCell::new(true),
             nav_layer: RefCell::new(0),
@@ -287,9 +289,21 @@ impl RoleController {
         true
     }
 
+    // SCE 28 and 201 dismiss actors explicitly. A freshly loaded actor
+    // may also start inactive but still needs its first action (Q05/511).
+    pub(crate) fn set_script_active(&self, active: bool) {
+        self.dismissed_by_script.set(!active);
+        self.set_active(active);
+    }
+
+    pub(crate) fn dismissed_by_script(&self) -> bool {
+        self.dismissed_by_script.get()
+    }
+
     pub fn set_active(&self, active: bool) {
         *self.is_active.borrow_mut() = active;
         if active {
+            self.dismissed_by_script.set(false);
             let anim_name = { self.active_anim_name.borrow().clone() };
             let mode = *self.anim_repeat_mode.borrow();
             self.play_anim(&anim_name, mode);

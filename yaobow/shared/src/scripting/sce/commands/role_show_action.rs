@@ -85,8 +85,14 @@ impl SceCommand for SceCommandRoleShowAction {
             if self.repeat_mode != 0
                 && let Some(role) = self.wait.attach(&scene_manager, state, self.role_id)
             {
-                role.inner::<RoleController>()
-                    .play_script_action(&self.action_name, repeat);
+                // A hidden actor may still receive an action (Q04/431 +4957).
+                // Do not attach a visible weapon or start a blocking clip.
+                let actor = role.inner::<RoleController>();
+                if actor.dismissed_by_script() {
+                    self.wait = RoleActionWait::default();
+                    return;
+                }
+                actor.play_script_action(&self.action_name, repeat);
                 if self.action_name.eq_ignore_ascii_case("z04") {
                     let id = if self.role_id == -1 {
                         state.global_state().role_controlled()

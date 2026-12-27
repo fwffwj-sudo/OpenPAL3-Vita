@@ -519,7 +519,7 @@ fn shipped_opening_emotes_share_a_frame_but_not_a_wait() {
 fn shipped_opening_action_wait_tracks_its_owner_and_releases_the_clip() {
     use crate::scripting::sce::{
         SceCommand,
-        commands::{SceCommandRoleEndAction, SceCommandRoleShowAction},
+        commands::{SceCommandRoleActive, SceCommandRoleEndAction, SceCommandRoleShowAction},
     };
     with_scene_assets(|assets, ui| {
         let dt = 1. / 30.;
@@ -585,6 +585,20 @@ fn shipped_opening_action_wait_tracks_its_owner_and_releases_the_clip() {
             actor.set_auto_play_idle(true);
             manager.update(dt);
             assert_eq!(actor.state(), RoleState::Idle);
+
+            // A late action must not revive a dismissed actor, wait on a
+            // previous clip, or prevent a later, explicit entrance.
+            assert!(issue(&mut SceCommandRoleActive::new(-1, 0), state));
+            let offstage = actor.playback_id();
+            for mode in [-2, -1, 1] {
+                assert!(issue(&mut play(-1, mode), state));
+                assert!(!actor.is_active());
+                assert_eq!(actor.playback_id(), offstage);
+            }
+            assert!(issue(&mut SceCommandRoleActive::new(-1, 1), state));
+            assert!(actor.is_active());
+            assert!(!issue(&mut play(-1, 1), state));
+            assert_eq!(actor.state(), RoleState::PlayingAnimation);
 
             // Ordinary playback of the same cached mesh must be able to finish.
             actor.play_anim("j02", RoleAnimationRepeatMode::Repeat(1));
