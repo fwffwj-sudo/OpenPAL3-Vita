@@ -1,10 +1,14 @@
 # 仙剑奇侠传三 Vita 进度
 
-更新于 2026-12-27 · [Beta 69 公开预发布](https://github.com/fwffwj-sudo/OpenPAL3-Vita/releases/tag/beta-69) · [安装与升级](VITA_INSTALL.md) · [提交审阅](PAL3_BETA_69_REVIEW.md)
+更新于 2026-12-28 · [Beta 78 公开预发布](https://github.com/fwffwj-sudo/OpenPAL3-Vita/releases/tag/beta-78) · [实机进度与复测路线](VITA_TEST_PROGRESS.md) · [安装与升级](VITA_INSTALL.md)
 
 ## 当前结论
 
-**[剧情朝向和御剑堂退场复核](reverse/SCE.md#御剑堂退场与剧情回放复核)**　`audit/pal3-story-facing` 已整合剧情转向、同位和倒退修复，另修正邪剑仙退场后再次出现及旧档残留。Windows 通过 969 项普通测试和 16 项专项测试。既有 Beta 77 安装包不含这些修复，尚待 Vita 实测。
+**实机最新反馈在蓬莱御剑堂大殿。** Beta 74 日志记录到迷宫下层传回上层，后续反馈已进御剑堂。优先复测堂外道士的互动、商风子转身、邪剑仙退场及读旧档后的显隐，再继续向后跑图。
+
+**[Beta 78](VITA_BETA_B0.md#beta-78)**　构建 `a32483d7`，版本 `00.78`。在 Beta 77 基础上修复[剧情转向、同位、倒退及退场角色重现](reverse/SCE.md#御剑堂退场与剧情回放复核)。Windows 通过 969 项常规测试和 16 项专项测试。分段回放触发五个结局，Beta 77 连续回放在 `120100` 的 230 文差额待查。新包尚待掌机验证。
+
+## 此前各版记录
 
 **[Beta 77 本地实机候选](VITA_BETA_B0.md#beta-77)**　构建 `63e3b055`，版本 `00.77`。集成全游戏场景角色朝向、剧情转身及旧档兼容，修正蓬莱御剑堂提前出现的后期人物。Windows 核验 533 张场景、2,068 条角色记录和蓬莱剧情。掌机用 22 号查堂外道士，21、20 号查商风子入场和交谈。
 

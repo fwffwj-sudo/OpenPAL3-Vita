@@ -4,7 +4,9 @@
 [![最新发布版本](https://img.shields.io/github/v/release/fwffwj-sudo/OpenPAL3-Vita?include_prereleases&label=VPK)](https://github.com/fwffwj-sudo/OpenPAL3-Vita/releases)
 [![发布附件累计下载量](https://img.shields.io/github/downloads/fwffwj-sudo/OpenPAL3-Vita/total?label=downloads)](https://github.com/fwffwj-sudo/OpenPAL3-Vita/releases)
 
-《仙剑奇侠传三》开源版的 **PlayStation Vita 移植分支**。当前公开预发布版为 **Beta 69**（`PAL3V0002`，`00.69`）。Windows 受控跑图覆盖五种结局，Vita 自然通关待验证。
+《仙剑奇侠传三》开源版的 **PlayStation Vita 移植分支**。当前公开预发布版为 **Beta 78**（`PAL3V0002`，`00.78`）。
+
+**[实机进度已到蓬莱御剑堂](docs/VITA_TEST_PROGRESS.md)**　大殿中邪剑仙退场后曾再次出现。Beta 78 已修复，待掌机复测。Windows 分段回放触发五种结局，Vita 从新档到片尾仍待验证。
 
 **测试剧情时，按 START，用 L/R 切到「系统」，按 □ 或点「免遇敌」。** 默认关闭。开启后普通怪不追击、接触不进战，剧情战照常打，地板、机关和剧情条件照常生效。设置随下次存档写入。
 
@@ -14,7 +16,7 @@
 
 | 需要准备 | 从哪里获取 |
 | --- | --- |
-| 游戏程序 | [下载 Beta 69 VPK](https://github.com/fwffwj-sudo/OpenPAL3-Vita/releases/download/beta-69/OpenPAL3-Vita-beta-69.vpk) · [SHA256SUMS.txt](https://github.com/fwffwj-sudo/OpenPAL3-Vita/releases/download/beta-69/SHA256SUMS.txt) · [发布说明](https://github.com/fwffwj-sudo/OpenPAL3-Vita/releases/tag/beta-69) |
+| 游戏程序 | [下载 Beta 78 VPK](https://github.com/fwffwj-sudo/OpenPAL3-Vita/releases/download/beta-78/OpenPAL3-Vita-beta-78.vpk) · [SHA256SUMS.txt](https://github.com/fwffwj-sudo/OpenPAL3-Vita/releases/download/beta-78/SHA256SUMS.txt) · [发布说明](https://github.com/fwffwj-sudo/OpenPAL3-Vita/releases/tag/beta-78) |
 | 游戏数据 | 自备正版 [方块游戏 PC 版《仙剑奇侠传三》](https://store.cubejoy.com/html/en/store/goodsdetail/detail81.html) 本传。对照样本为 `1000039`，其他发行版未验证。[逐文件核对](docs/VITA_INSTALL.md#核对游戏文件) |
 | 掌机环境 | 已能运行自制程序的 PSV、[VitaShell](https://github.com/TheOfficialFloW/VitaShell/releases/tag/v2.02) 和 [`libshacccg.suprx`（第三方文件页）](https://github.com/AnimMouse/SceShaccCg/blob/f9511fc20ce905704f384b3a99a17c5e97f9a92c/libshacccg.suprx)。[模块来源与安装](docs/VITA_INSTALL.md#图形模块的来源与安装) |
 
@@ -24,14 +26,16 @@
 
 安装包不含原版资源。已有完整数据和运行环境时，升级只需备份存档、核对并安装新版 VPK。[完整指南](docs/VITA_INSTALL.md)包括 USB / FTP 传输、目录示例、校验命令、存读档测试和日志排查。
 
-**从 Beta 68 升级**　剧情战由剧本直接触发，移除了旧的剧情战测试开关。修复了客栈过夜、楼梯回弹、断坡、部分地板与机关、御剑换场和旧档落点。夜间竹林后和雪见到逍遥客栈付 50 文过夜，天亮后再去九龙坡。[提交审阅](docs/PAL3_BETA_69_REVIEW.md) · [主线跑图](docs/PAL3_STORY_TRAVERSAL.md)
+**从 Beta 69 升级**　改进战斗特效内存管理和进战音频，接入五段操船、四处宿营、镖局教学与炼制。修复蓬莱传送阵显示、推鼎复位、堂外互动、剧情朝向和退场后模型残留。[本版复测步骤](docs/VITA_TEST_PROGRESS.md)
+
+**从 Beta 68 升级**　剧情战由剧本直接触发，移除了旧的剧情战测试开关。修复了客栈过夜、楼梯回弹、断坡、部分地板与机关、御剑换场和旧档落点。夜间竹林后和雪见到逍遥客栈付 50 文过夜，天亮后再去九龙坡。[Beta 69 提交审阅](docs/PAL3_BETA_69_REVIEW.md) · [主线跑图](docs/PAL3_STORY_TRAVERSAL.md)
 
 ## 开始游戏
 
-- **探索**　左摇杆移动，右摇杆转镜头，○ 互动或推进对话，× 返回，靠近梯口按 ○ 上下梯，△ 跳跃，存档点附近按 □，START 开关菜单。
+- **探索**　左摇杆移动，右摇杆转镜头，○ 互动或推进对话，× 返回，靠近梯口按 ○ 上下梯，△ 跳跃，迷宫按 L 开关左下角小地图，存档点附近按 □，START 开关菜单。
 - **点选**　轻点前触屏，或按 SELECT 切换光标。右摇杆移动，方向键微调，○ 点击或按住拖动，L/R 滚动。再按 SELECT 恢复快捷键。
 - **战斗**　默认正常遇敌。免遇敌不会提高等级或战斗属性，打不过剧情战时可关掉它练级。[开关与旧版区别](docs/VITA_INSTALL.md#剧情战与版本区别) · [操作表](docs/reverse/INPUT.md#当前实体键操作)
-- **反馈**　重启前保存 `ux0:/data/pal3-vita-beta.log`，附版本、资源来源、地图和操作步骤。[提交问题](https://github.com/fwffwj-sudo/OpenPAL3-Vita/issues) · [已知问题与进度](docs/PROGRESS.md) · [Beta 69 复测路线](docs/VITA_BETA_B0.md#beta-69)
+- **反馈**　重启前保存 `ux0:/data/pal3-vita-beta.log`，附版本、资源来源、地图和操作步骤。[提交问题](https://github.com/fwffwj-sudo/OpenPAL3-Vita/issues) · [已知问题与进度](docs/PROGRESS.md) · [实机复测路线](docs/VITA_TEST_PROGRESS.md)
 
 ## 与上游的关系
 
@@ -44,7 +48,7 @@
 [查看 PS Vita VPK 构建](https://github.com/fwffwj-sudo/OpenPAL3-Vita/actions/workflows/ci-psvita.yml) · [工作流配置](.github/workflows/ci-psvita.yml)
 
 - **自动构建**　向 `vita-pal3-beta` 推送代码、依赖或工作流改动时，GitHub 会编译并打包。仅改 Markdown 或 `docs/` 目录时跳过。同一分支有新推送时，取消上一次仍在运行的推送构建。
-- **手动构建**　有写入权限的维护者可在上方工作流页面点 **Run workflow**，选择 `vita-pal3-beta`。构建号留空使用当前默认值 `69`，也可输入 1 到 9999 的整数。更新公开 Beta 时请同步修改工作流默认值。
+- **手动构建**　有写入权限的维护者可在上方工作流页面点 **Run workflow**，选择 `vita-pal3-beta`。构建号留空使用当前默认值 `78`，也可输入 1 到 9999 的整数。更新公开 Beta 时请同步修改工作流默认值。
 - **下载测试包**　登录 GitHub，打开成功的运行记录，在 **Artifacts** 下载 `OpenPAL3-Vita-beta-…-ci-…`，解压后得到 VPK、`SHA256SUMS.txt` 和 `build-manifest.json`。产物保留 30 天。VPK 文件名带提交短号，校验时请用同一份压缩包里的清单和实际文件名。
 
 **安装前请备份存档。** 自动构建沿用 `PAL3V0002` 和 Beta 存档目录，会覆盖已安装的 Beta。工作流只上传构建产物，不会创建标签或更新 Releases。日常游玩请优先下载本页顶部的公开测试版。
@@ -55,7 +59,7 @@
 
 `vita-pal3-beta` 是测试包对应的发布分支。开发在 `reverse/main` 汇总战斗、地形、机关、商店、剧情、存档、[界面](docs/reverse/UI.md)和[按键](docs/reverse/INPUT.md)。[分支索引](docs/PAL3_REVERSE_PLAN.md) · [逆向进度](docs/PAL3_REVERSE_ROADMAP.md) · [Beta 规划](docs/VITA_BETA_PLAN.md) · [逐版回归](docs/VITA_BETA_B0.md) · [Git 与文档规范](AGENTS.md)
 
-在已准备好 [Vita 开发环境](docs/VITA_ALPHA.md#构建)、子模块和锁定依赖的 Windows 上，从 `beta-69` 标签执行 `./Build-Vita-Test.ps1 -Offline -BetaBuild 69`。输出位于 `target/vita-beta-69/`，其中 `build-manifest.json` 记录源码、依赖和包体校验值。
+在已准备好 [Vita 开发环境](docs/VITA_ALPHA.md#构建)、子模块和锁定依赖的 Windows 上，从 `beta-78` 标签执行 `./Build-Vita-Test.ps1 -Offline -BetaBuild 78`。输出位于 `target/vita-beta-78/`，其中 `build-manifest.json` 记录源码、依赖和包体校验值。
 
 ## 仙三开源版上游项目
 

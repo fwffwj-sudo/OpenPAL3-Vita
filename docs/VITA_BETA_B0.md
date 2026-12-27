@@ -1078,3 +1078,22 @@ Windows 共享库通过 967 项常规测试，另有 560 项默认忽略。单�
 ### 掌机复测
 
 退出并备份 `ux0:/data/yaobow-beta/OpenPAL3/Save/`，安装 VPK 后核对 `beta build 77`。优先读 22 号，原地按 ○ 检查查看提示，再点选。21 号进堂看商风子的朝向，20 号交谈两次再返回码头。三档均从测试流程另存，五人 99 级、计算攻击 999,999、免普通遇敌并保留剧情战。使用空槽，保留个人旧档。
+
+## Beta 78
+
+2026-12-28 · [公开预发布](https://github.com/fwffwj-sudo/OpenPAL3-Vita/releases/tag/beta-78) · [实机进度与复测步骤](VITA_TEST_PROGRESS.md) · [安装与校验](VITA_INSTALL.md)
+
+### 本轮变更
+
+从公开分支 `52a3da1b` 起，纳入 57 个开发、测试、合并和记录提交，再将 GitHub Actions 默认构建号改为 78。Beta 70 至 77 的原始验证范围见上文。Beta 78 在 Beta 77 基础上补齐剧情转向边界、人物同位与倒退处理，修复御剑堂邪剑仙退场后再次出现及相应旧档残影。详见[脚本复核](reverse/SCE.md#御剑堂退场与剧情回放复核)。
+
+### 构建与检查
+
+- 标签 `beta-78` 对应 `a32483d7a06d491a0a166b152f52bbcb008e44ca`。命令 `./Build-Vita-Test.ps1 -Offline -BetaBuild 78`。构建时子模块仅应用仓库内的 Vita 补丁。依赖锁、子模块、四份补丁与产物校验值见本地 `target/vita-beta-78/build-manifest.json`。
+- `OpenPAL3-Vita-beta-78.vpk` 共 16,291,032 字节，SHA-256 `ae43513a44f92b1618b3f346e3b8bc7ea945f6e1072e32832dfb41d4fc6ea1f9`。逐项读取通过 CRC 校验，且仅有 `eboot.bin` 和 `sce_sys/param.sfo`，与构建输出一致。标题 ID `PAL3V0002`，版本 `00.78`。
+- 本地 `yaobow.elf` 的 SHA-256 为 `4ce73f9bdc59cb4a99ef2dc26043f3c41f8c97ce716e6b953dacc6f2df946668`。保留 FFmpeg 枚举宽度链接警告及 `binrw 0.11.3` 后续 Rust 兼容性提示，需在掌机复测影片和音频。
+- Windows 复跑 969 项常规测试，0 失败，默认跳过 564 项。另选 16 项专项测试，0 失败。覆盖御剑堂进出与对话、旧档修正、隐藏角色首次登场、场景初始朝向及剧情方向参数。结果保存在本地 `target/publish78/regular.log` 和 `target/publish78/focused.log`。
+
+### 掌机复测
+
+实机反馈到蓬莱御剑堂。Beta 78 待真机。先确认正常出场与退场，继续对话并返回码头，再确认旧档残影不会在另存、重读后复现。较早的 Beta 77 连续回放在 `120100` 触发余额断言，差额 230 文。后段使用桌面检查点分段复测，未作掌机通关验收。
