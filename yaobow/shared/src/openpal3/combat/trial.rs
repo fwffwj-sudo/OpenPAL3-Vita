@@ -398,7 +398,14 @@ impl StoryBattleTrial {
                 Ok(Some((trial, timing)))
             });
             match result {
-                Ok(None) => return true,
+                Ok(None) => {
+                    // Staged loads suspend the field VM. Keep feeding its audio
+                    // streams until the active battle takes over on the next tick.
+                    if delta > 0. {
+                        state.update(delta);
+                    }
+                    return true;
+                }
                 Ok(Some((mut trial, timing))) => {
                     trial.host.restore_session(self.session);
                     log::info!(

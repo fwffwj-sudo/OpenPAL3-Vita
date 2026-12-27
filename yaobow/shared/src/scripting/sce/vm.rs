@@ -983,8 +983,12 @@ impl SceProcContext {
                 command!(self, SceCommandGetCombat, var: i16)
             }
             133 => {
-                // Music
-                command!(self, SceCommandMusic, name: string, unknown: i32)
+                // Parameters are stored in reverse order. A script may leave
+                // parallel mode between Music and CombatBoss (Q02/1004).
+                let unknown = data_read::i32(self);
+                let name = data_read::string(self);
+                let next = &self.sce.procs[&self.proc_id].inst[self.program_counter..];
+                Some(Box::new(SceCommandMusic::new(name, unknown).before(next)))
             }
             134 => {
                 // StopMusic

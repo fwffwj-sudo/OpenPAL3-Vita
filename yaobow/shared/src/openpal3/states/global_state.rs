@@ -42,6 +42,7 @@ pub struct GlobalState {
     asset_mgr: Rc<AssetManager>,
     bgm_source: Box<dyn AudioMemorySource>,
     battle_bgm: Option<BattleBgm>,
+    script_battle_bgm: Option<String>,
     sound_sources: Vec<Rc<RefCell<Box<dyn AudioMemorySource>>>>,
     combat_audio: CombatAudioBank,
     ending_music: EndingMusicState,
@@ -85,6 +86,7 @@ impl GlobalState {
             asset_mgr,
             bgm_source,
             battle_bgm: None,
+            script_battle_bgm: None,
             sound_sources,
             combat_audio: CombatAudioBank::default(),
             ending_music: Default::default(),
@@ -222,17 +224,38 @@ impl GlobalState {
     }
 
     pub fn play_bgm(&mut self, name: &str) {
+        self.play_script_bgm(name, false);
+    }
+
+    pub(crate) fn play_script_bgm(&mut self, name: &str, before_battle: bool) {
+        self.script_battle_bgm = None;
         let Ok(data) = self.asset_mgr.load_music_data(name) else {
             return;
         };
         self.bgm_source.set_data(data, AudioCodec::Mp3);
         self.bgm_source.play(true);
+        if before_battle && self.bgm_source.state() == AudioSourceState::Playing {
+            self.script_battle_bgm = Some(name.to_owned());
+        }
     }
 
     pub(crate) fn start_battle_bgm(&mut self, scene: &str, block: &str) {
         if self.battle_bgm.is_some() {
             return;
         }
+        // The SCE cue has been playing throughout loading. Keep its playback
+        // position instead of starting a second, map-selected MP3 over it.
+        if let Some(track) = self.script_battle_bgm.as_deref()
+            && self
+                .story_battle
+                .current()
+                .is_some_and(|r| r.encounter_role.is_none())
+            && self.bgm_source.state() == AudioSourceState::Playing
+        {
+            log::info!("PAL3 continuing script music {track} in {scene}/{block}");
+            return;
+        }
+        self.script_battle_bgm = None;
         let mapped = self.music_mapping.lookup("combat", &format!("{scene}_{block}"))
             .or_else(|| self.music_mapping.lookup("combat", scene));
         // Some scripted encounters have no scene entry in the original table.
@@ -267,7 +290,7 @@ impl GlobalState {
     }
 
     pub(crate) fn has_battle_bgm(&self) -> bool {
-        self.battle_bgm.is_some()
+        self.battle_bgm.is_some() || self.script_battle_bgm.is_some()
     }
 
     pub(crate) fn ending_bgm_source(&mut self) -> &mut dyn AudioSource {
@@ -278,6 +301,7 @@ impl GlobalState {
     }
 
     pub(crate) fn end_battle_bgm(&mut self, restore_field: bool) {
+        self.script_battle_bgm = None;
         let Some(mut battle) = self.battle_bgm.take() else {
             return;
         };
