@@ -153,6 +153,53 @@ fn model_bounds(pol: &PolFile) -> Option<(Vec3, Vec3)> {
         })
 }
 
+#[cfg(any(target_os = "vita", test))]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GroundLighting {
+    intensity: f32,
+    ambient_floor: f32,
+}
+
+#[cfg(any(target_os = "vita", test))]
+impl GroundLighting {
+    pub(crate) fn for_scene(game: crate::GameType, cpk: &str, base: &str, is_night: bool) -> Self {
+        if is_night {
+            // Lift shadows on dedicated night variants without raising highlights.
+            Self {
+                intensity: POL_INTENSITY * 0.90,
+                ambient_floor: 0.10,
+            }
+        } else if game == crate::GameType::PAL3 && cpk.eq_ignore_ascii_case("M03") && base == "1" {
+            // Dadukou has a single baked night scene with the SCN night flag off.
+            // Cancel VitaGL's 1.5 multiplier so even the brightest ground texels
+            // cannot amplify the diffuse color. Keep the normal midtone curve.
+            Self {
+                intensity: 1.0 / 1.5,
+                ambient_floor: 0.0,
+            }
+        } else {
+            Self {
+                intensity: POL_INTENSITY,
+                ambient_floor: 0.0,
+            }
+        }
+    }
+}
+
+#[test]
+fn dadukou_ground_uses_stored_light_without_changing_other_scenes() {
+    use crate::GameType::{PAL3, PAL3A};
+    let ground = GroundLighting::for_scene(PAL3, "m03", "1", false);
+    assert_eq!(1.5 * ground.intensity, 1.0);
+    assert_eq!(ground.ambient_floor, 0.0);
+    for (game, cpk, base) in [(PAL3, "M02", "1"), (PAL3, "M03", "2"), (PAL3A, "M03", "1")] {
+        let day = GroundLighting::for_scene(game, cpk, base, false);
+        assert_eq!((day.intensity, day.ambient_floor), (1.333, 0.0));
+    }
+    let night = GroundLighting::for_scene(PAL3, "T01", "1", true);
+    assert_eq!((night.intensity, night.ambient_floor), (1.333 * 0.90, 0.10));
+}
+
 #[cfg(target_os = "vita")]
 pub(crate) struct DeferredGroundPol {
     path: PathBuf,
@@ -163,7 +210,7 @@ pub(crate) struct DeferredGroundPol {
     uploaded_textures: HashSet<String>,
     resident_bytes: usize,
     started: Instant,
-    is_night: bool,
+    lighting: GroundLighting,
 }
 
 #[cfg(target_os = "vita")]
@@ -182,7 +229,7 @@ impl PreparedGround {
 
 #[cfg(target_os = "vita")]
 impl DeferredGroundPol {
-    pub fn open(vfs: &MiniFs, path: PathBuf, is_night: bool) -> anyhow::Result<Self> {
+    pub fn open(vfs: &MiniFs, path: PathBuf, lighting: GroundLighting) -> anyhow::Result<Self> {
         let started = Instant::now();
         let pol = read_pol(&mut std::io::Cursor::new(vfs.read_to_end(&path)?))?;
         let pending: std::collections::VecDeque<_> = pol
@@ -204,7 +251,7 @@ impl DeferredGroundPol {
             uploaded_textures: HashSet::new(),
             resident_bytes: 0,
             started: Instant::now(),
-            is_night,
+            lighting,
         })
     }
 
@@ -234,19 +281,12 @@ impl DeferredGroundPol {
                         }).clone()
                     })
                     .collect();
-                let definition = pol_lightmap_material(
-                    MaterialDef::builder(ShaderProgram::TexturedLightmap)
-                        .debug_name("lightmap_material")
-                        .textures(textures)
-                        .build(),
-                    pol_blend(&material),
-                );
-                if self.is_night {
-                    // Lift the baked shadows without increasing the existing highlights.
-                    definition.with_lightmap_params(1.333 * 0.90, 0.10)
-                } else {
-                    definition
-                }
+                MaterialDef::builder(ShaderProgram::TexturedLightmap)
+                    .debug_name("lightmap_material")
+                    .textures(textures)
+                    .build()
+                    .with_blend(pol_blend(&material))
+                    .with_lightmap_params(self.lighting.intensity, self.lighting.ambient_floor)
             };
             let geometry = create_geometry(
                 &vertices,
@@ -391,9 +431,13 @@ fn pol_blend(material: &PolMaterialInfo) -> BlendMode {
     }
 }
 
+const POL_INTENSITY: f32 = 1.333;
+
 fn pol_lightmap_material(material: MaterialDef, blend: BlendMode) -> MaterialDef {
     // PAL3 uses a baked-light gain of about 2.0 and no ambient floor.
-    material.with_blend(blend).with_lightmap_params(1.333, 0.)
+    material
+        .with_blend(blend)
+        .with_lightmap_params(POL_INTENSITY, 0.)
 }
 
 fn create_geometry(

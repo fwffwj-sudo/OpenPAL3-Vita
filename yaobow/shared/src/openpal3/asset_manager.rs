@@ -628,8 +628,10 @@ impl AssetManager {
         scn_name: &str,
         is_night: bool,
     ) -> Option<super::loaders::pol::DeferredGroundPol> {
+        use super::loaders::pol::{DeferredGroundPol, GroundLighting};
+        let lighting = GroundLighting::for_scene(self.game, cpk_name, scn_name, is_night);
         for path in self.scene_pol_paths(cpk_name, scn_name, scn_name, is_night) {
-            match super::loaders::pol::DeferredGroundPol::open(&self.vfs, path.clone(), is_night) {
+            match DeferredGroundPol::open(&self.vfs, path.clone(), lighting) {
                 Ok(loader) => return Some(loader),
                 Err(error) => {
                     if !error
