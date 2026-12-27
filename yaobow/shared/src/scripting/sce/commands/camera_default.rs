@@ -23,6 +23,7 @@ impl SceCommand for SceCommandCameraDefault {
         if state.asset_mgr().game() == crate::GameType::PAL3 {
             state.field.object = None;
             state.field.tracking = true;
+            state.field.pending_yaw = None;
             state.field.camera = None;
             if let Some(role) = scene_manager.get_resolved_role(state, -1) {
                 let pose = super::super::field::CameraPose {

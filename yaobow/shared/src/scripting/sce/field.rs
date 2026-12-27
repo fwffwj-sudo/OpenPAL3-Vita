@@ -11,6 +11,7 @@ use std::collections::VecDeque;
 pub(super) struct ScriptedField {
     pub camera: Option<CameraPose>,
     pub tracking: bool,
+    pub pending_yaw: Option<f32>,
     pub object: Option<ComRc<IEntity>>,
     pub fades: Fades,
 }
@@ -41,9 +42,13 @@ impl CameraPose {
         pose
     }
 
+    pub fn eye(&self) -> Vec3 {
+        Vec3::sub(&self.pivot, &self.offset())
+    }
+
     pub fn apply(&self, manager: &ComRc<ISceneManager>) {
         if let Some(scene) = manager.scene() {
-            let eye = Vec3::sub(&self.pivot, &self.offset());
+            let eye = self.eye();
             scene
                 .camera_mut()
                 .transform_mut()
@@ -65,6 +70,56 @@ impl CameraPose {
         } else {
             Vec3::add(&self.pivot, &Vec3::scalar_mul(step / distance, &diff))
         };
+    }
+}
+
+// 0x41CC50: all three motions register on the first update. The waiter
+// retires one tick after presenting the final sample. Orbit keeps the live
+// pivot, pan keeps the eye, and translation keeps the current view angles.
+#[derive(Debug, Clone)]
+pub(super) struct CameraMotion {
+    pub duration: f32,
+    pub spent: f32,
+    easing: i32,
+    start: Option<CameraPose>,
+}
+
+impl CameraMotion {
+    pub fn new(duration: f32, easing: i32) -> Self {
+        Self {
+            duration,
+            spent: 0.,
+            easing,
+            start: None,
+        }
+    }
+
+    pub fn update(
+        &mut self,
+        pose: &mut CameraPose,
+        dt: f32,
+        fast: bool,
+        sample: impl FnOnce(&mut CameraPose, CameraPose, f32),
+    ) -> bool {
+        let registering = self.start.is_none();
+        let start = *self.start.get_or_insert(*pose);
+        if fast || self.duration <= 0. {
+            sample(pose, start, 1.);
+            return true;
+        }
+        if registering {
+            return false;
+        }
+        if self.spent >= self.duration {
+            return true;
+        }
+        self.spent = (self.spent + dt).min(self.duration);
+        let mut t = self.spent / self.duration;
+        if self.easing == 1 {
+            t = 0.5 * (1. - (std::f32::consts::PI * t).cos());
+        }
+        sample(pose, start, t);
+        false
     }
 }
 

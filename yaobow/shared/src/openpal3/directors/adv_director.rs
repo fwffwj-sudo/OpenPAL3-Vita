@@ -863,6 +863,11 @@ impl AdventureDirectorProps {
         // below so movement/triggers stop too.
         let native_pal3 = self.sce_vm.state().asset_mgr().game() == crate::GameType::PAL3;
         let adv_enabled = self.sce_vm.global_state().adv_input_enabled();
+        if adv_enabled && let Some(yaw) = self.sce_vm.take_field_yaw() {
+            // Field view starts on the (+X,+Z) diagonal. PAL3 yaw is
+            // measured from -Z towards +X along the viewing direction.
+            self.camera_rotation = -yaw - std::f32::consts::FRAC_PI_4;
+        }
         #[cfg(target_os = "vita")]
         if adv_enabled
             && !was_loading

@@ -111,6 +111,8 @@ fn shipped_rowing_hands_the_quay_camera_to_the_dialogue() {
         let mut starts = Vec::new();
         let mut markers = Vec::new();
         let mut last_loading = false;
+        let mut travel = Vec::new();
+        let mut cabin = Vec::new();
         for tick in 0..12000 {
             let loading = r.director.is_loading();
             let root = r.manager.scene().unwrap();
@@ -146,7 +148,19 @@ fn shipped_rowing_hands_the_quay_camera_to_the_dialogue() {
             }
             r.tick(DT);
             r.input.borrow().end_frame();
-            if !r.director.sce_vm().is_busy() && j.stage() == 21300 {
+            let vm = r.director.sce_vm();
+            match (vm.state().context().current_proc_id(), vm.script_progress().0) {
+                (Some(1006), Some(136)) => {
+                    cabin.push(root.camera().transform().position());
+                }
+                (Some(1601), Some(200)) => {
+                    let eye = root.camera().transform().position();
+                    assert!((eye.y - 719.83).abs() < 0.001 && (eye.z - 1526.59).abs() < 0.001, "{eye:?}");
+                    travel.push(eye.x);
+                }
+                _ => {}
+            }
+            if !vm.is_busy() && j.stage() == 21300 {
                 break;
             }
         }
@@ -159,6 +173,48 @@ fn shipped_rowing_hands_the_quay_camera_to_the_dialogue() {
         assert_eq!(&markers[4..], &[3, 3, 5]);
         assert!(r.director.sce_vm().global_state().adv_input_enabled());
         step(&mut j, "!21300 @M06/1");
+        // Compare the two translations and the fixed-eye pan to script
+        // samples taken with the PC camera waiter (Q17/1006 and M06).
+        assert!((46..=48).contains(&cabin.len()));
+        assert!(Vec3::sub(&cabin[0], &Vec3::new(278.08, 150.56, 371.86)).norm() < 0.002);
+        assert!(Vec3::sub(&cabin[45], &Vec3::new(208.08, 150.56, 391.86)).norm() < 0.002);
+        assert!(cabin.windows(2).all(|w| Vec3::sub(&w[0], &w[1]).norm() < 2.6));
+        assert!((121..=123).contains(&travel.len()), "{travel:?}");
+        for (frame, x) in [(0, -1065.99), (30, -1032.307), (60, -950.99), (90, -869.673), (120, -835.99)] {
+            assert!((travel[frame] - x).abs() < 0.002);
+        }
+        let r = &j.route;
+        j.walk(Goal::Event(1201)).unwrap();
+        let mut pitch = Vec::new();
+        for frame in 0..3000 {
+            if frame % 4 == 1 {
+                r.input.borrow().tap(Key::GamePadEast);
+            }
+            r.tick(DT);
+            r.input.borrow().end_frame();
+            let vm = r.director.sce_vm();
+            if vm.script_progress().0 == Some(428) {
+                let root = r.manager.scene().unwrap();
+                let cam = root.camera();
+                let eye = cam.transform().position();
+                assert!(Vec3::sub(&eye, &Vec3::new(-114.42, 293.82, -405.08)).norm() < 0.001);
+                pitch.push((-cam.transform().matrix()[1][2]).asin().to_degrees());
+            }
+            if !vm.is_busy() {
+                break;
+            }
+        }
+        assert!((61..=63).contains(&pitch.len()), "{pitch:?}");
+        for (frame, angle) in [(0, -18.97), (30, -16.47), (60, -13.97)] {
+            assert!((pitch[frame] - angle).abs() < 0.001);
+        }
+        j.advance();
+        let r = &j.route;
+        let root = r.manager.scene().unwrap();
+        let cam = root.camera();
+        let m = cam.transform().matrix();
+        assert!(((-m[0][2]).atan2(m[2][2]) - 1.24).abs() < 0.0001);
+        assert!(r.director.sce_vm().global_state().adv_input_enabled());
     });
 }
 

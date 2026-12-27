@@ -116,6 +116,7 @@ impl SceCommand for SceCommandLoadScene {
             state.field.camera = None;
             state.field.object = None;
             state.field.tracking = false;
+            state.field.pending_yaw = None;
             scene_manager.pop_scene();
             scene_manager.push_scene(scene);
             #[cfg(target_os = "vita")]

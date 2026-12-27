@@ -368,6 +368,10 @@ impl SceVm {
         self.call_proc(target);
     }
 
+    pub(crate) fn take_field_yaw(&mut self) -> Option<f32> {
+        self.state.field.pending_yaw.take()
+    }
+
     pub fn state(&self) -> &SceState {
         &self.state
     }
@@ -754,14 +758,11 @@ impl SceProcContext {
                     position_x: f32,
                     position_y: f32,
                     position_z: f32,
-                    unknown_1: f32,
-                    unknown_2: f32
+                    duration: f32,
+                    easing: i32,
                 )
             }
-            35 => {
-                //CameraWag
-                nop_command!(self, CameraWag, f32, f32, f32, i32)
-            }
+            35 => command!(self, SceCommandCameraWag, yaw: f32, pitch: f32, duration: f32, easing: i32),
             36 => {
                 // CameraSet
                 command!(
@@ -1097,10 +1098,7 @@ impl SceProcContext {
             154 => {
                 command!(self, SceCommandGuideBee, layer: i32, x: i32, z: i32)
             }
-            155 => {
-                // CameraYaw
-                nop_command!(self, CameraYaw, f32)
-            }
+            155 => command!(self, SceCommandCameraYaw, yaw: f32),
             156 => {
                 // XJ_Pic
                 nop_command!(self, XJ_Pic)
