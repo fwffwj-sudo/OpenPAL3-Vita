@@ -46,14 +46,6 @@ mod loading;
 #[path = "native_list.rs"]
 mod native_list;
 
-pub(crate) fn enable_requested(state: &mut GlobalState) {
-    if state.asset_mgr().game() == crate::GameType::PAL3
-        && std::env::var("YAOBOW_PAL3_COMBAT_TRIAL").as_deref() == Ok("1")
-    {
-        state.story_battle_mut().enable_trial();
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct TrialInput {
     page: i32,
@@ -373,7 +365,7 @@ impl StoryBattleTrial {
             return true;
         }
         if let Some(reason) = &self.blocked {
-            ui.window("PAL3 combat trial stopped")
+            ui.window("战斗中断")
                 .size([480., 180.], imgui::Condition::FirstUseEver)
                 .build(|| {
                     ui.text_wrapped(reason);
@@ -2692,7 +2684,6 @@ mod tests {
         context.set_ini_filename(None);
         context.io_mut().display_size = [960., 544.];
         context.fonts().build_rgba32_texture();
-        state.story_battle_mut().enable_trial();
         state.set_adv_input_enabled(false);
         // Decode the actual combat command and resume point. The CPU harness
         // submits its six slots directly, without the director or dialog UI.

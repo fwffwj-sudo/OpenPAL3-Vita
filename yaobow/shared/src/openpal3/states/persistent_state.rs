@@ -20,6 +20,17 @@ use crate::openpal3::combat::settlement::{BattleFields, SettlementFailure};
 
 pub const PAL3_APP_NAME: &str = "OpenPAL3";
 
+fn is_pal3_app(name: &str) -> bool {
+    // Field tests use absolute save roots so they never touch player saves.
+    // A temporary .../OpenPAL3 slot must still use the game's defaults and
+    // migrations. A bare temporary path retains the generic state.
+    #[cfg(test)]
+    if Path::new(name).is_absolute() && Path::new(name).ends_with(PAL3_APP_NAME) {
+        return true;
+    }
+    name == PAL3_APP_NAME
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum HuayingMode {
     Hidden,
@@ -51,6 +62,8 @@ pub struct PersistentState {
     appraisal_attempted: bool,
     #[serde(default)]
     appraisal_won: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) hide_fight_elapsed: Option<f32>,
     #[serde(default)]
     favor: [i32; 5],
     #[serde(default)]
@@ -70,6 +83,10 @@ pub struct PersistentState {
     sword_enabled: Option<bool>,
     #[serde(default)]
     handbook_enabled: Option<bool>,
+    // Bits are the selectable destinations supplied by SCE 125. None is an
+    // older save in which the command was ignored, distinct from a new game.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    world_destinations: Option<u64>,
     scene: Option<String>,
     sub_scene: Option<String>,
     #[serde(default)]
@@ -86,7 +103,7 @@ impl PersistentState {
     pub fn new(app_name: String) -> Self {
         // PAL3 0x4094c3..0x4094d9 initializes all six scores together.
         // Only seed a new game. Existing slots can legitimately contain zero.
-        let pal3 = app_name == PAL3_APP_NAME;
+        let pal3 = is_pal3_app(&app_name);
         let initial_favor = if pal3 { 20 } else { 0 };
         Self {
             app_name,
@@ -104,6 +121,7 @@ impl PersistentState {
             pawnshop: PawnshopState::default(),
             appraisal_attempted: false,
             appraisal_won: false,
+            hide_fight_elapsed: None,
             play_seconds: 0.0,
             encounter_items: EncounterItems::default(),
             thumbnail_png: None,
@@ -117,6 +135,7 @@ impl PersistentState {
             encountered_enemies: BTreeSet::new(),
             sword_enabled: Some(false),
             handbook_enabled: Some(false),
+            world_destinations: pal3.then_some(0),
             scene: None,
             sub_scene: None,
             scene_mechanisms: HashMap::new(),
@@ -132,6 +151,44 @@ impl PersistentState {
 
     pub fn encountered_enemies(&self) -> impl Iterator<Item = u32> + '_ {
         self.encountered_enemies.iter().copied()
+    }
+
+    pub(crate) fn world_destinations(&self) -> u64 {
+        self.world_destinations.unwrap_or_else(|| {
+            // Recover only selectable (option 2) writes from the main story.
+            // Q11/1001 opens travel. Later chapters add one destination each.
+            let stage = self.get_global(i16::MIN).unwrap_or_default();
+            if stage < 111000 {
+                return 0;
+            }
+            let mut bits = 0u64;
+            for id in [
+                0, 2, 3, 5, 8, 9, 11, 12, 17, 18, 19, 20, 22, 23, 24, 28, 29, 30, 31, 32, 36, 37,
+            ] {
+                bits |= 1u64 << id;
+            }
+            for (at, id) in [
+                (120100, 10), (130200, 35), (130400, 4), (131100, 1),
+                (140200, 14), (140600, 16), (150900, 33),
+            ] {
+                if stage >= at {
+                    bits |= 1u64 << id;
+                }
+            }
+            bits
+        })
+    }
+
+    pub(crate) fn set_world_destination(&mut self, id: i32, option: i32) {
+        if !(0..38).contains(&id) || !(0..=2).contains(&option) {
+            return;
+        }
+        let bit = 1u64 << id;
+        let mut bits = self.world_destinations() & !bit;
+        if option == 2 {
+            bits |= bit;
+        }
+        self.world_destinations = Some(bits);
     }
 
     pub fn set_sword_enabled(&mut self, enabled: bool) {
@@ -169,7 +226,7 @@ impl PersistentState {
         let mut state = save_file::load(path, Self::read_save)?;
         state.app_name = app_name.to_owned();
         // The requested game owns migration, even for a renamed or recovered slot.
-        if app_name == PAL3_APP_NAME {
+        if is_pal3_app(app_name) {
             state.restore_huaying_mode();
         }
         Ok(state)
@@ -571,7 +628,7 @@ impl PersistentState {
             return 0;
         };
         if learning::book_spell(id, data).is_some() {
-            return i32::from(self.app_name == PAL3_APP_NAME);
+            return i32::from(is_pal3_app(&self.app_name));
         }
         if EncounterItems::accepts(item) {
             return 2;
@@ -832,6 +889,17 @@ mod gameplay_tests {
         states::stats::{Attributes, Resources},
     };
     use fileformats::pal3::gdb::ItemDefinition;
+
+    #[test]
+    fn isolated_pal3_slots_match_the_complete_new_game_state() {
+        let dir = std::env::temp_dir().join("pal3-test-slot");
+        let state = PersistentState::new(dir.join(PAL3_APP_NAME).to_str().unwrap().into());
+        let mut expected = PersistentState::new(PAL3_APP_NAME.into());
+        assert_eq!(state.favor(1), 20);
+        assert_eq!(PersistentState::new(dir.to_str().unwrap().into()).favor(1), 0);
+        expected.app_name = state.app_name.clone();
+        assert_eq!(serde_json::to_value(state).unwrap(), serde_json::to_value(expected).unwrap());
+    }
 
     #[test]
     fn huaying_save_migration_preserves_the_first_meeting_and_clears_premature_following() {

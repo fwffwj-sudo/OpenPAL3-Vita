@@ -19,6 +19,13 @@ pub struct SceExecutionOptions {
 pub trait SceProcHooks {
     fn proc_begin(&self, sce_name: &str, proc_id: u32, global_state: &mut GlobalState);
     fn proc_end(&self, sce_name: &str, proc_id: u32, global_state: &mut GlobalState);
+
+    // Report the actual caller of a scene change. Several loads occur
+    // inside one cinematic, before the next field input can observe it.
+    #[cfg(test)]
+    fn scene_load(&self, _source: &str, _proc_id: u32, _offset: usize) {}
+    #[cfg(test)]
+    fn scene_ready(&self, _map: &str, _room: &str) {}
 }
 
 pub struct SceVm {
@@ -34,16 +41,14 @@ pub struct SceVm {
 }
 
 impl SceVm {
-    pub(crate) fn restart_warehouse_search(&mut self) {
-        // Entry coordinates from Q01 SCE procedure 1013, after the first briefing.
-        self.state.global_state_mut().set_adv_input_enabled(false);
-        let waits = &mut self.state.context.task_mut().waits;
-        waits.push(Box::new(SceCommandLoadScene::new(
-            "Q01".into(),
-            "ya".into(),
-        )));
-        waits.push(Box::new(SceCommandRoleSetLayer::new(-1, 0)));
-        waits.push(Box::new(SceCommandRoleSetPos::new(-1, 51, 48)));
+    pub(crate) fn world_map_open(&self) -> bool {
+        self.state.context.waits().any(|cmd| cmd.world_map_open())
+    }
+
+    pub(crate) fn open_world_map(&mut self) {
+        if !self.is_busy() && self.state.asset_mgr().game() == crate::GameType::PAL3 {
+            self.state.context.task_mut().waits.push(Box::new(SceCommandSwitchRs::new(13)));
+        }
     }
 
     pub fn is_busy(&self) -> bool {
@@ -192,6 +197,18 @@ impl SceVm {
             }
             loaded = waits.remove(index).loads_scene()
                 && self.state.asset_mgr().game() == crate::GameType::PAL3;
+            #[cfg(test)]
+            if loaded && let Some(options) = &self.state.context.options {
+                use crate::openpal3::{directors::SceneManagerExtensions, scene::ScnScene};
+                // Check the actual registered room before a second load
+                // in the same cutscene can replace it.
+                if let Some(component) = self.scene_manager.scn_scene() {
+                    let scene = component.inner::<ScnScene>();
+                    for hook in &options.proc_hooks {
+                        hook.scene_ready(scene.name(), scene.sub_name());
+                    }
+                }
+            }
             if !loaded || (!waits.is_empty() && self.state.run_mode() == 1) {
                 return loaded;
             }
@@ -277,6 +294,34 @@ impl SceVm {
 
     pub fn call_proc(&mut self, proc_id: u32) {
         self.state.call_proc(proc_id)
+    }
+
+    pub(crate) fn enter_nav_region(&mut self, scene: &crate::openpal3::scene::ScnScene, id: u32) {
+        let mut target = id;
+        if self.state.asset_mgr().game() == crate::GameType::PAL3 {
+            let block = scene.sub_name();
+            if scene.name().eq_ignore_ascii_case("q01")
+                && matches!((block, id), ("1", 389) | ("2", 363) | ("3", 347) | ("4", 331))
+                && !self.state.context().has_proc(id)
+            {
+                // The four pawnshop exteriors refer to missing procedures.
+                // Each matching hall exit loads Q01/d at the same front door.
+                target = id + 1;
+            }
+            if scene.name().eq_ignore_ascii_case("m22") {
+                let story = self.state.global_state().persistent_state().get_global(i16::MIN);
+                // Older builds could save after 107 without ever running the
+                // callback. Recover on the original slope or the unused exit
+                // of the intervening scene, only at the corresponding stage.
+                match (block, id, story) {
+                    ("1", 1001, Some(130400)) => target = 1003,
+                    ("2", 102, Some(130400)) if !self.state.context().has_proc(id) => target = 1003,
+                    ("2", 102, Some(130500)) if !self.state.context().has_proc(id) => target = 1004,
+                    _ => {}
+                }
+            }
+        }
+        self.call_proc(target);
     }
 
     pub fn state(&self) -> &SceState {
@@ -849,24 +894,15 @@ impl SceProcContext {
                 command!(self, SceCommandOpenShop, config_path: string)
             }
             101 => command!(self, SceCommandPawnshopQuery::Rank(var: i16)),
-            102 => {
-                // SwitchRS
-                nop_command!(self, SwitchRS, i32)
-            }
+            102 => command!(self, SceCommandSwitchRs, mode: i32),
             103 => command!(self, SceCommandOpenPawnshop, help_proc: i32),
             104 => {
                 // APPR Entry
                 Some(Box::new(SceCommandAppraisal::default()))
             }
             105 => Some(Box::new(SceCommandUnavailableActivity::Flies)),
-            106 => {
-                // ENCAMP_Entry
-                nop_command!(self, ENCAMP_Entry, i32)
-            }
-            107 => {
-                // SKEE_Entry
-                nop_command!(self, SKEE_Entry, i32)
-            }
+            106 => command!(self, SceCommandUnavailableActivity::Encamp(direction: i32)),
+            107 => command!(self, SceCommandSkiEntry, return_proc: i32),
             108 => {
                 // Get Appr
                 command!(self, SceCommandGetAppr, var: i16)
@@ -1006,10 +1042,7 @@ impl SceProcContext {
                 // CEft_Load
                 nop_command!(self, CEft_Load, i32)
             }
-            149 => {
-                // GiveCloth
-                nop_command!(self, GiveCloth, i16)
-            }
+            149 => command!(self, SceCommandGiveCloth, var: i16),
             150 => {
                 // LoadAct
                 nop_command!(self, LoadAct, i32, string)
@@ -1295,6 +1328,10 @@ mod gameplay_tests {
             ("T02", 681, 220, 224, Flies),
             ("M18", 1001, 828, 832, Cave),
             ("Q13", 1409, 0, 8, Forge(1410)),
+            ("M06", 119, 8, 16, Encamp(0)),
+            ("Q08", 185, 8, 16, Encamp(1)),
+            ("M15", 122, 8, 16, Encamp(2)),
+            ("Q14", 107, 8, 16, Encamp(3)),
         ] {
             let path = format!("/scene/{scene}/{scene}.sce");
             let sce = crate::openpal3::loaders::sce_loader::sce_load_from_file(&vfs, &path);
@@ -1312,6 +1349,12 @@ mod gameplay_tests {
                 }
                 Forge(_) => {
                     assert_eq!(ctx.program_counter, 8);
+                    assert!(ctx.get_next_cmd().is_none());
+                    continue;
+                }
+                Encamp(_) => {
+                    assert_eq!(ctx.program_counter, next);
+                    assert!(ctx.get_next_cmd().is_some()); // End the command group.
                     assert!(ctx.get_next_cmd().is_none());
                     continue;
                 }
@@ -1576,7 +1619,7 @@ mod gameplay_tests {
         });
         let mut context = SceProcContext::new_from_id(sce, 500);
         for expected in [
-            "SceCommandLkGhost { ghost: -7, error: None }",
+            "SceCommandLkGhost { ghost: -7 }",
             "SceCommandInTeam { role_id: 4, enabled: -7 }",
             "SceCommandIfInTeam { role_id: 4 }",
             "SceCommandAddSkill { role_id: 0, skill_id: 4101 }",
@@ -1734,10 +1777,29 @@ impl SceExecutionContext {
     }
 
     pub fn call_proc(&mut self, proc_id: u32, global_state: &mut GlobalState) {
+        if !self.has_proc(proc_id) {
+            warn!("Cannot call missing procedure {} in {}", proc_id, self.sce_name);
+            return;
+        }
         let mut context = SceProcContext::new_from_id(self.sce.clone(), proc_id);
         context.source_name.clone_from(&self.sce_name);
         self.task_mut().stack.push(context);
         self.proc_begin(proc_id, global_state);
+    }
+
+    // BigMap.sce is a caller, not the current area's module. Keep the
+    // latter intact for entry procedures, same-pack travel, and cancel.
+    pub(super) fn start_world_route(
+        &mut self, script: Rc<SceFile>, id: u32, global: &mut GlobalState,
+    ) {
+        let mut ctx = SceProcContext::new_from_id(script, id);
+        ctx.source_name = "BigMap".into();
+        self.task_mut().stack.push(ctx);
+        if let Some(options) = &self.options {
+            for hook in &options.proc_hooks {
+                hook.proc_begin("BigMap", id, global);
+            }
+        }
     }
 
     pub fn try_call_proc_by_name(&mut self, proc_name: &str, global_state: &mut GlobalState) {
@@ -1826,17 +1888,23 @@ impl SceExecutionContext {
 
         let p = self.tasks[self.current].stack.last_mut()?;
         #[cfg(test)]
+        let start = p.program_counter;
+        let command = p.next_for_execution()?;
+        #[cfg(test)]
+        if command.loads_scene() && let Some(options) = &self.options {
+            for hook in &options.proc_hooks {
+                hook.scene_load(&p.source_name, p.proc_id, start);
+            }
+        }
+        #[cfg(test)]
         if let Some(filter) = self.command_filter.as_mut() {
-            let start = p.program_counter;
-            let command = p.next_for_execution()?;
             let code = &p.sce.procs[&p.proc_id].inst;
             let opcode = u16::from_le_bytes([code[start], code[start + 1]]);
             if !filter(opcode, command.as_ref()) {
                 return Some(Box::new(SceCommandIdle::new(0.)));
             }
-            return Some(command);
         }
-        p.next_for_execution()
+        Some(command)
     }
 
     fn proc_begin(&self, proc_id: u32, global_state: &mut GlobalState) {
@@ -1855,3 +1923,7 @@ impl SceExecutionContext {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "arrival_tests.rs"]
+mod arrival_tests;

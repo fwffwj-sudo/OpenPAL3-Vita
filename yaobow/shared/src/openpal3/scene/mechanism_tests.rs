@@ -5136,7 +5136,7 @@ fn shipped_battle_arena_loads_real_ground_and_owned_actor_formation_without_worl
 
 #[test]
 fn deferred_scene_loading_installs_triggers_only_when_their_work_completes() {
-    let mut item = node(12, 11, u16::MAX);
+    let mut item = node(12, 16, u16::MAX);
     item.sce_proc_id = 500;
     let scene = scene(vec![item]);
     let position = Vec3::new(0., 10., 0.);
@@ -5835,9 +5835,6 @@ fn shipped_hazard_geometry_hits_grounded_actor_and_rejects_distant_actor() {
             for &other in ids {
                 scene.set_mechanism_active(other, other == id);
             }
-            if block == "2" {
-                scene.trigger_mechanism(id);
-            }
             let mut position = scene
                 .get_root_object(id as i32)
                 .unwrap()
@@ -5845,6 +5842,12 @@ fn shipped_hazard_geometry_hits_grounded_actor_and_rejects_distant_actor() {
                 .borrow()
                 .position();
             let coord = scene.scene_coord_to_nav_coord(0, &position);
+            let blocked = || scene.nav().box_at(0, coord.0 as i32, coord.1 as i32);
+            assert_eq!(blocked(), block == "2", "stationary m24/{block} #{id}");
+            if block == "2" {
+                scene.trigger_mechanism(id);
+                assert!(!blocked(), "running hammer #{id}");
+            }
             position.y = scene.get_height(0, coord);
             actor.transform().borrow_mut().set_position(&position);
             let mut hit = false;
@@ -5860,6 +5863,12 @@ fn shipped_hazard_geometry_hits_grounded_actor_and_rejects_distant_actor() {
             position.x += 10000.;
             actor.transform().borrow_mut().set_position(&position);
             assert_eq!(scene.update_hazard_damage(0., &mut 2.), None);
+            if block == "2" {
+                scene.trigger_mechanism(id);
+                assert!(blocked(), "stopped hammer #{id}");
+                scene.set_mechanism_active(id, false);
+                assert!(!blocked());
+            }
         }
     }
 }
@@ -6279,19 +6288,36 @@ fn native_hazards_share_strict_cooldown_and_disabled_hammer_keeps_phase_and_heig
 
 pub(crate) struct UnusedFactory;
 
-struct UnusedRenderObject(std::cell::RefCell<VertexBuffer>);
+struct UnusedRenderObject {
+    vertices: std::cell::RefCell<VertexBuffer>,
+    actor: bool,
+    alpha: std::cell::Cell<f32>,
+}
 
 impl radiance::rendering::RenderObject for UnusedRenderObject {
     fn update_vertices(&self, update: &dyn Fn(std::cell::RefMut<VertexBuffer>)) {
-        update(self.0.borrow_mut());
+        update(self.vertices.borrow_mut());
     }
 
     fn local_aabb(&self) -> Option<([f32; 3], [f32; 3])> {
-        self.0.borrow().aabb_min_max()
+        self.vertices.borrow().aabb_min_max()
+    }
+
+    fn set_alpha_override(&self, alpha: Option<f32>) -> bool {
+        if alpha.is_some_and(|value| !value.is_finite() || !self.actor) {
+            return false;
+        }
+        self.alpha.set(alpha.unwrap_or(1.).clamp(0., 1.));
+        true
     }
 }
 
 impl ComponentFactory for UnusedFactory {
+    // Blink travel during a real boss fight uses the actor-only VitaGL contract.
+    fn supports_alpha_override(&self, material: &MaterialDef) -> bool {
+        material.program() == radiance::rendering::ShaderProgram::Pal3Actor
+    }
+
     fn create_texture(&self, _: &TextureDef) -> Box<dyn Texture> {
         unreachable!()
     }
@@ -6312,12 +6338,14 @@ impl ComponentFactory for UnusedFactory {
         &self,
         vertices: VertexBuffer,
         _: Vec<u32>,
-        _: &MaterialDef,
+        material: &MaterialDef,
         _: bool,
     ) -> RenderObjectHandle {
-        RenderObjectHandle::from_dyn(Rc::new(UnusedRenderObject(std::cell::RefCell::new(
-            vertices,
-        ))))
+        RenderObjectHandle::from_dyn(Rc::new(UnusedRenderObject {
+            vertices: std::cell::RefCell::new(vertices),
+            actor: self.supports_alpha_override(material),
+            alpha: std::cell::Cell::new(1.),
+        }))
     }
     fn create_rendering_component(&self, objects: Vec<RenderObjectHandle>) -> RenderingComponent {
         let mut component = RenderingComponent::new();
@@ -6685,6 +6713,26 @@ fn player_script_placement_only_corrects_blocked_native_neighbours() {
     assert_eq!(scene.player_script_position(0, 1.5, 0.).x, 16.5);
     assert_eq!(make(44., 2).player_script_position(0, 2., 0.).x, 22.);
     assert_eq!(make(20., 0).player_script_position(0, 2., 0.).x, 10.);
+}
+
+#[test]
+fn vendor_walk_requires_an_unambiguous_low_edge_and_a_single_open_side() {
+    let target = |middle, right, height| {
+        let mut nav = gate_nav();
+        nav.maps[0].max_coord.x = 48.;
+        nav.maps[0].map[0][0].distance_to_border = 2;
+        nav.maps[0].map[0][0].height = height;
+        nav.maps[0].map[0][1].distance_to_border = middle;
+        nav.maps[0].map[0][2].distance_to_border = right;
+        let scene = scene_with_nav(vec![], "Q06", nav, crate::GameType::PAL3);
+        assert_eq!(scene.player_script_position(0, 1., 0.).x, 12.);
+        scene.player_walk_target(0, 1., 0.).x
+    };
+    assert_eq!(target(1, 0, 0.), 6.);
+    assert_eq!(target(1, 2, 0.), 12.);
+    assert_eq!(target(0, 0, 0.), 12.);
+    assert_eq!(target(0x201, 0, 0.), 12.);
+    assert_eq!(target(1, 0, 46.), 12.);
 }
 
 #[test]
@@ -7873,8 +7921,25 @@ fn pickup_cancels_cleanly_when_player_disappears() {
 }
 
 #[test]
+fn pal3_crate_procedure_requires_a_completed_push() {
+    for game in [crate::GameType::PAL3, crate::GameType::PAL3A] {
+        let mut item = node(12, 11, u16::MAX);
+        item.sce_proc_id = 500;
+        item.ladder_nav_coord1 = (0, 0);
+        item.w24 = 2;
+        let scn = scene_with_nav(vec![item], "m06", NavFile {
+            version: 1, maps: vec![], unknown2: vec![],
+        }, game);
+        scn.load_objects_for_test();
+        let p = Vec3::new(0., 10., 0.);
+        cache_player(&scn, p);
+        assert_eq!(scn.test_item_trigger(&p), (game == crate::GameType::PAL3A).then_some(500));
+    }
+}
+
+#[test]
 fn scripted_item_trigger_uses_live_visible_position_proc_and_layer() {
-    let mut item = node(12, 11, u16::MAX);
+    let mut item = node(12, 16, u16::MAX);
     item.sce_proc_id = 500;
     let item_scene = scene(vec![item]);
     item_scene.load_objects_for_test();
@@ -8235,4 +8300,22 @@ fn free_path_mode_selects_segment_and_uses_ninety_units_per_second() {
         transport.rider,
         transport.exit
     );
+}
+
+#[test]
+fn free_path_crosses_offshore_knots_and_releases_at_a_blocked_endpoint() {
+    let mut path = path_node(1);
+    path.path_waypoints.insert(1, path.path_waypoints[0]);
+    path.d84 = path.path_waypoints.len() as u32;
+    let scene = transport_scene(path, false);
+    let at = Vec3::new(-10., 10., 0.);
+    cache_player(&scene, at);
+    scene.interact_mechanism(0, &at);
+    assert!(scene.mechanism_input_locked());
+    for _ in 0..180 {
+        scene.update_mechanisms(1. / 30.);
+    }
+    assert!(!scene.mechanism_input_locked());
+    let end = scene.get_root_object(5).unwrap().transform().borrow().position();
+    assert_eq!((end.x, end.z), (100., 100.));
 }

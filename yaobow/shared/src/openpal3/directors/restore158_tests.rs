@@ -180,6 +180,21 @@ fn check_restore(assets: &Rc<AssetManager>, ui: &Rc<UiManager>, case: Case) -> u
                     .context_mut()
                     .set_sce(Rc::new(assets.load_sce(source)), source.into());
             }
+            // PAL3 resumes the script on the same tick as 63 completes.
+            // Isolate the restore sequence. In particular, an outstanding
+            // FadeIn would delay the next, deliberately immediate 63.
+            // Filtered commands are zero-duration Idles. Drain those in
+            // this tick while keeping the staged loader and restore intact.
+            vm.state_mut().set_fast_forward(true);
+            let mut loaded = false;
+            vm.state_mut().context_mut().command_filter = Some(Box::new(move |op, _| {
+                if loaded {
+                    return false;
+                }
+                assert!(matches!(op, 158 | 2 | 63), "unexpected opcode {op}");
+                loaded = op == 63;
+                true
+            }));
             vm.call_proc(proc_id);
             vm.state_mut().context_mut().jump_to(start);
         }
@@ -188,7 +203,7 @@ fn check_restore(assets: &Rc<AssetManager>, ui: &Rc<UiManager>, case: Case) -> u
                 assert!(vm.borrow_mut().update(1. / 30.).is_none());
             });
             if frame == 0 {
-                assert!(vm.borrow().is_loading());
+                assert!(vm.borrow().is_loading(), "{source}/{proc_id}+{start}");
             } else if !vm.borrow().is_loading() {
                 break;
             }

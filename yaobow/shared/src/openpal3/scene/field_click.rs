@@ -10,11 +10,30 @@ pub(crate) enum ClickTarget {
     Role(i32, i32),
     Object(u16),
     Item(u16, u32),
+    Ladder(u16),
+    Area(u16),
 }
 
 impl ScnScene {
+    // The route planner can query reach, but still has to walk up and
+    // press the button. Do not let the test interact through a wall.
+    #[cfg(test)]
+    pub(crate) fn journey_in_reach(
+        &self, layer: usize, from: Vec3, target: ClickTarget, anchor: Vec3,
+    ) -> bool {
+        if let ClickTarget::Object(id) = target
+            && self.mechanisms.borrow().iter().any(|m|
+                m.id == id && matches!(m.kind, 23 | 24 | 26 | 41))
+        {
+            return (from.x - anchor.x).hypot(from.z - anchor.z) < 95.
+                && self.pal3_f_target(layer, &from) == Some(id);
+        }
+        self.click_reachable(layer, from, target, anchor)
+    }
+
     fn click_object(m: &Mechanism) -> bool {
-        (matches!(m.kind, 24 | 26 | 41) || m.can_interact_with_gate())
+        (matches!(m.kind, 11 | 12 | 24 | 26 | 41) || m.can_interact_with_gate()
+            || m.can_use_switch() || m.can_board())
             && m.active && m.state.remaining != 0 && !m.pickup_claimed()
             && m.state.chest.as_ref().is_none_or(|c| matches!(c.phase, ChestPhase::Closed))
     }
@@ -22,6 +41,26 @@ impl ScnScene {
     pub(crate) fn click_position(&self, layer: usize, target: ClickTarget) -> Option<Vec3> {
         let entity = match target {
             ClickTarget::Ground(p) => return Some(p),
+            ClickTarget::Area(id) => {
+                let areas = self.aabb_triggers.borrow();
+                let t = areas.iter().find(|t| t.id == id && t.layer == layer
+                    && t.active && t.sce_proc_id != 0)?;
+                return Some(Vec3::lerp(&t.aabb_coord1, &t.aabb_coord2, 0.5));
+            }
+            ClickTarget::Ladder(id) => {
+                let ladders = self.ladder_triggers.borrow();
+                let t = ladders.iter().find(|t| t.active && t.id == id)?;
+                let e = self.get_root_object(id.into()).filter(|e| e.visible())?;
+                if t.sce_proc_id != 0 {
+                    // The model may straddle layers. Check height again when
+                    // the player has approached the chosen scripted ladder.
+                    return Some(e.transform().borrow().position());
+                }
+                let [(a, first), (b, last)] = self.ladder_cells(t)?;
+                let start = self.walk_cell_center(a, first)?;
+                let end = self.walk_cell_center(b, last)?;
+                return if layer == a { Some(start) } else if layer == b { Some(end) } else { None };
+            }
             ClickTarget::Role(id, proc_id) => {
                 let e = self.get_role_entity(id)?;
                 let rc = RoleController::get_role_controller(e.clone())?;
@@ -33,7 +72,7 @@ impl ScnScene {
             }
             ClickTarget::Object(id) => {
                 self.mechanisms.borrow().iter().find(|m|
-                    m.id == id && m.layer as usize == layer && Self::click_object(m))?;
+                    m.id == id && self.pointer_layer(m) == layer && Self::click_object(m))?;
                 self.get_root_object(id.into())?
             }
             ClickTarget::Item(id, proc_id) => {
@@ -97,15 +136,61 @@ impl ScnScene {
                     [a.x, a.y, a.z], [b.x, b.y, b.z], transform.matrix(),
                 );
                 center = Vec3::new((a[0]+b[0])*0.5, (a[1]+b[1])*0.5, (a[2]+b[2])*0.5);
+                if matches!(target, ClickTarget::Ladder(_)) {
+                    let steps = ((b[1] - a[1]) / 16.).ceil().clamp(1., 48.) as usize;
+                    for part in 0..=steps {
+                        let y = a[1] + (b[1] - a[1]) * part as f32 / steps as f32;
+                        hit(Vec3::new(center.x, y, center.z), (h * 0.035).clamp(12., 24.), z, target);
+                    }
+                }
             }
             hit(center, (h * 0.045).clamp(16., 32.), z, target);
             hit(transform.position(), 10., z, target);
         };
         for m in self.mechanisms.borrow().iter().filter(|m| Self::click_object(m)) {
-            object(m.id, m.layer as usize, ClickTarget::Object(m.id));
+            object(m.id, self.pointer_layer(m), ClickTarget::Object(m.id));
         }
         for t in self.item_triggers.borrow().iter().filter(|t| t.sce_proc_id != 0) {
             object(t.id, t.layer, ClickTarget::Item(t.id, t.sce_proc_id));
+        }
+        for t in self.ladder_triggers.borrow().iter().filter(|t| t.active) {
+            let target = ClickTarget::Ladder(t.id);
+            if self.click_position(layer, target).is_some() {
+                object(t.id, layer, target);
+            }
+        }
+        // The model origin and even its local bounding box can be far
+        // below the upper rungs (M15/a). Include the actual climbing span.
+        for t in self.ladder_triggers.borrow().iter().filter(|t| t.active && t.sce_proc_id == 0) {
+            let Some([(a, start), (b, end)]) = self.ladder_cells(t) else { continue };
+            if layer != a && layer != b { continue; }
+            let Some(entry) = self.walk_cell_center(a, start) else { continue };
+            let Some(landing) = self.walk_cell_center(b, end) else { continue };
+            if !self.get_root_object(t.id.into()).is_some_and(|e| e.visible()) { continue; }
+            let (lo, hi) = Self::ladder_span(entry, landing);
+            let steps = (Vec3::sub(&lo, &hi).norm() / 16.).ceil().clamp(1., 48.) as usize;
+            let target = ClickTarget::Ladder(t.id);
+            let radius = (h * 0.035).clamp(12., 24.);
+            for part in 0..=steps {
+                hit(Vec3::lerp(&lo, &hi, part as f32 / steps as f32), radius, layer, target);
+            }
+            for y in [lo.y, hi.y] {
+                hit(Vec3::new(t.position.x, y, t.position.z), radius, layer, target);
+            }
+        }
+        for t in self.aabb_triggers.borrow().iter().filter(|t| {
+            t.active && t.layer == layer && t.sce_proc_id != 0
+        }) {
+            let center = Vec3::lerp(&t.aabb_coord1, &t.aabb_coord2, 0.5);
+            let radius = (h * 0.04).clamp(12., 24.);
+            let target = ClickTarget::Area(t.id);
+            hit(center, radius, layer, target);
+            for x in [t.aabb_coord1.x, t.aabb_coord2.x] {
+                for z in [t.aabb_coord1.z, t.aabb_coord2.z] {
+                    let corner = Vec3::new(x, center.y, z);
+                    hit(Vec3::lerp(&center, &corner, 0.6), radius, layer, target);
+                }
+            }
         }
         if let Some((z, target)) = best {
             return (z == layer).then_some(target);
@@ -145,31 +230,90 @@ impl ScnScene {
         None
     }
 
-    fn click_reachable(&self, layer: usize, from: Vec3, target: ClickTarget, anchor: Vec3) -> bool {
+    pub(super) fn click_reachable(
+        &self, layer: usize, from: Vec3, target: ClickTarget, anchor: Vec3,
+    ) -> bool {
+        if let ClickTarget::Area(id) = target {
+            return self.aabb_triggers.borrow().iter()
+                .any(|t| t.id == id && self.area_in_reach(t, layer, &from));
+        }
+        if let ClickTarget::Ladder(id) = target {
+            return self.ladder_at(layer, &from, Some(id)).is_some();
+        }
         let offset = Vec3::sub(&from, &anchor);
         if let ClickTarget::Role(_, proc_id) = target
             && self.across_inn_desk(proc_id, offset)
         {
             return true;
         }
-        if offset.norm2() >= 10000. || offset.y.abs() > 72. {
+        let horizontal = offset.x.hypot(offset.z);
+        // A switch's model origin can be below its floor (M17/2). The
+        // action uses horizontal range on the same NAV layer, like Circle.
+        // Platforms must be at a boardable height before the route stops.
+        let kind = if let ClickTarget::Object(id) = target {
+            let objects = self.mechanisms.borrow();
+            let Some(m) = objects.iter().find(|m| m.id == id) else { return false };
+            if m.kind == 12 {
+                // Some of Longkui's targets extend past the usual stop
+                // radius (M24/5 #35). Test the same model envelope as F.
+                return horizontal <= 435. && self.get_root_object(id.into()).is_some_and(|e| {
+                    Self::in_interaction_range(&e, horizontal * horizontal)
+                        && self.barrier_reachable(m, from)
+                });
+            }
+            // The M16 flower spans an otherwise unwalkable centre. Stay
+            // within the native switch envelope and immediate-use range.
+            if m.flower_switch {
+                return self.get_root_object(id.into()).is_some_and(|obj| {
+                    Self::in_interaction_range(&obj, horizontal * horizontal)
+                        && horizontal < Self::interaction_radius(&obj) + 24.
+                });
+            }
+            // Reboarding spans the gap the platform just crossed. It is
+            // the ride job that moves the player across, never ground A*.
+            if m.kind == 5 {
+                let reach = if m.mode() == 1 { DOCK_REACH } else { 100. };
+                return m.can_board() && (-40. ..=72.).contains(&offset.y)
+                    && horizontal <= reach;
+            }
+            Some(m.kind)
+        } else { None };
+        // Job 19 checks horizontal distance, including items on shelves
+        // or just beyond the walk grid. Never bridge an actual break in
+        // the path, pass through a closed gate or operate a distant chest.
+        let pickup = matches!(kind, Some(24 | 41));
+        if pickup {
+            if horizontal > PICKUP_REACH { return false; }
+            let torso = Vec3::new(0., 24., 0.);
+            let start = Vec3::add(&from, &torso);
+            let end = Vec3::new(anchor.x, start.y, anchor.z);
+            if self.walk_gates(layer).iter().any(|g| g.blocks_walk(&start, &end)) {
+                return false;
+            }
+        } else if horizontal >= 100. {
             return false;
+        }
+        match kind {
+            Some(23 | 24 | 41) => {}
+            _ if offset.norm2() >= 10000. || offset.y.abs() > 72. => return false,
+            _ => {}
         }
         // An object can occupy the last cells (e.g. a box or table). Do not
         // reach across a blocked strip into a second walkable region.
         let mut blocked = false;
         let ignore = if let ClickTarget::Object(id) = target { Some(id) } else { None };
-        let steps = (offset.x.hypot(offset.z) / 4.).ceil().max(1.) as usize;
+        let steps = (horizontal / 4.).ceil().max(1.) as usize;
         for n in 1..=steps {
             let p = Vec3::lerp(&from, &anchor, n as f32 / steps as f32);
             let Some((x, z)) = self.nav.cell_at(layer, &p) else { return false };
             if self.nav.get_except(layer, x, z, ignore).is_none_or(|c| c.distance_to_border == 0) {
+                if pickup && self.nav.in_jump_area(layer, (x, z), 1) { return false; }
                 blocked = true;
             } else if blocked {
                 return false;
             }
         }
-        !blocked || offset.x.hypot(offset.z) <= 64.
+        pickup || !blocked || horizontal <= 64.
     }
 
     pub(crate) fn activate_click(&self, layer: usize, from: Vec3, target: ClickTarget) -> Option<u32> {
@@ -178,16 +322,33 @@ impl ScnScene {
         match target {
             ClickTarget::Role(_, proc_id) => Some(proc_id as u32),
             ClickTarget::Item(_, proc_id) => Some(proc_id),
+            ClickTarget::Area(id) => self.activate_area(layer, &from, Some(id)),
             ClickTarget::Object(id) => self.interact_with_mechanism(layer, &from, Some(id)).flatten(),
-            ClickTarget::Ground(_) => None,
+            ClickTarget::Ground(_) | ClickTarget::Ladder(_) => None,
         }
     }
 
     pub(crate) fn click_jump(&self, layer: usize, from: Vec3, dest: Vec3) -> Option<Vec3> {
         let delta = Vec3::sub(&dest, &from);
-        if !(24. ..=180.).contains(&delta.x.hypot(delta.z)) { return None; }
+        // Search one jump and up to another jump's length of run-out.
+        // A click on this bank must never trigger the pad's angled fallback.
+        let distance = delta.x.hypot(delta.z);
+        if !(24. ..=336.).contains(&distance) {
+            return None;
+        }
         let landing = self.field_jump_landing(layer, from, delta)?;
-        (Vec3::sub(&landing, &dest).norm() <= 24.).then_some(landing)
+        if self.nav.walkable_segment_height(layer, &from, &dest).is_some()
+            || self.nav.walkable_segment_height(layer, &landing, &dest).is_none()
+        {
+            return None;
+        }
+        let offset = Vec3::sub(&landing, &from);
+        let miss = (offset.x * delta.z - offset.z * delta.x).abs() / distance;
+        // Allow a near-edge tap to settle a little farther onto the bank.
+        // For a deeper tap, only continue along the actual crossing.
+        let close = Vec3::sub(&landing, &dest).norm() <= 24.;
+        let beyond = distance > offset.x.hypot(offset.z) && miss <= 12.;
+        (close || beyond).then_some(landing)
     }
 
     // Bounded A* on the current live PAL3 grid. Only waypoints are planned

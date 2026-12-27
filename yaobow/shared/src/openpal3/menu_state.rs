@@ -49,7 +49,6 @@ pub struct Pal3MenuState {
     effects: RefCell<super::menu_effects::ItemEffects>,
     sounds: RefCell<Vec<&'static str>>,
     menu_was_open: Cell<bool>,
-    battle_trial_enabled: Cell<bool>,
     thumbnail_uploader: RefCell<Option<radiance_scripting::services::sprite::SpriteUploader>>,
 }
 
@@ -164,7 +163,6 @@ impl Pal3MenuState {
             effects: RefCell::new(super::menu_effects::ItemEffects::default()),
             sounds: RefCell::new(Vec::new()),
             menu_was_open: Cell::new(false),
-            battle_trial_enabled: Cell::new(false),
             thumbnail_uploader: RefCell::new(None),
         })
     }
@@ -418,14 +416,6 @@ impl IPal3MenuStateImpl for Pal3MenuState {
     fn handbook_description(&self, id: i32) -> &str {
         self.data.as_ref().and_then(|data| data.combat_role(id as u32))
             .map_or("", |enemy| enemy.description.trim())
-    }
-
-    fn battle_trial_enabled(&self) -> bool {
-        self.battle_trial_enabled.get()
-    }
-
-    fn set_battle_trial_enabled(&self, enabled: bool) {
-        self.battle_trial_enabled.set(enabled);
     }
 
     fn native_page_preview_texture(&self, page: i32) -> i32 {

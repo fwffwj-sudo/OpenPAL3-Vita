@@ -1,10 +1,22 @@
+#[path = "layer.rs"]
+mod layer;
 #[path = "field_click.rs"]
 mod field_click;
 pub(crate) use field_click::ClickTarget;
 #[path = "flowers.rs"]
 mod flowers;
+#[path = "flytrap.rs"]
+mod flytrap;
+#[path = "well.rs"]
+mod well;
+#[path = "flying_rocks.rs"]
+mod flying_rocks;
 #[path = "interaction_grid.rs"]
 mod interaction_grid;
+#[path = "crates.rs"]
+mod crates;
+#[path = "barriers.rs"]
+mod barriers;
 
 use super::{
     collision::OrientedBox,
@@ -36,6 +48,11 @@ use std::time::{Duration, Instant};
 mod encounter;
 use encounter::EncounterPursuit;
 
+// The longest M23/5 mooring spans ten 12-unit NAV cells diagonally.
+// Include the shore markers used to board from either side of the island.
+const DOCK_REACH: f32 = 144.;
+const PICKUP_REACH: f32 = 108.;
+
 fn horizontal_facing_cosine(forward: &Vec3, direction: &Vec3) -> f32 {
     let length = forward.x.hypot(forward.z) * direction.x.hypot(direction.z);
     if length > f32::EPSILON {
@@ -53,6 +70,7 @@ pub struct ScnScene {
     scn_file: ScnFile,
     nav: Nav,
     nav_triggers: RefCell<Vec<SceNavTrigger>>,
+    last_nav_event: Cell<Option<(usize, u32)>>,
     aabb_triggers: RefCell<Vec<SceAabbTrigger>>,
     item_triggers: RefCell<Vec<SceItemTrigger>>,
     ladder_triggers: RefCell<Vec<LadderTrigger>>,
@@ -62,13 +80,17 @@ pub struct ScnScene {
     last_pressure_plate: Cell<Option<u16>>,
     platform_camera: Cell<Option<(u16, Vec3)>>,
     flowers: flowers::FlowerState,
+    flytraps: flytrap::Flytraps,
+    well_lifts: well::WellLifts,
+    flying_rocks: flying_rocks::FlyingRocks,
+    pointer_pickup_layers: BTreeMap<u16, usize>,
+    save_points: Vec<(u16, usize, Vec3)>,
     save_markers: RefCell<Vec<crate::openpal3::save_marker::SaveMarker>>,
     mechanism_procs: RefCell<Vec<u32>>,
     pickup_rewards: RefCell<Vec<(i32, i32)>>,
     chest_rewards: RefCell<Vec<ChestReward>>,
     broken_chest_models: RefCell<HashSet<u16>>,
     mechanism_script_running: Cell<bool>,
-    warehouse_guard_detected: Cell<bool>,
     encounter_contact: Cell<Option<u8>>,
     encounter_pursuits: RefCell<BTreeMap<u8, EncounterPursuit>>,
     saved_encounter_roles: RefCell<BTreeMap<u8, ComRc<IRoleController>>>,
@@ -89,15 +111,6 @@ enum PickupWalk {
     Moving,
     Arrived,
     Blocked,
-}
-
-fn warehouse_guard_in_range(guard: &Vec3, forward: &Vec3, player: &Vec3) -> bool {
-    let delta = Vec3::sub(player, guard);
-    let distance = delta.x.hypot(delta.z);
-    let facing = forward.x * delta.x + forward.z * delta.z;
-    delta.y.abs() <= 24.
-        && (distance <= 30.
-            || (distance <= 80. && facing >= distance * std::f32::consts::FRAC_1_SQRT_2))
 }
 
 ComObject_ScnSceneComponent!(super::ScnScene);
@@ -149,7 +162,8 @@ impl ScnScene {
             vec![]
         };
         let mut nav = Nav::new(nav_file, asset_mgr.game() == crate::GameType::PAL3);
-        if nav.native && cpk_name.eq_ignore_ascii_case("M01") {
+        // Type 44 defines a launch region on its own NAV layer, in any field.
+        if nav.native {
             nav.jump_areas.extend(scn_file.nodes.iter().filter_map(|node| {
                 (node.node_type == ScnNodeTypes::FIELD_JUMP_AREA && node.active != 0)
                     .then_some((
@@ -159,6 +173,37 @@ impl ScnScene {
                     ))
             }));
         }
+        // A picked item approaches on the actor's NAV. Some SCNs name a
+        // floor with no usable ground near the model. Resolve those rare
+        // exceptions once, without changing F selection or saved positions.
+        let pointer_pickup_layers = mechanisms.iter()
+            .filter(|m| matches!(m.kind, 24 | 41))
+            .filter_map(|m| {
+                nav.pickup_layer_override(usize::from(m.layer), &m.position)
+                    .map(|layer| (m.id, layer))
+            })
+            .collect();
+        // Resolve fixed type 42 anchors once for the renderer, hit tests
+        // and save permission. M11/2 packs a flag above the layer byte,
+        // M08/1b has zero instead of the floor height. A blocked centre
+        // can still support the stone; the surrounding disc is walkable.
+        let save_points = scn_file.nodes.iter()
+            .filter(|n| n.node_type == 42 && n.active != 0)
+            .filter_map(|n| {
+                let mut point = n.position;
+                let mut layer = usize::from(n.nav_layer);
+                if nav.native {
+                    layer &= 0xff;
+                    let floor = nav.point_at(layer, &point)?;
+                    if floor.height.is_finite()
+                        && (point.y == 0. || (floor.height - point.y).abs() <= 45.)
+                    {
+                        point.y = floor.height;
+                    }
+                }
+                Some((n.index, layer, point))
+            })
+            .collect();
         Self {
             scene,
             asset_mgr: asset_mgr.clone(),
@@ -167,6 +212,7 @@ impl ScnScene {
             scn_file,
             nav,
             nav_triggers: RefCell::new(vec![]),
+            last_nav_event: Cell::new(None),
             aabb_triggers: RefCell::new(vec![]),
             item_triggers: RefCell::new(vec![]),
             ladder_triggers: RefCell::new(vec![]),
@@ -176,13 +222,17 @@ impl ScnScene {
             last_pressure_plate: Cell::new(None),
             platform_camera: Cell::new(None),
             flowers: flowers::FlowerState::default(),
+            flytraps: flytrap::Flytraps::default(),
+            well_lifts: well::WellLifts::default(),
+            flying_rocks: flying_rocks::FlyingRocks::default(),
+            pointer_pickup_layers,
+            save_points,
             save_markers: RefCell::default(),
             mechanism_procs: RefCell::new(vec![]),
             pickup_rewards: RefCell::new(vec![]),
             chest_rewards: RefCell::new(vec![]),
             broken_chest_models: RefCell::new(HashSet::new()),
             mechanism_script_running: Cell::new(false),
-            warehouse_guard_detected: Cell::new(false),
             encounter_contact: Cell::new(None),
             encounter_pursuits: RefCell::new(BTreeMap::new()),
             saved_encounter_roles: RefCell::default(),
@@ -362,12 +412,26 @@ impl ScnScene {
                 .map(|m| (m.id, m.saved_state()))
                 .collect(),
         );
-        let root_visibility: BTreeMap<_, _> = self.scene.root_entities().into_iter()
+        let mut root_visibility: BTreeMap<_, _> = self.scene.root_entities().into_iter()
             .filter_map(|entity| {
                 let id = entity.name().strip_prefix("OBJECT_")?.parse::<u16>().ok()?;
                 Some((id, entity.visible()))
             })
             .collect();
+        if self.nav.native {
+            // ObjectActive also controls invisible NAV regions. They have no
+            // render entity to snapshot, e.g. the exit after the M20 boss.
+            for area in self.aabb_triggers.borrow().iter().filter(|t| t.sce_proc_id != 0) {
+                root_visibility.insert(area.id, area.active);
+            }
+            for gate in self.nav_triggers.borrow().iter() {
+                if gate.node_type == ScnNodeTypes::WELL_LIFT
+                    || (Self::walk_event_kind(self.nav.native, gate.node_type) && gate.sce_proc_id != 0)
+                {
+                    root_visibility.insert(gate.id, gate.active);
+                }
+            }
+        }
         state.set_object_visibility(
             self.name(),
             self.sub_name(),
@@ -387,7 +451,11 @@ impl ScnScene {
 
     pub(crate) fn restore_mechanisms_except(&self, state: &PersistentState, skip: &[u16]) {
         self.last_pressure_plate.set(None);
+        self.last_nav_event.set(None);
         self.platform_camera.set(None);
+        self.flytraps.reset();
+        self.well_lifts.reset();
+        self.flying_rocks.reset();
         self.restore_flowers(state, skip);
         self.mechanism_procs.borrow_mut().clear();
         self.pickup_rewards.borrow_mut().clear();
@@ -490,6 +558,24 @@ impl ScnScene {
     }
 
     fn apply_mechanism_pose(&self, mechanism: &Mechanism, end: bool) {
+        if mechanism.kind == 12 {
+            self.apply_barrier_pose(mechanism);
+            return;
+        }
+        if mechanism.kind == 11 {
+            if let Some(entity) = self.get_root_object(mechanism.id.into()) {
+                self.apply_crate_pose(mechanism, &entity);
+            }
+            return;
+        }
+        // M24/506 starts the vertical hammers. Until then they seal
+        // the corridor. Once moving, their 3D hitboxes take over.
+        if mechanism.kind == 30 || (mechanism.kind == 28 && mechanism.mode() == 1) {
+            self.nav.set_box_active(mechanism.id, mechanism.active && mechanism.state.switched == 0);
+        }
+        if mechanism.kind == 23 && let Some(pass) = mechanism.state.floor_passable {
+            self.nav.set_box_active(mechanism.id, mechanism.active && !pass);
+        }
         if matches!(mechanism.kind, 26 | 41) {
             self.nav.set_box_active(
                 mechanism.id,
@@ -755,7 +841,47 @@ impl ScnScene {
         found.then_some((min, max))
     }
 
+    // 42ae27: type 25's first parameter distinguishes physical
+    // obstacles from scenery (e.g. the two states of the M15 wall).
+    fn dungeon_obstacle(&self, node: &ScnNode) -> bool {
+        node.node_type == 25 && node.ladder_nav_coord1.0 == 0 && self.scene_type() == 2
+            && node.name.starts_with('_') && node.name.to_ascii_lowercase().ends_with(".pol")
+    }
+
     pub fn set_mechanism_active(&self, id: u16, active: bool) {
+        if self.nav.native && self.scn_file.nodes.iter()
+            .any(|n| n.index == id && (n.node_type == 13 || self.dungeon_obstacle(n)))
+        {
+            self.nav.set_box_active(id, active);
+            if let Some(entity) = self.get_root_object(i32::from(id)) {
+                entity.set_visible(active);
+            }
+        }
+        if self.nav.native && let Some(area) = self.aabb_triggers.borrow_mut().iter_mut()
+            .find(|area| area.id == id)
+        {
+            area.active = active;
+        }
+        if self.nav.native
+            && let Some(gate) = self.nav_triggers.borrow_mut().iter_mut()
+                .find(|g| g.id == id && (matches!(g.node_type, ScnNodeTypes::FLYTRAP | ScnNodeTypes::WELL_LIFT)
+                    || (Self::walk_event_kind(self.nav.native, g.node_type) && g.sce_proc_id != 0)))
+        {
+            if !active && self.last_nav_event.get() == Some((usize::from(gate.layer), gate.sce_proc_id)) {
+                self.last_nav_event.set(None);
+            }
+            gate.active = active;
+            if let Some(entity) = self.get_root_object(i32::from(id)) {
+                entity.set_visible(active);
+            }
+        }
+        if self.nav.native && let Some(ladder) = self.ladder_triggers.borrow_mut().iter_mut().find(|l| l.id == id) {
+            ladder.active = active;
+            // Object visibility is also the persisted switch for a ladder.
+            if let Some(entity) = self.get_root_object(i32::from(id)) {
+                entity.set_visible(active);
+            }
+        }
         if let Some(mechanism) = self.mechanisms.borrow_mut().iter_mut().find(|m| m.id == id) {
             mechanism.set_active(active);
             if !active
@@ -871,8 +997,15 @@ impl ScnScene {
         std::mem::take(&mut *self.mechanism_sounds.borrow_mut())
     }
 
+    pub(crate) fn carrying_player(&self) -> bool {
+        self.well_lifts.active() || self.flying_rocks.active() || self.flytraps.active() || self.flower_ride_active()
+            || self.mechanisms.borrow().iter().any(|m| {
+                m.active && m.transport().is_some_and(|t| t.rider.is_some() || t.approach.is_some())
+            })
+    }
+
     pub fn mechanism_input_locked(&self) -> bool {
-        self.flower_ride_active()
+        self.well_lifts.active() || self.flying_rocks.active() || self.flytraps.active() || self.flower_ride_active()
             || self.mechanisms.borrow().iter().any(|m| {
                 // 42c1c0 immediately releases waits on inactive objects.
                 if !m.active {
@@ -970,7 +1103,7 @@ impl ScnScene {
         for obj in mechanisms.iter().filter(|m| {
             // Opened chests still win selection. 425f40 rejects their
             // interaction without falling through to the next object.
-            matches!(m.kind, 23 | 24 | 26 | 41)
+            matches!(m.kind, 11 | 12 | 23 | 24 | 26 | 41)
                 && m.accepts_f
                 && m.active
                 && !m.pickup_claimed()
@@ -994,9 +1127,13 @@ impl ScnScene {
             best = d2;
         }
         let (id, entity) = nearest?;
-        let (width, depth) = Self::interaction_size(&entity);
+        Self::in_interaction_range(&entity, best).then_some(id)
+    }
+
+    fn in_interaction_range(entity: &ComRc<IEntity>, distance_squared: f32) -> bool {
+        let (width, depth) = Self::interaction_size(entity);
         let radius = width.hypot(depth) * 0.5;
-        (best - radius * radius < 10000.).then_some(id)
+        distance_squared <= 435. * 435. && distance_squared - radius * radius < 10000.
     }
 
     fn object_bounds(entity: &ComRc<IEntity>) -> Option<(Vec3, Vec3)> {
@@ -1034,6 +1171,10 @@ impl ScnScene {
         (Vec3::new(center.x - cos * radius, center.y, center.z + sin * radius), radius)
     }
 
+    fn pointer_layer(&self, m: &Mechanism) -> usize {
+        self.pointer_pickup_layers.get(&m.id).copied().unwrap_or(usize::from(m.layer))
+    }
+
     fn interact_with_mechanism(
         &self,
         layer: usize,
@@ -1057,10 +1198,15 @@ impl ScnScene {
         let mut candidates: Vec<_> = mechanisms
             .iter_mut()
             .filter_map(|mechanism| {
+                let target_layer = if selected.is_some() {
+                    self.pointer_layer(mechanism)
+                } else {
+                    usize::from(mechanism.layer)
+                };
                 if selected.is_some_and(|id| id != mechanism.id)
-                    || !(matches!(mechanism.kind, 5 | 23 | 24 | 26 | 29 | 41)
+                    || !(matches!(mechanism.kind, 5 | 11 | 12 | 23 | 24 | 26 | 29 | 41)
                         || mechanism.can_interact_with_gate())
-                    || mechanism.layer as usize != layer
+                    || target_layer != layer
                 {
                     return None;
                 }
@@ -1072,7 +1218,7 @@ impl ScnScene {
                     entity.transform().borrow().position()
                 });
                 let distance = Vec3::sub(position, &anchor).norm2();
-                if native_f && (matches!(mechanism.kind, 23 | 24 | 26 | 41)
+                if native_f && (matches!(mechanism.kind, 11 | 12 | 23 | 24 | 26 | 41)
                     || (selected.is_none() && choice.is_some()))
                 {
                     return (choice == Some(mechanism.id)).then_some((mechanism, distance));
@@ -1094,6 +1240,14 @@ impl ScnScene {
         }).collect();
         for index in order {
             let mechanism = &mut *candidates[index].0;
+            if mechanism.kind == 12 {
+                self.begin_barrier(mechanism, *position);
+                return Some(None);
+            }
+            if mechanism.kind == 11 {
+                self.begin_crate_push(mechanism, *position);
+                return Some(None);
+            }
             if mechanism.kind == 31 {
                 if mechanism.activate(true) == Activation::Started {
                     self.apply_mechanism_pose(mechanism, false);
@@ -1234,13 +1388,7 @@ impl ScnScene {
                 return Some(None);
             }
             if mechanism.kind == 5 {
-                let Some(state) = mechanism.transport() else {
-                    continue;
-                };
-                if mechanism.state.remaining == 0
-                    || mechanism.state.switched == 0
-                    || !matches!(state.phase, TransportPhase::Start | TransportPhase::End)
-                {
+                if !mechanism.can_board() {
                     continue;
                 }
                 let Some((player, _)) = self.mechanism_player.borrow().as_ref().cloned() else {
@@ -1299,8 +1447,11 @@ impl ScnScene {
                         Self::object_radius(&entity)
                     };
                     let direction = Vec3::sub(&to, position);
-                    let distance = direction.norm();
-                    let target = if distance > 0. {
+                    let distance = if native_f { direction.x.hypot(direction.z) } else { direction.norm() };
+                    // A large model can surround the player. A negative
+                    // approach would push them backwards off the path
+                    // (M17/6 #5 and M17/9 #3). Use it from here instead.
+                    let target = if distance > radius {
                         Vec3::add(
                             position,
                             &Vec3::scalar_mul((distance - radius) / distance, &direction),
@@ -1375,6 +1526,9 @@ impl ScnScene {
             bee.borrow_mut().update(delta_sec);
         }
         let mut procs = self.take_mechanism_procs();
+        self.advance_flytrap(delta_sec);
+        self.advance_well_lift(delta_sec);
+        self.advance_rocks(delta_sec);
         if let Some(pid) = self.advance_flower(delta_sec.max(0.)) {
             procs.push(pid);
         }
@@ -1383,6 +1537,29 @@ impl ScnScene {
         for index in 0..count {
             let mut objects = self.mechanisms.borrow_mut();
             let mechanism = &mut objects[index];
+            if mechanism.kind == 12 {
+                if mechanism.action_locked() {
+                    self.advance_barrier(mechanism, delta_sec.max(0.));
+                }
+                continue;
+            }
+            if mechanism.kind == 11 {
+                if mechanism.active && mechanism.action_locked()
+                    && self.advance_crate(mechanism, delta_sec.max(0.))
+                {
+                    if let Some(pid) = mechanism.crate_proc() {
+                        procs.push(pid);
+                    }
+                    if mechanism.mode() == 2 {
+                        let (id, state) = (mechanism.id, mechanism.state.switched);
+                        self.link_crate_gates(&mut objects, id, state);
+                    }
+                }
+                continue;
+            }
+            if mechanism.kind == 30 && mechanism.state.native.as_ref().is_none_or(|n| n.movement.is_none()) {
+                continue;
+            }
             if mechanism.kind == 17 {
                 // SCE 90 advances through advance_object_motion.
                 continue;
@@ -1653,7 +1830,7 @@ impl ScnScene {
             return None;
         }
         let player = self.mechanism_player.borrow();
-        let (player, _) = player.as_ref()?;
+        let (player, layer) = player.as_ref()?;
         let bounds = RoleController::get_role_controller(player.clone())
             .and_then(|c| c.inner::<RoleController>().collision_bounds())
             .or_else(|| Self::mechanism_bounds(player))?;
@@ -1663,6 +1840,10 @@ impl ScnScene {
             player.transform().borrow().matrix(),
             0.6,
         );
+        if self.hit_flying_rock(player, *layer, &actor) {
+            *cooldown = 0.;
+            return Some(0.05);
+        }
         for mechanism in self.mechanisms.borrow().iter() {
             let Some(fraction) = mechanism.hazard_damage() else {
                 continue;
@@ -1802,7 +1983,7 @@ impl ScnScene {
                 .get_root_object(mechanism.id.into())
                 .map_or(0., |entity| Self::interaction_radius(&entity));
             let gap = (pos.x - interaction.target.x).hypot(pos.z - interaction.target.z) - radius;
-            if gap > 108. {
+            if gap > PICKUP_REACH {
                 mechanism.pickup_mut().unwrap().interaction = None;
                 self.mechanism_notices
                     .borrow_mut()
@@ -2286,16 +2467,8 @@ impl ScnScene {
                     let next_dot = next.x * state.incoming.x + next.z * state.incoming.z;
                     if previous_dot > next_dot { -1 } else { 1 }
                 };
-                let next = (index as isize + direction as isize) as usize;
-                let length = Vec3::sub(&points[next], &points[index]).norm();
-                if length == 0. {
-                    state.waypoint = next;
-                } else {
-                    state.direction = direction;
-                    state.elapsed = 0.;
-                    state.duration = length / 90.;
-                    state.phase = TransportPhase::Segment;
-                }
+                state.waypoint = index;
+                state.start_segment(points, direction);
             }
             TransportPhase::Segment => {
                 let points = path.points();
@@ -2316,18 +2489,19 @@ impl ScnScene {
                 self.carry_transport_rider(&state, mechanism.layer, &position, &tangent, true);
                 if state.elapsed >= state.duration {
                     state.waypoint = to;
-                    let length = tangent.norm();
-                    let direction = if length > 0. {
-                        Vec3::scalar_mul(1. / length, &tangent)
-                    } else {
-                        Vec3::new(0., 0., 1.)
-                    };
-                    let exit = Vec3::add(&position, &Vec3::scalar_mul(12., &direction));
-                    if self.valid_transport_exit(mechanism.layer as usize, &exit) {
-                        state.exit = Some(exit);
+                    let end = to + 1 == points.len();
+                    state.distance = if end { path.total() } else { 0. };
+                    let exit = self.segment_exit(mechanism.layer as usize, position, tangent);
+                    if exit.is_some() || end || to == 0 {
+                        // A path with no bank even at its endpoint must stop
+                        // on its own floor, never oscillate under input lock.
+                        state.exit = Some(exit.unwrap_or(position));
                         state.phase = TransportPhase::Disembarking;
                     } else {
-                        state.phase = TransportPhase::Select;
+                        // An offshore turn is not a new boarding decision.
+                        // Reusing the old approach vector here reverses the
+                        // shuttle indefinitely between two adjacent knots.
+                        state.start_segment(points, state.direction);
                     }
                 }
             }
@@ -2362,6 +2536,25 @@ impl ScnScene {
                 .borrow_mut()
                 .look_at(&Vec3::add(position, &facing));
         }
+    }
+
+    fn segment_exit(&self, layer: usize, position: Vec3, tangent: Vec3) -> Option<Vec3> {
+        let length = tangent.x.hypot(tangent.z);
+        if length <= f32::EPSILON {
+            return None;
+        }
+        let step = Vec3::scalar_mul(12. / length, &tangent);
+        // Only advance along the incoming segment. A different island or
+        // the return side of this corner can be closer than the right bank.
+        for i in 1..=(DOCK_REACH / 12.) as u32 {
+            let mut at = Vec3::add(&position, &Vec3::scalar_mul(i as f32, &step));
+            let point = self.nav.point_at(layer, &at)?;
+            if point.distance_to_border != 0 {
+                at.y = point.height;
+                return ((at.y - position.y).abs() <= 40.).then_some(at);
+            }
+        }
+        None
     }
 
     fn valid_transport_exit(&self, layer: usize, position: &Vec3) -> bool {
@@ -2504,13 +2697,28 @@ impl ScnScene {
                 let distance = (remain.x * remain.x + remain.z * remain.z).sqrt();
                 // Original basedata/scene.txt: PWalkSpeed=100.
                 let step = 100. * delta_sec;
-                let arrived = distance <= step;
+                let mut arrived = distance <= step;
                 if distance > 0. {
                     let step = step.min(distance);
-                    position.x += remain.x * step / distance;
-                    position.z += remain.z * step / distance;
-                    if let Some(point) = self.nav.point_at(mechanism.layer as usize, &position) {
-                        position.y = point.height;
+                    let next = Vec3::new(
+                        position.x + remain.x * step / distance,
+                        position.y,
+                        position.z + remain.z * step / distance,
+                    );
+                    let layer = usize::from(mechanism.layer);
+                    if self.nav.native && layer < self.nav.layer_count() {
+                        // Approach is already in interaction range. Stop at
+                        // the last safe point if the model is over a void.
+                        if let Some(p) = self.nav.switch_step(layer, position, next) {
+                            position = p;
+                        } else {
+                            arrived = true;
+                        }
+                    } else {
+                        position = next;
+                        if let Some(point) = self.nav.point_at(layer, &position) {
+                            position.y = point.height;
+                        }
                     }
                     if let Some(controller) = &controller {
                         controller.inner::<RoleController>().walk();
@@ -2620,15 +2828,14 @@ impl ScnScene {
     }
 
     pub(crate) fn save_points(&self, layer: usize) -> impl Iterator<Item = Vec3> + '_ {
-        // PAL3 SCN type 42 (+2) places a fixed save point on the authored navigation layer.
-        self.scn_file.nodes.iter().filter_map(move |node| {
-            (node.node_type == 42 && node.active != 0 && usize::from(node.nav_layer) == layer)
-                .then_some(node.position)
-        })
+        self.save_points.iter().filter_map(move |&(_, z, p)| (z == layer).then_some(p))
     }
 
     pub(crate) fn allows_saving(&self, layer: usize, position: Vec3) -> bool {
-        self.scene_type() != 2 || self.save_points(layer).any(|point| Self::within_save_point(position, point))
+        !self.well_lifts.active() && !self.flying_rocks.active() && !self.flytraps.active()
+            && !self.mechanisms.borrow().iter().any(|m| matches!(m.kind, 11 | 12) && m.action_locked())
+            && (self.scene_type() != 2
+            || self.save_points(layer).any(|point| Self::within_save_point(position, point)))
     }
 
     pub(crate) fn within_save_point(position: Vec3, point: Vec3) -> bool {
@@ -2723,6 +2930,16 @@ impl ScnScene {
         self.nav.point_at(layer, coord).map_or(0., |point| point.distance_to_border as f32)
     }
 
+    fn walk_gates(&self, layer: usize) -> Vec<OrientedBox> {
+        self.mechanisms.borrow().iter()
+            .filter(|gate| gate.kind == 31 && gate.active && usize::from(gate.layer) == layer)
+            .filter_map(|gate| {
+                let entity = self.get_root_object(i32::from(gate.id))?;
+                let (min, max) = Self::mechanism_bounds(&entity)?;
+                Some(OrientedBox::from_bounds(min, max, entity.transform().borrow().matrix(), 1.))
+            }).collect()
+    }
+
     pub(crate) fn field_jump_landing(
         &self,
         layer: usize,
@@ -2733,33 +2950,52 @@ impl ScnScene {
             return Some(landing);
         }
         let (dx, dz) = self.nav.cell_size(layer)?;
-        super::field_jump::find_landing(from, heading, dx.min(dz), |position| {
-            let cell = self.nav.cell_at(layer, position)?;
-            self.nav.in_jump_area(layer, cell, 1).then_some(())?;
-            self.nav.point_at(layer, position)
-        })
+        let landing = super::field_jump::find_landing(from, heading, dx.min(dz), |position| {
+            let (x, z) = self.nav.cell_at(layer, position)?;
+            if !self.nav.in_jump_area(layer, (x, z), 1) {
+                return None;
+            }
+            let point = self.nav.get(layer, x, z)?;
+            if point.distance_to_border != 0 {
+                return Some((point, false));
+            }
+            // A blocked walkable cell (e.g. a chest) cannot create a jump.
+            let flags = self.nav.nav_file.maps[layer].map[z as usize][x as usize].distance_to_border;
+            if flags as u8 >= 2 || self.nav.blocked_by_box(layer, x, z, None) {
+                return None;
+            }
+            Some((point, (flags >> 8) as u8 != 0))
+        })?;
+        let torso = Vec3::new(0., 24., 0.);
+        let start = Vec3::add(&from, &torso);
+        let end = Vec3::add(&landing, &torso);
+        if self.walk_gates(layer).iter().any(|gate| gate.blocks_walk(&start, &end)) {
+            return None;
+        }
+        Some(landing)
     }
 
-    /// Older saves can stand on creek cells that were treated as walkable.
+    // An old save can be on the creek floor, over 120 units below both
+    // banks in M02. Rank exits by 3D distance on this NAV layer. The
+    // broader M20 basin needs a larger repair radius than a normal jump.
     pub(crate) fn restore_jump_bank(&self, layer: usize, from: Vec3) -> Option<Vec3> {
         let (dx, dz) = self.nav.cell_size(layer)?;
         let (x, z) = self.nav.cell_at(layer, &from)?;
         let raw = self.nav.nav_file.maps.get(layer)?.map.get(usize::try_from(z).ok()?)?
             .get(usize::try_from(x).ok()?)?;
-        if !self.nav.is_jump_gap(layer, (x, z), raw.distance_to_border) {
+        if !self.nav.is_jump_gap(layer, raw.distance_to_border)
+            || self.nav.get(layer, x, z)?.distance_to_border != 0
+        {
             return None;
         }
-        let (max_x, max_z) = ((156. / dx).ceil() as i32, (156. / dz).ceil() as i32);
-        let mut best = None;
-        let mut nearest = 156.;
         let origin = self.nav_min_coord(layer);
-        for cell_z in z - max_z..=z + max_z {
-            for cell_x in x - max_x..=x + max_x {
-                if !self.nav.in_jump_area(layer, (cell_x, cell_z), 2) {
-                    continue;
-                }
+        let mut best = None;
+        let mut nearest = f32::INFINITY;
+        const RADIUS: i32 = 24;
+        for cell_z in z - RADIUS..=z + RADIUS {
+            for cell_x in x - RADIUS..=x + RADIUS {
                 let Some(point) = self.nav.get(layer, cell_x, cell_z) else { continue };
-                if point.distance_to_border == 0 || (point.height - from.y).abs() > 65. {
+                if point.distance_to_border == 0 || !point.height.is_finite() {
                     continue;
                 }
                 let bank = Vec3::new(
@@ -2767,8 +3003,12 @@ impl ScnScene {
                     point.height,
                     origin.z + (cell_z as f32 + 0.5) * dz,
                 );
-                let distance = (bank.x - from.x).hypot(bank.z - from.z);
-                if distance < nearest {
+                let distance = Vec3::sub(&bank, &from).norm2();
+                if distance < nearest && [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().any(|(i, j)| {
+                    self.nav.get(layer, cell_x + i, cell_z + j).is_some_and(|p| {
+                        p.distance_to_border != 0 && (p.height - bank.y).abs() <= 45.
+                    })
+                }) {
                     nearest = distance;
                     best = Some(bank);
                 }
@@ -2791,14 +3031,13 @@ impl ScnScene {
             (direction, distance)
         };
         let steps = (distance / (dx.min(dz) * 0.25).max(1.)).ceil() as usize;
-        let gates: Vec<_> = self.mechanisms.borrow().iter()
-            .filter(|gate| gate.kind == 31 && gate.active && usize::from(gate.layer) == layer)
-            .filter_map(|gate| {
-                let entity = self.get_root_object(i32::from(gate.id))?;
-                let (min, max) = Self::mechanism_bounds(&entity)?;
-                Some(OrientedBox::from_bounds(min, max, entity.transform().borrow().matrix(), 1.))
-            }).collect();
+        let gates = self.walk_gates(layer);
         let start_trigger = self.test_nav_trigger(layer, &from);
+        // A PAL3 step may span 18 units while a layer strip can be just
+        // 12 units wide. Retain its first contact if the endpoint misses it.
+        let stop_on_strip = self.nav.native && self.nav.layer_count() > 1
+            && !self.test_nav_layer_trigger(layer, &from)
+            && !self.test_nav_layer_trigger(layer, &Vec3::add(&from, &direction));
         let mut last = from;
         let torso = Vec3::new(0., 24., 0.);
         for i in 1..=steps {
@@ -2813,6 +3052,9 @@ impl ScnScene {
                 &Vec3::add(&last, &torso), &Vec3::add(&candidate, &torso),
             )) { break; }
             last = candidate;
+            if stop_on_strip && self.test_nav_layer_trigger(layer, &candidate) {
+                break;
+            }
             if let Some(proc_id) = self.test_nav_trigger(layer, &candidate)
                 && Some(proc_id) != start_trigger
             { break; }
@@ -2989,7 +3231,46 @@ impl ScnScene {
         }
     }
 
+    // In PAL3 the local doors/warps (1xx..9xx) and routes between maps
+    // (2xxx) are entered on foot. Script placement and loading a save can
+    // leave the player inside a return door, e.g. M02/102 and Q08/118.
+    // Test the whole zone, not the individual cell. Keep 1xxx events live
+    // on arrival: M23/2101 and M25/2101 intentionally start inside one.
+    pub(crate) fn walk_trigger(&self, layer: usize, from: &Vec3, to: &Vec3) -> Option<u32> {
+        let region = self.walk_region(layer, to);
+        let entered = region.map(|r| r.sce_proc_id);
+        if !self.nav.native {
+            return entered;
+        }
+        // A story event may start on the very first stationary tick, but
+        // must not be submitted every frame while the player stands inside
+        // it. Otherwise M23/1001 keeps the VM busy after the conversation.
+        let contact = entered.map(|id| (layer, id));
+        let last = self.last_nav_event.replace(contact);
+        let id = entered?;
+        if (matches!(id, 100..=999 | 2000..=2999) || last == contact)
+            && self.test_nav_trigger(layer, from) == Some(id)
+        {
+            return None;
+        }
+        if let Some(trigger) = region.filter(|t| t.once) {
+            self.set_mechanism_active(trigger.id, false);
+        }
+        Some(id)
+    }
+
+    // Do not treat every node with a callback as a portal: many callbacks
+    // belong to switches or actors. PAL3 also has walk-on trap floors (6),
+    // an ice runout (35) and the flagged exit at the guild stairs (0x100).
+    fn walk_event_kind(native: bool, kind: u16) -> bool {
+        matches!(kind, 0 | 14) || (native && matches!(kind, 6 | 35 | 0x100))
+    }
+
     pub fn test_nav_trigger(&self, layer: usize, coord: &Vec3) -> Option<u32> {
+        self.walk_region(layer, coord).map(|r| r.sce_proc_id)
+    }
+
+    fn walk_region(&self, layer: usize, coord: &Vec3) -> Option<SceNavTrigger> {
         let nav_coord = self.nav.cell_at(layer, coord)?;
 
         // Each layer has its own NAV grid. The same cell numbers can describe
@@ -2998,7 +3279,8 @@ impl ScnScene {
             .borrow()
             .iter()
             .find(|trigger| {
-                matches!(trigger.node_type, 0 | 14)
+                trigger.active
+                    && Self::walk_event_kind(self.nav.native, trigger.node_type)
                     && trigger.layer as usize == layer
                     && trigger.sce_proc_id != 0
                     && Self::test_coord_in_bound(
@@ -3006,7 +3288,7 @@ impl ScnScene {
                         (trigger.nav_coord_min, trigger.nav_coord_max),
                     )
             })
-            .map(|trigger| trigger.sce_proc_id)
+            .copied()
     }
 
     fn test_coord_in_bound(coord: (i32, i32), boundary: ((i32, i32), (i32, i32))) -> bool {
@@ -3017,7 +3299,7 @@ impl ScnScene {
     }
 
     pub fn test_nav_layer_trigger(&self, layer: usize, coord: &Vec3) -> bool {
-        if self.nav.layer_count() <= 1 {
+        if self.nav.layer_count() <= 1 || layer >= self.nav.layer_count() {
             return false;
         }
         if let Some(layer_triggers) = &self.nav.nav_file.maps[layer].layer_triggers {
@@ -3028,15 +3310,10 @@ impl ScnScene {
                 self.nav.round_nav_coord(layer, self.scene_coord_to_nav_coord(layer, coord))
             };
             for trigger in layer_triggers {
-                if Self::test_coord_in_bound(
-                    nav_coord,
-                    (trigger.nav_coord_min, trigger.nav_coord_max),
-                )
-                /*|| Self::test_coord_in_bound(
-                    nav_coord.1,
-                    (trigger.nav_coord_min, trigger.nav_coord_max),
-                ) */
-                {
+                if self.nav.native && trigger.nav_coord_min == (0, 0) && trigger.nav_coord_max == (0, 0) {
+                    continue;
+                }
+                if Self::test_coord_in_bound(nav_coord, (trigger.nav_coord_min, trigger.nav_coord_max)) {
                     return true;
                 }
             }
@@ -3045,21 +3322,23 @@ impl ScnScene {
         false
     }
 
-    pub fn test_aabb_trigger(&self, coord: &Vec3) -> Option<u32> {
-        const R: f32 = 50.;
-        for trigger in &*self.aabb_triggers.borrow() {
-            log::debug!(
-                "Testing Aabb {:?} {:?} {:?}",
-                &trigger.aabb_coord2,
-                &trigger.aabb_coord1,
-                &coord
-            );
-            if Self::test_sphere_aabb(coord, R, &trigger.aabb_coord1, &trigger.aabb_coord2) {
-                return Some(trigger.sce_proc_id);
-            }
-        }
+    // Virtual interaction boxes have no entity to hide or pick. Keep them
+    // on their own layer and consume a single-use socket only at activation.
+    fn area_in_reach(&self, t: &SceAabbTrigger, layer: usize, coord: &Vec3) -> bool {
+        t.active && t.sce_proc_id != 0 && (!self.nav.native || t.layer == layer)
+            && Self::test_sphere_aabb(coord, 50., &t.aabb_coord1, &t.aabb_coord2)
+    }
 
-        None
+    pub(crate) fn activate_area(
+        &self, layer: usize, coord: &Vec3, selected: Option<u16>,
+    ) -> Option<u32> {
+        let mut areas = self.aabb_triggers.borrow_mut();
+        let area = areas.iter_mut().find(|t| selected.is_none_or(|id| t.id == id)
+            && self.area_in_reach(t, layer, coord))?;
+        if area.once {
+            area.active = false;
+        }
+        Some(area.sce_proc_id)
     }
 
     pub fn test_item_trigger(&self, coord: &Vec3) -> Option<u32> {
@@ -3144,41 +3423,6 @@ impl ScnScene {
             .map(|(_, _, proc_id)| proc_id)
     }
 
-    pub(crate) fn detect_warehouse_guard(&self, layer: usize, position: &Vec3) -> Option<u8> {
-        if self.asset_mgr.game() != crate::GameType::PAL3
-            || !self.cpk_name.eq_ignore_ascii_case("Q01")
-            || !self.scn_file.is_night
-        {
-            return None;
-        }
-        let noticed = self
-            .scn_file
-            .roles
-            .iter()
-            .filter(|role| role.is_warehouse_patrol())
-            .find_map(|role| {
-                let entity = self.get_role_entity(i32::from(role.index))?;
-                let controller = RoleController::get_role_controller(entity.clone())?;
-                let controller = controller.inner::<RoleController>();
-                if !entity.visible() || !controller.is_active() || controller.nav_layer() != layer {
-                    return None;
-                }
-                let transform = entity.transform();
-                let transform = transform.borrow();
-                let guard = transform.position();
-                let matrix = transform.matrix();
-                let forward = Vec3::new(-matrix[0][2], 0., -matrix[2][2]);
-                (warehouse_guard_in_range(&guard, &forward, position)
-                    && self.nav.warehouse_guard_can_see(layer, &guard, position))
-                    .then_some(role.index)
-            });
-        if self.warehouse_guard_detected.replace(noticed.is_some()) {
-            None
-        } else {
-            noticed
-        }
-    }
-
     pub(crate) fn finish_encounter(&self, role: u8, escaped: bool) {
         self.encounter_pursuits.borrow_mut().remove(&role);
         if let Some(controller) = self
@@ -3192,9 +3436,9 @@ impl ScnScene {
         }
     }
 
-    // The ladder endpoints are walk cells. SCE's fractional scale and cell
+    // Ladder endpoints and layer strips are walk cells. SCE scale and cell
     // corner can both put the actor in the previous row of the live NAV.
-    fn ladder_endpoint(&self, layer: usize, (x, z): (i32, i32)) -> Option<Vec3> {
+    fn walk_cell_center(&self, layer: usize, (x, z): (i32, i32)) -> Option<Vec3> {
         let point = self.nav.get(layer, x, z)?;
         if point.distance_to_border == 0 || !point.height.is_finite() {
             return None;
@@ -3208,14 +3452,92 @@ impl ScnScene {
         ))
     }
 
+    fn ladder_cells(&self, ladder: &LadderTrigger) -> Option<[(usize, (i32, i32)); 2]> {
+        let ends = ladder.ends();
+        if !self.nav.native {
+            return Some(ends);
+        }
+        // The two M08 views contain models from the other view. Their
+        // copied NAV pairs point to unrelated ladders hundreds of units away.
+        if self.name().eq_ignore_ascii_case("M08") && ladder.switch_layer {
+            let [(a, (x, z)), (b, (u, v))] = ends;
+            let low = self.nav.get(a, x, z)?.height;
+            let high = self.nav.get(b, u, v)?.height;
+            if ladder.position.y < low.min(high) - 45. || ladder.position.y > low.max(high) + 45. {
+                return None;
+            }
+        }
+        Some(ends)
+    }
+
+    // A legacy approach could put the actor just past the edge on the
+    // model's interaction circle. Repair only this fingerprint on a spent
+    // switch. Follow the radius inward, never choose a nearby island.
+    pub(crate) fn restore_switch_stand(&self, layer: usize, pos: Vec3) -> Option<Vec3> {
+        if !self.nav.native { return None; }
+        let point = self.nav.point_at(layer, &pos)?;
+        if point.distance_to_border != 0 || (point.height - pos.y).abs() > 1. {
+            return None;
+        }
+        let gates = self.walk_gates(layer);
+        for m in self.mechanisms.borrow().iter().filter(|m| {
+            m.kind == 23 && m.active && m.mode() == 0 && !m.flower_switch
+                && usize::from(m.layer) == layer && m.state.switched != 0
+        }) {
+            let Some(e) = self.get_root_object(m.id.into()) else { continue };
+            let to = e.transform().borrow().position();
+            let distance = (to.x - pos.x).hypot(to.z - pos.z);
+            if distance < 24. || (Self::interaction_radius(&e) - distance).abs() > 0.5 {
+                continue;
+            }
+            let torso = Vec3::new(0., 24., 0.);
+            for step in 1..=16 {
+                let probe = Vec3::lerp(&pos, &to, (step as f32 * 3. / distance).min(1.));
+                let cell = self.nav.cell_at(layer, &probe)?;
+                if self.nav.in_jump_area(layer, cell, 1) { break; }
+                let Some(stand) = self.walk_cell_center(layer, cell) else { continue };
+                if (stand.y - pos.y).abs() > 45. || self.test_nav_trigger(layer, &stand).is_some()
+                    || self.test_nav_layer_trigger(layer, &stand)
+                    || gates.iter().any(|g| g.blocks_walk(
+                        &Vec3::add(&pos, &torso), &Vec3::add(&stand, &torso),
+                    ))
+                {
+                    break;
+                }
+                return Some(stand);
+            }
+        }
+        None
+    }
+
+    // Old saves may retain the previous layer's height, or zero. Once the
+    // step limit is enforced even a flat first step then rolls back forever.
+    // Resolve the restored floor only under the player, after moving objects
+    // are restored. Never move across a wall, change layer or search for land.
+    pub(crate) fn restore_field_height(&self, layer: usize, mut pos: Vec3) -> Option<Vec3> {
+        if !self.nav.native {
+            return None;
+        }
+        let point = self.nav.point_at(layer, &pos)?;
+        if point.distance_to_border == 0
+            || !point.height.is_finite()
+            || (f64::from(point.height + 1.) - f64::from(pos.y + 1.)).abs() <= 45.
+        {
+            return None;
+        }
+        pos.y = point.height;
+        Some(pos)
+    }
+
     pub(crate) fn restore_ladder_landing(&self, layer: usize, pos: Vec3) -> Option<Vec3> {
         if self.get_distance_to_border_by_scene_coord(layer, &pos) != 0. {
             return None;
         }
         // Only repair the exact old teleport destination on a blocked cell.
         for ladder in self.ladder_triggers.borrow().iter().filter(|l| l.sce_proc_id == 0) {
-            for (l, cell) in ladder.ends() {
-                if l == layer && let Some(center) = self.ladder_endpoint(l, cell) {
+            let Some(ends) = self.ladder_cells(ladder) else { continue };
+            for (l, cell) in ends {
+                if l == layer && let Some(center) = self.walk_cell_center(l, cell) {
                     let old = self.nav_coord_to_scene_coord(l, cell.0 as f32, cell.1 as f32);
                     if Vec3::sub(&pos, &old).norm2() < 0.01 {
                         return Some(center);
@@ -3226,31 +3548,70 @@ impl ScnScene {
         None
     }
 
+    // Scripted ladders have no NAV endpoints. Their declared layer can
+    // differ from the usable level (M08/1A), so use the model's vertical
+    // span to reject unrelated floors above and below the same XZ.
+    fn script_ladder_in_reach(&self, ladder: &LadderTrigger, coord: &Vec3) -> bool {
+        let p = ladder.position;
+        if (p.x - coord.x).hypot(p.z - coord.z) >= 100. {
+            return false;
+        }
+        if !self.nav.native {
+            return true;
+        }
+        let Some(entity) = self.get_root_object(i32::from(ladder.id)) else { return false };
+        let Some((a, b)) = Self::object_bounds(&entity) else {
+            return (p.y - coord.y).abs() <= 45.;
+        };
+        let (min, max) = radiance::math::transform_aabb(
+            [a.x, a.y, a.z], [b.x, b.y, b.z], entity.transform().borrow().matrix(),
+        );
+        coord.y >= min[1] - 45. && coord.y <= max[1] + 45.
+    }
+
+    pub(crate) fn ladder_span(entry: Vec3, landing: Vec3) -> (Vec3, Vec3) {
+        let mut mount = Vec3::lerp(&entry, &landing, 0.2);
+        let mut dismount = Vec3::lerp(&entry, &landing, 0.8);
+        mount.y = entry.y;
+        dismount.y = landing.y;
+        (mount, dismount)
+    }
+
     pub fn test_ladder(&self, layer: usize, coord: &Vec3) -> Option<LadderTestResult> {
+        self.ladder_at(layer, coord, None)
+    }
+
+    pub(crate) fn ladder_at(
+        &self, layer: usize, coord: &Vec3, selected: Option<u16>,
+    ) -> Option<LadderTestResult> {
         let here = self.nav.cell_at(layer, coord)?;
+        // Pointer routes approach the actual entry. Circle also works from
+        // nearby cells when the approach is clear.
+        let reach = if selected.is_some() { 1 } else { 7 };
         let mut nearest = None;
         let mut best = f32::INFINITY;
         for ladder in &*self.ladder_triggers.borrow() {
+            if !ladder.active || selected.is_some_and(|id| id != ladder.id) {
+                continue;
+            }
             if ladder.sce_proc_id != 0 {
-                let mut position = ladder.position;
-                position.y = coord.y;
-                if Vec3::sub(coord, &position).norm2() < 100. * 100. {
+                if self.script_ladder_in_reach(ladder, coord) {
                     return Some(LadderTestResult::SceProc(ladder.sce_proc_id));
                 }
                 continue;
             }
 
-            let [a, b] = ladder.ends();
+            let Some([a, b]) = self.ladder_cells(ladder) else { continue };
             for ((source, start), (target, end)) in [(a, b), (b, a)] {
-                if layer != source || here.0.abs_diff(start.0).saturating_add(here.1.abs_diff(start.1)) > 7 {
+                if layer != source || here.0.abs_diff(start.0).saturating_add(here.1.abs_diff(start.1)) > reach {
                     continue;
                 }
-                let Some(entry) = self.ladder_endpoint(source, start) else { continue };
+                let Some(entry) = self.walk_cell_center(source, start) else { continue };
                 let distance = Vec3::sub(coord, &entry).norm2();
                 if distance >= best || (coord.y - entry.y).abs() > 45. {
                     continue;
                 }
-                let Some(landing) = self.ladder_endpoint(target, end) else { continue };
+                let Some(landing) = self.walk_cell_center(target, end) else { continue };
                 if self.nav.check_connectivity(layer, here, start) {
                     best = distance;
                     nearest = Some(LadderTestResult::Traverse { id: ladder.id, entry, landing, layer: target });
@@ -3287,8 +3648,21 @@ impl ScnScene {
         )
     }
 
-    // RoleSetPos uses the script scale, but PAL3 tests the ground in 12-unit
-    // cells. Q01/172 otherwise puts the player inside the wall beside the door.
+    // Both M17/2056 exits use the same Shushan coordinates as BigMap/128
+    // without first setting layer 1. Never reinterpret a blocked cell as
+    // a different floor: only recover a point outside the entire source grid.
+    pub(crate) fn player_script_layer(&self, layer: usize, x: i32, z: i32) -> usize {
+        if self.nav.native && self.nav.layer_count() == 2 && layer < 2
+            && self.nav.get(layer, x, z).is_none()
+            && self.nav.get(1 - layer, x, z).is_some_and(|p| p.distance_to_border > 0)
+        {
+            return 1 - layer;
+        }
+        layer
+    }
+
+    // Script positions and paths use the script scale, but PAL3 tests
+    // movement in 12-unit cells. Q01/172 and Q02/1003 can end in a wall.
     // Correct only a blocked neighbour of the exact requested, walkable cell.
     pub(crate) fn player_script_position(&self, layer: usize, x: f32, z: f32) -> Vec3 {
         let pos = self.nav_coord_to_scene_coord(layer, x, z);
@@ -3305,6 +3679,126 @@ impl ScnScene {
         }
         let origin = self.nav_min_coord(layer);
         Vec3::new(origin.x + (x + 0.5) * 12., pos.y, origin.z + (z + 0.5) * 12.)
+    }
+
+    // M17/500 and 501 walk to the scripted side of the lock before
+    // checking the key. From the opposite side, stop at the closed door.
+    pub(crate) fn crosses_scripted_lock(
+        &self,
+        layer: usize,
+        proc_id: u32,
+        from: Vec3,
+        to: Vec3,
+    ) -> bool {
+        if !self.nav.native || proc_id == 0 {
+            return false;
+        }
+        let cells = self.nav.box_cells.borrow();
+        if cells.is_empty() {
+            return false;
+        }
+        // Also handle fast-forward, which can finish the walk in one tick.
+        let steps = ((to.x - from.x).hypot(to.z - from.z) / 3.).ceil() as u32;
+        (1..=steps).any(|i| {
+            let p = Vec3::lerp(&from, &to, i as f32 / steps as f32);
+            let Some((x, z)) = self.nav.cell_at(layer, &p) else {
+                return false;
+            };
+            cells.get(&(layer, x, z)).is_some_and(|ids| {
+                ids.iter().any(|id| {
+                    !self.nav.hidden_boxes.borrow().contains(id)
+                        && self.scn_file.nodes.iter().any(|n| {
+                            n.index == *id
+                                && n.node_type == 23
+                                && n.ladder_nav_coord1.0 == 1
+                                && n.sce_proc_id == proc_id
+                        })
+                })
+            })
+        })
+    }
+
+    // Resolve only walk commands that end on a clearance-one edge. Never
+    // reinterpret a blocked RoleSetPos, door or plate as a walk target.
+    pub(crate) fn player_walk_target(&self, layer: usize, x: f32, z: f32) -> Vec3 {
+        let pos = self.player_script_position(layer, x, z);
+        if !self.nav.native || x.fract() != 0. || z.fract() != 0.
+            || !self.nav.point_at(layer, &pos).is_some_and(|p| p.distance_to_border == 0)
+        {
+            return pos;
+        }
+        let Some((u, v)) = self.nav.cell_at(layer, &pos) else { return pos };
+        let map = &self.nav.nav_file.maps[layer].map;
+        let raw = |a: i32, b: i32| map.get(b as usize).and_then(|row| row.get(a as usize));
+        let (tx, tz) = (x as i32, z as i32);
+        let (Some(target), Some(projected)) = (raw(tx, tz), raw(u, v)) else { return pos };
+        if u.abs_diff(tx) > 1 || v.abs_diff(tz) > 1
+            || self.test_nav_trigger(layer, &pos).is_some() || self.test_nav_layer_trigger(layer, &pos)
+            || self.nav.blocked_by_box(layer, tx, tz, None)
+            || self.nav.blocked_by_box(layer, u, v, None)
+        {
+            return pos;
+        }
+        let group = target.distance_to_border >> 8;
+        let (a, b) = if projected.distance_to_border == 1 && target.distance_to_border == 1 {
+            // Q06/1002 at the vendor. Only the street to the west is open.
+            (u, v)
+        } else if projected.distance_to_border == 0 && (projected.height - target.height).abs() > 45.
+            && target.distance_to_border as u8 == 1 && group > 1 && u != tx && v != tz
+            && !self.nav.enabled_groups.borrow().contains(&(group as u8))
+            && !self.nav.in_jump_area(layer, (tx, tz), 1)
+        {
+            // Q08/1009 requests (74,153) on the upper terrace. The scene
+            // scale puts (73,152) over the void, 64 units lower. Stay on
+            // the authored ledge and require a single same-group exit.
+            (tx, tz)
+        } else {
+            return pos;
+        };
+        let mut exits = [(a - 1, b), (a + 1, b), (a, b - 1), (a, b + 1)]
+            .into_iter().filter_map(|cell| self.walk_cell_center(layer, cell));
+        let Some(stand) = exits.next() else { return pos };
+        if group != 0 && !self.nav.cell_at(layer, &stand).and_then(|(x,z)| raw(x,z))
+            .is_some_and(|p| p.distance_to_border >> 8 == group && p.distance_to_border as u8 >= 2)
+        {
+            return pos;
+        }
+        let torso = Vec3::new(0., 24., 0.);
+        if exits.next().is_some() || (stand.y - pos.y).abs() > 45.
+            || self.test_nav_trigger(layer, &stand).is_some()
+            || self.test_nav_layer_trigger(layer, &stand)
+            || self.pressure_plate_at(layer, &stand).is_some()
+            || self.walk_gates(layer).iter().any(|gate| gate.blocks_walk(
+                &Vec3::add(&pos, &torso), &Vec3::add(&stand, &torso),
+            ))
+        {
+            return pos;
+        }
+        stand
+    }
+
+    // A save immediately after Q02/1003, Q06/1002 or Q08/1009 can contain the
+    // uncorrected RolePathTo endpoint. Require the exact XYZ on this layer.
+    pub(crate) fn restore_script_landing(&self, layer: usize, pos: Vec3) -> Option<Vec3> {
+        if !self.nav.native || self.nav.point_at(layer, &pos)?.distance_to_border != 0 {
+            return None;
+        }
+        let (x, z) = self.scene_coord_to_nav_coord(layer, &pos);
+        let (x, z) = (x.round(), z.round());
+        let original = self.nav_coord_to_scene_coord(layer, x, z);
+        if Vec3::sub(&pos, &original).norm2() > 0.0001 {
+            return None;
+        }
+        let corrected = self.player_walk_target(layer, x, z);
+        let torso = Vec3::new(0., 24., 0.);
+        if self.nav.point_at(layer, &corrected)?.distance_to_border == 0
+            || self.walk_gates(layer).iter().any(|gate| gate.blocks_walk(
+                &Vec3::add(&pos, &torso), &Vec3::add(&corrected, &torso),
+            ))
+        {
+            return None;
+        }
+        Some(corrected)
     }
 
     pub(crate) fn move_object(&self, id: i32, delta: Vec3, duration: f32) {
@@ -3444,9 +3938,9 @@ impl ScnScene {
             };
         }
 
-        let x = vec![aabb1.x.min(aabb2.x), aabb1.x.max(aabb2.x)];
-        let y = vec![aabb1.y.min(aabb2.y), aabb1.y.max(aabb2.y)];
-        let z = vec![aabb1.z.min(aabb2.z), aabb1.z.max(aabb2.z)];
+        let x = [aabb1.x.min(aabb2.x), aabb1.x.max(aabb2.x)];
+        let y = [aabb1.y.min(aabb2.y), aabb1.y.max(aabb2.y)];
+        let z = [aabb1.z.min(aabb2.z), aabb1.z.max(aabb2.z)];
 
         let dist =
             dist_sqr!(s.x, x[0], x[1]) + dist_sqr!(s.y, y[0], y[1]) + dist_sqr!(s.z, z[0], z[1]);
@@ -3518,7 +4012,17 @@ impl ScnScene {
             || obj.nav_trigger_coord_max.0 != 0
             || obj.nav_trigger_coord_max.1 != 0
         {
+            if self.nav.native && obj.node_type == ScnNodeTypes::WELL_LIFT {
+                self.well_lifts.present.set(true);
+            }
             self.nav_triggers.borrow_mut().push(SceNavTrigger {
+                id: obj.index,
+                active: !self.nav.native || obj.active != 0,
+                // One-shot walk-on mechanisms (M22/4) spend their use on
+                // entry. Story zones such as M17/1001 and Q16/1302 have
+                // script preconditions and must stay live on an early visit.
+                once: self.nav.native && obj.remaining_triggers == 1
+                    && !matches!(obj.sce_proc_id, 1000..=1999),
                 nav_coord_max: obj.nav_trigger_coord_max,
                 nav_coord_min: obj.nav_trigger_coord_min,
                 node_type: obj.node_type,
@@ -3528,14 +4032,12 @@ impl ScnScene {
         }
 
         if self.nav.native && obj.node_type == 42 {
-            let layer = usize::from(obj.nav_layer);
-            if obj.active == 0 || layer >= self.nav.layer_count()
-                || self.save_markers.borrow().iter().any(|m| m.matches(layer, obj.position))
-            {
+            let &(_, layer, point) = self.save_points.iter().find(|(id, _, _)| *id == obj.index)?;
+            if self.save_markers.borrow().iter().any(|m| m.matches(layer, point)) {
                 return None;
             }
             let marker = crate::openpal3::save_marker::SaveMarker::create(
-                &self.asset_mgr, self, layer, obj.position, obj.index,
+                &self.asset_mgr, layer, point, obj.index,
             )?;
             let root = marker.root.clone();
             self.save_markers.borrow_mut().push(marker);
@@ -3599,22 +4101,29 @@ impl ScnScene {
             ScnNodeTypes::LADDER | ScnNodeTypes::LADDER2 => {
                 self.ladder_triggers.borrow_mut().push(LadderTrigger {
                     id: obj.index,
-                    layer: obj.nav_layer as usize,
+                    active: !self.nav.native || obj.active != 0,
+                    // In type 40 the object can be anchored on the upper
+                    // floor. The two NAV pairs still refer to layers 0 and 1.
+                    layer: if self.nav.native && obj.node_type == ScnNodeTypes::LADDER2 {
+                        0
+                    } else {
+                        obj.nav_layer as usize
+                    },
                     position: obj.position,
                     nav_coord1: obj.ladder_nav_coord1,
                     nav_coord2: obj.ladder_nav_coord2,
                     switch_layer: obj.ladder_switch_layer != obj.nav_layer as i32
-                        || obj.node_type == ScnNodeTypes::LADDER2, // ?? should be obj.ladder_target_layer?
+                        || obj.node_type == ScnNodeTypes::LADDER2,
                     sce_proc_id: obj.sce_proc_id,
                 })
             }
-            ScnNodeTypes::ITEM_TRIGGER3 if self.asset_mgr.game() == crate::GameType::PAL3 => {}
+            ScnNodeTypes::ITEM_TRIGGER2 | ScnNodeTypes::ITEM_TRIGGER3 if self.nav.native => {}
             ScnNodeTypes::ITEM_TRIGGER
             | ScnNodeTypes::ITEM_TRIGGER2
             | ScnNodeTypes::ITEM_TRIGGER3 => {
                 self.item_triggers.borrow_mut().push(SceItemTrigger {
                     id: obj.index,
-                    layer: obj.nav_layer as usize,
+                    layer: self.nav.interaction_layer(obj.nav_layer as usize, &obj.position),
                     sce_proc_id: obj.sce_proc_id,
                 });
             }
@@ -3628,6 +4137,10 @@ impl ScnScene {
             ScnNodeTypes::TRIGGER_TARGET => {}
             ScnNodeTypes::AABB_TRIGGER => {
                 self.aabb_triggers.borrow_mut().push(SceAabbTrigger {
+                    id: obj.index,
+                    layer: usize::from(obj.nav_layer),
+                    active: !self.nav.native || obj.active != 0,
+                    once: self.nav.native && obj.remaining_triggers == 1,
                     aabb_coord2: obj.aabb_trigger_coord2,
                     aabb_coord1: obj.aabb_trigger_coord1,
                     sce_proc_id: obj.sce_proc_id,
@@ -3644,14 +4157,27 @@ impl ScnScene {
                 obj.rendered_pitch().to_radians(),
             );
             cvd_entity::configure_scene_playback(p, obj.node_type, obj.ladder_nav_coord1.1);
+            if self.nav.native && obj.node_type == 11
+                && let Some(m) = self.mechanisms.borrow().iter().find(|m| m.id == obj.index)
+            {
+                self.apply_crate_pose(m, p);
+            }
+            if self.nav.native && obj.node_type == ScnNodeTypes::FLYTRAP {
+                self.flytraps.present.set(true);
+                p.set_visible(obj.active != 0);
+            }
             if self.nav.native && matches!(obj.node_type, 37 | 38) {
                 self.register_flower(obj, p);
             }
             if self.nav.native
-                && matches!(obj.node_type, 26 | 41)
+                && (self.dungeon_obstacle(obj) || matches!(obj.node_type, 12 | 13 | 26 | 30 | 41)
+                    || (matches!(obj.node_type, 23 | 28) && obj.ladder_nav_coord1.0 == 1))
                 && let Some(bounds) = Self::object_bounds(p)
             {
                 self.nav.register_box(obj, p, bounds);
+                if obj.node_type == 13 {
+                    self.flying_rocks.register(obj, p, bounds);
+                }
             }
             if self.asset_mgr.game() == crate::GameType::PAL3
                 && obj.node_type == 17
@@ -3668,11 +4194,12 @@ impl ScnScene {
                 &self.cpk_name,
                 self.scn_file.is_night,
             );
-            if self.asset_mgr.game() == crate::GameType::PAL3
-                && matches!(
+            if self.nav.native
+                && (matches!(
                     obj.node_type,
-                    5 | 7 | 8 | 11 | 16 | 19 | 22 | 23 | 24 | 26 | 28 | 29 | 31 | 33 | 34 | 41
-                )
+                    5 | 7 | 8 | 11 | 12 | 13 | 15 | 16 | 19 | 22 | 23 | 24 | 26 | 28 | 29 | 30 | 31 | 33 | 34 | 40 | 41
+                ) || self.dungeon_obstacle(obj)
+                    || (Self::walk_event_kind(self.nav.native, obj.node_type) && obj.sce_proc_id != 0))
             {
                 p.set_visible(obj.active != 0);
             }
@@ -3691,6 +4218,9 @@ impl ScnScene {
         &self,
         obj: &crate::openpal3::loaders::scn_loader::ScnNode,
     ) -> Option<ComRc<IEntity>> {
+        if self.nav.native && obj.node_type == 12 && obj.name == "+0" {
+            return self.asset_mgr.load_snow_barrier(obj.index);
+        }
         if obj.node_type != 17 {
             return None;
         }
@@ -3856,6 +4386,8 @@ impl ScnNodeTypes {
     pub const AABB_TRIGGER: u16 = 20;
     pub const TRIGGER_TARGET: u16 = 22;
     pub const TRIGGER_SOURCE: u16 = 23;
+    pub const FLYTRAP: u16 = 32;
+    pub const WELL_LIFT: u16 = 39;
     pub const ITEM_TRIGGER3: u16 = 33;
 
     // Elevators
@@ -3874,6 +4406,7 @@ pub struct Nav {
     // A removed container must not unblock a cell occupied by another box.
     box_cells: RefCell<BTreeMap<(usize, i32, i32), Vec<u16>>>,
     hidden_boxes: RefCell<HashSet<u16>>,
+    crate_tops: RefCell<BTreeMap<(usize, i32, i32), Vec<(u16, f32)>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -3940,29 +4473,58 @@ impl Nav {
         self.get(layer, x, z)
     }
 
-    fn warehouse_guard_can_see(&self, layer: usize, from: &Vec3, to: &Vec3) -> bool {
-        let Some(map) = self.nav_file.maps.get(layer) else {
-            return false;
+    fn pickup_layer_override(&self, layer: usize, anchor: &Vec3) -> Option<usize> {
+        if !self.native || (self.layer_count() == 1 && layer == 0) { return None; }
+        // Inventory job 19 can collect from 108 units away when a table
+        // stops the last step. Use 3D proximity only to disambiguate floors.
+        let has_stand = |l| {
+            let Some((x, z)) = self.cell_at(l, anchor) else { return false };
+            let min = self.nav_file.maps[l].min_coord;
+            let within = |u: i32, v: i32| {
+                let Some(cell) = self.get(l, u, v) else { return false };
+                if cell.distance_to_border == 0 { return false; }
+                let p = Vec3::new(
+                    min.x + u as f32 * 12. + 6.,
+                    cell.height,
+                    min.z + v as f32 * 12. + 6.,
+                );
+                Vec3::sub(&p, anchor).norm2() <= PICKUP_REACH * PICKUP_REACH
+            };
+            within(x, z) || (x - 9..=x + 9).any(|u| (z - 9..=z + 9).any(|v| within(u, v)))
         };
-        let Some((step_x, step_z)) = self.cell_size(layer) else { return false };
-        let x = (from.x - map.min_coord.x) / step_x;
-        let z = (from.z - map.min_coord.z) / step_z;
-        let dx = (to.x - from.x) / step_x;
-        let dz = (to.z - from.z) / step_z;
-        let steps = (2. * dx.hypot(dz)).ceil().max(1.) as usize;
-        (0..=steps).all(|sample| {
-            let progress = sample as f32 / steps as f32;
-            let x = (x + dx * progress).floor() as i32;
-            let z = (z + dz * progress).floor() as i32;
-            let on_patrol_edge = map
-                .map
-                .get(z as usize)
-                .and_then(|row| row.get(x as usize))
-                .is_some_and(|point| point.distance_to_border as u8 == 1);
-            // The warehouse paths use clearance-1 cells beside the shelves.
-            // They restrict player movement but still allow the guard to see.
-            on_patrol_edge || self.get(layer, x, z).is_some_and(|point| point.distance_to_border > 0)
-        })
+        if has_stand(layer) { return None; }
+        (0..self.layer_count()).find(|&l| l != layer && has_stand(l))
+    }
+
+    fn interaction_layer(&self, layer: usize, anchor: &Vec3) -> usize {
+        // The west campsite in all three Shushan variants is outside
+        // layer 0's entire grid. Keep any in-bounds placement, including
+        // a blocked cell: furniture may be directly above another floor.
+        if !self.native || self.point_at(layer, anchor).is_some() {
+            return layer;
+        }
+        (0..self.layer_count()).find(|&other| {
+            self.point_at(other, anchor).is_some_and(|cell| {
+                cell.distance_to_border != 0 && (cell.height - anchor.y).abs() <= 45.
+            })
+        }).unwrap_or(layer)
+    }
+
+    fn switch_step(&self, layer: usize, from: Vec3, mut to: Vec3) -> Option<Vec3> {
+        let steps = ((to.x - from.x).hypot(to.z - from.z) / 3.).ceil().max(1.) as usize;
+        let mut height = from.y;
+        for i in 1..=steps {
+            let p = Vec3::lerp(&from, &to, i as f32 / steps as f32);
+            let cell = self.point_at(layer, &p)?;
+            if cell.distance_to_border == 0 || !cell.height.is_finite()
+                || (cell.height - height).abs() > 45.
+            {
+                return None;
+            }
+            height = cell.height;
+        }
+        to.y = height;
+        Some(to)
     }
 
     fn walkable_segment_height(&self, layer: usize, from: &Vec3, to: &Vec3) -> Option<f32> {
@@ -4078,6 +4640,7 @@ impl Nav {
             flowers: RefCell::default(),
             box_cells: RefCell::default(),
             hidden_boxes: RefCell::default(),
+            crate_tops: RefCell::default(),
         }
     }
 
@@ -4107,8 +4670,8 @@ impl Nav {
         })
     }
 
-    fn is_jump_gap(&self, layer: usize, cell: (i32, i32), flags: u32) -> bool {
-        (flags as u8) < 2 && (flags >> 8) as u8 == 1 && self.in_jump_area(layer, cell, 2)
+    fn is_jump_gap(&self, layer: usize, flags: u32) -> bool {
+        (flags as u8) < 2 && (flags >> 8) as u8 == 1 && self.jump_areas.iter().any(|a| a.0 == layer)
     }
 
     pub fn get(&self, layer: usize, nav_coord_x: i32, nav_coord_z: i32) -> Option<NavMapPoint> {
@@ -4116,6 +4679,20 @@ impl Nav {
     }
 
     fn get_except(
+        &self,
+        layer: usize,
+        nav_coord_x: i32,
+        nav_coord_z: i32,
+        ignore: Option<u16>,
+    ) -> Option<NavMapPoint> {
+        let mut point = self.support(layer, nav_coord_x, nav_coord_z, ignore)?;
+        if self.native && self.blocked_by_box(layer, nav_coord_x, nav_coord_z, ignore) {
+            point.distance_to_border = 0;
+        }
+        Some(point)
+    }
+
+    fn support(
         &self,
         layer: usize,
         nav_coord_x: i32,
@@ -4138,10 +4715,12 @@ impl Nav {
                 let floor = self.floor_in_cell(layer, nav_coord_x, nav_coord_z)
                     .map(|(_, floor)| floor);
                 // 0x421020 uses terrain OR the platform's own pass bit. Keep
-                // the group-1 fallback outside lifts/movers and jump gaps.
+                // the legacy fallback only on layers without jump regions.
+                // A ravine continues beyond its launch rectangles. Both
+                // stick movement and A* must reject even its outer edges.
                 let group_open = if group == 1 {
                     !floor.is_some_and(|f| matches!(f.kind, 22 | 34))
-                        && !self.is_jump_gap(layer, (nav_coord_x, nav_coord_z), point.distance_to_border)
+                        && !self.is_jump_gap(layer, point.distance_to_border)
                 } else {
                     self.enabled_groups.borrow().contains(&group)
                 };
@@ -4161,8 +4740,12 @@ impl Nav {
                     };
                 }
                 self.apply_flower_floor(layer, nav_coord_x, nav_coord_z, &mut point);
-                if self.blocked_by_box(layer, nav_coord_x, nav_coord_z, ignore) {
-                    point.distance_to_border = 0;
+                if let Some(entries) = self.crate_tops.borrow().get(&(layer, nav_coord_x, nav_coord_z))
+                    && let Some(&(_, height)) = entries.iter().filter(|(id, _)| Some(*id) != ignore)
+                        .max_by_key(|(id, _)| id)
+                {
+                    point.distance_to_border = point.distance_to_border.max(2);
+                    point.height = height;
                 }
             }
             Some(point)
@@ -4241,7 +4824,11 @@ impl Nav {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct SceNavTrigger {
+    id: u16,
+    active: bool,
+    once: bool,
     nav_coord_min: (i32, i32),
     nav_coord_max: (i32, i32),
     node_type: u16,
@@ -4250,6 +4837,10 @@ pub struct SceNavTrigger {
 }
 
 pub struct SceAabbTrigger {
+    id: u16,
+    layer: usize,
+    active: bool,
+    once: bool,
     aabb_coord1: Vec3,
     aabb_coord2: Vec3,
     sce_proc_id: u32,
@@ -4263,6 +4854,7 @@ pub struct SceItemTrigger {
 
 pub struct LadderTrigger {
     id: u16,
+    active: bool,
     layer: usize,
     position: Vec3,
     nav_coord1: (i32, i32),
@@ -4289,3 +4881,15 @@ pub enum LadderTestResult {
 #[cfg(test)]
 #[path = "mechanism_tests/loot_oracle.rs"]
 mod loot_oracle;
+
+#[cfg(test)]
+#[path = "jump_tests.rs"]
+mod jump_tests;
+
+#[cfg(test)]
+#[path = "ladder_tests.rs"]
+mod ladder_tests;
+
+#[cfg(test)]
+#[path = "passage_tests.rs"]
+mod passage_tests;

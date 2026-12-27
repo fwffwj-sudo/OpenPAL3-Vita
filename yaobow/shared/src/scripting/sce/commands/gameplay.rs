@@ -6,6 +6,32 @@ use crosscom::ComRc;
 use imgui::Ui;
 use radiance::comdef::ISceneManager;
 
+/// SCE 107 supplies the continuation after the skiing activity. PAL3 has
+/// no skiing renderer here yet. Run the supplied callback without awarding
+/// any activity rewards or setting the story counters ourselves.
+#[derive(Clone, Debug)]
+pub struct SceCommandSkiEntry(i32);
+
+impl SceCommandSkiEntry {
+    pub fn new(return_proc: i32) -> Self {
+        Self(return_proc)
+    }
+}
+
+impl SceCommand for SceCommandSkiEntry {
+    fn update(&mut self, _: ComRc<ISceneManager>, _: &Ui, state: &mut SceState, _: f32) -> bool {
+        if state.asset_mgr().game() == GameType::PAL3
+            && let Ok(id) = u32::try_from(self.0)
+            && id != 0
+            && state.context().has_proc(id)
+            && state.context().current_proc_id() != Some(id)
+        {
+            state.call_proc(id);
+        }
+        true
+    }
+}
+
 /// SCE 147 follows the ending movies. The adventure director owns the
 /// current scene until the menu service consumes this one-shot request.
 #[derive(Clone, Debug)]
@@ -42,7 +68,7 @@ pub(super) fn read_script_var(state: &mut SceState, var: i16) -> i32 {
     }.unwrap_or(0)
 }
 
-fn write_script_var(state: &mut SceState, var: i16, value: i32) {
+pub(super) fn write_script_var(state: &mut SceState, var: i16, value: i32) {
     if var < 0 {
         state.global_state_mut().persistent_state_mut().set_global(var, value);
     } else {
@@ -242,6 +268,7 @@ pub enum SceCommandUnavailableActivity {
     Flies,
     Cave,
     Forge(i32),
+    Encamp(i32),
     Investment,
 }
 
@@ -255,7 +282,7 @@ impl SceCommandUnavailableActivity {
                 1001, 832, 1236, 1096, &[26, 16, 122, 27, 1, 3, 1236],
             ),
             // The operand is only dispatched by a specific event in UI 3.
-            Self::Forge(_) | Self::Investment => true,
+            Self::Forge(_) | Self::Investment | Self::Encamp(_) => true,
         }
     }
 }
@@ -271,6 +298,10 @@ impl SceCommand for SceCommandUnavailableActivity {
         let notice = match self {
             Self::Flies => "打苍蝇暂未开放。",
             Self::Investment => "新安当投资暂未开放。",
+            Self::Encamp(direction) => {
+                log::info!("PAL3 encampment activity unavailable, site {direction}");
+                "宿营小游戏暂未开放。"
+            }
             Self::Cave => {
                 // FadeOut immediately precedes Start_Wolf.
                 state.set_curtain(0.);

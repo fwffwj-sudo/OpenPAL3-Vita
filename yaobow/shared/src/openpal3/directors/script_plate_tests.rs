@@ -67,11 +67,20 @@ fn shipped_m11_stones_and_m15_mirror_plates() {
                 let center = pos(id);
                 let bases = stones.then(|| [1, 2, 3, 4].map(|i| pos(id + i).y));
                 assert!(!scene.mechanism_input_locked(), "{key}");
-                let start = route.director.controlled_role_position().unwrap();
+                let restored = route.director.controlled_role_position().unwrap();
                 assert!(
-                    (from.x - start.x).hypot(from.z - start.z) < 0.002,
-                    "{key} {from:?} {start:?}"
+                    (from.x - restored.x).hypot(from.z - restored.z) < 0.002,
+                    "{key} {from:?} {restored:?}"
                 );
+                // The fixture saved Y=0. On high and underground maps
+                // the first walk would now fail the 45-unit step guard.
+                let floor = scene.nav().get(layer, start.0, start.1).unwrap();
+                if floor.height.abs() > 45. {
+                    assert_eq!(restored.y, floor.height, "{key}");
+                    let vm = route.director.sce_vm();
+                    let saved = vm.global_state().persistent_state();
+                    assert_eq!(saved.position().y, floor.height, "{key}");
+                }
                 route.step_toward(to.x - from.x, to.z - from.z, 12.);
                 let at = route.director.controlled_role_position().unwrap();
                 assert!(

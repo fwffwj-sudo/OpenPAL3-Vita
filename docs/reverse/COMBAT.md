@@ -41,7 +41,7 @@ git log -1 --oneline
 
 ## 开工时已有的证据
 
-956 条遇敌配置、43 个剧情建战位置和 12 组 354,696 次敌方决策已有核对记录。M15、M24、M25 采用受控入口。剧情战测试开关默认关闭。已有单项命中、换形和撤退测试，连续自然流程仍缺证据。
+956 条遇敌配置、43 个剧情建战位置和 12 组 354,696 次敌方决策已有核对记录。M15、M24、M25 采用受控入口。开发分支新档、读档均直接进入剧情战。已有单项命中、换形和撤退测试，连续自然流程仍缺证据。
 
 `lethal_fire_poison_keeps_the_slot_visible_until_normalization`、`zhonglou_discards_first_form_actions_on_replacement` 已有单项覆盖。
 
@@ -118,7 +118,7 @@ git show 99ff2c94:yaobow/shared/src/openpal3/combat/battle_tests.rs
 
 ### 复核方式与实测证据
 
-依据各专题的复现步骤，使用本机私有的 PC 1.04 观察材料。桌面隔离副本同步当前 Rust 源码，使用已有桌面验证用的 `Cargo.lock`、`yaobow/shared/Cargo.toml` 和 `yaobow/shared/src/video/mod.rs`，避开本机 FFmpeg 链接依赖。仓库未替换这三个文件。带 `--ignored` 的资源对照仅在显式选中且私有输入就绪时执行。桌面战斗试验入口读取 `YAOBOW_PAL3_COMBAT_TRIAL=1`，当前未修改用户环境或默认开关。
+依据各专题的复现步骤，使用本机私有的 PC 1.04 观察材料。桌面隔离副本同步当前 Rust 源码，使用已有桌面验证用的 `Cargo.lock`、`yaobow/shared/Cargo.toml` 和 `yaobow/shared/src/video/mod.rs`，避开本机 FFmpeg 链接依赖。仓库未替换这三个文件。带 `--ignored` 的资源对照仅在显式选中且私有输入就绪时执行。当前脚本直接进入战斗，无需额外配置。
 
 | 证据范围 | 实测和边界 |
 | --- | --- |
@@ -143,6 +143,6 @@ git show 99ff2c94:yaobow/shared/src/openpal3/combat/battle_tests.rs
 
 ### 下一步
 
-1. 交给集成分支时保留[真实脚本连续验证](COMBAT_ROUTE.md)与[五招入口探针](COMBAT_ENEMY.md)。本轮未改剧情战默认值，桌面运行需开启系统页剧情战斗测试或设置 `YAOBOW_PAL3_COMBAT_TRIAL=1`。有后期自然存档再补完整地图触发和读档。
+1. 交给集成分支时保留[真实脚本连续验证](COMBAT_ROUTE.md)与[五招入口探针](COMBAT_ENEMY.md)。桌面从正常剧情或触发前存档开始复测。有后期自然存档再补完整地图触发和读档。
 2. 另选实际遭遇检查撤退与夺物之后的背包。五招沿用现有 AI 条件，有新入口证据再扩展。场景生成器的一段跳转未包含在镜像中，当前按固定上游的重复权重策略处理。墙边滑动和动态挤靠仍缺完整实测。
 3. 表现层优先查会阻塞输入或延后结算的镜头、贴图粒子、影片与效果句柄。微小数值或不影响机制的声音帧差可保留。真机与打包等待开发恢复。

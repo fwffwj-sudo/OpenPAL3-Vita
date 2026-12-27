@@ -129,8 +129,8 @@ pub struct MechanismAction {
     pub player: Option<String>,
     pub position: Vec3,
     pub(super) origin: Vec3,
-    target: Vec3,
-    elapsed: f32,
+    pub(super) target: Vec3,
+    pub(super) elapsed: f32,
     pub animation_complete: bool,
 }
 
@@ -168,6 +168,16 @@ pub struct TransportState {
     pub duration: f32,
     pub incoming: Vec3,
     pub position: Vec3,
+}
+
+impl TransportState {
+    pub(super) fn start_segment(&mut self, points: &[Vec3], direction: i8) {
+        let next = (self.waypoint as isize + direction as isize) as usize;
+        self.direction = direction;
+        self.elapsed = 0.;
+        self.duration = Vec3::sub(&points[next], &points[self.waypoint]).norm() / 90.;
+        self.phase = TransportPhase::Segment;
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -299,7 +309,7 @@ impl Mechanism {
         // They need a saved height but have no interactable trigger.
         match node.node_type {
             17 if node.ladder_nav_coord2.0 == 2 => {}
-            5 | 7 | 8 | 19 | 22 | 23 | 24 | 26 | 28 | 29 | 31 | 33 | 34 | 41 => {}
+            5 | 7 | 8 | 11 | 12 | 19 | 22 | 23 | 24 | 26 | 28 | 29 | 30 | 31 | 33 | 34 | 41 => {}
             _ => return None,
         }
         if node.node_type == 26 && node.nav_layer >> 8 >= 5 {
@@ -328,6 +338,7 @@ impl Mechanism {
         let initial_floor_passable = match node.node_type {
             22 | 34 if node.name == "+3" => Some(node.w24 >> 8 != 0),
             22 => Some(node.ladder_nav_coord2.1 as u8 != 0),
+            23 if node.ladder_nav_coord1.0 == 1 => Some(node.switch_state != 0),
             34 => Some(true),
             _ => None,
         };
@@ -346,7 +357,7 @@ impl Mechanism {
                 floor_passable: initial_floor_passable,
                 motion: None,
                 animation_time: None,
-                native: matches!(node.node_type, 7 | 8 | 31).then_some(NativeState {
+                native: matches!(node.node_type, 7 | 8 | 30 | 31).then_some(NativeState {
                     active: node.active != 0,
                     rotation: node.rotation,
                     rotation_target: None,
@@ -384,7 +395,7 @@ impl Mechanism {
                     }),
                 }),
                 interaction: None,
-                action: matches!(node.node_type, 19 | 29 | 33 | 34).then_some(MechanismAction {
+                action: matches!(node.node_type, 11 | 19 | 29 | 33 | 34).then_some(MechanismAction {
                     phase: ActionPhase::Idle,
                     player: None,
                     position: node.position,
@@ -406,7 +417,7 @@ impl Mechanism {
             proc_id: node.sce_proc_id,
             accepts_f: node.w24 & 2 != 0,
             flower_switch: node.node_type == 23 && node.ladder_nav_coord2.0 == 1,
-            mode: if matches!(node.node_type, 5 | 28) {
+            mode: if matches!(node.node_type, 5 | 11 | 12 | 28) {
                 node.ladder_nav_coord1.0
             } else {
                 node.ladder_nav_coord1.1
@@ -442,6 +453,12 @@ impl Mechanism {
         if self.state.floor_passable.is_none() {
             self.state.floor_passable = match self.kind {
                 22 if self.state.raised => Some(true),
+                // Legacy saves only retained the switch byte. A manual
+                // gate being operated has not finished its CVD yet.
+                23 if self.persistent_switch => Some((self.state.switched != 0)
+                    ^ self.state.interaction.as_ref().is_some_and(|i| {
+                        matches!(i.phase, SwitchPhase::Action { .. } | SwitchPhase::Animating)
+                    })),
                 _ => self.initial_floor_passable,
             };
         }
@@ -560,7 +577,7 @@ impl Mechanism {
         if self.state.remaining == 0 || (!scripted && !self.active) {
             return Activation::Ignored;
         }
-        if matches!(self.kind, 5 | 17 | 24 | 26 | 33 | 41) {
+        if matches!(self.kind, 5 | 11 | 12 | 17 | 24 | 26 | 30 | 33 | 41) {
             return Activation::Ignored;
         }
         if self.kind == 28 {
@@ -616,11 +633,7 @@ impl Mechanism {
                 return Activation::Ignored;
             }
             if !scripted {
-                match self.mode {
-                    0 => return Activation::Interact,
-                    2 if self.proc_id != 0 => return Activation::Script(self.proc_id),
-                    _ => return Activation::Ignored,
-                }
+                return self.manual_switch_action();
             } else if self.mode == 0 {
                 return Activation::Ignored;
             }
@@ -673,12 +686,32 @@ impl Mechanism {
         }
     }
 
+    pub(super) fn set_crate_gate(&mut self, open: bool, height: f32) -> bool {
+        if self.kind != 30 || self.state.switched == u8::from(open) {
+            return false;
+        }
+        let Some(native) = self.state.native.as_mut() else { return false };
+        // 42c030 releases the passage before the stone has finished sinking.
+        self.state.switched = u8::from(open);
+        let to = self.position.y - if open { (height - 2.).max(0.) } else { 0. };
+        native.movement = Some(Movement::new(self.state.height, to, 2.));
+        true
+    }
+
+    pub(super) fn crate_proc(&self) -> Option<u32> {
+        (self.kind == 11 && self.proc_id != 0).then_some(self.proc_id)
+    }
+
     pub fn start_switch_animation(&mut self) {
         self.state.animation_time = Some(0.);
         if let Some(interaction) = &mut self.state.interaction {
             interaction.phase = SwitchPhase::Animating;
         } else {
             self.state.switched = u8::from(self.state.switched == 0);
+            // 424c20: a script or linked switch opens a door immediately.
+            if self.persistent_switch {
+                self.state.floor_passable = Some(self.state.switched != 0);
+            }
         }
     }
 
@@ -732,6 +765,9 @@ impl Mechanism {
     pub fn action_locked(&self) -> bool {
         if !self.active {
             return false;
+        }
+        if self.kind == 12 {
+            return self.state.interaction.is_some();
         }
         if self.kind == 23 {
             // 425bfe waits on the switch even when activated by a linked
@@ -893,6 +929,9 @@ impl Mechanism {
                 self.state.height = height;
                 if complete {
                     native.movement = None;
+                    if self.kind == 30 {
+                        return false;
+                    }
                     native.completed = true;
                     native.active = false;
                     self.active = false;
@@ -905,6 +944,10 @@ impl Mechanism {
             *time += f64::from(delta_sec * 2.);
             if *time >= f64::from(animation_duration) {
                 self.state.animation_time = None;
+                // 426eb0: manual doors admit the player only at clip end.
+                if self.kind == 23 && self.persistent_switch {
+                    self.state.floor_passable = Some(self.state.switched != 0);
+                }
                 return true;
             }
         }
@@ -946,11 +989,36 @@ impl Mechanism {
     }
 
     pub fn completion_proc(&self) -> Option<u32> {
-        (matches!(self.kind, 22 | 23 | 33) && self.proc_id != 0).then_some(self.proc_id)
+        // Mode 2 already dispatches its script on interaction. That script
+        // runs Trigger(124) to animate the lock. Dispatching it again at
+        // animation end pulls the player back through the open door.
+        let on_end = matches!(self.kind, 22 | 33) || (self.kind == 23 && self.mode != 2);
+        (on_end && self.proc_id != 0).then_some(self.proc_id)
     }
 
     pub fn activation_proc(&self) -> Option<u32> {
         (matches!(self.kind, 24 | 29 | 31 | 41) && self.proc_id != 0).then_some(self.proc_id)
+    }
+
+    fn manual_switch_action(&self) -> Activation {
+        match self.mode {
+            0 => Activation::Interact,
+            2 if self.proc_id != 0 => Activation::Script(self.proc_id),
+            _ => Activation::Ignored,
+        }
+    }
+
+    pub(super) fn can_use_switch(&self) -> bool {
+        self.kind == 23 && self.accepts_f && self.active && self.state.remaining != 0
+            && self.state.animation_time.is_none() && self.state.interaction.is_none()
+            && self.manual_switch_action() != Activation::Ignored
+    }
+
+    pub(super) fn can_board(&self) -> bool {
+        self.kind == 5 && self.active && self.state.remaining != 0 && self.state.switched != 0
+            && self.transport().is_some_and(|state| {
+                matches!(state.phase, TransportPhase::Start | TransportPhase::End)
+            })
     }
 
     pub(super) fn can_interact_with_gate(&self) -> bool {
@@ -1163,6 +1231,7 @@ mod tests {
         assert_eq!(switch.state.remaining, 0);
         assert!(!switch.update(0.2, 1.));
         assert!(switch.update(0.3, 1.));
+        assert_eq!(switch.completion_proc(), None);
         assert!(!switch.update(1., 1.));
         assert_eq!(switch.activate(true), Activation::Ignored);
     }
@@ -1171,7 +1240,11 @@ mod tests {
     fn unlimited_switch_rejects_reentry_but_can_toggle_again() {
         let mut switch = mechanism(23);
         switch.state.remaining = 255;
+        switch.mode = 0;
+        switch.proc_id = 504;
+        assert_eq!(switch.completion_proc(), Some(504));
         switch.mode = 1;
+        assert_eq!(switch.completion_proc(), Some(504));
         assert_eq!(switch.activate(false), Activation::Ignored);
         assert_eq!(switch.activate(true), Activation::Started);
         assert_eq!(switch.activate(true), Activation::Ignored);

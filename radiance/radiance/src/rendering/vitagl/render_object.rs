@@ -7,7 +7,7 @@ use crate::{
 };
 
 use super::material::VitaGLMaterial;
-use crate::components::mesh::animated_mesh::PendingMorph;
+use crate::components::mesh::animated_mesh::{PendingMorph, frame_poses::FramePoses};
 
 pub struct VitaGLRenderObject {
     buffers: [u32; 2],
@@ -133,12 +133,12 @@ impl VitaGLRenderObject {
         self.bounds.set(Some(bounds));
     }
 
-    pub(super) fn upload_visible_pose(&self) {
-        if let Some(pose) = self.pending.take() {
+    pub(super) fn visible_vertex_buffer(&self, poses: &mut FramePoses) -> u32 {
+        poses.vertex_buffer(&self.pending, self.vertex_buffer(), |pose| {
             let bounds = self.bounds.get();
             self.update_vertices(&|vb| pose.apply(vb));
             self.bounds.set(bounds);
-        }
+        })
     }
 
     pub fn uv_xform(&self) -> [f32; 4] {

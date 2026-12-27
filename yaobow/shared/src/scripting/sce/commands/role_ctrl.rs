@@ -20,11 +20,7 @@ impl SceCommand for SceCommandRoleCtrl {
         state: &mut SceState,
         _delta_sec: f32,
     ) -> bool {
-        if state.asset_mgr().game() == GameType::PAL3 {
-            self.handoff_player(&scene_manager, state);
-        }
-        state.global_state_mut().set_role_controlled(self.role_id);
-        state.snapshot_controlled_role(&scene_manager);
+        self.apply(&scene_manager, state);
         true
     }
 }
@@ -32,6 +28,14 @@ impl SceCommand for SceCommandRoleCtrl {
 impl SceCommandRoleCtrl {
     pub fn new(role_id: i32) -> Self {
         Self { role_id }
+    }
+
+    pub(crate) fn apply(&self, scenes: &ComRc<ISceneManager>, state: &mut SceState) {
+        if state.asset_mgr().game() == GameType::PAL3 {
+            self.handoff_player(scenes, state);
+        }
+        state.global_state_mut().set_role_controlled(self.role_id);
+        state.snapshot_controlled_role(scenes);
     }
 
     // PAL3 0x437acf calls 0x40e5f0 with copy=1. The save loader calls

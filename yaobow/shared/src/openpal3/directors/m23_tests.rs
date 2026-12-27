@@ -440,6 +440,58 @@ fn run_route_at(
     route.check_arrival("3", 177., 123.);
     check_carried_state(&route, &seed);
     route.check_progress(&trace, &[], "3");
+    // The central paths and the four plate alcoves are sealed by
+    // Jing Tian's type 12 objects. Clear them with the normal field key.
+    let press = |key| {
+        route.input.borrow().tap(key);
+        route.tick(1. / hz as f32);
+        route.input.borrow().end_frame();
+    };
+    for (id, cell) in [
+        (17, (152, 122)), (16, (177, 98)), (18, (202, 122)), (19, (177, 147)),
+        (24, (50, 20)), (22, (336, 54)), (20, (336, 193)), (23, (49, 225)),
+    ] {
+        walk(&route, cell);
+        let comp = route.manager.scn_scene().unwrap();
+        let scene = comp.inner::<ScnScene>();
+        let object = scene.get_root_object(id).unwrap();
+        assert!(object.visible());
+        let leader = || route.director.sce_vm().global_state().role_controlled();
+        if id == 17 {
+            let position = route.director.controlled_role_position().unwrap();
+            let face = heading(&route);
+            press(Key::GamePadR);
+            assert_eq!(leader(), 1);
+            assert!(Vec3::sub(&position, &route.director.controlled_role_position().unwrap()).norm() < 0.01);
+            check_heading(&route, face);
+            press(Key::GamePadEast);
+            assert!(!scene.mechanism_input_locked() && object.visible());
+            press(Key::R);
+            assert_eq!(leader(), 2);
+            press(Key::GamePadR);
+            assert_eq!(leader(), 0);
+        }
+        press(Key::GamePadEast);
+        assert!(scene.mechanism_input_locked(), "obstacle {id} from {cell:?}");
+        press(Key::GamePadR);
+        assert_eq!(leader(), 0);
+        for _ in 0..10 * hz {
+            if !scene.mechanism_input_locked() { break; }
+            route.tick(1. / hz as f32);
+        }
+        assert!(!object.visible() && !scene.mechanism_input_locked(), "obstacle {id}");
+        // The skill stops at the near edge, often off both grid axes.
+        // Center one axis at a time so the stick's diagonal quantization
+        // does not perturb the exact plate contact tick.
+        let pos = route.director.controlled_role_position().unwrap();
+        let (x, z) = scene.scene_coord_to_nav_coord(0, &pos);
+        let target = scene.nav_coord_to_scene_coord(0, x.floor() + 0.5, z.floor() + 0.5);
+        let (dx, dz) = (target.x - pos.x, target.z - pos.z);
+        if dx.abs() > 0.01 { route.step_toward(dx, 0., dx.abs()); }
+        if dz.abs() > 0.01 { route.step_toward(0., dz, dz.abs()); }
+    }
+    // Resume the recorded PC approach to the first plate from the hub.
+    walk(&route, (177, 123));
     let plates = [(336, 222), (336, 24), (19, 226), (19, 19)];
     for (index, &id) in order.iter().enumerate() {
         let cell = plates[id as usize - 1];

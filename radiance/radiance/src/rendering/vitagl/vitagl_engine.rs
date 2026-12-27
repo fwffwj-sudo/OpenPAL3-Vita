@@ -6,6 +6,7 @@ use vitagl_sys::*;
 
 use crate::{
     comdef::{IEntityExt, IScene, ISceneExt},
+    components::mesh::animated_mesh::frame_poses::FramePoses,
     imgui::ImguiFrame,
     math::{Mat44, aabb_visible},
     rendering::{ComponentFactory, RenderObject, RenderingEngine, VertexComponents},
@@ -23,6 +24,8 @@ struct RenderSample {
     scene_draws: usize,
     ui_draws: usize,
     worst_us: u64,
+    pose_uploads: usize,
+    pose_hits: usize,
 }
 
 pub struct VitaGLRenderingEngine {
@@ -122,13 +125,15 @@ impl RenderingEngine for VitaGLRenderingEngine {
                 glCullFace(GL_BACK);
                 glFrontFace(GL_CCW);
             }
-            for obj in r_objects {
+            // Keep the VBO owners alive until every borrower has drawn.
+            let mut poses = FramePoses::default();
+            for obj in &r_objects {
                 let material = obj.material();
                 let model_alpha = obj.model_alpha();
                 if model_alpha == 0. {
                     continue;
                 }
-                obj.upload_visible_pose();
+                let vertex_buffer = obj.visible_vertex_buffer(&mut poses);
                 let needs_blend = !material.opaque_output(model_alpha);
                 if blending != needs_blend {
                     unsafe {
@@ -168,7 +173,7 @@ impl RenderingEngine for VitaGLRenderingEngine {
                     unsafe { glBlendFunc(source, GL_ONE_MINUS_SRC_ALPHA) };
                 }
                 let Some(shader) = material.shader() else {
-                    draw_fixed_function(&obj, &view, &proj);
+                    draw_fixed_function(obj, vertex_buffer, &view, &proj);
                     program = None;
                     bound_textures = [None; 2];
                     scene_draws += 1;
@@ -201,7 +206,7 @@ impl RenderingEngine for VitaGLRenderingEngine {
                         }
 
                         glEnableVertexAttribArray(0);
-                        glBindBuffer(GL_ARRAY_BUFFER, obj.vertex_buffer());
+                        glBindBuffer(GL_ARRAY_BUFFER, vertex_buffer);
                         glVertexAttribPointer(
                             0,
                             3,
@@ -250,6 +255,8 @@ impl RenderingEngine for VitaGLRenderingEngine {
                     }
                 }
             }
+            self.sample.pose_hits += poses.hits;
+            self.sample.pose_uploads += poses.uploads;
             unsafe {
                 if !blending { glEnable(GL_BLEND); }
                 if multiply || additive || fading {
@@ -288,9 +295,9 @@ impl RenderingEngine for VitaGLRenderingEngine {
         if sample.frames == 120 {
             // CPU wall times. Swap can include queued GPU work or a vblank.
             log::info!(
-                "vita: render 120 avg us scene={} ui={} swap={} peak={} draws={}/{}",
+                "vita: render 120 avg us scene={} ui={} swap={} peak={} draws={}/{} pose_uploads={} pose_reuse={}",
                 sample.scene_us / 120, sample.ui_us / 120, sample.swap_us / 120, sample.worst_us,
-                sample.scene_draws / 120, sample.ui_draws / 120,
+                sample.scene_draws / 120, sample.ui_draws / 120, sample.pose_uploads, sample.pose_hits,
             );
             *sample = RenderSample::default();
         }
@@ -342,7 +349,7 @@ impl Drop for VitaGLRenderingEngine {
     fn drop(&mut self) {}
 }
 
-fn draw_fixed_function(obj: &VitaGLRenderObject, view: &Mat44, projection: &Mat44) {
+fn draw_fixed_function(obj: &VitaGLRenderObject, vertex_buffer: u32, view: &Mat44, projection: &Mat44) {
     let material = obj.material();
     let slot = material.fallback_texture_slot();
     let texcoord = obj.tex_coord_offset();
@@ -369,7 +376,7 @@ fn draw_fixed_function(obj: &VitaGLRenderObject, view: &Mat44, projection: &Mat4
             glAlphaFunc(GL_GEQUAL, 0.4);
         }
 
-        glBindBuffer(GL_ARRAY_BUFFER, obj.vertex_buffer());
+        glBindBuffer(GL_ARRAY_BUFFER, vertex_buffer);
         glEnableClientState(GL_VERTEX_ARRAY);
         glEnableClientState(GL_TEXTURE_COORD_ARRAY);
         glVertexPointer(3, GL_FLOAT, obj.stride(), obj.vertex_offset() as *const _);

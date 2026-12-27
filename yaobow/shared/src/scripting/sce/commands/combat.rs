@@ -24,18 +24,13 @@ impl SceCommandCombatBoss {
     }
 }
 
-fn enabled(state: &SceState) -> bool {
-    state.asset_mgr().game() == GameType::PAL3
-        && state.global_state().story_battle().trial_enabled()
-}
-
 impl SceCommand for SceCommandCombatBoss {
     fn blocks_script(&self) -> bool {
         true
     }
 
     fn initialize(&mut self, _: ComRc<ISceneManager>, state: &mut SceState) {
-        if enabled(state) {
+        if state.asset_mgr().game() == GameType::PAL3 {
             match state.global_state_mut().request_story_battle(self.enemies) {
                 Ok(_) => self.waiting = true,
                 Err(error) => {
@@ -48,9 +43,9 @@ impl SceCommand for SceCommandCombatBoss {
 
     fn update(&mut self, _: ComRc<ISceneManager>, ui: &Ui, state: &mut SceState, _: f32) -> bool {
         if let Some(error) = &self.error {
-            ui.window("PAL3 combat trial stopped").build(|| {
+            ui.window("剧情战斗未能开始").build(|| {
                 ui.text_wrapped(error);
-                ui.text_wrapped("Reload a save or restart. The story has not advanced.");
+                ui.text_wrapped("剧情已暂停，请读档或重新启动游戏。");
             });
             return false;
         }
@@ -84,7 +79,7 @@ impl SceCommandCombatSetting {
 
 impl SceCommand for SceCommandCombatSetting {
     fn update(&mut self, _: ComRc<ISceneManager>, _: &Ui, state: &mut SceState, _: f32) -> bool {
-        if enabled(state) {
+        if state.asset_mgr().game() == GameType::PAL3 {
             let lifecycle = state.global_state_mut().story_battle_mut();
             let mut settings = lifecycle.settings();
             match self.0 {

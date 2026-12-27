@@ -59,6 +59,7 @@ mod role_stop;
 mod role_turn_face;
 mod script_run_mode;
 mod set_bigmap_element;
+mod world_map;
 mod show_chat_rest;
 mod pawnshop;
 mod pawnshop_ui;
@@ -95,7 +96,7 @@ pub use gameplay::{
     SceCommandAddItem, SceCommandAddMoney, SceCommandAddSkill, SceCommandAverageLv,
     SceCommandFavorAdd, SceCommandFullRoleAtt, SceCommandFullTeamAtt, SceCommandGetFavor,
     SceCommandPawnshopQuery, SceCommandInTeam, SceCommandLocationNote,
-    SceCommandRemoveItem, SceCommandScriptNotice, SceCommandSetRoleAtt, SceCommandDist,
+    SceCommandRemoveItem, SceCommandSkiEntry, SceCommandScriptNotice, SceCommandSetRoleAtt, SceCommandDist,
     SceCommandSwitch2Menu, SceCommandMenuEnable, SceCommandUnavailableActivity,
 };
 pub use get_appr::SceCommandGetAppr;
@@ -139,9 +140,10 @@ pub use role_stop::SceCommandRoleStop;
 pub use role_turn_face::SceCommandRoleTurnFace;
 pub use script_run_mode::SceCommandScriptRunMode;
 pub use set_bigmap_element::SceCommandSetBigMapElement;
+pub(crate) use world_map::{SceCommandSwitchRs, city_flight};
 pub use show_chat_rest::SceCommandShowChatRest;
 pub use shop::SceCommandOpenShop;
-pub use start_hidefight::SceCommandStartHideFight;
+pub use start_hidefight::{SceCommandGiveCloth, SceCommandStartHideFight};
 pub use stop_music::SceCommandStopMusic;
 pub use testgoto::SceCommandTestGoto;
 

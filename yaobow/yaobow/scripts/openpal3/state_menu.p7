@@ -413,17 +413,6 @@ pub struct MenuState(
             }
             self.audio.paint(ui, atlas, gameplay, mx, my, press, release, down,
                 modal || self.browser.confirmation > 0 || self.exit_confirmation);
-            if gameplay.available() {
-                c.shade(360.0, 506.0, 222.0, 32.0);
-                c.text(370.0, 512.0, if gameplay.battle_trial_enabled() {
-                    "剧情战斗测试 · 开"
-                } else { "剧情战斗测试 · 关" }, true);
-                let trial_over = !modal && self.browser.confirmation == 0 &&
-                    inside(nx, ny, 360.0, 506.0, 222.0, 32.0);
-                if self.button(24, trial_over, press, release) {
-                    gameplay.set_battle_trial_enabled(!gameplay.battle_trial_enabled());
-                }
-            }
             if slot > 0 {
                 if self.browser.saving {
                     let saved = gameplay.save_slot(slot);

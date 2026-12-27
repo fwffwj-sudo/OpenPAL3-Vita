@@ -217,6 +217,38 @@ impl ScnScene {
         })
     }
 
+    // 0x421c40 checks active class-4 patrols in SCN order. Their short
+    // contact test skips the sight ray, including behind a shelf.
+    pub(crate) fn detect_warehouse_guard(&self, layer: usize, pos: &Vec3) -> Option<u8> {
+        let (x, z) = self.nav.cell_at(layer, pos)?;
+        let mut grid = self.enemy_grid(layer);
+        self.scn_file.roles.iter().filter(|r| r.is_warehouse_patrol()).find_map(|r| {
+            let entity = self.get_role_entity(i32::from(r.index))?;
+            let controller = RoleController::get_role_controller(entity.clone())?;
+            let controller = controller.inner::<RoleController>();
+            if !entity.visible() || !controller.is_active() || controller.nav_layer() != layer {
+                return None;
+            }
+            let transform = entity.transform();
+            let transform = transform.borrow();
+            let guard = transform.position();
+            let delta = Vec3::sub(pos, &guard);
+            let distance = delta.norm();
+            if distance < 24. {
+                return Some(r.index);
+            }
+            let m = transform.matrix();
+            let facing = -m[0][2] * delta.x - m[1][2] * delta.y - m[2][2] * delta.z;
+            if distance > 435. || facing <= distance * 0.87 {
+                return None;
+            }
+            let (u, v) = self.nav.cell_at(layer, &guard)?;
+            pursuit::line_clear([u, v], [x, z], |a, b| {
+                (grid.sample)(a, b).is_some_and(|(_, pass, _)| pass)
+            }).then_some(r.index)
+        })
+    }
+
     fn enemy_grid(
         &self,
         layer: usize,

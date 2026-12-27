@@ -137,8 +137,7 @@ impl AdventureDirector {
                 .fill_all_resources(&asset_mgr.stats_data());
         }
         let p_state = Rc::new(RefCell::new(p_state));
-        let mut global_state = GlobalState::new(asset_mgr.clone(), audio_engine.clone(), p_state);
-        trial::enable_requested(&mut global_state);
+        let global_state = GlobalState::new(asset_mgr.clone(), audio_engine.clone(), p_state);
         let mut sce_vm = SceVm::new(
             audio_engine.clone(),
             input_engine.clone(),
@@ -211,13 +210,20 @@ impl AdventureDirector {
             p_state.set_scene_name(scene_name.clone(), sub_scene_name.to_owned());
         }
 
-        let show_loading = asset_mgr.game() == crate::GameType::PAL3;
-        let mut global_state = GlobalState::new(
+        let native_pal3 = asset_mgr.game() == crate::GameType::PAL3;
+        // Unlike Q09/fa, Q01's room initialization never starts the search.
+        // A legacy save after 1013 needs the missing timer to recognize
+        // the outfit, including one already in the inventory.
+        if native_pal3 && scene_name.eq_ignore_ascii_case("Q01")
+            && p_state.get_global(i16::MIN) == Some(30901)
+        {
+            p_state.hide_fight_elapsed.get_or_insert(0.);
+        }
+        let global_state = GlobalState::new(
             asset_mgr.clone(),
             audio_engine.clone(),
             Rc::new(RefCell::new(p_state)),
         );
-        trial::enable_requested(&mut global_state);
 
         let mut sce_vm = SceVm::new(
             audio_engine.clone(),
@@ -252,11 +258,11 @@ impl AdventureDirector {
                 camera_rotation: 0.,
                 layer_switch_triggered: false,
                 hazard_cooldown: 0.,
-                pending_load: show_loading.then_some(SaveLoadPhase::Paint),
+                pending_load: native_pal3.then_some(SaveLoadPhase::Paint),
                 agent_bridge: None,
             }),
         };
-        if !show_loading {
+        if !native_pal3 {
             let mut props = director.props_mut();
             props.create_scene(false).ok()?;
             props.restore_scene();
@@ -493,9 +499,6 @@ impl AdventureDirectorProps {
             delta_sec,
             pad,
         );
-        if let Some(progress) = self.combat_trial.loading_progress() {
-            self.sce_vm.state().render_loading(progress, delta_sec);
-        }
         if self.combat_trial.take_return_to_title() {
             self.sce_vm.state().request_menu_exit();
         }
@@ -542,17 +545,42 @@ impl AdventureDirectorProps {
             saved.set_nav_layer(layer);
             saved.restore_facing(&mut role_entity.transform().borrow_mut());
         }
+        let layer = role.inner::<RoleController>().nav_layer();
         let mut position = global_state.persistent_state().position();
-        if let Some(center) = scn.restore_ladder_landing(role.inner::<RoleController>().nav_layer(), position) {
+        if let Some(center) = scn.restore_ladder_landing(layer, position) {
             log::info!("PAL3 restored legacy ladder position {position:?} to {center:?}");
             position = center;
             global_state.persistent_state_mut().set_position(position);
         }
-        if let Some(bank) = scn.restore_jump_bank(role.inner::<RoleController>().nav_layer(), position) {
+        if let Some(bank) = scn.restore_jump_bank(layer, position) {
             log::info!("PAL3 restored legacy creek position {position:?} to {bank:?}");
             position = bank;
             global_state.persistent_state_mut().set_position(position);
         }
+        if let Some(stand) = scn.restore_switch_stand(layer, position) {
+            log::info!("PAL3 restored legacy switch position {position:?} to {stand:?}");
+            position = stand;
+            global_state.persistent_state_mut().set_position(position);
+        }
+        if let Some(landing) = scn.restore_script_landing(layer, position) {
+            log::info!("PAL3 restored script landing {position:?} to {landing:?}");
+            position = landing;
+            global_state.persistent_state_mut().set_position(position);
+        }
+        if let Some(stand) = scn.restore_occupied_stand(layer, position) {
+            log::info!("PAL3 moved legacy position {position:?} clear of an object to {stand:?}");
+            position = stand;
+            global_state.persistent_state_mut().set_position(position);
+        }
+        if let Some(ground) = scn.restore_field_height(layer, position) {
+            log::info!("PAL3 restored saved height {} to {}", position.y, ground.y);
+            position = ground;
+            global_state.persistent_state_mut().set_position(position);
+        }
+        // A save on a landing must retain the current layer until the
+        // player leaves the strip. The two grids need not overlap (M22/4).
+        self.layer_switch_triggered = global_state.asset_mgr().game() == crate::GameType::PAL3
+            && scn.test_nav_layer_trigger(layer, &position);
         role_entity.transform().borrow_mut().set_position(&position);
         global_state.play_default_bgm();
         if global_state.asset_mgr().game() == crate::GameType::PAL3 {
@@ -599,12 +627,13 @@ impl AdventureDirectorProps {
         delta_sec: f32,
         moving_direction: &Vec3,
         waypoint: Option<Vec3>,
-    ) {
+    ) -> Vec3 {
         let role = scene_manager
             .get_resolved_role(self.sce_vm.state(), -1)
             .unwrap();
         let role_controller = RoleController::get_role_controller(role.clone()).unwrap();
-        let mut position = role.transform().borrow().position();
+        let before = role.transform().borrow().position();
+        let mut position = before;
 
         let nav_layer = role_controller.inner::<RoleController>().nav_layer();
         let stride = 175. * delta_sec.clamp(0., 0.2);
@@ -644,6 +673,7 @@ impl AdventureDirectorProps {
         if !scene.treasure_mouse_active() {
             self.track_field_camera(&position);
         }
+        before
     }
 
     // Layer strips and ladders run after the frame's mechanism snapshot.
@@ -697,7 +727,16 @@ impl AdventureDirectorProps {
                 if let Some(scene) = self.scene_manager.scn_scene() {
                     let scene = scene.inner::<ScnScene>();
                     scene.set_mechanism_player(Some((role.clone(), controller.nav_layer())));
-                    scene.enter_flower(controller.nav_layer(), position, 0., true);
+                    // A jump bypasses move_role. Process the edge on landing,
+                    // before the next frame sees two points inside the same
+                    // exit (M15/b1). Never test the cells in mid-air.
+                    let layer = controller.nav_layer();
+                    if !scene.enter_flower(layer, position, 0., true)
+                        && let Some(id) = scene.walk_trigger(layer, &jump.takeoff(), &ground)
+                    {
+                        self.pointer = Default::default();
+                        self.sce_vm.enter_nav_region(scene, id);
+                    }
                 }
             }
             let mut saved = self.sce_vm.global_state_mut().persistent_state_mut();
@@ -768,14 +807,54 @@ impl AdventureDirectorProps {
         true
     }
 
+    // Field obstacles check the controlled role. Use the same pose and
+    // layer transfer as RoleCtrl once the script releases field input.
+    fn cycle_dungeon_leader(&mut self) -> bool {
+        let Some(component) = self.scene_manager.scn_scene() else { return false };
+        let scene = component.inner::<ScnScene>();
+        if scene.scene_type() != 2 || scene.treasure_mouse_active() {
+            return false;
+        }
+        let current = self.sce_vm.global_state().role_controlled();
+        let next = {
+            let state = self.sce_vm.global_state().persistent_state();
+            if !state.party().contains(current) {
+                return false;
+            }
+            // PC 0x41dbd6 cycles the five party flags. A role can still
+            // be active after a cutscene (M20/1001), including the only
+            // member able to remove the next barrier.
+            (1..5).map(|i| (current + i) % 5).find(|&id| {
+                state.party().contains(id) && scene.get_role_entity(id).is_some()
+            })
+        };
+        let Some(next) = next else { return false };
+        crate::scripting::sce::commands::SceCommandRoleCtrl::new(next)
+            .apply(&self.scene_manager, self.sce_vm.state_mut());
+        true
+    }
+
     fn do_update(&mut self, delta_sec: f32) -> Option<ComRc<IDirector>> {
-        // Only an uninterrupted field frame may carry a press or route over
-        // to the next tick. All modal/scene-transition returns discard it.
-        let mut pointer = std::mem::take(&mut self.pointer);
-        let free_before = self.field_pointer_enabled();
-        if self.advance_ladder(delta_sec) || self.advance_field_jump(delta_sec) {
+        // A click beyond the opposite bank can carry a final walking leg.
+        // Don't consume it while C04 is still playing. The pointer checks the
+        // scene, layer and leader again before taking the first ground step.
+        if self.advance_field_jump(delta_sec) {
             return None;
         }
+        let mut pointer = std::mem::take(&mut self.pointer);
+        if self.advance_ladder(delta_sec) {
+            // Finish the arrival check before accepting the next gesture.
+            // An empty story branch must not eat the release of a click
+            // made on the first frame back in control.
+            if self.ladder.is_none() && self.sce_vm.is_busy()
+                && self.sce_vm.state().asset_mgr().game() == crate::GameType::PAL3
+            {
+                return self.sce_vm.update(delta_sec);
+            }
+            return None;
+        }
+        let script_was_busy = self.sce_vm.is_busy();
+        let free_before = self.field_pointer_enabled();
         if self.update_combat_trial(delta_sec) {
             self.map = Default::default();
             return None;
@@ -789,7 +868,14 @@ impl AdventureDirectorProps {
             return None;
         }
         let was_loading = self.sce_vm.is_loading();
+        let choosing_route = self.sce_vm.world_map_open();
         self.sce_vm.update(delta_sec);
+        if choosing_route || self.sce_vm.world_map_open() {
+            if let Some(scene) = self.scene_manager.scene() {
+                scene.set_active(false);
+            }
+            return None;
+        }
         if self.update_combat_trial(0.) {
             return None;
         }
@@ -801,6 +887,7 @@ impl AdventureDirectorProps {
         // update a no-op, so NPC patrols, role animations and world
         // transforms all hold their pose; we also skip the world sim
         // below so movement/triggers stop too.
+        let native_pal3 = self.sce_vm.state().asset_mgr().game() == crate::GameType::PAL3;
         let adv_enabled = self.sce_vm.global_state().adv_input_enabled();
         #[cfg(target_os = "vita")]
         if adv_enabled
@@ -846,18 +933,20 @@ impl AdventureDirectorProps {
                     .count(),
             );
             let locked_at_input = scene.mechanism_input_locked();
-            let focused = scene.platform_camera_target().is_some();
+            // A platform can take the player far outside the view while
+            // ordinary movement is locked. Include the final landing tick.
+            let follow_rider = native_pal3 && locked_at_input && scene.carrying_player();
+            let focused = scene.platform_camera_target().is_some() || follow_rider;
             let procs = scene.update_mechanisms(delta_sec);
             if adv_enabled && !scene.treasure_mouse_active() {
                 if let Some(target) = scene.platform_camera_target() {
                     self.track_field_camera(&target);
-                } else if focused && let Some((role, _)) = &player {
+                } else if focused && !scene.rock_flight_active() && let Some((role, _)) = &player {
                     self.track_field_camera(&role.transform().borrow().position());
                 }
             }
             scene.update_treasure_mouse(delta_sec);
             let hazard = scene.update_hazard_damage(delta_sec, &mut self.hazard_cooldown);
-            let native_pal3 = self.sce_vm.state().asset_mgr().game() == crate::GameType::PAL3;
             let rewards = scene.take_pickup_rewards();
             let chest_rewards = scene.take_chest_rewards();
             let notices = scene.take_mechanism_notices();
@@ -895,6 +984,14 @@ impl AdventureDirectorProps {
                 }
                 scene.snapshot_mechanisms(&mut persistent);
                 if let Some((entity, layer)) = player.filter(|_| native_pal3) {
+                    // The final ride tick can land on a different NAV layer.
+                    // Capture it together with the new coordinates.
+                    let layer = if follow_rider {
+                        RoleController::get_role_controller(entity.clone())
+                            .map_or(layer, |c| c.inner::<RoleController>().nav_layer())
+                    } else {
+                        layer
+                    };
                     let transform = entity.transform();
                     let pose = transform.borrow();
                     persistent.set_position(pose.position());
@@ -941,6 +1038,17 @@ impl AdventureDirectorProps {
             return None;
         }
 
+        // R remains the city flight shortcut outside dungeons. A switch
+        // cancels the old leader's pointer path and consumes the frame.
+        if free_before && self.field_pointer_enabled()
+            && [Key::GamePadR, Key::R].into_iter().any(|key| {
+                self.input_engine.borrow().get_key_state(key).pressed()
+            })
+            && self.cycle_dungeon_leader()
+        {
+            return None;
+        }
+
         self.sce_vm
             .global_state_mut()
             .persistent_state_mut()
@@ -958,7 +1066,9 @@ impl AdventureDirectorProps {
         } else {
             pointer = Default::default();
         }
-        self.move_role(self.scene_manager.clone(), delta_sec, &moving_direction, waypoint);
+        let before_move = self.move_role(
+            self.scene_manager.clone(), delta_sec, &moving_direction, waypoint,
+        );
 
         self.camera_rotation =
             get_camera_rotation(self.input_engine.clone(), self.camera_rotation, delta_sec);
@@ -983,12 +1093,19 @@ impl AdventureDirectorProps {
         let scene_rc = self.scene_manager.scn_scene().unwrap();
         if !self.sce_vm.is_busy() {
             let scene = scene_rc.inner::<crate::openpal3::scene::ScnScene>();
+            if native_pal3 && self.sce_vm.state_mut().update_hide_fight(
+                scene, nav_layer, &position, delta_sec,
+            ) {
+                return None;
+            }
             let heading = if moving_direction.norm() > 0.5 {
                 moving_direction
             } else {
                 player_forward
             };
-            if scene.enter_flower(nav_layer, position, delta_sec, false) {
+            if scene.enter_well_lift(nav_layer, position)
+                || scene.enter_flower(nav_layer, position, delta_sec, false)
+            {
                 return None;
             }
             if scene.enter_pressure_plate(nav_layer, &position) {
@@ -1000,35 +1117,14 @@ impl AdventureDirectorProps {
             if self.offer_field_jump(scene, nav_layer, position, heading) {
                 return None;
             }
-            if let Some(guard) = scene.detect_warehouse_guard(nav_layer, &position) {
-                // The main-story variable has value 30901 while looking for clothes.
-                let searching = self.sce_vm.global_state().persistent_state().get_global(i16::MIN)
-                    == Some(30901);
-                log::info!(
-                    "PAL3 warehouse guard {guard} spotted the player in {}/{}; restarting={searching}",
-                    scene.name(),
-                    scene.sub_name()
-                );
-                if searching {
-                    self.sce_vm.restart_warehouse_search();
-                }
-                self.sce_vm.state_mut().show_mechanism_notice(
-                    if searching {
-                        "被巡守发现了，重新来过。"
-                    } else {
-                        "巡守发现了景天。"
-                    }.into(),
-                );
-                return None;
-            }
         }
         let proc_id_opt = {
             let s = scene_rc.inner::<crate::openpal3::scene::ScnScene>();
-            s.test_nav_trigger(nav_layer, &position)
+            s.walk_trigger(nav_layer, &before_move, &position)
         };
         if let Some(proc_id) = proc_id_opt {
-            debug!("New proc triggerd by nav: {}", proc_id);
-            self.sce_vm.call_proc(proc_id);
+            let scene = scene_rc.inner::<crate::openpal3::scene::ScnScene>();
+            self.sce_vm.enter_nav_region(scene, proc_id);
         }
 
         #[cfg(vita)]
@@ -1036,8 +1132,8 @@ impl AdventureDirectorProps {
         #[cfg(not(vita))]
         let beta_encounters = false;
         let encounters_enabled = !self.sce_vm.is_busy()
-            && self.sce_vm.state().asset_mgr().game() == crate::GameType::PAL3
-            && (beta_encounters || self.sce_vm.global_state().story_battle().trial_enabled());
+            && native_pal3
+            && beta_encounters;
         let scene = scene_rc.inner::<crate::openpal3::scene::ScnScene>();
         scene.step_patrols(delta_sec, encounters_enabled);
         let items = self
@@ -1086,51 +1182,34 @@ impl AdventureDirectorProps {
             }
         }
 
-        let nav_layer_triggered = {
-            let s = scene_rc.inner::<crate::openpal3::scene::ScnScene>();
-            s.test_nav_layer_trigger(nav_layer, &position)
-        };
+        let nav_layer_triggered = scene.test_nav_layer_trigger(nav_layer, &position);
         if nav_layer_triggered {
-            if !self.layer_switch_triggered {
-                let layer = {
-                    let e = self
-                        .scene_manager
-                        .get_resolved_role(self.sce_vm.state(), -1)
-                        .unwrap();
-                    let r = RoleController::get_role_controller(e).unwrap();
-                    r.inner::<RoleController>().nav_layer()
-                };
-                let new_layer = (layer + 1) % 2;
-
-                let mut test_coord = position;
-                let mut d = 0.0;
-                for _i in 0..50 {
-                    d = {
-                        let s = scene_rc.inner::<crate::openpal3::scene::ScnScene>();
-                        s.get_distance_to_border_by_scene_coord(new_layer, &test_coord)
-                    };
-                    if d > 0.0 {
-                        break;
-                    }
-
-                    test_coord = Vec3::add(&test_coord, &moving_direction);
-                }
-
-                if d > 0.0 {
-                    self.place_field_player(test_coord, true);
-                    self.layer_switch_triggered = true;
+            if !self.layer_switch_triggered
+                && (!native_pal3 || !self.sce_vm.is_busy())
+                && let Some(landing) = scene.layer_landing(nav_layer, position, moving_direction)
+            {
+                self.place_field_player(landing, true);
+                self.layer_switch_triggered = true;
+                if native_pal3 {
+                    self.track_field_camera(&landing);
+                    return None;
                 }
             }
         } else {
             self.layer_switch_triggered = false;
         }
 
-        if !nav_layer_triggered && !self.sce_vm.is_busy() {
+        // A PAL3 layer change above already discarded the old path. A fresh
+        // click on the destination strip must survive until we walk off it,
+        // even when both sides of the stairs have a trigger (Q02/n07).
+        if (!nav_layer_triggered || (native_pal3 && self.layer_switch_triggered))
+            && !self.sce_vm.is_busy()
+        {
+            self.pointer = pointer;
             if let Some(target) = arrived {
                 self.finish_field_click(scene, nav_layer, position, target);
                 return None;
             }
-            self.pointer = pointer;
         }
 
         let interact_pressed = {
@@ -1138,48 +1217,46 @@ impl AdventureDirectorProps {
             input.get_key_state(Key::F).pressed()
                 || input.get_key_state(Key::GamePadEast).pressed()
         };
-        if interact_pressed {
+        // The same confirm edge must not dismiss a dialogue AND start a
+        // fresh field action. Q01/155 waits before its scene transfer and
+        // leaves input enabled. Re-entering it can prevent the transfer.
+        if interact_pressed && (!native_pal3 || (!script_was_busy && !self.sce_vm.is_busy())) {
             self.pointer = Default::default();
-            let trigger_proc_id = {
-                let scene = scene_rc.inner::<crate::openpal3::scene::ScnScene>();
-                scene
-                    .test_aabb_trigger(&position)
-                    .map(Some)
-                    .or_else(|| scene.interact_mechanism(nav_layer, &position))
-                    .unwrap_or_else(|| {
-                        scene.test_item_trigger(&position).or_else(|| {
-                            scene.test_role_trigger(
-                                &position,
-                                self.sce_vm.global_state().role_controlled(),
-                            )
-                        })
-                    })
-            };
-            if let Some(proc_id) = trigger_proc_id {
-                debug!("New proc triggerd: {}", proc_id);
+            if let Some(proc_id) = scene.activate_area(nav_layer, &position, None) {
                 self.sce_vm.call_proc(proc_id);
                 return None;
             }
-            if scene_rc
-                .inner::<crate::openpal3::scene::ScnScene>()
-                .mechanism_input_locked()
-            {
+            if scene.mechanism_input_locked() {
                 return None;
             }
 
-            let result = {
-                let scene = scene_rc.inner::<crate::openpal3::scene::ScnScene>();
-                scene.test_ladder(nav_layer, &position)
-            };
-            match result {
-                Some(LadderTestResult::Traverse { id, entry, landing, layer }) => {
-                    self.start_ladder(id, position, entry, landing, layer);
-                }
-                Some(LadderTestResult::SceProc(proc_id)) => {
-                    debug!("Ladder detected, proc_id {}", &proc_id);
-                    self.sce_vm.call_proc(proc_id);
-                }
-                None => {}
+            // M25/2: a nearby interaction can take the press and lock the
+            // actor even on the exact upper landing. Reserve just the authored
+            // cell for a valid crossing. Adjacent pickups keep their priority.
+            let ladder = scene.test_ladder(nav_layer, &position);
+            if let Some(LadderTestResult::Traverse { id, entry, landing, layer }) = ladder
+                && self.sce_vm.state().asset_mgr().game() == crate::GameType::PAL3
+                && !self.sce_vm.is_busy()
+                && scene.nav().cell_at(nav_layer, &position) == scene.nav().cell_at(nav_layer, &entry)
+            {
+                self.start_ladder(id, position, entry, landing, layer);
+                return None;
+            }
+
+            let proc_id = scene.interact_mechanism(nav_layer, &position).unwrap_or_else(|| {
+                scene.test_item_trigger(&position).or_else(|| {
+                    scene.test_role_trigger(&position, self.sce_vm.global_state().role_controlled())
+                })
+            });
+            if let Some(proc_id) = proc_id {
+                self.sce_vm.call_proc(proc_id);
+                return None;
+            }
+            if scene.mechanism_input_locked() {
+                return None;
+            }
+            if let Some(ladder) = ladder {
+                self.use_ladder(position, ladder);
             }
         }
 

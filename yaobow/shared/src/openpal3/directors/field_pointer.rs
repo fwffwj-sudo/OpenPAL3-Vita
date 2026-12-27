@@ -105,9 +105,21 @@ impl AdventureDirectorProps {
     }
 
     pub(super) fn finish_field_click(&mut self, scene: &ScnScene, layer: usize, from: Vec3, target: ClickTarget) {
+        if let ClickTarget::Ladder(id) = target {
+            if !scene.mechanism_input_locked()
+                && scene.click_position(layer, target).is_some()
+                && let Some(ladder) = scene.ladder_at(layer, &from, Some(id))
+            {
+                self.use_ladder(from, ladder);
+            }
+            return;
+        }
         if let ClickTarget::Ground(dest) = target {
-            if let Some(landing) = scene.click_jump(layer, from, dest) {
-                self.start_field_jump(scene, from, landing);
+            let Some(landing) = scene.click_jump(layer, from, dest) else { return };
+            if self.start_field_jump(scene, from, landing) && Vec3::sub(&dest, &landing).norm() > 24. {
+                self.pointer.route = Some(Route {
+                    target, anchor: dest, path: VecDeque::from([dest]), last: None,
+                });
             }
             return;
         }

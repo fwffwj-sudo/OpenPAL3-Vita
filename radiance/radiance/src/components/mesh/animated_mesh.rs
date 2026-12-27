@@ -55,6 +55,10 @@ impl PendingMorph {
     }
 }
 
+#[cfg(any(vitagl, test))]
+#[path = "frame_poses.rs"]
+pub(crate) mod frame_poses;
+
 pub struct AnimatedMeshComponent {
     entity: ComRc<IEntity>,
     component_factory: Rc<dyn ComponentFactory>,
@@ -351,6 +355,10 @@ impl AnimatedMeshComponent {
         let t = t.unwrap();
         let nt = nt.unwrap();
 
+        #[cfg(any(vitagl, test))]
+        if vertex_buffer.interpolate_xyz_uv(&t.vertices, &nt.vertices, percentile) {
+            return;
+        }
         for i in 0..vertex_buffer.count() {
             let position = t.vertices.position(i).unwrap();
             let next_position = nt.vertices.position(i).unwrap();

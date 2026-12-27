@@ -223,6 +223,9 @@ impl ScnScene {
     // First contact resets the timer. Landing from a jump requests the
     // opposite direction immediately (415cf1 -> 420b40, mode 3).
     pub(crate) fn enter_flower(&self, layer: usize, position: Vec3, dt: f32, landed: bool) -> bool {
+        if self.flytraps.present.get() && self.enter_flytrap(layer, position) {
+            return true;
+        }
         if self.nav.flowers.borrow().is_empty()
             || self.mechanism_input_locked()
             || self.mechanism_script_running.get()

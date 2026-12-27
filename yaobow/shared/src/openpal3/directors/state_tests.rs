@@ -8,6 +8,7 @@ impl SceProcHooks for NoHooks {
     fn proc_end(&self, _: &str, _: u32, _: &mut GlobalState) {}
 }
 
+#[track_caller]
 fn check_layer(route: &Route, app: &str, expected: usize) {
     let vm = route.director.sce_vm();
     let entity = route.manager.get_resolved_role(vm.state(), -1).unwrap();
@@ -224,6 +225,268 @@ fn shipped_layer_transition_is_saved_before_the_next_tick() {
             [restored.x, restored.y, restored.z],
             [landing.x, landing.y, landing.z]
         );
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_progress_layer_inputs_and_immediate_reload() {
+    with_scene_assets(|assets, ui| {
+        // M11's diagonal seam in both directions, three overpasses and
+        // an overlapping pair of strips that used to switch while idle.
+        for (map, block, layer, x, z, dx, dz) in [
+            ("m11", "1", 0, 158, 352, 1, 0),
+            ("m11", "1", 1, 204, 370, -1, 0),
+            ("M03", "1", 1, 3, 4, 1, -1),
+            ("M20", "1", 1, 3, 5, 1, -1),
+            ("M22", "6", 1, 473, 9, 1, 0),
+            ("M22", "3", 1, 255, 89, -1, 0),
+            ("M22", "4", 0, 82, 138, -1, 0),
+            ("M22", "4", 1, 42, 67, 1, 0),
+            ("Q02", "Q02", 1, 37, 130, 0, 1),
+        ] {
+            eprintln!("cross {map}/{block} layer {layer} from {x},{z}");
+            let slot = TestSlot::new();
+            let mut seed = PersistentState::new(slot.app().into());
+            seed.set_scene_name(map.into(), block.into());
+            seed.stats_mut().fill_all_resources(&assets.stats_data());
+            seed.set_nav_layer(layer);
+            let start = {
+                let manager: ComRc<ISceneManager> = ComRc::from_object(DefaultSceneManager::new());
+                manager.push_scene(assets.load_scn(map, block));
+                let component = manager.scn_scene().unwrap();
+                let scene = component.inner::<ScnScene>();
+                let origin = scene.nav_min_coord(layer);
+                let y = scene.nav().get(layer, x, z).unwrap().height;
+                Vec3::new(origin.x + (x as f32 + 0.5) * 12., y, origin.z + (z as f32 + 0.5) * 12.)
+            };
+            seed.set_position(start);
+            seed.try_save(1).unwrap();
+            let load = || Route::load_with_audio(
+                slot.app(), assets, ui, "wg005", Default::default(), NoHooks,
+            );
+            let route = load();
+            if map == "M22" && block == "3" {
+                // The diagonal tip used to strand the party at (257,95)
+                // on L0. Stay on L1, walk back and retry a little further
+                // down the ramp. The normal crossing must remain usable.
+                route.step_toward(-1., -1., 12. * std::f32::consts::SQRT_2);
+                check_layer(&route, slot.app(), layer);
+                let cell = || {
+                    let comp = route.manager.scn_scene().unwrap();
+                    let pos = route.director.controlled_role_position().unwrap();
+                    comp.inner::<ScnScene>().nav().cell_at(layer, &pos).unwrap()
+                };
+                assert_eq!(cell(), (254, 88));
+                route.step_toward(1., 0., 12.);
+                route.step_toward(0., 1., 12.);
+                route.step_toward(0., 1., 12.);
+                assert_eq!(cell(), (255, 90));
+            }
+            let (dx, dz) = (dx as f32, dz as f32);
+            route.step_toward(dx, dz, dx.hypot(dz) * 12.);
+            let other = 1 - layer;
+            check_layer(&route, slot.app(), other);
+            let landing = route.director.controlled_role_position().unwrap();
+            let component = route.manager.scn_scene().unwrap();
+            let scene = component.inner::<ScnScene>();
+            let (u, v) = scene.nav().cell_at(other, &landing).unwrap();
+            let floor = scene.nav().get(other, u, v).unwrap();
+            assert!(floor.distance_to_border > 0);
+            assert_eq!(landing.y, floor.height);
+            assert!((landing.y - start.y).abs() <= 45.);
+            drop(component);
+            drop(route);
+            let route = load();
+            for _ in 0..3 {
+                route.tick(1. / 30.);
+            }
+            check_layer(&route, slot.app(), other);
+            let restored = route.director.controlled_role_position().unwrap();
+            assert_eq!(Vec3::sub(&restored, &landing).norm2(), 0.);
+            route.step_toward(dx, dz, 6.);
+            let next = route.director.controlled_role_position().unwrap();
+            assert!(Vec3::sub(&next, &restored).norm2() > 1., "{restored:?}");
+            check_layer(&route, slot.app(), other);
+            if map == "M22" && block == "4" {
+                // The old projection landed behind the return strip.
+                // Continue across it in small steps after loading.
+                for _ in 0..3 {
+                    route.step_toward(dx, dz, 6.);
+                    check_layer(&route, slot.app(), other);
+                }
+                let comp = route.manager.scn_scene().unwrap();
+                let p = route.director.controlled_role_position().unwrap();
+                assert!(!comp.inner::<ScnScene>().test_nav_layer_trigger(other, &p));
+            }
+            if map == "Q02" {
+                // Finish walking off both overlapping strips, then return.
+                route.step_toward(0., 1., 12.);
+                route.step_toward(1., 0., 12.);
+                check_layer(&route, slot.app(), other);
+                route.step_toward(-1., -1., 12. * std::f32::consts::SQRT_2);
+                check_layer(&route, slot.app(), layer);
+            }
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_pawnshop_timeout_restarts_then_outfit_wins_once() {
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let mut seed = PersistentState::new(slot.app().into());
+        seed.set_scene_name("Q01".into(), "ya".into());
+        seed.set_position(Vec3::new(4.0148926, 0.5424249, -945.37103));
+        seed.set_global(i16::MIN, 30901);
+        seed.hide_fight_elapsed = Some(179.);
+        seed.try_save(1).unwrap();
+        let calls = Entrances::default();
+        let route = Route::load_with_audio(
+            slot.app(), assets, ui, "wg005", Default::default(), calls.clone(),
+        );
+        let count = |pid| calls.0.borrow().iter().filter(|&&id| id == pid).count();
+        assert_eq!((count(1701), count(1702)), (0, 0));
+        for _ in 0..40 {
+            route.tick(1. / 30.);
+            if count(1702) > 0 { break; }
+        }
+        route.play_story_battles(30901, &[]);
+        assert_eq!((count(1701), count(1702)), (0, 1));
+        {
+            let mut vm = route.director.sce_vm_mut();
+            let mut state = vm.global_state_mut().persistent_state_mut();
+            assert!(state.hide_fight_elapsed.is_some_and(|t| t < 1.));
+            state.hide_fight_elapsed = Some(179.99);
+            assert!(state.grant_world_item(6310, &assets.stats_data()));
+        }
+        route.play_story_battles(30902, &[]);
+        assert_eq!((count(1701), count(1702)), (1, 1));
+        let vm = route.director.sce_vm();
+        let state = vm.global_state().persistent_state();
+        assert_eq!(state.hide_fight_elapsed, None);
+        assert_eq!(state.inventory().quantity(6310), 1);
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_warehouse_ladder_repeated_confirm_does_not_restart_the_wait() {
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let calls = Entrances::default();
+        let route = pointer_tests::from_cell(
+            &slot, assets, ui, "Q01", "yn12", (114, 18), calls.clone(),
+        );
+        // The ladder script waits for one second with field input still
+        // enabled. A second press used to push a fresh invocation every time.
+        for frame in 0..1200 {
+            if frame % 4 == 0 {
+                route.input.borrow().tap(Key::GamePadEast);
+            }
+            route.tick(1. / 30.);
+            route.input.borrow().end_frame();
+            if !route.director.is_loading() && !route.director.sce_vm().is_busy()
+                && calls.0.borrow().contains(&155)
+            {
+                break;
+            }
+        }
+        assert_eq!(calls.0.borrow().iter().filter(|&&id| id == 155).count(), 1);
+        assert!(!route.director.sce_vm().is_busy());
+        let comp = route.manager.scn_scene().unwrap();
+        let scene = comp.inner::<ScnScene>();
+        assert_eq!(scene.sub_name(), "ya");
+        assert_eq!(route.director.sce_vm().global_state().persistent_state().nav_layer(), 1);
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_script_ladders_reach_their_destination_once() {
+    with_scene_assets(|assets, ui| {
+        for (map, block, layer, x, z, pid, dest, target_layer) in [
+            ("M02", "3", 0, 4, 29, 105, "4", 0),
+            ("M08", "1a", 1, 99, 41, 115, "1b", 0),
+            ("M08", "1a", 1, 17, 47, 113, "1b", 0),
+            ("M08", "1b", 0, 14, 47, 114, "1a", 1),
+            ("M08", "1b", 0, 98, 42, 116, "1a", 1),
+            ("M08", "4", 0, 120, 70, 118, "2", 0),
+            ("M08", "2", 0, 170, 23, 117, "4", 0),
+            ("Q01", "yn12", 0, 121, 19, 155, "ya", 1),
+        ] {
+            eprintln!("ladder {map}/{block} layer {layer} via {pid}");
+            let slot = TestSlot::new();
+            let mut seed = PersistentState::new(slot.app().into());
+            seed.set_scene_name(map.into(), block.into());
+            seed.stats_mut().fill_all_resources(&assets.stats_data());
+            seed.set_nav_layer(layer);
+            let manager: ComRc<ISceneManager> = ComRc::from_object(DefaultSceneManager::new());
+            manager.push_scene(assets.load_scn(map, block));
+            {
+                let component = manager.scn_scene().unwrap();
+                let scene = component.inner::<ScnScene>();
+                let origin = scene.nav_min_coord(layer);
+                let floor = scene.nav().get(layer, x, z).unwrap();
+                assert!(floor.distance_to_border > 0);
+                seed.set_position(Vec3::new(
+                    origin.x + (x as f32 + 0.5) * 12.,
+                    floor.height,
+                    origin.z + (z as f32 + 0.5) * 12.,
+                ));
+            }
+            manager.pop_scene();
+            seed.try_save(1).unwrap();
+            let calls = Entrances::default();
+            let route = Route::load_with_audio(
+                slot.app(), assets, ui, "wg005", Default::default(), calls.clone(),
+            );
+            let press = || {
+                route.input.borrow().tap(Key::GamePadEast);
+                route.tick(1. / 30.);
+                route.input.borrow().end_frame();
+            };
+            if pid == 117 {
+                // M08/2 starts locked. Its entry script checks switch 13 in
+                // M08/3. A save/load before using that switch must not open it.
+                route.director.sce_vm_mut().call_proc(1501);
+                route.tick(1. / 30.);
+                press();
+                assert!(!calls.0.borrow().contains(&pid));
+                manager.push_scene(assets.load_scn("M08", "3"));
+                manager.scn_scene().unwrap().inner::<ScnScene>().snapshot_mechanisms(&mut seed);
+                manager.pop_scene();
+                let mut switches = seed.mechanism_states("M08", "3").unwrap().clone();
+                switches.get_mut(&13).unwrap().switched = 1;
+                route.director.sce_vm_mut().global_state_mut().persistent_state_mut()
+                    .set_mechanism_states("M08", "3", switches);
+                route.director.sce_vm_mut().call_proc(1501);
+                route.tick(1. / 30.);
+            }
+            assert!(!calls.0.borrow().contains(&pid));
+            press();
+            for _ in 0..1200 {
+                if !route.director.sce_vm().is_busy() {
+                    break;
+                }
+                route.tick(1. / 30.);
+            }
+            assert_eq!(calls.0.borrow().iter().filter(|&&p| p == pid).count(), 1);
+            assert!(!route.director.sce_vm().is_busy());
+            let component = route.manager.scn_scene().unwrap();
+            let scene = component.inner::<ScnScene>();
+            assert!(scene.name().eq_ignore_ascii_case(map));
+            assert!(scene.sub_name().eq_ignore_ascii_case(dest));
+            check_layer(&route, slot.app(), target_layer);
+            let p = route.director.controlled_role_position().unwrap();
+            assert!(scene.get_distance_to_border_by_scene_coord(target_layer, &p) > 0., "{p:?}");
+            assert!([(12., 0.), (-12., 0.), (0., 12.), (0., -12.)].into_iter().any(|(i, j)| {
+                let to = Vec3::new(p.x + i, p.y, p.z + j);
+                let next = scene.walk_player(target_layer, p, to);
+                Vec3::sub(&p, &next).norm2() > 1.
+            }), "no exit from {p:?}");
+        }
     });
 }
 
@@ -461,13 +724,56 @@ fn shipped_script_turn_adds_degrees_to_each_absolute_direction() {
 
 #[test]
 #[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
-fn shipped_ladder_circle_climbs_both_ways_and_saves_walkable_landings() {
+fn shipped_ladder_pad_and_pointer_climb_both_ways_and_save_walkable_landings() {
+    use crate::openpal3::scene::ClickTarget;
+
     with_scene_assets(|assets, ui| {
+        let mut climbs = 0;
         for (map, block, a, b, other_layer) in [
             ("M02", "1", (230, 50), (236, 50), 0),
             ("M02", "1", (102, 144), (95, 140), 0),
             ("M02", "1", (48, 76), (40, 77), 0),
+            ("M03", "1", (376, 277), (365, 278), 0),
+            ("M03", "1", (322, 275), (313, 276), 0),
+            ("M06", "1", (42, 93), (36, 89), 0),
+            ("M08", "1a", (49, 38), (45, 48), 1),
+            ("M08", "1a", (107, 50), (114, 52), 1),
+            ("M08", "1b", (36, 41), (32, 27), 1),
+            ("M10", "2", (231, 176), (240, 190), 1),
+            ("M10", "2", (15, 168), (25, 182), 1),
+            ("M10", "2", (233, 92), (243, 106), 1),
+            ("M10", "2", (118, 109), (121, 112), 1),
+            ("M10", "5", (222, 249), (210, 227), 1),
+            ("M10", "5", (235, 58), (217, 40), 1),
+            ("M10", "5", (236, 136), (220, 119), 1),
+            ("M10", "5", (240, 195), (226, 172), 1),
+            ("M10", "5", (204, 29), (190, 17), 1),
+            ("M10", "5", (144, 20), (128, 5), 1),
+            ("M10", "5", (45, 66), (41, 57), 1),
+            ("M10", "5", (133, 249), (125, 224), 1),
+            ("M10", "5", (80, 252), (72, 227), 1),
+            ("M10", "5", (43, 212), (37, 187), 1),
+            ("M10", "5", (14, 140), (13, 118), 1),
+            ("M10", "5", (170, 121), (157, 99), 1),
+            ("M11", "2", (98, 203), (106, 176), 0),
+            ("M11", "2", (178, 243), (178, 235), 0),
+            ("M11", "2", (109, 115), (113, 121), 0),
             ("M15", "a", (47, 46), (3, 15), 1),
+            ("M15", "c", (13, 76), (28, 106), 1),
+            ("M15", "c1", (12, 46), (29, 16), 1),
+            ("M15", "c1", (45, 107), (75, 95), 1),
+            ("M18", "1", (151, 48), (147, 42), 0),
+            ("M18", "1", (306, 121), (312, 128), 0),
+            ("M18", "1", (145, 151), (152, 156), 0),
+            ("M18", "1", (45, 265), (47, 272), 0),
+            ("M18", "1", (53, 385), (44, 385), 0),
+            ("M18", "1", (305, 325), (298, 326), 0),
+            ("M18", "1", (245, 433), (247, 441), 0),
+            ("M18", "1", (189, 422), (188, 429), 0),
+            ("M18", "1", (175, 83), (170, 76), 0),
+            ("M25", "2", (90, 110), (45, 103), 1),
+            ("M25", "2", (256, 78), (202, 80), 1),
+            ("M25", "2", (223, 71), (164, 55), 1),
         ] {
             let slot = TestSlot::new();
             let mut seed = PersistentState::new(slot.app().into());
@@ -481,20 +787,48 @@ fn shipped_ladder_circle_climbs_both_ways_and_saves_walkable_landings() {
             let scene = component.inner::<ScnScene>();
             let role = route.manager.get_resolved_role(route.director.sce_vm().state(), -1).unwrap();
             let controller = RoleController::get_role_controller(role).unwrap();
-            let from = scene.nav_coord_to_scene_coord(0, a.0 as f32 + 0.5, a.1 as f32 + 0.5);
+            eprintln!("ladder {map}/{block} {a:?} -> {b:?}");
+            if map == "M06" {
+                scene.set_mechanism_active(3, true);
+            }
+            let origin = scene.nav_min_coord(0);
+            let from = Vec3::new(
+                origin.x + (a.0 as f32 + 0.5) * 12.,
+                scene.nav().get(0, a.0, a.1).unwrap().height,
+                origin.z + (a.1 as f32 + 0.5) * 12.,
+            );
             assert!(route.director.teleport_controlled_role(from));
-            for (source, target, expected) in [(0, other_layer, b), (other_layer, 0, a)] {
+            route.manager.scene().unwrap().camera_mut().set_aspect(960. / 544.);
+            for (pointer, source, target, expected) in [
+                (false, 0, other_layer, b), (false, other_layer, 0, a),
+                (true, 0, other_layer, b), (true, other_layer, 0, a),
+            ] {
                 let from = route.director.controlled_role_position().unwrap();
-                let Some(LadderTestResult::Traverse { landing, .. }) = scene.test_ladder(source, &from)
+                let Some(LadderTestResult::Traverse { id, landing, .. }) = scene.test_ladder(source, &from)
                 else { panic!("missing ladder {map}/{block} {from:?} -> {expected:?}") };
                 assert_eq!(scene.nav().cell_at(target, &landing), Some(expected));
                 let clip = if from.y < landing.y { "c05" } else { "c052" };
-                route.input.borrow().tap(Key::GamePadEast);
-                route.tick(1. / 30.);
-                route.input.borrow().end_frame();
+                if pointer {
+                    route.tick(1. / 30.);
+                    let (start, end) = ScnScene::ladder_span(from, landing);
+                    // M11/2 spans over 1600 units. Aim at a rung near
+                    // this end so the camera can see it from both banks.
+                    let len = Vec3::sub(&end, &start).norm();
+                    let p = Vec3::lerp(&start, &end, (32. / len).min(0.1));
+                    let tap = pointer_tests::project(&route, p);
+                    let size = ui.imgui_context().context_mut().io().display_size;
+                    let pick = scene.pick_field(source, 0, tap.map(f32::floor), size);
+                    assert!(matches!(pick, Some(ClickTarget::Ladder(hit)) if hit == id),
+                        "{map}/{block} #{id} from {from:?}: {pick:?}");
+                    pointer_tests::click(&route, tap);
+                } else {
+                    route.input.borrow().tap(Key::GamePadEast);
+                    route.tick(1. / 30.);
+                    route.input.borrow().end_frame();
+                }
                 assert!(route.director.props.borrow().ladder.is_some(), "{map} {expected:?}");
                 let mut intermediate = 0;
-                for i in 0..240 {
+                for i in 0..720 {
                     if i == 10 {
                         route.input.borrow().tap(Key::GamePadEast);
                     }
@@ -535,8 +869,12 @@ fn shipped_ladder_circle_climbs_both_ways_and_saves_walkable_landings() {
                     if walked { break; }
                 }
                 assert!(walked, "pad input stuck at {map} {expected:?}");
+                climbs += 1;
                 let old = scene.nav_coord_to_scene_coord(target, expected.0 as f32, expected.1 as f32);
-                let stuck = matches!(expected, (236, 50) | (102, 144));
+                let stuck = scene.get_distance_to_border_by_scene_coord(target, &old) == 0.;
+                if map == "M02" {
+                    assert_eq!(stuck, matches!(expected, (236, 50) | (102, 144)));
+                }
                 assert_eq!(scene.restore_ladder_landing(target, old).is_some(), stuck);
                 if stuck {
                     let mut props = route.director.props.borrow_mut();
@@ -548,6 +886,7 @@ fn shipped_ladder_circle_climbs_both_ways_and_saves_walkable_landings() {
                 }
             }
         }
+        assert_eq!(climbs, 44 * 4);
     });
 }
 

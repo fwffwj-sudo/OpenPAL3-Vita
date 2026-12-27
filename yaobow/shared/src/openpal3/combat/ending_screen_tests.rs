@@ -23,6 +23,14 @@ fn shipped_m02_four_and_three_enemy_device_lineups() {
     }
 }
 
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_m02_six_matching_enemies_complete_combat_and_settlement() {
+    // Stress all enemy slots. This is a synthetic lineup, not a device log.
+    let _ui = TRIAL_UI.lock().unwrap_or_else(|err| err.into_inner());
+    run_m02(960, 544, false, 26);
+}
+
 fn run_m02(w: u32, h: u32, skip: bool, role: u8) {
     use mini_fs::{Entries, MiniFs, Store};
     use std::{io, path::Path};
@@ -90,6 +98,7 @@ fn run_m02(w: u32, h: u32, skip: bool, role: u8) {
     let mut state = GlobalState::new(assets.clone(), Rc::new(SilentAudio), saved.clone());
     state.set_adv_input_enabled(true);
     let (enemies, opening) = match role {
+        26 => ([7305; 6], Opening::PartyReady),
         25 => ([7305, 7305, 7306, 7306, 0, 0], Opening::PartyReady),
         24 => ([7307, 7305, 7305, 0, 0, 0], Opening::Normal),
         _ => ([7305, 7305, 7305, 0, 0, 0], Opening::Normal),
@@ -108,14 +117,14 @@ fn run_m02(w: u32, h: u32, skip: bool, role: u8) {
     let mut party_slid = false;
     driver.staged = w == 960;
     if w == 960 && skip {
-        // A discarded preparation must restore both scene flags and must
+        // A discarded preparation must restore field updates and must
         // leave the pending encounter and money intact for the retry.
         let mut cancelled = StoryBattleTrial { staged: true, ..Default::default() };
         let pending = state.story_battle().current().unwrap().id;
         assert!(cancelled.update(&mut state, &scenes, ctx.frame(), 0., TrialInput::default()));
         ctx.render();
         assert_eq!(cancelled.loading_progress(), Some(0.));
-        assert!(!adventure.visible() && !adventure.is_active());
+        assert!(adventure.visible() && !adventure.is_active());
         drop(cancelled);
         assert!(adventure.visible() && adventure.is_active());
         assert_eq!(state.story_battle().current().unwrap().id, pending);
@@ -154,7 +163,7 @@ fn run_m02(w: u32, h: u32, skip: bool, role: u8) {
         let draw = ctx.render();
         if let Some(now) = driver.loading_progress() {
             assert!(w == 960 && !entered && now >= progress && now < 1.);
-            assert!(!adventure.is_active() && !adventure.visible());
+            assert!(!adventure.is_active() && adventure.visible());
             assert!(std::ptr::eq(&*scenes.scene().unwrap(), &*adventure));
             progress = now;
             continue;

@@ -12,15 +12,15 @@
 
 | 来源 | PC | Vita |
 | --- | --- | --- |
-| 剧情 | SCE 80，`0x4373D0` 取六个槽、写 `[C11750]=1`，调用 `0x407320(slots,0,0,1)`，登记 UI 6 等待对象 | [commands/combat.rs](../yaobow/shared/src/scripting/sce/commands/combat.rs) 判断 PAL3 和 `trial_enabled()`，成功请求后脚本等 `suspended()` 解除。开关关闭时不请求、也不等待 |
-| 地图 | `0x417824 → 0x407560 → 0x407628` 调用同一入口，附开场类型和遭遇对象指针，后者存入 `[C11754]` | [adv_director.rs](../yaobow/shared/src/openpal3/directors/adv_director.rs) 要求脚本空闲、PAL3、满足 Vita Beta 构建或试验开关之一。能在地图遇敌不能证明 SCE 80 已启用 |
+| 剧情 | SCE 80，`0x4373D0` 取六个槽、写 `[C11750]=1`，调用 `0x407320(slots,0,0,1)`，登记 UI 6 等待对象 | [commands/combat.rs](../yaobow/shared/src/scripting/sce/commands/combat.rs) 对 PAL3 直接请求，等战斗结算和返回处理完毕后继续 |
+| 地图 | `0x417824 → 0x407560 → 0x407628` 调用同一入口，附开场类型和遭遇对象指针，后者存入 `[C11754]` | [adv_director.rs](../yaobow/shared/src/openpal3/directors/adv_director.rs) 要求脚本空闲、PAL3 和 Vita Beta 构建。地图战与 SCE 80 分别触发 |
 | 选场地 | `0x407320` 用玩家所在层、格坐标查导航格偏移 +5 的字节，格长 8，越界用 2。按场景与地表查场地，查不到用默认项。开场参数 1、2 分别写成 2、1 | [trial.rs](../yaobow/shared/src/openpal3/combat/trial.rs) 调用 `config.select(..., 0)`。同场景内不同地表选出的场地和属性需要单独比对 |
 
 PC 只有在 `0x512F40` 返回成功后才会切换到 UI 6。SCE 80 的等待对象在 `0x434CC0` 检查当前 UI 和过渡标记，仅当 `[DBD898] != 6` 且 `[DBA25C] == 0` 时释放。等待对象本身不检查胜负。SCE 82 把限值写入 `[C1171C]`，83 置 `[C11748]=1`，131 置 `[5833CC]=0`，132 读取 `[5833D0]`。这些分别是限回合、必败设置、失败后允许继续、上一战是否胜利。方块版过程静态清单中，80、82、83、131、132 各有 43、2、1、3、1 处，次数不代表实机执行频率。
 
 PC 普通接触路径 `0x417794` 起要求三维距离严格小于双方半径之和。距离小于 12 时普通开局。达到 12 后双方各调 `0x41BA10`，在距离不超过 500 时判断朝向和指向对方的三维单位向量的点积是否严格大于 0。只有玩家面对敌人时传 1，只有敌人面对玩家时传 2，两者相同则传 0。Vita 的 [scene.rs](../yaobow/shared/src/openpal3/scene/scene.rs) 取最近可达的接触角色，[timeline.rs](../yaobow/shared/src/openpal3/combat/timeline.rs) 以水平方向余弦的 +0.5 和 −0.5 为界。举例说，距离 15、两个点积分别为 0.3 和 −0.3、无高差且已触发接触时，PC 传 1，Vita 判普通。另有 `0x5330B7` 不传对象且立即清 `+278h` 的独立路径，不能套用普通碰触的回图时点。
 
-两个 Rust 版本的 SCE 入口和 [get_combat.rs](../yaobow/shared/src/scripting/sce/commands/get_combat.rs) 相同。未追踪过战斗结果时 `script_result().unwrap_or(true)` 返回真。新档或读档的 `enable_requested` 检查 `YAOBOW_PAL3_COMBAT_TRIAL=1`，还可由菜单切换。Vita Beta 的地图战条件不会自动改变该环境值。
+开发分支在新档和读档中直接处理 80、82、83、131。[get_combat.rs](../yaobow/shared/src/scripting/sce/commands/get_combat.rs) 按最近一次实际结果处理 132，PAL3 在没有战果时返回 0。见[43 处进战与结算](VITA_BETA_B0.md#全图双向输入与剧情战结算)与[M25 胜负分支](VITA_BETA_B0.md#beta-68-后续剧情战与机关排查)。
 
 ## 2. 终局判定与结果发布
 

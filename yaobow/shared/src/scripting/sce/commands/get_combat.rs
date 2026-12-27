@@ -16,13 +16,9 @@ impl SceCommand for SceCommandGetCombat {
         state: &mut SceState,
         _delta_sec: f32,
     ) -> bool {
-        // Preserve the legacy unarmed path until CombatBoss is connected to
-        // the live host; tracked battles use their verified native result.
-        let result = state
-            .global_state()
-            .story_battle()
-            .script_result()
-            .unwrap_or(true);
+        // An absent PAL3 battle result must not count as a victory.
+        let result = state.asset_mgr().game() != crate::GameType::PAL3
+            || state.global_state().story_battle().last_result();
         state
             .context_mut()
             .current_proc_context_mut()
