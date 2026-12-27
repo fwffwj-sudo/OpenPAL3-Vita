@@ -781,7 +781,7 @@ fn shipped_script_turn_adds_degrees_to_each_absolute_direction() {
             Route::load_with_audio(slot.app(), assets, ui, "wg005", Default::default(), NoHooks);
         ui.update(1. / 30., |frame| {
             let mut vm = route.director.sce_vm_mut();
-            for role in (-1..5).chain([11]) {
+            for role in (-1..=5).chain([11]) {
                 let actor = route.manager.get_resolved_role(vm.state(), role).unwrap();
                 for direction in 0..8 {
                     for turn in [-450, -90, -45, -17, 0, 45, 90, 450] {
@@ -1369,9 +1369,9 @@ fn shipped_load_scene_commits_the_destination_layer_before_the_first_field_tick(
 #[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
 fn shipped_scripted_facing_survives_overlaps_backward_steps_and_handoffs() {
     use crate::scripting::sce::commands::{
-        SceCommandRoleCtrl, SceCommandRoleFaceRole, SceCommandRoleMoveBack, SceCommandRoleMoveTo,
-        SceCommandRolePathOut, SceCommandRolePathTo, SceCommandRoleSetFace, SceCommandRoleSetPos,
-        SceCommandRoleTurnFace,
+        SceCommandHyFly, SceCommandRoleCtrl, SceCommandRoleFaceRole, SceCommandRoleMoveBack,
+        SceCommandRoleMoveTo, SceCommandRolePathOut, SceCommandRolePathTo, SceCommandRoleSetFace,
+        SceCommandRoleSetPos, SceCommandRoleTurnFace,
     };
 
     with_scene_assets(|assets, ui| {
@@ -1434,6 +1434,14 @@ fn shipped_scripted_facing_survives_overlaps_backward_steps_and_handoffs() {
         run(&mut SceCommandRoleSetPos::new(11, 39, 95), 0.);
         run(&mut SceCommandRolePathOut::new(11, 39, 95, 0), 0.);
         check(11, 0.6, -0.8);
+
+        // Huaying (5) uses a separate flying position in the PC game.
+        // Here HyFly updates the same entity that RoleFaceRole must resolve.
+        run(&mut SceCommandHyFly::new(at.x + 40., at.y + 120., at.z - 30.), 0.);
+        run(&mut SceCommandRoleFaceRole::new(5, -1), 0.);
+        run(&mut SceCommandRoleFaceRole::new(-1, 5), 0.);
+        check(5, -0.8, 0.6);
+        check(0, 0.8, -0.6);
 
         // Walk backwards down a slope, step back along local +Z and
         // transfer control without introducing pitch into the new leader.
