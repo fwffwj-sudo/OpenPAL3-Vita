@@ -31,7 +31,11 @@ impl SceCommand for SceCommandCameraDefault {
                     pitch: -0.53,
                     radius: 1144.,
                 };
+                // op33 rotates around this pivot even when op28 hides the
+                // leader in between (Q17/1006, leaving Zhenjiang). Without
+                // the pose it rotates the entire view about the world origin.
                 pose.apply(&scene_manager);
+                state.field.camera = Some(pose);
                 return true;
             }
         }

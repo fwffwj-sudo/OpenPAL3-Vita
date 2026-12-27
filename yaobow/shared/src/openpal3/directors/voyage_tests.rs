@@ -164,6 +164,81 @@ fn shipped_rowing_hands_the_quay_camera_to_the_dialogue() {
 
 #[test]
 #[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
+fn shipped_zhenjiang_departure_keeps_the_ship_in_frame() {
+    with_scene_assets(|assets, ui| {
+        for hz in [30, 60] {
+            let slot = TestSlot::new();
+            let dir = slot.0.join(PAL3_APP_NAME);
+            let mut j = checkpoint(
+                assets,
+                ui,
+                dir.to_str().unwrap(),
+                ("Q03", "q03", 21000, (352, 211)),
+                |seed| {
+                    for id in [1, 3, 4] {
+                        seed.party_mut().set_in_team(id, true);
+                    }
+                    seed.skip_field_battles = true;
+                },
+            );
+            j.advance();
+            j.walk(Goal::Event(1602)).unwrap();
+            let r = &j.route;
+            let mut orbit = 0;
+            let mut last = None;
+            let mut sailed = false;
+            for tick in 0..hz * 180 {
+                if tick % 4 == 1 && !r.director.is_loading() {
+                    r.input.borrow().tap(Key::GamePadEast);
+                }
+                r.tick(1. / hz as f32);
+                r.input.borrow().end_frame();
+                let vm = r.director.sce_vm();
+                let Some(root) = r.manager.scene() else {
+                    continue;
+                };
+                if root.find_named("ROW_BOAT", false).is_some() {
+                    assert_eq!(vm.scripted_camera(), None);
+                    assert!(sailed && (hz * 4..=hz * 4 + 4).contains(&orbit));
+                    break;
+                }
+                let pc = vm.script_progress().0;
+                if vm.state().context().current_proc_id() != Some(1006)
+                    || !matches!(pc, Some(4298 | 4318 | 4350 | 4362))
+                {
+                    continue;
+                }
+                let role = r.manager.get_resolved_role(vm.state(), -1).unwrap();
+                let pivot = role.transform().borrow().position();
+                let boat = root.find_named("OBJECT_59", false).unwrap();
+                assert!(boat.visible() && !role.visible());
+                let pos = boat.transform().borrow().position();
+                let mut camera = root.camera_mut();
+                camera.set_aspect(960. / 544.);
+                let eye = camera.transform().position();
+                assert!((Vec3::sub(&eye, &pivot).norm() - 1144.).abs() < 0.01);
+                assert!(eye.y > pos.y);
+                for [x, y, z, d] in camera.frustum().planes {
+                    assert!(x * pos.x + y * pos.y + z * pos.z + d >= 0., "{eye:?} {pos:?}");
+                }
+                if let Some(prev) = last {
+                    assert!(Vec3::sub(&eye, &prev).norm() * (hz as f32) < 850.);
+                }
+                last = Some(eye);
+                if pc == Some(4318) {
+                    orbit += 1;
+                } else if pc == Some(4350) {
+                    assert!(Vec3::sub(&eye, &Vec3::new(577.07, 438.97, 1593.94)).norm() < 0.03);
+                    sailed |= pos.x > 1750.;
+                }
+            }
+            assert!(r.manager.scene().unwrap().find_named("ROW_BOAT", false).is_some());
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
 fn shipped_zhenjiang_vendor_escort_lesson_and_old_slot() {
     use radiance::rendering::Pal3ActorMaterialDef;
     with_scene_assets(|assets, ui| {
