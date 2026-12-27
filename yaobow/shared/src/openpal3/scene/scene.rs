@@ -438,7 +438,11 @@ impl ScnScene {
             self.mechanisms
                 .borrow()
                 .iter()
-                .map(|m| (m.id, m.saved_state()))
+                .map(|m| {
+                    let mut saved = m.saved_state();
+                    self.reset_censer_pose(m.id, &mut saved);
+                    (m.id, saved)
+                })
                 .collect(),
         );
         let mut root_visibility: BTreeMap<_, _> = self.scene.root_entities().into_iter()
@@ -508,6 +512,8 @@ impl ScnScene {
                 .filter(|_| !skip.contains(&mechanism.id))
             {
                 mechanism.restore(state);
+                // Repair legacy saves before rebuilding the model and its NAV footprint.
+                self.reset_censer_pose(mechanism.id, &mut mechanism.state);
             } else if mechanism.kind == 22 {
                 if let Some(node) = self.scn_file.nodes.iter().find(|n| n.index == mechanism.id) {
                     let link = &node.b14a;

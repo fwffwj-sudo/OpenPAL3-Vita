@@ -1275,6 +1275,45 @@ fn step(j: &mut Journey, seq: &str) {
 
 #[test]
 #[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
+fn shipped_penglai_censer_returns_home_after_each_underground_trip() {
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let dir = slot.0.join(PAL3_APP_NAME);
+        let mut j = checkpoint(
+            assets, ui, dir.to_str().unwrap(), ("M06", "2", 21300, (179, 171)),
+            |s| s.skip_field_battles = true,
+        );
+        let censer = |j: &Journey| {
+            let comp = j.route.manager.scn_scene().unwrap();
+            let scene = comp.inner::<ScnScene>();
+            assert_eq!(scene.sub_name(), "2");
+            let root = scene.get_root_object(9).unwrap();
+            assert!(root.visible());
+            let pos = root.transform().borrow().position();
+            assert_eq!(scene.nav().get(0, 184, 170).unwrap().distance_to_border, 0);
+            pos
+        };
+        let home = censer(&j);
+        // Push from the same cell. Object-target navigation would silently
+        // chase a drifting model and can mask the first bad return.
+        for (trip, input) in ["p", "p", "xo9"].into_iter().enumerate() {
+            step(&mut j, "c179,171");
+            step(&mut j, input);
+            step(&mut j, "@M06/3 !21300 e118 @M06/2 !21300");
+            let at = censer(&j);
+            assert!(Vec3::sub(&at, &home).norm() < 0.01, "trip {trip}: {at:?} != {home:?}");
+            let calls = j.trace.calls.borrow();
+            for pid in [500, 118] {
+                assert_eq!(calls.iter().filter(|(map, n)| map == "M06" && *n == pid).count(), trip + 1);
+            }
+            assert!(!calls.iter().any(|(map, n)| map == "M06" && *n == 117));
+            assert!(j.route.director.sce_vm().global_state().adv_input_enabled());
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
 fn shipped_underworld_reverses_five_locks_and_traverses_all_22_doors() {
     with_scene_assets(|assets, ui| {
         let slot = TestSlot::new();

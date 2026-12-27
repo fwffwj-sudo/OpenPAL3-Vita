@@ -1,5 +1,6 @@
 //! Movable PAL3 blocks. The position belongs to the block's scene
 //! record. The occupancies are derived from the model at that position.
+use super::super::mechanism::{MechanismAction, MechanismState};
 use super::*;
 use crate::openpal3::combat::lifecycle::contact::pursuit::Overlay;
 
@@ -29,6 +30,29 @@ fn lock_state(current: u8, dz: f32) -> Option<u8> {
 }
 
 impl ScnScene {
+    // M06/500 drops the party underground. Each return starts at the same
+    // censer, unlike ordinary crates and the persistent underworld locks.
+    // Normalize the snapshot and older saves, never the live push animation.
+    pub(super) fn reset_censer_pose(&self, id: u16, state: &mut MechanismState) {
+        if id != 9
+            || !self.nav.native
+            || self.sub_name() != "2"
+            || !self.name().eq_ignore_ascii_case("m06")
+        {
+            return;
+        }
+        if let Some(action) = &mut state.action
+            && action.phase == ActionPhase::Idle
+            && let Some(node) = self
+                .scn_file
+                .nodes
+                .iter()
+                .find(|n| n.index == id && n.node_type == 11 && n.sce_proc_id == 500)
+        {
+            *action = MechanismAction::idle(node.position);
+        }
+    }
+
     pub(super) fn apply_crate_pose(&self, m: &Mechanism, entity: &ComRc<IEntity>) {
         let Some(action) = &m.state.action else {
             return;

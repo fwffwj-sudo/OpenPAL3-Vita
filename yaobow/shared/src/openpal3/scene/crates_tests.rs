@@ -83,6 +83,69 @@ fn push(scene: &ScnScene, actor: &ComRc<IEntity>, id: u16, cell: (i32, i32), hz:
 }
 
 #[test]
+#[ignore = "requires PAL3_ASSET_PATH"]
+fn shipped_penglai_censer_repairs_legacy_pose_and_footprint() {
+    let assets = crate::openpal3::ui_art::fixture::shipped();
+    with_room(&assets, "M06", "2", |scene, actor| {
+        let home = position(scene, 9);
+        let footprint = || {
+            scene
+                .nav
+                .box_cells
+                .borrow()
+                .iter()
+                .filter_map(|(&cell, ids)| ids.contains(&9).then_some(cell))
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let cells = footprint();
+        assert!(cells.contains(&(0, 184, 170)));
+        let mut saved = PersistentState::new("censer".into());
+        let start = scene.walk_cell_center(0, (179, 171)).unwrap();
+        actor.transform().borrow_mut().set_position(&start);
+        assert_eq!(scene.interact_mechanism(0, &start), Some(None));
+        let mut moved = false;
+        let mut calls = Vec::new();
+        for _ in 0..120 {
+            calls.extend(scene.update_mechanisms(1. / 30.));
+            if !scene.mechanism_input_locked() {
+                break;
+            }
+            let at = position(scene, 9);
+            if !moved && Vec3::sub(&at, &home).norm() > 1. {
+                scene.snapshot_mechanisms(&mut saved);
+                let a = saved.mechanism_states("M06", "2").unwrap()[&9]
+                    .action
+                    .as_ref()
+                    .unwrap();
+                assert_eq!(a.phase, ActionPhase::Moving);
+                assert!(Vec3::sub(&a.position, &at).norm() < 0.01);
+                moved = true;
+            }
+        }
+        assert!(moved);
+        assert_eq!(calls, [500]);
+        scene.snapshot_mechanisms(&mut saved);
+        let pushed = position(scene, 9);
+        assert!((pushed.x - home.x - PUSH).abs() < 0.01);
+        assert_ne!(footprint(), cells);
+        let mut legacy = saved.mechanism_states("M06", "2").unwrap().clone();
+        let a = legacy.get_mut(&9).unwrap().action.as_mut().unwrap();
+        assert!(Vec3::sub(&a.position, &home).norm() < 0.01);
+        // Beta 75 stored the completed push as the next visit's starting pose.
+        a.position = pushed;
+        a.target = pushed;
+        a.elapsed = PUSH / SPEED;
+        saved.set_mechanism_states("M06", "2", legacy);
+        scene.restore_mechanisms(&saved);
+        assert!(Vec3::sub(&position(scene, 9), &home).norm() < 0.01);
+        assert_eq!(footprint(), cells);
+        assert_eq!(scene.pal3_f_target(0, &start), Some(9));
+        assert!(!scene.mechanism_input_locked());
+        assert!(scene.update_mechanisms(1. / 30.).is_empty());
+    });
+}
+
+#[test]
 #[ignore = "requires PAL3_ASSET_PATH and the five underworld lock rooms"]
 fn shipped_underworld_pushes_release_only_one_exit_and_survive_reload() {
     let assets = crate::openpal3::ui_art::fixture::shipped();

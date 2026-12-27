@@ -134,6 +134,20 @@ pub struct MechanismAction {
     pub animation_complete: bool,
 }
 
+impl MechanismAction {
+    pub(super) fn idle(position: Vec3) -> Self {
+        Self {
+            phase: ActionPhase::Idle,
+            player: None,
+            position,
+            origin: position,
+            target: position,
+            elapsed: 0.,
+            animation_complete: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PickupState {
     pub claimed: bool,
@@ -395,15 +409,8 @@ impl Mechanism {
                     }),
                 }),
                 interaction: None,
-                action: matches!(node.node_type, 11 | 19 | 29 | 33 | 34).then_some(MechanismAction {
-                    phase: ActionPhase::Idle,
-                    player: None,
-                    position: node.position,
-                    origin: node.position,
-                    target: node.position,
-                    elapsed: 0.,
-                    animation_complete: false,
-                }),
+                action: matches!(node.node_type, 11 | 19 | 29 | 33 | 34)
+                    .then(|| MechanismAction::idle(node.position)),
                 hazard: (node.node_type == 28).then_some(HazardState {
                     elapsed: 0.,
                     swing: 0.,
