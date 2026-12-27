@@ -1,18 +1,38 @@
 use super::*;
-use crate::openpal3::ui_art::{Art, Tile};
+use crate::openpal3::ui_art::{Art, Flex, Tile};
+use common::store_ext::StoreExt2;
 
 type Color = [f32; 4];
 const PAPER: Color = [0.97, 0.98, 0.92, 1.];
 const GOLD: Color = [1., 0.84, 0.43, 1.];
 const CYAN: Color = [0.49, 0.96, 0.97, 1.];
 const INK: Color = [0.015, 0.072, 0.12, 0.94];
-const SECTORS: [(f32, Color, &str); 5] = [
-    (180., [0.24, 0.52, 0.91, 1.], "0%"),
-    (270., [0.92, 0.29, 0.56, 1.], "30%"),
-    (318.6, [0.95, 0.54, 0.21, 1.], "50%"),
-    (354.2, [0.96, 0.89, 0.18, 1.], "75%"),
-    (359., [0.95, 0.13, 0.18, 1.], "100%"),
+const SECTORS: [(f32, Color); 5] = [
+    (180., [0.24, 0.52, 0.91, 1.]),
+    (270., [0.92, 0.29, 0.56, 1.]),
+    (318.6, [0.95, 0.54, 0.21, 1.]),
+    (354.2, [0.96, 0.89, 0.18, 1.]),
+    (359., [0.95, 0.13, 0.18, 1.]),
 ];
+
+// Keep the right side clear for the party, fire and moon.
+const CENTER: [f32; 2] = [390., 334.];
+const RADIUS: f32 = 190.;
+const INTRO: [f32; 4] = [120., 157., 520., 230.];
+const PROMPT: [f32; 4] = [230., 178., 304., 120.];
+const BACK: [f32; 4] = [828., 478., 108., 44.];
+const NEXT: [f32; 4] = [704., 478., 112., 44.];
+const ACTION: [f32; 4] = [786., 478., 150., 44.];
+
+pub(super) fn intro(assets: &AssetManager) -> String {
+    assets.vfs().read_to_end_from_gbk("/basedata/basedata/AssisLang.lang").ok()
+        .and_then(|text| text.lines().find_map(|line| {
+            let (key, body) = line.split_once('$')?;
+            let (value, _) = body.split_once('&')?;
+            (key.trim() == "Lang152" && !value.trim().is_empty()).then(|| value.trim().to_owned())
+        }))
+        .unwrap_or_else(|| "宿营时转动轮盘，按指针停下的区域恢复全队的精。".into())
+}
 
 struct View {
     scale: f32,
@@ -42,16 +62,15 @@ impl Camp {
         let x = (mx - v.origin[0]) / v.scale;
         let y = (my - v.origin[1]) / v.scale;
         let before = matches!(self.phase, Phase::Rules | Phase::Prompt);
-        let strip = (478.0..536.).contains(&y);
-        let back = before && strip && (490.0..670.).contains(&x);
-        let action = if before { (290.0..470.).contains(&x) } else { (360.0..600.).contains(&x) };
+        let inside = |[l, t, w, h]: [f32; 4]| (l..l + w).contains(&x) && (t..t + h).contains(&y);
         let body = match self.phase {
-            Phase::Rules | Phase::Prompt => (202.0..758.).contains(&x) && (136.0..406.).contains(&y),
-            Phase::Spin => (284.0..676.).contains(&x) && (72.0..464.).contains(&y),
+            Phase::Rules => inside(INTRO),
+            Phase::Prompt => inside(PROMPT),
+            Phase::Spin => (x - CENTER[0]).hypot(y - CENTER[1]) <= RADIUS,
             Phase::Result => false,
-            Phase::Status => (0.0..960.).contains(&x) && (0.0..478.).contains(&y),
+            Phase::Status => inside([0., 0., 960., 544.]),
         };
-        (body || (strip && action), back)
+        (body || inside(if before { NEXT } else { ACTION }), before && inside(BACK))
     }
 
     // 0x52c480 releases the status page when any HP bar has finished.
@@ -93,47 +112,59 @@ impl Camp {
         let paint = |tile: Tile, x, y, w, h| {
             tile.paint(&draw, pos(x, y), [w * v.scale, h * v.scale]);
         };
-        let [w, h] = ui.io().display_size;
-        draw.add_rect([0., 0.], [w, h], [0.015, 0.04, 0.08, 0.38]).filled(true).build();
-
-        let (title, action) = match self.phase {
-            Phase::Rules => ("宿营", "○  继续"),
-            Phase::Prompt => ("宿营", "○  开始"),
-            Phase::Spin if self.wheel.braking => ("宿营轮盘", "指针减速中"),
-            Phase::Spin => ("宿营轮盘", "○  停止"),
-            Phase::Result => ("宿营结果", "○  查看队伍"),
-            Phase::Status if self.status_ready(assets, saved) => ("队伍状态", "○  返回场景"),
-            Phase::Status => ("队伍状态", "恢复中"),
+        let note = |[x, y, w, h]: [f32; 4]| {
+            if let Some(frame) = Flex::load(assets, "note") {
+                frame.paint(&draw, pos(x, y), [w * v.scale, h * v.scale], 16. * v.scale);
+            } else {
+                panel(x, y, w, h);
+            }
         };
-        panel(384., 14., 192., 44.);
-        text(480., 36., GOLD, title);
+        let button = |[x, y, w, h]: [f32; 4], label, color| {
+            panel(x, y, w, h);
+            text(x + w * 0.5, y + h * 0.5, color, label);
+        };
+        let action = match self.phase {
+            Phase::Rules => "○  继续",
+            Phase::Prompt => "○  开始",
+            Phase::Spin if self.wheel.braking => "指针减速中",
+            Phase::Spin => "○  停止",
+            Phase::Result => "○  查看队伍",
+            Phase::Status if self.status_ready(assets, saved) => "○  返回场景",
+            Phase::Status => "恢复中",
+        };
         if matches!(self.phase, Phase::Rules | Phase::Prompt) {
-            if let Some(bg) = tile(art, "Remark") {
-                paint(bg, 200., 138., 560., 266.);
+            let ([x, y, w, h], margin, body) = if self.phase == Phase::Rules {
+                let [x, y, w, h] = INTRO;
+                if let Some(bg) = tile(art, "Remark") {
+                    paint(bg, x, y, w, h);
+                } else {
+                    panel(x, y, w, h);
+                }
+                (INTRO, 56., self.intro.as_str())
             } else {
-                panel(200., 138., 560., 266.);
+                note(PROMPT);
+                (PROMPT, 24., "轮盘旋转开始后按确认键令其停止。指针停止的区域决定恢复量多少。")
+            };
+            let mut wrapped = String::new();
+            let mut width = 0.;
+            for ch in body.chars() {
+                let advance = ui.calc_text_size(ch.encode_utf8(&mut [0; 4]))[0];
+                if width + advance > (w - 2. * margin) * v.scale {
+                    wrapped.push('\n');
+                    width = 0.;
+                }
+                width += advance;
+                wrapped.push(ch);
             }
-            if self.phase == Phase::Rules {
-                text(480., 155., CYAN, "宿营说明");
-                text(480., 211., PAPER, "轮盘停止后，按指针所在的颜色恢复全队的精。");
-                text(480., 250., GOLD, "四个头像相同时，该队员另有奖励");
-                text(480., 291., PAPER, "景天、长卿　精、气、神全满");
-                text(480., 329., PAPER, "雪见、龙葵、紫萱　好感增加，额外恢复一次精");
-            } else {
-                text(480., 155., CYAN, "操作方法");
-                text(480., 225., GOLD, "按确认键启动轮盘，再按一次让指针减速。");
-                text(480., 272., PAPER, "指针会继续转动一段距离才停下。");
-                text(480., 322., PAPER, "启动前可按×离开，启动后本轮必定结算。");
-            }
-            panel(290., 479., 180., 52.);
-            panel(490., 479., 180., 52.);
-            text(380., 505., GOLD, action);
-            text(580., 505., PAPER, "×  离开");
+            let [left, middle] = pos(x + margin, y + h * 0.5);
+            let top = middle - ui.calc_text_size(&wrapped)[1] * 0.5;
+            draw.add_text([left.round(), top.round()], [0.1, 1., 1., 1.], wrapped);
+            button(NEXT, action, GOLD);
+            button(BACK, "×  离开", PAPER);
             return;
         }
 
-        panel(360., 479., 240., 52.);
-        text(480., 505., GOLD, action);
+        button(ACTION, action, GOLD);
         if self.phase == Phase::Status {
             let data = assets.stats_data();
             let count = saved.party().members().count() as f32;
@@ -169,36 +200,27 @@ impl Camp {
             return;
         }
 
+        let [cx, cy] = CENTER;
         let polar = |angle: f32, radius| {
             let (sin, cos) = angle.to_radians().sin_cos();
-            pos(480. + sin * radius, 268. - cos * radius)
+            pos(cx + sin * radius, cy - cos * radius)
         };
-        panel(54., 144., 170., 248.);
-        text(139., 174., CYAN, "全队恢复精");
-        let table = tile(art, "TurnTable");
-        if let Some(bg) = table {
-            paint(bg, 284., 72., 392., 392.);
-        }
-        let mut from = 0.;
-        for (i, (to, color, label)) in SECTORS.into_iter().enumerate() {
-            let y = 214. + i as f32 * 36.;
-            draw.add_rect(pos(86., y - 8.), pos(104., y + 8.), color).filled(true).build();
-            text(153., y, PAPER, label);
-            if table.is_none() {
+        if let Some(bg) = tile(art, "TurnTable") {
+            paint(bg, cx - RADIUS, cy - RADIUS, RADIUS * 2., RADIUS * 2.);
+        } else {
+            let mut from = 0.;
+            for (to, color) in SECTORS {
                 while from < to {
                     let end = (from + 4f32).min(to);
-                    draw.add_triangle(pos(480., 268.), polar(from, 135.), polar(end, 135.), color)
+                    draw.add_triangle(pos(cx, cy), polar(from, 105.), polar(end, 105.), color)
                         .filled(true).build();
                     from = end;
                 }
             }
-            from = to;
         }
         if let Some(heads) = self.wheel.heads {
-            for (i, (x, y)) in [(480., 110.), (322., 268.), (480., 426.), (638., 268.)]
-                .into_iter().enumerate()
-            {
-                let id = heads[i];
+            for (id, (dx, dy)) in heads.into_iter().zip([(0., -153.), (-153., 0.), (0., 153.), (153., 0.)]) {
+                let (x, y) = (cx + dx, cy + dy);
                 if let Some(head) = tile(art, &format!("head{id}")) {
                     paint(head, x - 32., y - 32., 64., 64.);
                 } else {
@@ -210,37 +232,26 @@ impl Camp {
         if let Some(needle) = tile(art, "Pointer") {
             let [u, v, s, t] = needle.uv;
             let (sin, cos) = angle.to_radians().sin_cos();
-            let corner = |x, y| pos(480. + x * cos - y * sin, 268. + x * sin + y * cos);
+            let corner = |x, y| pos(cx + x * cos - y * sin, cy + x * sin + y * cos);
             draw.add_image_quad(
                 needle.id,
                 corner(-22., -90.), corner(22., -90.),
                 corner(22., 90.), corner(-22., 90.),
             ).uv([u, v], [s, v], [s, t], [u, t]).build();
         } else {
-            draw.add_line(pos(480., 268.), polar(angle, 107.), GOLD).thickness(5.).build();
+            draw.add_line(pos(cx, cy), polar(angle, 100.), GOLD).thickness(5.).build();
         }
 
-        panel(701., 174., 228., 188.);
         if self.phase == Phase::Result {
-            text(815., 211., GOLD, &format!("全队恢复精 {}%", self.wheel.percent()));
-            if let Some(role) = self.wheel.matched() {
-                text(815., 256., CYAN, &format!("{}头像出现四次", NAMES[role as usize]));
-                if matches!(role, 0 | 4) {
-                    text(815., 307., PAPER, "精、气、神全满");
-                } else {
-                    text(815., 292., PAPER, "好感增加 10");
-                    text(815., 326., PAPER, &format!("额外恢复精 {}%", self.wheel.percent()));
-                }
-            } else {
-                text(815., 284., PAPER, "本轮无额外奖励");
-            }
-        } else if self.wheel.braking {
-            text(815., 247., CYAN, "指针正在减速");
-            text(815., 292., PAPER, "停稳后结算");
-        } else {
-            text(815., 235., GOLD, "按确认键停止");
-            text(815., 275., PAPER, "指针有惯性");
-            text(815., 310., PAPER, "记得提前按下");
+            let percent = self.wheel.percent();
+            note([631., 370., 304., 98.]);
+            text(783., 402., GOLD, &format!("全队恢复精 {percent}%"));
+            let bonus = match self.wheel.matched() {
+                Some(role @ (0 | 4)) => format!("{}精、气、神全满", NAMES[role as usize]),
+                Some(role) => format!("{}好感 +10，另恢复精 {percent}%", NAMES[role as usize]),
+                None => "本轮无额外奖励".into(),
+            };
+            text(783., 437., CYAN, &bonus);
         }
     }
 }
