@@ -1286,6 +1286,98 @@ mod gameplay_tests {
     use crate::openpal3::loaders::sce_loader::{SceProc, SceProcHeader};
 
     #[test]
+    #[ignore = "requires PAL3_ASSET_PATH; scans the runtime PAL3 1.04 script set"]
+    fn shipped_story_heading_operands() {
+        use std::fmt::Write;
+        use std::path::Path;
+        let assets = crate::openpal3::ui_art::fixture::shipped();
+        let root = std::env::var("PAL3_ASSET_PATH").unwrap();
+        // Use exactly the script the field loader selects. M16/M23 contain
+        // additional m11.sce copies and Q17 has two archive members of one name.
+        let mut maps = Vec::new();
+        for entry in std::fs::read_dir(Path::new(&root).join("scene")).unwrap() {
+            let path = entry.unwrap().path();
+            if path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("cpk"))
+            {
+                maps.push(
+                    path.file_stem()
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .to_ascii_uppercase(),
+                );
+            }
+        }
+        maps.sort();
+        assert_eq!(maps.len(), 41);
+        let mut table = String::new();
+        let mut counts = [0usize; 8];
+        let mut invalid = Vec::new();
+        let mut total = 0;
+        for map in std::iter::once("init".to_owned()).chain(maps) {
+            let sce = Rc::new(if map == "init" {
+                assets.load_init_sce()
+            } else {
+                assets.load_sce(&map)
+            });
+            for header in &sce.proc_headers {
+                let id = header.id;
+                let code = &sce.procs[&id].inst;
+                let mut ctx = SceProcContext::new_from_id(sce.clone(), id);
+                while !ctx.proc_completed() {
+                    let pc = ctx.program_counter;
+                    // Advance with the production decoder so text and operands
+                    // cannot be mistaken for opcodes, including in unused branches.
+                    let _cmd = ctx.next_for_execution().unwrap();
+                    assert!(ctx.program_counter > pc);
+                    total += 1;
+                    let op = u16::from_le_bytes(code[pc..pc + 2].try_into().unwrap());
+                    let Some(index) = [20, 23, 24, 201, 208, 209, 210, 214]
+                        .iter()
+                        .position(|&o| o == op)
+                    else {
+                        continue;
+                    };
+                    counts[index] += 1;
+                    assert_eq!(&code[pc + 2..pc + 4], &[0, 0], "{map}/{id}+{pc}");
+                    let args = &code[pc + 4..ctx.program_counter];
+                    assert_eq!(
+                        args.len(),
+                        if matches!(op, 20 | 201 | 214) { 16 } else { 8 }
+                    );
+                    let args: Vec<_> = args
+                        .chunks_exact(4)
+                        .rev()
+                        .map(|w| i32::from_le_bytes(w.try_into().unwrap()))
+                        .collect();
+                    if matches!(op, 23 | 210) && !(0..8).contains(&args[1]) {
+                        invalid.push((map.clone(), id, pc, op, args[0], args[1]));
+                    }
+                    // Preserve the bit pattern of 208's floating-point distance.
+                    let params = args
+                        .iter()
+                        .map(i32::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    writeln!(table, "{map}\t{id}\t{pc}\t{op}\t0\t{params}").unwrap();
+                }
+                assert_eq!(ctx.program_counter, code.len());
+            }
+        }
+        assert_eq!(total, 78631);
+        assert_eq!(counts, [1134, 2030, 129, 130, 19, 2645, 965, 48]);
+        assert_eq!(
+            invalid,
+            [4235, 4459].map(|pc| ("Q05".to_owned(), 1006, pc, 210, 11, -180))
+        );
+        if let Some(path) = std::env::var_os("PAL3_SCE_FACING_TSV") {
+            std::fs::write(path, table).unwrap();
+        }
+    }
+
+    #[test]
     #[ignore = "requires PAL3_ASSET_PATH; compact directory and dock camera cues"]
     fn shipped_compact_directory_and_dock_sound_boundaries() {
         let root = std::env::var("PAL3_ASSET_PATH").unwrap();
