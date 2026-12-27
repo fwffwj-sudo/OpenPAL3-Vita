@@ -18,7 +18,7 @@ use imgui::Ui;
 use radiance::{
     comdef::{IEntity, IEntityExt, ISceneExt, ISceneManager},
     input::{Axis, Key},
-    math::{Mat44, Vec3},
+    math::{Mat44, Transform, Vec3},
     scene::Camera,
 };
 use std::fmt;
@@ -27,7 +27,7 @@ const BOAT: &str = "/basedata/basedata/SubGame/Row/Q17/Q17/Q17.POL";
 
 // The PC camera follows the pivot at height 168 and distance 260
 // (0x5353a0). The 4:3 FOV is calibrated to an 8.7% hull width on Vita.
-const ROW_FOV43: f32 = 44.;
+const ROW_FOV43: f32 = 45.;
 
 fn follow_boat(camera: &mut Camera, p: &Vec3) {
     camera
@@ -531,16 +531,20 @@ impl Leg {
         p.z += self.dz;
     }
 
+    fn place_hull(&self, transform: &mut Transform) {
+        // 0x535f10 adds 180 degrees to yaw. Q17.POL faces local -Z.
+        let yaw = self.dx.atan2(self.dz) + std::f32::consts::PI;
+        transform
+            .set_matrix(Mat44::new_identity())
+            .rotate_axis_angle_local(&Vec3::UP, yaw)
+            .set_position(&self.position);
+    }
+
     fn place(&self, manager: &ComRc<ISceneManager>) {
-        let p = self.position;
         if let Some(hull) = &self.hull {
-            hull.transform()
-                .borrow_mut()
-                .set_matrix(Mat44::new_identity())
-                .rotate_axis_angle_local(&Vec3::UP, self.dx.atan2(self.dz))
-                .set_position(&p);
+            self.place_hull(&mut hull.transform().borrow_mut());
         }
-        follow_boat(&mut manager.scene().unwrap().camera_mut(), &p);
+        follow_boat(&mut manager.scene().unwrap().camera_mut(), &self.position);
     }
 
     fn draw(&self, ui: &Ui, river: bool, section: usize, count: usize, score: &Score) {

@@ -11,7 +11,9 @@ fn shipped_rowing_camera_frames_hull_on_vita() {
     let mut camera = Camera::new();
     camera.set_aspect(960. / 544.);
     camera.set_fov43(ROW_FOV43.to_radians());
-    follow_boat(&mut camera, &Vec3::new(0., 0., 0.));
+    let mut leg = Leg::new(&water(256), true).unwrap();
+    let mut hull = Transform::new();
+    follow_boat(&mut camera, &leg.position);
     let vp = Mat44::multiplied(
         camera.projection_matrix(),
         &Mat44::inversed(camera.transform().matrix()),
@@ -19,21 +21,31 @@ fn shipped_rowing_camera_frames_hull_on_vita() {
     for degree in -45..=45 {
         let yaw = degree as f32;
         let (s, c) = yaw.to_radians().sin_cos();
+        leg.dx = leg.dz * yaw.to_radians().tan();
+        leg.place_hull(&mut hull);
+        let m = hull.matrix();
+        assert!((m[0][2] + s).abs() < 1e-5 && (m[2][2] + c).abs() < 1e-5);
+        let mvp = Mat44::multiplied(&vp, m);
         let (mut left, mut top, mut right, mut bottom) = (960f32, 544f32, 0f32, 0f32);
         for vertex in model.meshes.iter().flat_map(|m| &m.vertices) {
             let v = &vertex.position;
-            let p = Vec3::new(v.x * c + v.z * s, v.y, v.z * c - v.x * s);
-            let [x, y] = project_world_point(&vp, p, [960., 544.]).unwrap();
+            let p = Vec3::new(v.x, v.y, v.z);
+            let [x, y] = project_world_point(&mvp, p, [960., 544.]).unwrap();
             left = left.min(x);
             right = right.max(x);
             top = top.min(y);
             bottom = bottom.max(y);
         }
-        assert!(left > 380. && right < 580. && top > 290. && bottom < 450.);
+        if degree % 45 == 0 {
+            eprintln!("yaw {degree} x {left:.1}..{right:.1} y {top:.1}..{bottom:.1}");
+        }
+        // The flagpole extends behind the gauge. Keep the whole boat
+        // between the durability digits and the bottom control prompt.
+        assert!(left > 380. && right < 580. && top > 272. && bottom < 450.);
         if degree == 0 {
             // Reference crop spans ~111 of 1280 pixels, including the canopy.
             assert!((81.0..=85.0).contains(&(right - left)));
-            assert!((360.0..=369.0).contains(&((top + bottom) * 0.5)));
+            assert!((350.0..=360.0).contains(&((top + bottom) * 0.5)));
         }
     }
 }
