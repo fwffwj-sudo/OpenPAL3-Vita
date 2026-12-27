@@ -1073,6 +1073,24 @@ impl ScnScene {
         std::mem::take(&mut *self.mechanism_procs.borrow_mut())
     }
 
+    // Rowing reaches a floating chest by hull contact. Use the same
+    // one-shot flag, scene snapshot and reward queue as a field pickup,
+    // without dispatching a walking approach for the hidden player.
+    pub(crate) fn collect_floating_chests(&self, hull: Vec3) -> usize {
+        let mut count = 0;
+        for m in self.mechanisms.borrow_mut().iter_mut() {
+            if m.kind == 41 && m.active && !m.pickup_claimed()
+                && (m.position.x - hull.x).abs() <= 44.
+                && (m.position.z - hull.z).abs() <= 56.
+            {
+                self.claim_pickup(m);
+                self.apply_mechanism_pose(m, false);
+                count += 1;
+            }
+        }
+        count
+    }
+
     pub fn take_pickup_rewards(&self) -> Vec<(i32, i32)> {
         std::mem::take(&mut *self.pickup_rewards.borrow_mut())
     }
