@@ -940,7 +940,7 @@ impl SceProcContext {
                 Some(Box::new(SceCommandAppraisal::default()))
             }
             105 => Some(Box::new(SceCommandUnavailableActivity::Flies)),
-            106 => command!(self, SceCommandUnavailableActivity::Encamp(direction: i32)),
+            106 => command!(self, SceCommandEncamp, site: i32),
             107 => command!(self, SceCommandSkiEntry, return_proc: i32),
             108 => {
                 // Get Appr
@@ -1354,6 +1354,26 @@ mod gameplay_tests {
     }
 
     #[test]
+    #[ignore = "requires PAL3_ASSET_PATH"]
+    fn shipped_encamp_sites_block_until_the_matching_end_group() {
+        let root = std::env::var("PAL3_ASSET_PATH").unwrap();
+        let vfs = packfs::init_virtual_fs(root, None);
+        for (scene, id, site) in [("M06", 119, 0), ("Q08", 185, 1), ("M15", 122, 2), ("Q14", 107, 3)] {
+            let path = format!("/scene/{scene}/{scene}.sce");
+            let sce = crate::openpal3::loaders::sce_loader::sce_load_from_file(&vfs, &path);
+            let mut ctx = SceProcContext::new_from_id(Rc::new(sce), id);
+            assert_eq!(ctx.get_next_cmd().unwrap().debug(), "SceCommandScriptRunMode { mode: 2 }");
+            assert_eq!(ctx.program_counter, 8);
+            let cmd = ctx.get_next_cmd().unwrap();
+            assert!(cmd.blocks_script());
+            assert_eq!(cmd.debug(), format!("SceCommandEncamp {{ site: {site} }}"));
+            assert_eq!(ctx.program_counter, 16);
+            assert_eq!(ctx.get_next_cmd().unwrap().debug(), "SceCommandScriptRunMode { mode: 1 }");
+            assert!(ctx.get_next_cmd().is_none());
+        }
+    }
+
+    #[test]
     #[ignore = "requires PAL3_ASSET_PATH; optional activities and their cancellation paths"]
     fn shipped_activity_exits_restore_input_without_running_reward_or_help_scripts() {
         use SceCommandUnavailableActivity::*;
@@ -1365,10 +1385,6 @@ mod gameplay_tests {
             ("T02", 681, 220, 224, Flies),
             ("M18", 1001, 828, 832, Cave),
             ("Q13", 1409, 0, 8, Forge(1410)),
-            ("M06", 119, 8, 16, Encamp(0)),
-            ("Q08", 185, 8, 16, Encamp(1)),
-            ("M15", 122, 8, 16, Encamp(2)),
-            ("Q14", 107, 8, 16, Encamp(3)),
         ] {
             let path = format!("/scene/{scene}/{scene}.sce");
             let sce = crate::openpal3::loaders::sce_loader::sce_load_from_file(&vfs, &path);
@@ -1386,12 +1402,6 @@ mod gameplay_tests {
                 }
                 Forge(_) => {
                     assert_eq!(ctx.program_counter, 8);
-                    assert!(ctx.get_next_cmd().is_none());
-                    continue;
-                }
-                Encamp(_) => {
-                    assert_eq!(ctx.program_counter, next);
-                    assert!(ctx.get_next_cmd().is_some()); // End the command group.
                     assert!(ctx.get_next_cmd().is_none());
                     continue;
                 }

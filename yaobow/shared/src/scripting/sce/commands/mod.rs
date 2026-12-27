@@ -13,6 +13,8 @@ mod dlg;
 mod dlg_face;
 mod dlg_sel;
 mod dlg_time;
+mod encamp;
+pub use encamp::SceCommandEncamp;
 mod entry_row;
 mod fade_in;
 mod fade_in_white;
