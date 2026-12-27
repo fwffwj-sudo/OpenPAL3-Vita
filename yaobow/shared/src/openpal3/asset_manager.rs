@@ -304,6 +304,16 @@ impl AssetManager {
     /// preferred, falling back to the base `.lgt`. Missing or unreadable files
     /// fall back to an ambient-only environment so actors stay visible.
     fn load_lgt(&self, cpk_name: &str, scn_base_name: &str, is_night: bool) -> SceneLighting {
+        let base_folder = self.scene_path.join(cpk_name).join(scn_base_name);
+        self.load_lgt_from_folder(base_folder, scn_base_name, is_night)
+    }
+
+    pub(crate) fn load_lgt_from_folder(
+        &self,
+        base_folder: PathBuf,
+        scn_base_name: &str,
+        is_night: bool,
+    ) -> SceneLighting {
         // A modest ambient floor so surfaces facing away from every light are
         // not pure black; dimmer at night. Kept neutral (not blue-tinted) so
         // actors aren't pushed cool against warm interiors.
@@ -313,7 +323,6 @@ impl AssetManager {
             [0.10, 0.10, 0.10]
         };
 
-        let base_folder = self.scene_path.join(cpk_name).join(scn_base_name);
         let mut candidate_paths = vec![];
         if is_night {
             // Night variant lives alongside the night `.pol`/`.cvd` in `1/`.
