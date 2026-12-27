@@ -159,11 +159,15 @@ fn shipped_zhenjiang_vendor_escort_lesson_and_old_slot() {
             let mut st = vm.global_state_mut().persistent_state_mut();
             assert_eq!(st.formulas[&6223].learner, 1);
             st.grant_world_item(6214, &data);
-            assert_eq!(st.compound(&data, 6223, 0), -3);
+            let mut rng = crate::openpal3::combat::CombatRng::new(333);
+            assert_eq!(st.compound(&data, 6223, &mut rng), -3);
+            assert_eq!(rng.draws(), 0);
             assert_eq!(st.inventory().quantity(6214), 1);
-            for (roll, result) in [(99, 0), (0, 1)] {
+            for (seed, result) in [(333, 0), (0, 1)] {
+                let mut rng = crate::openpal3::combat::CombatRng::new(seed);
                 st.grant_world_item(6215, &data);
-                assert_eq!(st.compound(&data, 6223, roll), result);
+                assert_eq!(st.compound(&data, 6223, &mut rng), result);
+                assert_eq!(rng.draws(), 1);
                 assert_eq!(st.inventory().quantity(6215), 0);
                 assert_eq!(st.inventory().quantity(6214), 0);
                 st.grant_world_item(6214, &data);
@@ -177,4 +181,66 @@ fn shipped_zhenjiang_vendor_escort_lesson_and_old_slot() {
         j.route.director.sce_vm_mut().recover_escort_lesson();
         assert!(!j.route.director.sce_vm().is_busy());
     });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH"]
+fn shipped_formula_catalog_menu_and_transactions() {
+    use crate::openpal3::{combat::CombatRng, menu_state::Pal3MenuState};
+    let data = crate::openpal3::ui_art::fixture::shipped().stats_data();
+    let state = std::rc::Rc::new(std::cell::RefCell::new(PersistentState::new(PAL3_APP_NAME.into())));
+    let ui = Pal3MenuState::create(state.clone(), Some(data.clone()));
+    assert_eq!(ui.formula_item(0), 0);
+    state.borrow_mut().party_mut().set_in_team(1, true);
+    for (row, (product, parts)) in [
+        (6202, &[6201, 6201][..]), (6204, &[6203, 6203]), (6210, &[6204, 6208]),
+        (6206, &[6205, 6205]), (6223, &[6214, 6215]), (6230, &[6216, 6219, 6224]),
+        (6224, &[6217, 6218]), (6208, &[6206, 6206, 6206]),
+    ].into_iter().enumerate() {
+        let learner = (row % 2) as i32;
+        let id = product as i32;
+        assert_eq!(data.formula(product), Some(parts));
+        assert!(state.borrow_mut().learn_formula(product, learner));
+        assert_eq!(ui.formula_item(row as i32), id);
+        assert_eq!(ui.formula_learner(id), learner);
+        assert_eq!(ui.formula_practice(id), 0);
+        for (j, &part) in parts.iter().enumerate() {
+            assert_eq!(ui.formula_ingredient(id, j as i32), part as i32);
+        }
+    }
+    assert_eq!(ui.formula_item(8), 0);
+    assert_eq!(ui.formula_chance(6208), 6);
+    for (seed, expected) in [(634, 1), (7, 0)] {
+        let mut st = state.borrow_mut();
+        let mut rng = CombatRng::new(seed); // low ten bits 60 and 61
+        st.formulas.get_mut(&6208).unwrap().practice = 0;
+        st.inventory_mut().add_stack(6206, 2);
+        assert_eq!(st.compound(&data, 6208, &mut rng), -3);
+        st.inventory_mut().add_stack(6206, 1);
+        st.party_mut().set_in_team(1, false);
+        assert_eq!(st.compound(&data, 6208, &mut rng), -1);
+        st.party_mut().set_in_team(1, true);
+        assert_eq!(st.inventory().quantity(6206), 3);
+        assert_eq!(st.formulas[&6208].practice, 0);
+        assert_eq!(rng.draws(), 0);
+        assert_eq!(st.compound(&data, 6208, &mut rng), expected);
+        assert_eq!(st.inventory().quantity(6206), 0);
+        assert_eq!(st.formulas[&6208].practice, 1);
+        assert_eq!(rng.draws(), 1);
+    }
+    assert_eq!(ui.bag_quantity(6208), 1);
+    let mut st = state.borrow_mut();
+    let mut rng = CombatRng::new(1556); // 1023, even a guaranteed result draws once
+    st.inventory_mut().add_stack(6216, 1);
+    st.inventory_mut().add_stack(6219, 1);
+    assert_eq!(st.compound(&data, 6230, &mut rng), -3);
+    st.inventory_mut().add_stack(6224, 1);
+    st.inventory_mut().add_stack(6230, 99);
+    assert_eq!(st.compound(&data, 6230, &mut rng), -2);
+    assert_eq!(rng.draws(), 0);
+    st.inventory_mut().remove_one(6230);
+    assert_eq!(st.compound(&data, 6230, &mut rng), 1);
+    assert_eq!(rng.draws(), 1);
+    assert_eq!(st.inventory().quantity(6230), 99);
+    assert!([6216,6219,6224].into_iter().all(|id| !st.inventory().contains(id)));
 }

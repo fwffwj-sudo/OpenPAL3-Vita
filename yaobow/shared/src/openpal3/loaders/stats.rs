@@ -69,7 +69,13 @@ impl StatsData {
     }
 
     pub(crate) fn formula(&self, product: u32) -> Option<&[u32]> {
-        self.formulas.get(&product).map(Vec::as_slice)
+        // Two entries are absent from the shipped GDB. The menu
+        // constructs both explicitly at 0x487480.
+        match product {
+            6202 => Some(&[6201, 6201]),
+            6208 => Some(&[6206, 6206, 6206]),
+            _ => self.formulas.get(&product).map(Vec::as_slice),
+        }
     }
 
     pub fn item(&self, id: u32) -> Option<&ItemDefinition> {

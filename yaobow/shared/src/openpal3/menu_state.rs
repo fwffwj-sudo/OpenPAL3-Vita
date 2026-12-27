@@ -759,7 +759,7 @@ impl IPal3MenuStateImpl for Pal3MenuState {
     }
 
     fn formula_item(&self, index: i32) -> i32 {
-        self.state.borrow().formulas.keys().nth(index as usize).copied().unwrap_or(0) as i32
+        self.state.borrow().known_formulas().nth(index as usize).unwrap_or(0) as i32
     }
 
     fn formula_learner(&self, product: i32) -> i32 {
@@ -784,9 +784,8 @@ impl IPal3MenuStateImpl for Pal3MenuState {
     }
 
     fn compound_item(&self, product: i32) -> i32 {
-        use rand::Rng;
         let Some(data) = &self.data else { return -1 };
-        self.state.borrow_mut().compound(data, product as u32, rand::thread_rng().gen_range(0..100))
+        self.state.borrow_mut().compound(data, product as u32, &mut self.field_rng.borrow_mut())
     }
 
     fn menu_page_enabled(&self, page: i32) -> bool {

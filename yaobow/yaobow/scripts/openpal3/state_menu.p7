@@ -1035,10 +1035,11 @@ pub struct MenuState(
         nx: float, ny: float, press: bool, release: bool) {
         c.blit(COMMON + "Info.tga", 10.0, 125.0, 232.0, 414.0);
         c.text(37.0, 145.0, "已学炼制法", true);
-        for i in Range(0, 6) {
+        for i in Range(0, 8) {
             let product = game.formula_item(i);
             if product <= 0 { break; }
-            let y = 192.0 + (i as float) * 45.0;
+            let y = 182.0 + (i as float) * 37.0;
+            if i == self.formula_index { c.line(27.0, y + 2.0, 27.0, y + 30.0, 3.0, 1.0); }
             if self.menu_control(c, nx, ny, press, release, 810 + i, 34.0, y, 176.0, game.item_name(product)) {
                 self.formula_index = i; self.feedback = "";
             }
@@ -1050,7 +1051,7 @@ pub struct MenuState(
         if product <= 0 { self.formula_index = -1; return; }
         let learner = game.formula_learner(product);
         c.text(273.0, 149.0, game.item_name(product) + "    持有 " + int_str(game.bag_quantity(product)), true);
-        c.text(273.0, 192.0, "习得者  " + role_name(learner) + "    熟练度 " + int_str(game.formula_practice(product)), true);
+        c.text(273.0, 192.0, "习得者  " + role_name(learner) + "    已炼次数 " + int_str(game.formula_practice(product)), true);
         c.text(273.0, 233.0, "材料", true);
         for i in Range(0, 3) {
             let part = game.formula_ingredient(product, i);
@@ -1059,12 +1060,12 @@ pub struct MenuState(
                     game.item_name(part) + "  ×1       持有 " + int_str(game.bag_quantity(part)));
             }
         }
-        c.text(273.0, 366.0, "成功率  " + int_str(game.formula_chance(product)) + "%", true);
+        c.text(273.0, 366.0, "本次成功率  " + int_str(game.formula_chance(product)) + "%", true);
         c.small_text(273.0, 400.0, "炼制失败也会消耗材料。");
         if self.menu_control(c, nx, ny, press, release, 803, 276.0, 436.0, 263.0, "炼制一份") {
             let result = game.compound_item(product);
             self.feedback = if result == 1 { "得到" + game.item_name(product) }
-                else if result == 0 { "炼制失败，熟练度增加" }
+                else if result == 0 { "炼制失败，材料已消耗" }
                 else if result == -3 { "材料不足" }
                 else if result == -2 { "成品已满" }
                 else { "习得者不在队中" };

@@ -541,47 +541,6 @@ impl PersistentState {
         self.favor[role] = favor;
     }
 
-    pub(crate) fn learn_formula(&mut self, id: u32, learner: i32) -> bool {
-        if !self.party.contains(learner) || self.formulas.contains_key(&id) {
-            return false;
-        }
-        self.formulas.insert(id, Formula { learner, practice: 0 });
-        true
-    }
-
-    // Beta tuning until the original per-character aptitude table is known.
-    // The same number is displayed before spending the ingredients.
-    pub(crate) fn formula_chance(&self, id: u32) -> i32 {
-        self.formulas.get(&id).map_or(0, |f| (75 + 5 * i32::from(f.practice)).min(100))
-    }
-
-    pub(crate) fn compound(&mut self, data: &StatsData, id: u32, roll: u8) -> i32 {
-        let Some(known) = self.formulas.get(&id) else { return -1 };
-        let Some(parts) = data.formula(id) else { return -1 };
-        if !self.party.contains(known.learner) || data.item(id).is_none() {
-            return -1;
-        }
-        if self.inventory.quantity(id) >= super::inventory::STACK_LIMIT {
-            return -2;
-        }
-        for &part in parts {
-            let need = parts.iter().filter(|&&p| p == part).count() as i32;
-            if self.inventory.quantity(part) < need {
-                return -3;
-            }
-        }
-        let success = i32::from(roll) < self.formula_chance(id);
-        for &part in parts {
-            self.inventory.remove_one(part);
-        }
-        let known = self.formulas.get_mut(&id).unwrap();
-        known.practice = known.practice.saturating_add(1);
-        if success {
-            self.inventory.add_stack(id, 1);
-        }
-        i32::from(success)
-    }
-
     pub(crate) fn consume_world_item(&mut self, id: u32) -> bool {
         if !self.inventory.contains(id) {
             return false;

@@ -92,7 +92,7 @@ impl CombatRng {
         self.draws
     }
 
-    fn next_u15(&mut self) -> u32 {
+    pub(crate) fn next_u15(&mut self) -> u32 {
         self.state = self.state.wrapping_mul(214013).wrapping_add(2531011);
         self.draws = self.draws.wrapping_add(1);
         (self.state >> 16) & 0x7fff

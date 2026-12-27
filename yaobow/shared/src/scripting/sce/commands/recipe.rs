@@ -1,6 +1,7 @@
 //! PAL3 Specify_Compos (111). The following Let commits a one-time
 //! story flag, so block it until a party member has accepted the recipe.
 use super::{SceCommandDlg, SceCommandDlgSel};
+use crate::openpal3::states::persistent_state::Formula;
 use crate::scripting::sce::{SceCommand, SceState};
 use crosscom::ComRc;
 use imgui::Ui;
@@ -56,7 +57,7 @@ impl SceCommand for SceCommandRecipe {
             self.roles = saved
                 .party()
                 .members()
-                .filter(|id| (0..5).contains(id))
+                .filter(|&id| saved.can_learn_formula(id))
                 .collect();
             if self.roles.is_empty() || data.formula(self.product).is_none() {
                 log::warn!("PAL3 unavailable recipe {} or empty party", self.product);
@@ -68,7 +69,10 @@ impl SceCommand for SceCommandRecipe {
             let mut options: Vec<_> = self
                 .roles
                 .iter()
-                .map(|&r| format!("让{}学习炼制{}", names[r as usize], item.name))
+                .map(|&learner| {
+                    let chance = Formula { learner, practice: 0 }.next_percent(self.product);
+                    format!("{}学炼{}（首次{}%）", names[learner as usize], item.name, chance)
+                })
                 .collect();
             options.reverse();
             self.picker = Some(SceCommandDlgSel::new(options));

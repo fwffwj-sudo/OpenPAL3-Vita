@@ -1,3 +1,4 @@
+mod formula;
 pub mod global_state;
 pub mod inventory;
 pub mod magic;
