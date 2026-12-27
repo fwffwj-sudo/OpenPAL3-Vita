@@ -37,6 +37,10 @@
 - 本地 `target/voyage/probe.py` 用 Unicorn 执行初始化片段、菜单表建立、搬运及判定到 `0x48d135`，替代格式化函数，x87 控制字 0x037f。每行每角色连续 100 次，每次选阈值两侧的可达抽值，封顶时重复 1023。8,000 次核对返回、次数和回写值均相符。没有执行背包和绘制后半段。
 - Windows 离线 `cargo test --locked --offline -p shared --lib -- --include-ignored formula_ shipped_zhenjiang_vendor_escort_lesson_and_old_slot --test-threads=1` 通过 4 项。覆盖八项材料与菜单、学满、临界抽值、离队、满包、失败、镇江选人和读档。画面和实际触控仍待真机。
 
+### 菜单交互
+
+材料按 ID 合计用量，同种材料只显示一行，数量不足直接标出。桌面录制绘制调用，使用内存中的八项已学存档和合成物品定义。测试 `learned_formulas_show_totals_and_compound_once_from_the_eighth_row` 经物品页打开炼制，核对八行可见。点第八行时 6206 显示 ×3，持有 2 时提示不足且不扣，补到 3 后按下不扣，释放一次扣 3，获 6208 一份，已炼次数由 100 变为 101，返回物品页。未写入真实存档。加入此测试后 `cargo test --locked --offline -p yaobow --test pal3_state_menu_ui_compile -- --test-threads=1` 通过 18 项。
+
 ## 脚本授予与旧档
 
 用 `lesson_tests.rs` 按原始指令宽度重扫 48 个 SCE 成员，包含场景目录的 43 个、Q17 嵌套成员及 basedata 内的四个。沿用 [SCE](SCE.md) 对 InvestHS/1001 和 T01、T02/1404 的特殊边界处理。下表只覆盖能解码的指令，偏移为过程内字节。对照指令 13 写入、比较与跳转后，读档恢复仅检查表中标记，依次弹出尚缺的配方选择。已学技能、学习者和使用计数不覆盖。未改动其他游戏的读档。
@@ -61,7 +65,7 @@
 
 两处主线恢复依据自然流程顺序，手改主线值或诊断跳章也会满足条件。其余授予不从主线进度推断。七项 51 都是 GDB 中类型 0 的战斗特技，4106 另有正常战后升级 58 级的途径，沿用既有战后学习规则。51 本身已校验角色和技能，重复写入保留进度。物品书、混合仙术和锻造不经过 111 或 51。
 
-Windows 执行 `cargo test --locked --offline -p shared --lib -- --ignored shipped_lesson_ shipped_zhenjiang_vendor_escort_lesson_and_old_slot all_93_party_actions_hit_once_and_release_their_group shipped_skill_ --test-threads=1` 六项通过。扫描出的 15 条命令在受控队伍执行两遍，核对技能归属、可见等级、学习上限、临时存读和已有使用次数；另测七项补选、分支排除及主线边界。战斗单独通过 93 项动作和特技页回归，使用受控战斗状态。另跑 `cargo test --locked --offline -p yaobow --test pal3_state_menu_ui_compile -- --test-threads=1` 通过 17 项。未自然走遍所有支线，未在同一自然档串联七次授技和施放。
+Windows 执行 `cargo test --locked --offline -p shared --lib -- --ignored shipped_lesson_ shipped_zhenjiang_vendor_escort_lesson_and_old_slot all_93_party_actions_hit_once_and_release_their_group shipped_skill_ --test-threads=1` 六项通过。扫描出的 15 条命令在受控队伍执行两遍，核对技能归属、可见等级、学习上限、临时存读和已有使用次数；另测七项补选、分支排除及主线边界。战斗单独通过 93 项动作和特技页回归，使用受控战斗状态。未自然走遍所有支线，未在同一自然档串联七次授技和施放。
 
 ## 水面宝箱
 

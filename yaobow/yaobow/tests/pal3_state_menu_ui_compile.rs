@@ -1985,6 +1985,106 @@ fn menu_renders_live_party_and_release_latched_inventory_equipment_navigation() 
 }
 
 #[test]
+fn learned_formulas_show_totals_and_compound_once_from_the_eighth_row() {
+    let host = ScriptHost::new();
+    host.set_script_assets(install_script_assets());
+    host.load_source(
+        r#"
+            import radiance;
+            import shared.openpal3;
+            import yaobow.openpal3.state_menu;
+            pub fn make() -> &state_menu.MenuState { state_menu.make_menu() }
+            pub fn frame(menu: &state_menu.MenuState, ui: &radiance.IUiHost,
+                atlas: &openpal3.IPal3UiAtlas, game: &openpal3.IPal3MenuState,
+                x: float, y: float, press: bool, release: bool, down: bool) {
+                menu.paint(ui, atlas, game, x, y, press, release, down);
+            }
+        "#,
+    )
+    .unwrap();
+    let items = [
+        (6202, "Heal", 1), (6204, "Salve", 1), (6210, "Fruit", 1),
+        (6206, "Pill", 1), (6223, "Berry", 1), (6230, "Gall", 1),
+        (6224, "Flower", 1), (6208, "Dew", 1),
+    ];
+    let data = Rc::new(menu_data_with_items(&items));
+    let mut slot = serde_json::to_value(PersistentState::new("test".into())).unwrap();
+    for (i, (id, _, _)) in items.iter().enumerate() {
+        slot["formulas"][id.to_string()] = serde_json::json!({
+            "learner": i % 2, "practice": if *id == 6208 { 100 } else { 0 }
+        });
+    }
+    let mut saved: PersistentState = serde_json::from_value(slot).unwrap();
+    saved.party_mut().set_in_team(1, true);
+    saved.add_item(6206, 2, &data);
+    let state = Rc::new(RefCell::new(saved));
+    let service = Pal3MenuState::create(state.clone(), Some(data.clone()));
+    let (recorder, ui) = RecordingUiHost::create();
+    let ui_id = host.intern(ui);
+    let atlas_id = host.intern(ComRc::<IPal3UiAtlas>::from_object(TestAtlas));
+    let game_id = host.intern(service);
+    let ui = host.foreign_box("radiance.comdef.IUiHost", ui_id).unwrap();
+    let atlas = host
+        .foreign_box("shared.openpal3.comdef.IPal3UiAtlas", atlas_id)
+        .unwrap();
+    let game = host
+        .foreign_box("shared.openpal3.comdef.IPal3MenuState", game_id)
+        .unwrap();
+    recorder.set_display_size(800, 600);
+    let menu = host.call_returning_data("make", vec![]).unwrap();
+    let frame = |nx: f64, ny: f64, press: bool, release: bool, down: bool| {
+        recorder.calls.borrow_mut().clear();
+        host.call_void(
+            "frame",
+            vec![
+                menu.clone(),
+                ui.clone(),
+                atlas.clone(),
+                game.clone(),
+                Data::Float(nx),
+                Data::Float(ny),
+                Data::Int(press as i64),
+                Data::Int(release as i64),
+                Data::Int(down as i64),
+            ],
+        )
+        .unwrap();
+    };
+    let click = |nx, ny| {
+        frame(nx, ny, true, false, true);
+        frame(nx, ny, false, true, false);
+        frame(0.0, 0.0, false, false, false);
+    };
+    let has = |text: &str| {
+        recorder.calls.borrow().iter().any(|call| {
+            matches!(call, UiCall::TextAt { s, .. } if s.contains(text))
+        })
+    };
+
+    click(180., 570.);
+    click(160., 506.);
+    for (_, name, _) in items {
+        assert!(has(name), "missing {name}");
+    }
+    click(90., 454.);
+    assert!(has("Dew") && has("已炼次数 100") && has("本次成功率  100%"));
+    assert!(has("Pill  ×3") && has("持有 2   不足"));
+    click(300., 455.);
+    assert!(has("材料不足"));
+    assert_eq!(state.borrow().inventory().quantity(6206), 2);
+    state.borrow_mut().add_item(6206, 1, &data);
+    frame(300., 455., true, false, true);
+    assert_eq!(state.borrow().inventory().quantity(6206), 3);
+    frame(300., 455., false, true, false);
+    frame(0., 0., false, false, false);
+    assert_eq!(state.borrow().inventory().quantity(6206), 0);
+    assert_eq!(state.borrow().inventory().quantity(6208), 1);
+    assert!(has("已炼次数 101") && has("得到Dew"));
+    click(90., 500.);
+    assert!(!has("已学炼制法"));
+}
+
+#[test]
 fn native_item_panels_filter_scroll_and_select_without_changing_gameplay() {
     let host = ScriptHost::new();
     host.set_script_assets(install_script_assets());

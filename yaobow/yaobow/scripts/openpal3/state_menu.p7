@@ -1053,11 +1053,23 @@ pub struct MenuState(
         c.text(273.0, 149.0, game.item_name(product) + "    持有 " + int_str(game.bag_quantity(product)), true);
         c.text(273.0, 192.0, "习得者  " + role_name(learner) + "    已炼次数 " + int_str(game.formula_practice(product)), true);
         c.text(273.0, 233.0, "材料", true);
+        let mut row = 0;
         for i in Range(0, 3) {
             let part = game.formula_ingredient(product, i);
-            if part > 0 {
-                c.small_text(284.0, 269.0 + (i as float) * 28.0,
-                    game.item_name(part) + "  ×1       持有 " + int_str(game.bag_quantity(part)));
+            if part <= 0 { continue; }
+            let mut needed = 0;
+            for j in Range(0, 3) {
+                if game.formula_ingredient(product, j) == part {
+                    if j < i { break; }
+                    needed = needed + 1;
+                }
+            }
+            if needed > 0 {
+                let owned = game.bag_quantity(part);
+                c.small_text(284.0, 269.0 + (row as float) * 28.0,
+                    game.item_name(part) + "  ×" + int_str(needed) + "       持有 " + int_str(owned)
+                    + if owned < needed { "   不足" } else { "" });
+                row = row + 1;
             }
         }
         c.text(273.0, 366.0, "本次成功率  " + int_str(game.formula_chance(product)) + "%", true);
