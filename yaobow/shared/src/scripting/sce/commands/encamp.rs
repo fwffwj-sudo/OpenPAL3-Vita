@@ -10,7 +10,7 @@ use crate::{
     openpal3::{
         asset_manager::AssetManager,
         combat::CombatRng,
-        loaders::pol::try_create_entity_from_pol_model,
+        loaders::pol::try_create_pol_with,
         states::persistent_state::PersistentState,
     },
     scripting::sce::{SceCommand, SceState},
@@ -206,15 +206,50 @@ impl Camp {
     }
 }
 
+// The encampment POLs address the TGA and baked BMP rows from the
+// bottom. Correct the vertex coordinates once, leaving cached images
+// (and the independent actor and fire UVs) untouched.
+fn camp_surface(g: &mut radiance::components::mesh::Geometry) {
+    use radiance::{
+        math::Vec2,
+        rendering::{BlendMode, CullMode, VertexComponents},
+    };
+    let invert = |uv: &mut Vec2| uv.y = 1. - uv.y;
+    for i in 0..g.vertices.count() {
+        g.vertices.set_component(i, VertexComponents::TEXCOORD, invert);
+        if g.vertices.tex_coord2(i).is_some() {
+            g.vertices.set_component(i, VertexComponents::TEXCOORD2, invert);
+        }
+    }
+
+    if g.material.blend() == BlendMode::AlphaTest {
+        // The moon has a graded halo. The canopy uses cutouts viewed
+        // from above and below, with depth writes between branches.
+        let moon = g.material.textures().last().is_some_and(|texture| {
+            std::path::Path::new(texture.name()).file_stem()
+                .is_some_and(|name| name.eq_ignore_ascii_case("moon"))
+        });
+        g.material = if moon {
+            g.material.clone().with_blend(BlendMode::AlphaBlend)
+        } else {
+            g.material.clone().with_cull(CullMode::None)
+        };
+    }
+}
+
 fn campsite(assets: &Rc<AssetManager>, site: i32, party: u8) -> ComRc<IScene> {
     let scene = CoreScene::create();
+    scene.set_lighting(assets.load_lgt_from_folder(
+        format!("{ROOT}/Encamp_scene").into(), "Encamp_scene", false,
+    ));
     let flag = format!("WZ{:02}", 7 + site);
     for (path, name) in [
         ("Encamp_scene/Encamp_scene.pol".to_owned(), "CAMP".to_owned()),
         (format!("EncampFlag/{flag}/{flag}.pol"), flag),
     ] {
-        match try_create_entity_from_pol_model(
+        match try_create_pol_with(
             &assets.component_factory(), assets.vfs(), format!("{ROOT}/{path}"), name, true,
+            camp_surface,
         ) {
             Ok(entity) => scene.add_entity(entity),
             Err(err) => log::warn!("PAL3 encamp backdrop {path}: {err:#}"),

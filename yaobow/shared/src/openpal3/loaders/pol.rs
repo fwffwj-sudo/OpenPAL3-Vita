@@ -37,8 +37,22 @@ pub(crate) fn try_create_entity_from_pol_model<P: AsRef<Path>>(
     name: String,
     visible: bool,
 ) -> anyhow::Result<ComRc<IEntity>> {
+    try_create_pol_with(component_factory, vfs, path, name, visible, |_| {})
+}
+
+pub(crate) fn try_create_pol_with(
+    component_factory: &Rc<dyn ComponentFactory>,
+    vfs: &MiniFs,
+    path: impl AsRef<Path>,
+    name: String,
+    visible: bool,
+    prepare: impl Fn(&mut Geometry),
+) -> anyhow::Result<ComRc<IEntity>> {
     let entity = CoreEntity::create(name, visible);
-    let (geometries, bounds) = load_pol_model(vfs, path)?;
+    let (mut geometries, bounds) = load_pol_model(vfs, path)?;
+    for geometry in &mut geometries {
+        prepare(geometry);
+    }
     let mesh_component =
         StaticMeshComponent::new(entity.clone(), geometries, component_factory.clone());
     if let Some(bounds) = bounds {
