@@ -62,6 +62,7 @@ struct Camp {
     phase: Phase,
     wheel: Wheel,
     party: u8,
+    intro: String,
     rng: CombatRng,
     armed: bool,
     clicked: bool,
@@ -88,7 +89,7 @@ impl SceCommand for SceCommandEncamp {
         let scene = campsite(state.asset_mgr(), self.site, party);
         state.global_state_mut().set_adv_input_enabled(false);
         scenes.push_scene(scene.clone());
-        self.game = Some(Box::new(Camp::new(scene, party, rand::random())));
+        self.game = Some(Box::new(Camp::new(scene, party, rand::random(), state.asset_mgr())));
         log::info!("PAL3 encamp enter site={} party={party:#x}", self.site);
     }
 
@@ -120,12 +121,13 @@ impl SceCommand for SceCommandEncamp {
 }
 
 impl Camp {
-    fn new(scene: ComRc<IScene>, party: u8, seed: u32) -> Self {
+    fn new(scene: ComRc<IScene>, party: u8, seed: u32, assets: &AssetManager) -> Self {
         Self {
             scene,
             phase: Phase::Rules,
             wheel: Wheel::default(),
             party,
+            intro: screen::intro(assets),
             rng: CombatRng::new(seed),
             armed: false,
             clicked: false,
@@ -177,7 +179,10 @@ impl Camp {
         match self.phase {
             Phase::Rules | Phase::Prompt if cancel => return true,
             Phase::Rules if accept => self.enter(Phase::Prompt),
-            Phase::Prompt if accept => self.enter(Phase::Spin),
+            Phase::Prompt if accept => {
+                self.wheel.shuffle(self.party, &mut self.rng);
+                self.enter(Phase::Spin);
+            }
             Phase::Spin => {
                 self.wheel.braking |= accept;
                 let stopped = self.wheel.advance(dt);
@@ -224,16 +229,24 @@ fn campsite(assets: &Rc<AssetManager>, site: i32, party: u8) -> ComRc<IScene> {
         ("102", 89., -270., 288.),
     ].into_iter().enumerate() {
         if party & (1 << id) != 0
-            && let Some(actor) = assets.load_role(model, "stand", format!("CAMP_{id}"), true)
+            && let Some(actor) = assets.load_role(model, "c09", format!("CAMP_{id}"), true)
         {
+            // PC yaw uses +Z, while the seated MV3s face local -Z.
             actor.transform().borrow_mut()
-                .rotate_axis_angle_local(&Vec3::UP, yaw.to_radians())
+                .rotate_axis_angle_local(&Vec3::UP, (yaw - 180.).to_radians())
                 .set_position(&Vec3::new(x, 0., z));
             scene.add_entity(actor);
         }
     }
+    if let Some(fire) = crate::openpal3::scene::build_campfire(&assets.component_factory(), assets.vfs()) {
+        fire.transform().borrow_mut().set_position(&Vec3::new(-2.6, 7.8, -237.));
+        scene.add_entity(fire);
+    }
+    // 0x47c6e0 replaces the provisional target. 0x47c7e0 then rotates
+    // around (0,20,0), radius 700, yaw 603 and pitch -12 degrees.
+    scene.camera_mut().set_fov43(45f32.to_radians());
     scene.camera_mut().transform_mut()
-        .set_position(&Vec3::new(86., 0., -200.))
-        .look_at(&Vec3::new(0., 20., -703.));
+        .set_position(&Vec3::new(610.07513, 165.5382, -310.84888))
+        .look_at(&Vec3::new(0., 20., 0.));
     scene
 }

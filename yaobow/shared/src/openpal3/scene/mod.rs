@@ -18,7 +18,7 @@ mod treasure_mouse;
 
 pub use cvd_entity::create_entity_from_cvd_model;
 pub use effect::build_effect;
-pub(crate) use effect::build_snow_barrier;
+pub(crate) use effect::{build_campfire, build_snow_barrier};
 pub(crate) use field_jump::FieldJump;
 pub use mechanism::MechanismState;
 pub(crate) use msh_actor::create_animation_from_msh;

@@ -198,6 +198,20 @@ pub fn build_effect(
     Some(root)
 }
 
+/// 0x52af20 selects type 3 without a holder or a separate flare.
+/// Its fixed camera sees a 70 by 80 flame (0x4b7720), 0.1 s per cell.
+pub(crate) fn build_campfire(
+    factory: &Rc<dyn ComponentFactory>,
+    vfs: &MiniFs,
+) -> Option<ComRc<IEntity>> {
+    let spec = effect_spec(3)?;
+    let dir = Path::new("/basedata/basedata/EffectScn").join(spec.flame_folder);
+    build_flame(
+        factory, vfs, &dir, &spec.frames, spec.cols, spec.rows,
+        70., 80., 0., 10., "CAMP_FIRE".into(),
+    )
+}
+
 // +0 is Snow's field obstacle, not a type 17 fire. The billboard is a
 // visual stand-in for the particle system. Use the actual 4bd9c0 box
 // for navigation, targeting and encounters independently of the sprite.
