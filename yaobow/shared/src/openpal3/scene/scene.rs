@@ -29,7 +29,7 @@ use super::{
 use crate::openpal3::asset_manager::AssetManager;
 use crate::openpal3::combat::{lifecycle::contact, timeline::Opening};
 use crate::openpal3::comdef::IRoleController;
-use crate::openpal3::loaders::nav_loader::{NavFile, NavMapPoint};
+use crate::openpal3::loaders::nav_loader::{NavFile, NavMap, NavMapPoint};
 use crate::openpal3::loaders::scn_loader::{ScnFile, ScnNode, ScnRole};
 use crate::openpal3::scene::{RoleAnimationRepeatMode, RoleController, RoleState};
 use crate::openpal3::states::persistent_state::PersistentState;
@@ -2956,6 +2956,10 @@ impl ScnScene {
 
     pub fn nav(&self) -> &Nav {
         &self.nav
+    }
+
+    pub(crate) fn rowing_map(&self) -> Option<&NavMap> {
+        self.nav.nav_file.maps.first()
     }
 
     pub fn nav_min_coord(&self, layer: usize) -> Vec3 {

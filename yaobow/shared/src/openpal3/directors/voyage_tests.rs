@@ -24,6 +24,10 @@ fn shipped_rowing_hands_the_quay_camera_to_the_dialogue() {
         let mut sections = std::collections::BTreeMap::new();
         let mut observed = 0;
         let mut steering = false;
+        let inventory = || {
+            r.director.sce_vm().global_state().persistent_state().inventory().quantity(6232)
+        };
+        let before = inventory();
         for tick in 0..9000 {
             let root = r.manager.scene().unwrap();
             let mut confirm = tick % 4 == 1 && !r.director.is_loading();
@@ -38,23 +42,23 @@ fn shipped_rowing_hands_the_quay_camera_to_the_dialogue() {
                 // The staged loader retains the finished map for its
                 // first progress frame before popping its entities.
                 if r.director.is_loading() {
-                    let end = if s.sub_name() == "1" { 618. } else { 45. };
-                    assert!((s.scene_coord_to_nav_coord(0, &pos).1 - end).abs() < 0.01);
+                    let (x, z) = s.nav().cell_at(0, &pos).unwrap();
+                    let cell = s.rowing_map().unwrap().map[z as usize][x as usize];
+                    let expected = if s.sub_name() == "1" { 3 } else { 5 };
+                    assert_eq!((cell.distance_to_border >> 8) as u8, expected);
                 }
-                if *n < 30 {
-                    confirm = false;
-                }
-                if *n > 2 && s.sub_name() == "1" {
-                    let (x, z) = s.scene_coord_to_nav_coord(0, &pos);
+                if s.sub_name() == "1" {
                     if *n < 30 {
-                        assert!((z - 50.).abs() < 0.01);
+                        confirm = false;
+                        assert_eq!((pos.x, pos.z), (156., 528.));
                     }
-                    if z < 160. && x > 32. {
-                        r.input.borrow().set_axis(Axis::LeftStickX, 1.);
-                    } else {
-                        r.input.borrow().clear_axis(Axis::LeftStickX);
+                    // Steer towards chest 2 and countersteer before reaching it.
+                    match *n {
+                        40..=44 => r.input.borrow().set_axis(Axis::LeftStickX, 1.),
+                        145..=149 => r.input.borrow().set_axis(Axis::LeftStickX, -1.),
+                        _ => r.input.borrow().clear_axis(Axis::LeftStickX),
                     }
-                    if z > 65. && z < 100. && x < 40. {
+                    if (1300.0..1320.0).contains(&pos.z) && (pos.x + 202.).abs() < 8. {
                         steering = true;
                     }
                 }
@@ -96,11 +100,65 @@ fn shipped_rowing_hands_the_quay_camera_to_the_dialogue() {
             }
         }
         assert!(observed > 0 && steering);
+        assert_eq!(inventory(), before + 1);
         assert_eq!(sections.len(), 2);
         assert!(sections.values().all(|&n| n > 750));
         assert_eq!(j.stage(), 20901);
         assert!(!j.route.director.sce_vm().is_busy());
-        step(&mut j, "e1002 !21000 e1002 e1602 !21300 @M06/1");
+        step(&mut j, "e1002 !21000 e1002");
+        j.walk(Goal::Event(1602)).unwrap();
+        let r = &j.route;
+        let mut starts = Vec::new();
+        let mut markers = Vec::new();
+        let mut last_loading = false;
+        for tick in 0..12000 {
+            let loading = r.director.is_loading();
+            let root = r.manager.scene().unwrap();
+            let mut key = Key::GamePadEast;
+            if let Some(hull) = root.find_named("ROW_BOAT", false) {
+                let c = r.manager.scn_scene().unwrap();
+                let s = c.inner::<ScnScene>();
+                let pos = hull.transform().borrow().position();
+                let section = s.sub_name().parse::<usize>().unwrap();
+                if !loading && pos.z == 528. && starts.last() != Some(&section) {
+                    assert_eq!(pos.x, if starts.is_empty() { 156. } else { 80. });
+                    starts.push(section);
+                }
+                if loading && !last_loading {
+                    let (x, z) = s.nav().cell_at(0, &pos).unwrap();
+                    let cell = s.rowing_map().unwrap().map[z as usize][x as usize];
+                    markers.push((cell.distance_to_border >> 8) as u8);
+                }
+                // Sink twice on the second leg. Both retries must return
+                // to the first map. The second uses assisted navigation.
+                if matches!(starts.len(), 2 | 4) {
+                    r.input.borrow().set_axis(Axis::LeftStickX, -1.);
+                    if starts.len() == 4 {
+                        key = Key::GamePadWest;
+                    }
+                } else {
+                    r.input.borrow().clear_axis(Axis::LeftStickX);
+                }
+            }
+            last_loading = loading;
+            if !loading && tick % 4 == 1 {
+                r.input.borrow().tap(key);
+            }
+            r.tick(DT);
+            r.input.borrow().end_frame();
+            if !r.director.sce_vm().is_busy() && j.stage() == 21300 {
+                break;
+            }
+        }
+        assert_eq!(starts, [1, 2, 1, 2, 1, 2, 3]);
+        assert_eq!(markers.len(), 7);
+        for i in [1, 3] {
+            assert_eq!(markers[i - 1], 3);
+            assert!(!matches!(markers[i], 3 | 5));
+        }
+        assert_eq!(&markers[4..], &[3, 3, 5]);
+        assert!(r.director.sce_vm().global_state().adv_input_enabled());
+        step(&mut j, "!21300 @M06/1");
     });
 }
 

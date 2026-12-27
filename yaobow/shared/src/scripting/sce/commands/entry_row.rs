@@ -4,7 +4,9 @@ use super::SceCommandLoadScene;
 use crate::{
     GameType,
     openpal3::{
+        combat::CombatRng,
         directors::SceneManagerExtensions,
+        loaders::nav_loader::{NavMap, NavMapPoint},
         loaders::pol::try_create_entity_from_pol_model,
         scene::{RoleController, ScnScene},
     },
@@ -54,7 +56,7 @@ impl SceCommandEntryRow {
             map,
             section: 1,
             leg: None,
-            score: Score::default(),
+            score: Score::new(rand::random()),
         }
     }
 }
@@ -89,9 +91,10 @@ impl SceCommand for SceCommandEntryRow {
             state.global_state_mut().set_adv_input_enabled(false);
             let component = manager.scn_scene().unwrap();
             let scene = component.inner::<ScnScene>();
-            let Some(course) = Course::load(scene, river, self.section) else {
+            let first = self.section == 1 && !self.score.retried;
+            let Some(mut leg) = scene.rowing_map().and_then(|map| Leg::new(map, first)) else {
                 log::error!(
-                    "PAL3 rowing no connected water on {}/{}",
+                    "PAL3 rowing missing start on {}/{}",
                     self.map,
                     self.section
                 );
@@ -128,7 +131,9 @@ impl SceCommand for SceCommandEntryRow {
                 self.section,
                 hull.is_some()
             );
-            self.leg = Some(Box::new(Leg::new(course, hull)));
+            leg.hull = hull;
+            leg.place(&manager);
+            self.leg = Some(Box::new(leg));
             state.set_curtain(0.);
             return false;
         }
@@ -137,30 +142,43 @@ impl SceCommand for SceCommandEntryRow {
         let input = Controls::read(state);
         let component = manager.scn_scene().unwrap();
         let scene = component.inner::<ScnScene>();
-        let done = leg.advance(input, dt, &mut self.score);
-        let position = leg.place(&manager, scene);
-        self.score.chests += scene.collect_floating_chests(position);
-        if !done {
+        let outcome = scene.rowing_map().map_or(Outcome::Invalid, |map| {
+            leg.advance(map, input, dt, &mut self.score, |p| {
+                scene.collect_floating_chests(p)
+            })
+        });
+        leg.place(&manager);
+        if outcome == Outcome::Playing {
             leg.draw(ui, river, self.section, count, &self.score);
             return false;
         }
 
         log::info!(
-            "PAL3 rowing finish {}/{} chests={} bumps={}",
+            "PAL3 rowing {outcome:?} {}/{} hp={} chests={} bumps={}",
             self.map,
             self.section,
+            self.score.hp,
             self.score.chests,
             self.score.bumps
         );
         self.leg = None;
         state.set_curtain(1.);
-        if self.section < count {
-            self.section += 1;
-            self.loader = SceCommandLoadScene::new(self.map.into(), self.section.to_string());
-            return false;
+        match outcome {
+            Outcome::Retry(assisted) => {
+                self.score.retry(assisted);
+                self.section = 1;
+            }
+            Outcome::Next if self.section < count => self.section += 1,
+            _ => {
+                if outcome != Outcome::Land {
+                    log::error!("PAL3 rowing invalid route, resuming proc {}", self.proc_id);
+                }
+                state.call_proc(self.proc_id as u32);
+                return true;
+            }
         }
-        state.call_proc(self.proc_id as u32);
-        true
+        self.loader = SceCommandLoadScene::new(self.map.into(), self.section.to_string());
+        false
     }
 }
 
@@ -169,6 +187,7 @@ struct Controls {
     helm: f32,
     confirm: bool,
     held: bool,
+    assist: bool,
 }
 
 impl Controls {
@@ -178,8 +197,10 @@ impl Controls {
         let right = down(Key::GamePadDPadRight) || down(Key::Right);
         let left = down(Key::GamePadDPadLeft) || down(Key::Left);
         let stick = input.get_axis_state(Axis::LeftStickX).value();
-        let helm = if right || left {
-            (right as i32 - left as i32) as f32
+        let helm = if left {
+            -1.
+        } else if right {
+            1.
         } else if stick.abs() > 0.18 {
             stick.clamp(-1., 1.)
         } else {
@@ -189,194 +210,264 @@ impl Controls {
         Self {
             helm,
             confirm: keys.iter().any(|&key| input.get_key_state(key).pressed()),
-            held: keys.into_iter().any(down),
+            held: keys.into_iter().any(down) || down(Key::GamePadWest) || down(Key::R),
+            assist: input.get_key_state(Key::GamePadWest).pressed()
+                || input.get_key_state(Key::R).pressed(),
         }
     }
 }
 
-// One byte per cell at most. Work backwards from the finish so even a
-// player holding the stick into a bank can be deflected through a bend
-// without warping across an island or getting stranded in a blind inlet.
+// 0x533250 consumes a scaled time value. This capture omits the data
+// segment containing its multiplier. Use a fixed 60 Hz integration step
+// at approximately Beta 72's cruise pace until that scalar is measured.
+const TICK: f32 = 1. / 60.;
+const STEP: f32 = 1.5;
+const SPEED: f32 = 2.26;
+const FORWARD: f32 = SPEED * STEP;
+const START_Z: f32 = 528.;
+const WATERLINE: f32 = 58.;
+const MAX_HP: i32 = 1000;
+// Half the shipped Q17.POL local X/Z spans. Also used if rendering fails.
+const HALF_WIDTH: f32 = 16.215847;
+const HALF_LENGTH: f32 = 36.80922;
+
 #[derive(Clone)]
-struct Course {
-    width: usize,
-    water: Vec<bool>,
-    start: i32,
-    direction: i32,
-    origin: usize,
-}
-
-impl Course {
-    fn load(scene: &ScnScene, river: bool, section: usize) -> Option<Self> {
-        let (width, height) = scene.nav().get_map_size(0);
-        // The second river block runs towards -Z (M04/101). M05/101
-        // and 102 put the boat in the eastern channel facing +Z.
-        let (x, start, end) = match (river, section) {
-            (true, 2) => (38, 555, 45),
-            (true, _) => (width / 2, 50, height.checked_sub(45)?),
-            (false, _) => (
-                194,
-                if section == 3 { 54 } else { 50 },
-                height.checked_sub(45)?,
-            ),
-        };
-        if start >= height || end >= height || start == end {
-            return None;
-        }
-        Self::build(width, x, start as i32, end as i32, |x, z| {
-            scene
-                .nav()
-                .get(0, x, z)
-                .is_some_and(|p| p.distance_to_border >= 3)
-        })
-    }
-
-    fn build(
-        width: usize,
-        seed: usize,
-        start: i32,
-        end: i32,
-        open: impl Fn(i32, i32) -> bool,
-    ) -> Option<Self> {
-        let direction = (end - start).signum();
-        let last = start.abs_diff(end) as usize;
-        let mut water = vec![false; width.checked_mul(last + 1)?];
-        for row in (0..=last).rev() {
-            let z = start + row as i32 * direction;
-            for x in 0..width {
-                let k = row * width + x;
-                water[k] = open(x as i32, z)
-                    && (row == last
-                        || water[k + width]
-                        || (x > 0 && water[k + width - 1])
-                        || (x + 1 < width && water[k + width + 1]));
-            }
-        }
-        let origin = (0..width)
-            .filter(|&x| water[x])
-            .min_by_key(|&x| seed.abs_diff(x))?;
-        Some(Self {
-            width,
-            water,
-            start,
-            direction,
-            origin,
-        })
-    }
-
-    fn last(&self) -> usize {
-        self.water.len() / self.width - 1
-    }
-
-    fn next(&self, row: usize, x: usize, desired: f32) -> usize {
-        let candidates = x.saturating_sub(1)..=(x + 1).min(self.width - 1);
-        candidates
-            .filter(|&col| self.water[row * self.width + col])
-            .min_by(|a, b| {
-                (*a as f32 - desired)
-                    .abs()
-                    .total_cmp(&(*b as f32 - desired).abs())
-            })
-            .expect("the previous cell has a connected successor")
-    }
-}
-
-#[derive(Default, Clone)]
 struct Score {
     chests: usize,
     bumps: usize,
+    hp: i32,
+    cooldown: u16,
+    rng: CombatRng,
+    retried: bool,
+    assisted: bool,
+}
+
+impl Score {
+    fn new(seed: u32) -> Self {
+        Self {
+            chests: 0,
+            bumps: 0,
+            hp: MAX_HP,
+            cooldown: 0,
+            rng: CombatRng::new(seed),
+            retried: false,
+            assisted: false,
+        }
+    }
+
+    fn retry(&mut self, assisted: bool) {
+        // Claimed boxes and the random stream survive a route restart.
+        self.retried = true;
+        self.assisted = assisted;
+        self.bumps = 0;
+        self.hp = MAX_HP;
+        self.cooldown = 0;
+    }
+
+    fn contact(&mut self) {
+        // 0x536160 samples on every contact. 0x5363e0 independently
+        // gates actual damage until 0x5368a0 sees > 2000 ms elapsed.
+        let damage = 83 + (self.rng.next_u15() % 34) as i32;
+        if self.cooldown == 0 {
+            self.bumps += 1;
+            self.hp = (self.hp - damage).max(i32::from(self.assisted));
+            self.cooldown = 121;
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Phase {
+    Ready,
+    Sailing,
+    Sunk,
+    Stuck,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Outcome {
+    Playing,
+    Next,
+    Land,
+    Retry(bool),
+    Invalid,
 }
 
 #[derive(Clone)]
 struct Leg {
-    course: Course,
     hull: Option<ComRc<IEntity>>,
+    phase: Phase,
     armed: bool,
-    moving: bool,
-    row: usize,
-    column: usize,
-    drift: f32,
-    helm: f32,
-    progress: f32,
-    slow: f32,
+    position: Vec3,
+    course_length: f32,
+    dx: f32,
+    dz: f32,
+    vertical: f32,
+    last_sailing_x: f32,
+    blocked: u16,
+    ticks: u16,
+    remainder: f32,
+}
+
+// Read the two raw NAV bytes independently. Walking navigation folds in
+// object and platform passability and discards the rowing marker.
+fn point(map: &NavMap, x: f32, z: f32) -> Option<NavMapPoint> {
+    sample(map, f64::from(x), z)
+}
+
+fn sample(map: &NavMap, x: f64, z: f32) -> Option<NavMapPoint> {
+    let cell = |value: f64, origin: f32| ((value - f64::from(origin)) / 12.) as i32;
+    let row = map.map.get(cell(f64::from(z), map.min_coord.z) as usize)?;
+    row.get(cell(x, map.min_coord.x) as usize).copied()
+}
+
+fn blocked_side(map: &NavMap, x: f32, z: f32) -> Option<f32> {
+    // 0x535fd0 -> 0x532e10. First failed corner determines slide direction.
+    for (side, end) in [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)] {
+        let corner = point(map, x + side * HALF_WIDTH, z + end * HALF_LENGTH);
+        if corner.is_none_or(|cell| cell.distance_to_border as u8 <= 1) {
+            return Some(side);
+        }
+    }
+    None
 }
 
 impl Leg {
-    fn new(course: Course, hull: Option<ComRc<IEntity>>) -> Self {
-        Self {
-            column: course.origin,
-            course,
-            hull,
+    fn new(map: &NavMap, first: bool) -> Option<Self> {
+        // 0x532a80 constructs the first boat. 0x532b40 resets all later
+        // sections and restarts, including the second stretch of M04.
+        let x = if first { 156. } else { 80. };
+        let y = point(map, x, START_Z)?.height + WATERLINE;
+        // Approximate the progress meter with the first marker row. Only
+        // the actual center cell below can trigger a transition.
+        let end = map.map.iter().position(|row| {
+            row.iter().any(|p| matches!((p.distance_to_border >> 8) as u8, 3 | 5))
+        }).unwrap_or(map.map.len());
+        let course_length = (map.min_coord.z + end as f32 * 12. - START_Z).max(1.);
+        Some(Self {
+            hull: None,
+            phase: if first { Phase::Ready } else { Phase::Sailing },
             armed: false,
-            moving: false,
-            row: 0,
-            drift: 0.,
-            helm: 0.,
-            progress: 0.,
-            slow: 0.,
-        }
+            position: Vec3::new(x, y, START_Z),
+            course_length,
+            dx: 0.,
+            dz: SPEED,
+            vertical: 0.,
+            last_sailing_x: x,
+            blocked: 0,
+            ticks: 0,
+            remainder: 0.,
+        })
     }
 
-    fn advance(&mut self, input: Controls, dt: f32, score: &mut Score) -> bool {
-        if !self.moving || self.row == self.course.last() {
-            if self.armed && input.confirm {
-                if self.moving {
-                    return true;
+    fn advance(
+        &mut self,
+        map: &NavMap,
+        input: Controls,
+        dt: f32,
+        score: &mut Score,
+        mut collect: impl FnMut(Vec3) -> usize,
+    ) -> Outcome {
+        if self.phase != Phase::Sailing {
+            if self.armed && (input.confirm || input.assist) {
+                if self.phase != Phase::Ready {
+                    return Outcome::Retry(input.assist);
                 }
-                self.moving = true;
+                if input.confirm {
+                    self.phase = Phase::Sailing;
+                }
+            }
+            self.armed = !input.held && !input.confirm && !input.assist;
+            return Outcome::Playing;
+        }
+        // Bound catch-up after a pause. Probe every step, including steps
+        // between two rendered frames, so a chest cell cannot be skipped.
+        self.remainder += dt.clamp(0., 0.1);
+        while self.remainder >= TICK {
+            self.remainder -= TICK;
+            self.ticks += 1;
+            score.cooldown = score.cooldown.saturating_sub(1);
+            let helm = if score.assisted { 0. } else { input.helm };
+            self.step(map, helm, score);
+            let Some(cell) = point(map, self.position.x, self.position.z) else {
+                return Outcome::Invalid;
+            };
+            score.chests += collect(self.position);
+            match (cell.distance_to_border >> 8) as u8 {
+                5 => return Outcome::Land,
+                3 => return Outcome::Next,
+                _ => {}
+            }
+            if score.hp == 0 || self.blocked >= 120 || self.ticks >= 60 * 180 {
+                // Observed neutral routes clear every obstruction in <= 63
+                // steps. Offer a fresh run instead of pinning the player.
+                if score.assisted {
+                    return Outcome::Invalid;
+                }
+                self.phase = if score.hp == 0 {
+                    Phase::Sunk
+                } else {
+                    Phase::Stuck
+                };
                 self.armed = false;
-            } else if !input.held && !input.confirm {
-                self.armed = true;
-            }
-            return false;
-        }
-        let dt = dt.clamp(0., 0.1);
-        self.helm += (input.helm - self.helm) * (dt * 8.).min(1.);
-        self.slow = (self.slow - dt).max(0.);
-        self.progress += dt * if self.slow > 0. { 9. } else { 17. };
-        while self.progress >= 1. && self.row < self.course.last() {
-            self.progress -= 1.;
-            self.row += 1;
-            let desired =
-                self.column as f32 + self.drift - self.helm * self.course.direction as f32;
-            self.column = self.course.next(self.row, self.column, desired);
-            self.drift = desired - self.column as f32;
-            if self.drift.abs() > 0.51 {
-                self.drift = 0.;
-                if self.slow <= 0. {
-                    self.slow = 0.85;
-                    score.bumps += 1;
-                }
+                break;
             }
         }
-        false
+        Outcome::Playing
     }
 
-    fn place(&self, manager: &ComRc<ISceneManager>, scene: &ScnScene) -> Vec3 {
-        let dir = self.course.direction as f32;
-        let z = self.course.start as f32 + self.row as f32 * dir;
-        let mut p = scene.nav_coord_to_scene_coord(0, self.column as f32, z);
-        if self.row < self.course.last() {
-            let desired = self.column as f32 + self.drift - self.helm * dir;
-            let next = self.course.next(self.row + 1, self.column, desired);
-            let q = scene.nav_coord_to_scene_coord(0, next as f32, z + dir);
-            p = Vec3::add(&p, &Vec3::scalar_mul(self.progress, &Vec3::sub(&q, &p)));
+    fn step(&mut self, map: &NavMap, helm: f32, score: &mut Score) {
+        let p = &mut self.position;
+        // 0x5330f0 probes the previous displacement. A collision moves
+        // sideways only and leaves both stored displacement components intact.
+        let (x, z) = (p.x + self.dx, p.z + self.dz);
+        if let Some(side) = blocked_side(map, x, z) {
+            p.x -= side * (1.58 * STEP);
+            self.blocked += 1;
+            score.contact();
+            return;
         }
+        self.blocked = 0;
+        // 0x53345a samples from the last successful advance, before any
+        // slide. The upper tolerance is stored as f32, the lower stays
+        // on the x87 stack. Rounding both causes accumulated height drift.
+        let probe_x = f64::from(self.last_sailing_x) + f64::from(self.dx);
+        if let Some(cell) = sample(map, probe_x, z) {
+            let target = f64::from(cell.height) + f64::from(WATERLINE);
+            let low = f64::from(p.y) - f64::from(3.2f32);
+            let high = f64::from(p.y + 3.2);
+            let desired = (target - target.clamp(low, high)) as f32;
+            let acceleration = f64::from(STEP) * f64::from(0.026f32);
+            let v = f64::from(self.vertical);
+            self.vertical = f64::from(desired).clamp(v - acceleration, v + acceleration) as f32;
+            p.y += (self.vertical * STEP).clamp(-FORWARD, FORWARD);
+        }
+        // Releasing the rudder removes acceleration, not lateral momentum.
+        // Both gear bytes start at 1, so 0x532d60 keeps the initial 2.26.
+        let acceleration = f64::from(helm * 0.058) * f64::from(STEP) * f64::from(1.96f32);
+        self.dx = ((f64::from(self.dx) - acceleration) as f32).clamp(-FORWARD, FORWARD);
+        self.dz = FORWARD;
+        p.x += self.dx;
+        self.last_sailing_x = p.x;
+        p.z += self.dz;
+    }
+
+    fn place(&self, manager: &ComRc<ISceneManager>) {
+        let p = self.position;
         if let Some(hull) = &self.hull {
-            // Q17.POL is authored with its keel 56 units below the origin.
-            let yaw = if dir > 0. { 0. } else { std::f32::consts::PI };
             hull.transform()
                 .borrow_mut()
                 .set_matrix(Mat44::new_identity())
-                .rotate_axis_angle_local(&Vec3::UP, yaw - self.helm * 0.48)
-                .set_position(&Vec3::new(p.x, p.y + 51., p.z));
+                .rotate_axis_angle_local(&Vec3::UP, self.dx.atan2(self.dz))
+                .set_position(&p);
         }
-        let root = manager.scene().unwrap();
-        root.camera_mut()
+        manager
+            .scene()
+            .unwrap()
+            .camera_mut()
             .transform_mut()
-            .set_position(&Vec3::new(p.x, p.y + 450., p.z - dir * 365.))
-            .look_at(&Vec3::new(p.x, p.y, p.z + dir * 165.));
-        p
+            .set_position(&Vec3::new(p.x, p.y + 450., p.z - 365.))
+            .look_at(&Vec3::new(p.x, p.y, p.z + 165.));
     }
 
     fn draw(&self, ui: &Ui, river: bool, section: usize, count: usize, score: &Score) {
@@ -396,9 +487,11 @@ impl Leg {
         } else {
             "海上"
         };
+        let progress = ((self.position.z - START_Z) / self.course_length).clamp(0., 1.);
         let label = format!(
-            "{name}  {section}/{count}      宝箱 {}    碰撞 {}",
-            score.chests, score.bumps
+            "{name}  {section}/{count}   {:.0}%    耐久 {}/{MAX_HP}    宝箱 {}    撞损 {}",
+            (progress * 100.).floor(),
+            score.hp, score.chests, score.bumps
         );
         let wide = ui.calc_text_size(&label)[0].max(w * 0.32);
         list.add_rect([14., 12.], [38. + wide, 36. + line], ink)
@@ -411,11 +504,12 @@ impl Leg {
             .build();
         list.add_rect(
             [26., y],
-            [
-                26. + wide * self.row as f32 / self.course.last() as f32,
-                y + 4.,
-            ],
-            jade,
+            [26. + wide * score.hp as f32 / MAX_HP as f32, y + 4.],
+            if score.hp < 250 {
+                [1., 0.36, 0.27, 1.]
+            } else {
+                jade
+            },
         )
         .filled(true)
         .build();
@@ -425,18 +519,13 @@ impl Leg {
                 .filled(true)
                 .build();
         }
-        let message = if !self.moving {
-            "左右操舵，避开礁石，靠近宝箱拾取     按○启航"
-        } else if self.row == self.course.last() {
-            if section < count {
-                "本段完成     按○继续航行"
-            } else {
-                "抵达码头     按○靠岸"
-            }
-        } else if self.slow > 0. {
-            "碰撞减速"
-        } else {
-            return;
+        let message = match self.phase {
+            Phase::Ready => "左右操舵，反向回舵，船心对准宝箱     按○启航",
+            Phase::Sunk => "船已损毁     ○从头再来     □辅助重航",
+            Phase::Stuck => "船只搁浅     ○从头再来     □辅助重航",
+            Phase::Sailing if score.assisted => "辅助航行中",
+            Phase::Sailing if self.blocked > 0 => "碰撞，反向回舵",
+            Phase::Sailing => return,
         };
         let width = ui.calc_text_size(message)[0];
         let (x, y) = ((w - width) * 0.5, h - 44. - line);
@@ -448,46 +537,5 @@ impl Leg {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bends_stay_connected_and_confirm_cannot_skip_a_leg() {
-        for (start, end) in [(0, 60), (60, 0)] {
-            for helm in [-1., 0., 1.] {
-                let channel =
-                    |x: i32, z: i32| (x - (30 - z).abs()).abs() <= 3 || (x == 26 && z < 12);
-                let course = Course::build(40, 26, start, end, channel).unwrap();
-                let mut leg = Leg::new(course, None);
-                let mut score = Score::default();
-                let held = Controls {
-                    helm,
-                    confirm: true,
-                    held: true,
-                };
-                let free = Controls {
-                    helm,
-                    ..Default::default()
-                };
-                for _ in 0..50 {
-                    assert!(!leg.advance(held, 0.1, &mut score));
-                }
-                assert!(!leg.moving);
-                assert!(!leg.advance(free, 0.1, &mut score));
-                assert!(!leg.advance(held, 0.1, &mut score));
-                for _ in 0..500 {
-                    assert!(!leg.advance(held, 1. / 30., &mut score));
-                    assert!(channel(
-                        leg.column as i32,
-                        start + leg.row as i32 * leg.course.direction
-                    ));
-                }
-                assert_eq!(leg.row, 60);
-                assert!(score.bumps > 0);
-                assert!(!leg.advance(free, 0.1, &mut score));
-                assert!(leg.advance(held, 0.1, &mut score));
-            }
-        }
-        assert!(Course::build(6, 2, 0, 9, |_, z| z != 5).is_none());
-    }
-}
+#[path = "rowing_tests.rs"]
+mod tests;
