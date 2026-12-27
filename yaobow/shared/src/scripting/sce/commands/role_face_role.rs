@@ -5,7 +5,6 @@ use crosscom::ComRc;
 use imgui::Ui;
 use radiance::comdef::IEntityExt;
 use radiance::comdef::ISceneManager;
-use radiance::math::Vec3;
 
 #[derive(Debug, Clone)]
 pub struct SceCommandRoleFaceRole {
@@ -21,32 +20,17 @@ impl SceCommand for SceCommandRoleFaceRole {
         state: &mut SceState,
         _delta_sec: f32,
     ) -> bool {
-        let position = scene_manager
-            .get_resolved_role(state, self.role_id)
-            .and_then(|r| Some(r.transform().borrow().position()));
-        let target_position = scene_manager
-            .get_resolved_role(state, self.role_id2)
-            .and_then(|r| Some(r.transform().borrow().position()));
-
-        if position.is_none() {
+        let Some(role) = scene_manager.get_resolved_role(state, self.role_id) else {
             log::error!("Cannot find role {}", self.role_id);
             return true;
-        }
-        if target_position.is_none() {
+        };
+        let Some(target) = scene_manager.get_resolved_role(state, self.role_id2) else {
             log::error!("Cannot find role {}", self.role_id2);
             return true;
-        }
-
-        scene_manager
-            .get_resolved_role(state, self.role_id)
-            .unwrap()
-            .transform()
-            .borrow_mut()
-            .look_at(&Vec3::new(
-                target_position.unwrap().x,
-                position.unwrap().y,
-                target_position.unwrap().z,
-            ));
+        };
+        // Resolve -1 before borrowing mutably: both ids may name the leader.
+        let position = target.transform().borrow().position();
+        super::Direction::face_target(&mut role.transform().borrow_mut(), position, false);
         state.snapshot_if_controlled(&scene_manager, self.role_id);
         true
     }
