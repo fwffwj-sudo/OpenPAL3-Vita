@@ -4,7 +4,7 @@ use radiance_scripting::services::sprite::SpriteService;
 
 mod preview;
 mod raster;
-pub(crate) use raster::raster;
+pub(crate) use raster::{raster, raster_vita};
 pub(crate) use preview::{capture, capture_on};
 use preview::Images;
 

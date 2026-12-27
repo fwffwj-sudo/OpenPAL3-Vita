@@ -65,7 +65,7 @@
 
 ## 回归
 
-Windows 桌面在工作树内沿用 `target/voyage/env.ps1` 指定的隔离依赖和临时存档目录。以下 7 项通过，环境需有本机原版资源及 PAL3_ASSET_PATH。可选 PAL3_UI_PREVIEW=1 将测试绘制结果留在忽略目录。
+Windows 桌面在工作树内沿用 `target/voyage/env.ps1` 指定的隔离依赖和临时存档目录。背景修正后默认 shared 库测试 963 项通过、551 项忽略。以下专项 7 项通过，与默认测试有重叠，环境需有本机原版资源及 PAL3_ASSET_PATH。可选 PAL3_UI_PREVIEW=1 将测试绘制结果留在忽略目录。
 
 ```powershell
 cargo test --locked --offline -p shared --lib -- --include-ignored encamp_ shipped_activity_exits --test-threads=1
@@ -73,4 +73,5 @@ cargo test --locked --offline -p shared --lib -- --include-ignored encamp_ shipp
 
 - `shipped_encamp_field_reentry_payout_and_reload` 按真实 SCN 物件寻找可走位置，使用临时档，非自然流程进图。M06/1、M15/2、Q14/q14 使用第 0 层，三个 Q08 版本使用第 1 层。每处按 ○ 进入、× 取消，检查精不变，同一位置再次按 ○ 进入。从单人景天、精为 1 的受控队伍开始，按键转动、制动、确认、等待状态条和离开。核对同一场景对象、过程触发两次、精回满、主线不变、操作恢复，写入第二临时档后重新读取。仅用于验证宿营交互，不代表剧情自然队伍。
 - `shipped_encamp_atlas_and_vita_layout` 验证真实说明条目、转盘和角色图集、篝火、三人 c09 姿态及朝向与火堆方向点积为正。对固定种子运行三人转盘，在第 24 帧刹车，检查四格各自都抽到三人、停稳后头像不变。另用指定头像比对三同、四同及五人状态页排版。启用预览时输出 `target/ui/previews/encamp-Spin-960x544.png` 等五张 CPU 绘制图。
+- 场景回归检查原始两盏灯、主地面 322 顶点组的两套纵坐标、WZ07 石碑 228 顶点组的单套纵坐标、双面树叶裁切和月晕混合。宿营预览按 VitaGL 线性纹理采样、光照曲线和预乘透明混合近似绘制，普通战场与地图检查图仍沿用之前的采样方式。试验中同名 floor.tga 绑定多个网格，不应将主地面首顶点的坐标套给石阶。
 - 另外检查了原始脚本边界、其他未开放活动的退出、原版图集与五个界面的绘制边界、不同帧率的指针轨迹、在队抽取与截整、五人四同及混合头像结算。重复结算被拒绝，存读不重放奖励。
