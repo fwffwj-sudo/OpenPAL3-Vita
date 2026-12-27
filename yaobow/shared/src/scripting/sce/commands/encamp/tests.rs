@@ -41,6 +41,8 @@ fn shipped_encamp_atlas_and_vita_layout() {
     let mut game = Camp::new(campsite(&assets, 0, party), party, 42, &assets);
     assert!(game.intro.contains("四方象"));
     assert!(game.scene.find_named("CAMP_FIRE", false).is_some());
+    assert_eq!(game.scene.lighting().lights.len(), 2);
+    check_scenery(&game.scene);
     for id in [0, 1, 3] {
         use crate::openpal3::scene::RoleController;
         let actor = game.scene.find_named(&format!("CAMP_{id}"), false).unwrap();
@@ -107,6 +109,41 @@ fn shipped_encamp_atlas_and_vita_layout() {
     }
 }
 
+// Sample actual texture bindings and both vertex channels. A diffuse-only
+// flip leaves the floor dark, while the opposite leaves a blank monument.
+fn check_scenery(scene: &ComRc<IScene>) {
+    use radiance::{
+        comdef::IStaticMeshComponent,
+        components::mesh::StaticMeshComponent,
+        rendering::{BlendMode, CullMode},
+    };
+    let mut seen = [false; 4];
+    for name in ["CAMP", "WZ07"] {
+        let entity = scene.find_named(name, false).unwrap();
+        let mesh = entity.get_component(IStaticMeshComponent::uuid()).unwrap();
+        for g in mesh.inner::<StaticMeshComponent>().get_geometries().iter() {
+            let texture = g.material.textures().last().unwrap();
+            let filename = std::path::Path::new(texture.name()).file_name().unwrap();
+            if filename.eq_ignore_ascii_case("floor.tga") && g.vertices.count() == 322 {
+                assert!((g.vertices.tex_coord(0).unwrap().y - 0.41819).abs() < 0.0001);
+                assert!((g.vertices.tex_coord2(0).unwrap().y - 0.40746).abs() < 0.0001);
+                seen[0] = true;
+            } else if filename.eq_ignore_ascii_case("01.tga") {
+                assert_eq!(g.material.cull(), CullMode::None);
+                assert_eq!(g.material.blend(), BlendMode::AlphaTest);
+                seen[1] = true;
+            } else if filename.eq_ignore_ascii_case("moon.tga") {
+                assert_eq!(g.material.blend(), BlendMode::AlphaBlend);
+                seen[2] = true;
+            } else if name == "WZ07" && g.vertices.count() == 228 {
+                assert!((g.vertices.tex_coord(0).unwrap().y - 0.17822).abs() < 0.0001);
+                seen[3] = true;
+            }
+        }
+    }
+    assert_eq!(seen, [true; 4]);
+}
+
 fn background(scene: &ComRc<IScene>) -> image::RgbaImage {
     use crate::openpal3::scene::RoleController;
     use radiance::{
@@ -124,7 +161,7 @@ fn background(scene: &ComRc<IScene>) -> image::RgbaImage {
     for entity in scene.visible_entities() {
         let matrix = Mat44::multiplied(&vp, entity.world_transform().matrix());
         let mut draw = |g: &Geometry| {
-            fixture::raster(g, &matrix, &mut pixels, &mut depth, camera.near_clip());
+            fixture::raster_vita(g, &matrix, &mut pixels, &mut depth, camera.near_clip());
         };
         if let Some(mesh) = entity.get_component(IStaticMeshComponent::uuid()) {
             for g in mesh.inner::<StaticMeshComponent>().get_geometries().iter() {

@@ -24,6 +24,43 @@ pub(crate) fn raster(
     depth: &mut [f32],
     near: f32,
 ) {
+    render::<false>(g, matrix, dst, depth, near)
+}
+
+// Approximate VitaGL's GL_LINEAR filtering and lightmap fragment shader.
+// Keep point sampling for existing field and battle reference captures.
+pub(crate) fn raster_vita(
+    g: &Geometry,
+    matrix: &Mat44,
+    dst: &mut RgbaImage,
+    depth: &mut [f32],
+    near: f32,
+) {
+    render::<true>(g, matrix, dst, depth, near)
+}
+
+fn filtered(image: &RgbaImage, u: f32, v: f32) -> image::Rgba<u8> {
+    let axis = |value: f32, size: u32| {
+        let t = value.rem_euclid(1.) * size as f32 - 0.5;
+        let i = (t.floor() as i32).rem_euclid(size as i32) as u32;
+        (i, (i + 1) % size, t - t.floor())
+    };
+    let (x, xx, fx) = axis(u, image.width());
+    let (y, yy, fy) = axis(v, image.height());
+    let lerp = |a, b, f: f32| a + (b - a) * f;
+    image::Rgba(std::array::from_fn(|i| {
+        let row = |y| lerp(image[(x, y)][i] as f32, image[(xx, y)][i] as f32, fx);
+        lerp(row(y), row(yy), fy).round() as u8
+    }))
+}
+
+fn render<const VITA: bool>(
+    g: &Geometry,
+    matrix: &Mat44,
+    dst: &mut RgbaImage,
+    depth: &mut [f32],
+    near: f32,
+) {
     let cull = g.material.shader() == ShaderProgram::TexturedLightmap
         && g.material.cull() == CullMode::Back;
     let (w, h) = dst.dimensions();
@@ -92,22 +129,30 @@ pub(crate) fn raster(
                     if q < *d || q * near > 1. {
                         continue;
                     }
-                    let sample = |v: f32, size: u32| {
-                        (((v / q).rem_euclid(1.) * size as f32) as u32).min(size - 1)
+                    let sample = |tex: &RgbaImage, u: f32, v: f32| {
+                        if VITA {
+                            filtered(tex, u / q, v / q)
+                        } else {
+                            let axis = |v: f32, size: u32| {
+                                (((v / q).rem_euclid(1.) * size as f32) as u32).min(size - 1)
+                            };
+                            tex[(axis(u, tex.width()), axis(v, tex.height()))]
+                        }
                     };
-                    let tx = sample(l * a.u + m * b.u + n * c.u, img.width());
-                    let ty = sample(l * a.v + m * b.v + n * c.v, img.height());
-                    let mut color = *img.get_pixel(tx, ty);
+                    let mut color = sample(img, l * a.u + m * b.u + n * c.u, l * a.v + m * b.v + n * c.v);
                     if let Some(light) = &light {
-                        let lx = sample(l * a.lu + m * b.lu + n * c.lu, light.width());
-                        let ly = sample(l * a.lv + m * b.lv + n * c.lv, light.height());
-                        let lamp = light.get_pixel(lx, ly);
+                        let lamp = sample(light, l * a.lu + m * b.lu + n * c.lu, l * a.lv + m * b.lv + n * c.lv);
                         for i in 0..3 {
-                            color[i] = (f32::from(color[i])
-                                * f32::from(lamp[i])
-                                * 1.5
-                                * g.material.params().intensity
-                                / 255.) as u8;
+                            let params = g.material.params();
+                            let base = f32::from(color[i]);
+                            let light = f32::from(lamp[i]);
+                            color[i] = if VITA {
+                                let baked = light * 1.5 * params.intensity / 255. + params.ambient_floor;
+                                let mid = baked.clamp(0., 1.);
+                                base * (baked + mid * (1. - mid) * 0.42)
+                            } else {
+                                base * light * 1.5 * params.intensity / 255.
+                            } as u8;
                         }
                     }
                     if g.material.blend() == BlendMode::Additive {
@@ -116,6 +161,14 @@ pub(crate) fn raster(
                             pixel[i] = pixel[i].saturating_add(
                                 (u16::from(color[i]) * u16::from(color[3]) / 255) as u8,
                             );
+                        }
+                    } else if VITA && g.material.blend() == BlendMode::AlphaBlend && light.is_some() {
+                        // The lightmap shader samples premultiplied diffuse
+                        // textures. Preserve the sky behind the moon's halo.
+                        let pixel = dst.get_pixel_mut(x, y);
+                        for i in 0..3 {
+                            let background = u16::from(pixel[i]) * u16::from(255 - color[3]);
+                            pixel[i] = color[i].saturating_add((background / 255) as u8);
                         }
                     } else if g.material.blend() == BlendMode::Multiply {
                         let pixel = dst.get_pixel_mut(x, y);
