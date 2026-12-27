@@ -91,7 +91,8 @@ impl EffectCatalog {
     /// Keep only the packed stream. In particular, drop the archive's
     /// memory-backed file before allocating the decoded catalog.
     pub fn read_from(mut file: impl io::Read) -> io::Result<Self> {
-        let mut packed = vec![0; PACKED_SIZE];
+        let mut packed = storage(PACKED_SIZE)?;
+        packed.resize(PACKED_SIZE, 0);
         file.read_exact(&mut packed)?;
         drop(file);
         Self::read(&packed)
@@ -101,19 +102,7 @@ impl EffectCatalog {
     /// contains unrelated serialized scratch after that compressed stream.
     pub fn read(bytes: &[u8]) -> io::Result<Self> {
         let packed = bytes.get(..PACKED_SIZE).ok_or_else(invalid)?;
-        let lzo = minilzo_rs::LZO::init()
-            .map_err(|error| io::Error::new(ErrorKind::InvalidData, error.to_string()))?;
-        // This dependency returns the allocated buffer, not the decoded length.
-        // A one-byte-smaller output must overrun to establish the native size.
-        if !matches!(
-            lzo.decompress_safe(packed, UNPACKED_SIZE - 1),
-            Err(minilzo_rs::Error::OutputOverrun)
-        ) {
-            return Err(invalid());
-        }
-        let unpacked = lzo
-            .decompress_safe(packed, UNPACKED_SIZE)
-            .map_err(|error| io::Error::new(ErrorKind::InvalidData, error.to_string()))?;
+        let unpacked = unpack_exact(packed, UNPACKED_SIZE)?;
         Self::from_unpacked(&unpacked)
     }
 
@@ -121,7 +110,7 @@ impl EffectCatalog {
         if bytes.len() != UNPACKED_SIZE {
             return Err(invalid());
         }
-        let mut templates = Vec::with_capacity(TEMPLATE_COUNT);
+        let mut templates = storage(TEMPLATE_COUNT)?;
         for record in bytes[..TEMPLATE_BYTES].chunks_exact(TEMPLATE_SIZE) {
             if record[0xd4] == 0 {
                 continue;
@@ -159,15 +148,18 @@ impl EffectCatalog {
                 properties: std::array::from_fn(|index| integer(record, 168 + index * 4)),
             });
         }
-        let mut effects = Vec::with_capacity(EFFECT_COUNT);
+        let mut effects = storage(EFFECT_COUNT)?;
         for record in bytes[TEMPLATE_BYTES..].chunks_exact(EFFECT_SIZE) {
             let count = integer(record, 0) as i32;
             if !(0..=16).contains(&count) {
                 return Err(invalid());
             }
-            let mut objects = Vec::with_capacity(count as usize);
+            let mut objects = storage(count as usize)?;
             for index in 0..count as usize {
-                let mut tracks = Vec::new();
+                // Most objects contain only one 124-byte packet. Avoid the
+                // default four-packet capacity for every resident object.
+                let active = (0..8).filter(|slot| record[68 + (index * 8 + slot) * TRACK_SIZE + 88] != 0).count();
+                let mut tracks = storage(active)?;
                 for slot in 0..8 {
                     let offset = 68 + (index * 8 + slot) * TRACK_SIZE;
                     let track = &record[offset..offset + TRACK_SIZE];
@@ -201,6 +193,49 @@ impl EffectCatalog {
     }
 }
 
+fn storage<T>(count: usize) -> io::Result<Vec<T>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(count)
+        .map_err(|_| io::Error::from(ErrorKind::OutOfMemory))?;
+    Ok(out)
+}
+
+// minilzo-rs returns a zero-padded Vec without the actual decoded length.
+// Use the same linked safe decoder with a fallible buffer and a real output
+// length. This avoids two successive ~9 MiB buffers and a second decode.
+fn unpack_exact(packed: &[u8], size: usize) -> io::Result<Vec<u8>> {
+    unsafe extern "C" {
+        fn lzo1x_decompress_safe(
+            src: *const u8,
+            src_len: usize,
+            dst: *mut u8,
+            dst_len: *mut usize,
+            work: *mut std::ffi::c_void,
+        ) -> std::ffi::c_int;
+    }
+    // Run the dependency's ABI checks. Decompression needs no compression workspace.
+    drop(minilzo_rs::LZO::init().map_err(|_| invalid())?);
+    let mut out = storage(size)?;
+    out.resize(size, 0);
+    let mut written = size;
+    // SAFETY: minilzo's lzoconf.h specifies lzo_uint matches size_t. Both
+    // buffers are disjoint, valid for the supplied lengths and live for the
+    // call. The bounded decoder accepts a null work pointer and updates written.
+    let code = unsafe {
+        lzo1x_decompress_safe(
+            packed.as_ptr(),
+            packed.len(),
+            out.as_mut_ptr(),
+            &mut written,
+            std::ptr::null_mut(),
+        )
+    };
+    if code != 0 || written != size {
+        return Err(invalid());
+    }
+    Ok(out)
+}
+
 fn integer(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
 }
@@ -212,6 +247,23 @@ fn invalid() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_catalog_decode_requires_exact_length_and_reports_storage_failure() {
+        let src = [42u8; 512];
+        let packed = minilzo_rs::LZO::init().unwrap().compress(&src).unwrap();
+        assert_eq!(unpack_exact(&packed, src.len()).unwrap(), src);
+        for n in [src.len() - 1, src.len() + 1] {
+            assert_eq!(
+                unpack_exact(&packed, n).unwrap_err().kind(),
+                ErrorKind::InvalidData
+            );
+        }
+        assert_eq!(
+            storage::<u32>(usize::MAX).unwrap_err().kind(),
+            ErrorKind::OutOfMemory
+        );
+    }
 
     #[test]
     fn read_from_leaves_the_scratch_tail_unread_and_rejects_a_short_stream() {
