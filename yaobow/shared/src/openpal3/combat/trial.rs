@@ -1536,20 +1536,15 @@ impl ActiveTrial {
                 if let Some(text) = notice {
                     // The notice is centered on the field independently of party size.
                     let origin = [width * 0.5 - 400. * c.scale, height * 0.5 - 300. * c.scale];
-                    let shown = if self.result_panel.notice.is_some_and(|index| {
+                    let gain_shown = self.result_panel.notice.is_some_and(|index| {
                         presentation.is_some_and(|v| v.gain_notice(index).is_some())
+                    }) && self.gains.as_ref().is_some_and(|g| {
+                        g.draw(ui, &mut *cache, origin, c.scale).is_ok()
+                    });
+                    if !gain_shown && !self.rewards.as_ref().is_some_and(|r| {
+                        r.draw_text(ui, &mut *cache, origin, c.scale, text).is_ok()
                     }) {
-                        self.gains.as_ref().is_some_and(|g| {
-                            g.draw(ui, &mut *cache, origin, c.scale).is_ok()
-                        })
-                    } else {
-                        self.rewards.as_ref().is_some_and(|r| {
-                            r.draw_text(ui, &mut *cache, origin, c.scale, text).is_ok()
-                        })
-                    };
-                    drop(cache);
-                    if !shown {
-                        Self::draw_notice(ui, state, text);
+                        super::ending_rewards::draw_notice_fallback(ui, text, origin, c.scale);
                     }
                 }
                 // The same press edge as the keyboard/pad advances the group.

@@ -196,18 +196,37 @@ impl RewardNoticeOverlay {
         let texture = textures
             .resolve(i64::from(self.sprite.com_id()))
             .context("Reward notice texture is unavailable")?;
+        let [min, max] = reward_bounds(origin, scale);
         ui.get_background_draw_list()
-            .add_image(
-                texture,
-                [origin[0] + 221. * scale, origin[1] + 255. * scale],
-                [origin[0] + 579. * scale, origin[1] + 345. * scale],
-            )
+            .add_image(texture, min, max)
             .uv_min([self.sprite.u0(), self.sprite.v0()])
             .uv_max([self.sprite.u1(), self.sprite.v1()])
             .build();
-        draw_notice_text(ui, text, [221, 255, 579, 345], origin, scale);
+        draw_notice_text(ui, text, REWARD_RECT, origin, scale);
         Ok(())
     }
+}
+
+const REWARD_RECT: [i32; 4] = [221, 255, 579, 345];
+
+fn reward_bounds(origin: [f32; 2], scale: f32) -> [[f32; 2]; 2] {
+    let [l, t, r, b] = REWARD_RECT.map(|v| v as f32 * scale);
+    [
+        [origin[0] + l, origin[1] + t],
+        [origin[0] + r, origin[1] + b],
+    ]
+}
+
+// Keep the same field-centered layout when an ending sprite is missing.
+// The ordinary battle dialog is anchored above the command wheel and can
+// overlap the experience cards during settlement.
+pub(super) fn draw_notice_fallback(ui: &imgui::Ui, text: &str, origin: [f32; 2], scale: f32) {
+    let [min, max] = reward_bounds(origin, scale);
+    ui.get_background_draw_list()
+        .add_rect(min, max, [0.02, 0.07, 0.09, 0.92])
+        .filled(true)
+        .build();
+    draw_notice_text(ui, text, REWARD_RECT, origin, scale);
 }
 
 pub(super) fn draw_notice_text(
@@ -229,10 +248,12 @@ pub(super) fn draw_notice_text(
     let height = glyphs
         .last()
         .map_or(12., |g| g.position[1] - rect[1] as f32 - 8.);
+    // Side ornaments reach 20 logical pixels into the elemental frames.
+    // Leave room for font overhang and ImGui's physical-pixel rounding.
     let pitch = scale
         * (22. / 12.0f32)
-            .min((rect[2] - rect[0] - 36) as f32 / width)
-            .min((rect[3] - rect[1] - 22) as f32 / height);
+            .min((rect[2] - rect[0] - 48) as f32 / width)
+            .min((rect[3] - rect[1] - 32) as f32 / height);
     let left = origin[0] + (rect[0] + rect[2]) as f32 * 0.5 * scale - width * pitch * 0.5;
     let top = origin[1] + (rect[1] + rect[3]) as f32 * 0.5 * scale - height * pitch * 0.5;
     for glyph in glyphs {
