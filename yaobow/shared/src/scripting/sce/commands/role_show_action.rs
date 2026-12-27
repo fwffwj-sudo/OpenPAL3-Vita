@@ -87,6 +87,24 @@ impl SceCommand for SceCommandRoleShowAction {
             {
                 role.inner::<RoleController>()
                     .play_script_action(&self.action_name, repeat);
+                if self.action_name.eq_ignore_ascii_case("z04") {
+                    let id = if self.role_id == -1 {
+                        state.global_state().role_controlled()
+                    } else {
+                        self.role_id
+                    };
+                    if (0..5).contains(&id)
+                        && let Some(scene) = scene_manager.scene()
+                        && let Some(actor) = scene_manager.get_resolved_role(state, id)
+                        && let Some(item) = state.global_state().persistent_state()
+                            .stats().character(id).and_then(|c| c.equipment()[5])
+                        && let Err(err) = crate::openpal3::combat::attach_script_stance(
+                            &state.asset_mgr(), &scene, id as usize, actor, item,
+                        )
+                    {
+                        log::warn!("PAL3 script weapon {item} for {id} unavailable: {err:#}");
+                    }
+                }
             }
             return;
         }

@@ -94,6 +94,7 @@ impl WeaponPair {
 #[derive(Default)]
 struct BattleWeapons {
     pairs: RefCell<Vec<(usize, WeaponPair)>>,
+    stances: RefCell<Vec<(usize, WeaponPair)>>,
 }
 
 ComObject_BattleWeapons!(super::BattleWeapons);
@@ -106,6 +107,20 @@ impl IComponentImpl for BattleWeapons {
         for (slot, pair) in self.pairs.borrow().iter() {
             pair.update(*slot);
         }
+        self.stances.borrow_mut().retain(|(slot, pair)| {
+            let role = pair.controller.inner::<RoleController>();
+            if !role.is_active() || role.active_animation_name() != "z04" {
+                for node in &pair.nodes {
+                    if let Some(child) = pair.actor.inner::<CoreEntity>().detach_first(&node.name())
+                    {
+                        child.unload();
+                    }
+                }
+                return false;
+            }
+            pair.update(*slot);
+            true
+        });
     }
 }
 
@@ -122,9 +137,49 @@ pub(super) fn attach(
     actor: ComRc<IEntity>,
     item: &ItemDefinition,
 ) -> Result<()> {
+    attach_pair(assets, scene, slot, actor, item, false)
+}
+
+// Q02/1004 uses the party's combat stance in the field before both battles.
+// Keep the two scenes independent. A repeated z04 reuses the current prop.
+pub(crate) fn attach_script_stance(
+    assets: &AssetManager,
+    scene: &ComRc<IScene>,
+    slot: usize,
+    actor: ComRc<IEntity>,
+    item: u32,
+) -> Result<()> {
+    if let Some(system) = scene.get_component(SYSTEM_ID)
+        && system
+            .inner::<BattleWeapons>()
+            .stances
+            .borrow()
+            .iter()
+            .any(|(_, pair)| std::ptr::eq(&*pair.actor, &*actor))
+    {
+        return Ok(());
+    }
+    let data = assets.stats_data();
+    let weapon = data
+        .item(item)
+        .context("Missing script weapon definition")?;
+    attach_pair(assets, scene, slot, actor, weapon, true)
+}
+
+fn attach_pair(
+    assets: &AssetManager,
+    scene: &ComRc<IScene>,
+    slot: usize,
+    actor: ComRc<IEntity>,
+    item: &ItemDefinition,
+    scripted: bool,
+) -> Result<()> {
     ensure!(slot < 5 && item.category == 11, "Invalid party weapon");
     let controller =
         RoleController::get_role_controller(actor.clone()).context("Missing weapon owner")?;
+    if scripted && controller.inner::<RoleController>().active_animation_name() != "z04" {
+        return Ok(());
+    }
     let folder = format!("/basedata/basedata/weapon/{}", item.model);
     let geometries = load_battle_weapon(
         assets.vfs(),
@@ -134,7 +189,13 @@ pub(super) fn attach(
     let nodes = std::array::from_fn(|index| {
         CoreEntity::create(format!("battle-weapon-{slot}-{}", index + 1), false)
     });
-    let meshes: Vec<ComRc<IStaticMeshComponent>> = nodes
+    // A field z04 never changes hand. Avoid allocating the unused second mesh.
+    let hands = if scripted && !visibility(slot, "z04")[1] {
+        1
+    } else {
+        2
+    };
+    let meshes: Vec<ComRc<IStaticMeshComponent>> = nodes[..hands]
         .iter()
         .map(|node| {
             ComRc::from_object(StaticMeshComponent::new(
@@ -144,12 +205,14 @@ pub(super) fn attach(
             ))
         })
         .collect();
-    ensure!(
-        controller
-            .inner::<RoleController>()
-            .bind_weapon_meshes(meshes.clone()),
-        "Cannot bind weapon opacity"
-    );
+    if !scripted {
+        ensure!(
+            controller
+                .inner::<RoleController>()
+                .bind_weapon_meshes(meshes.clone()),
+            "Cannot bind weapon opacity"
+        );
+    }
     for (node, mesh) in nodes.iter().zip(meshes) {
         node.add_component(
             IStaticMeshComponent::uuid(),
@@ -169,11 +232,13 @@ pub(super) fn attach(
         scene.add_component(SYSTEM_ID, system.clone());
         system
     });
-    system
-        .inner::<BattleWeapons>()
-        .pairs
-        .borrow_mut()
-        .push((slot, pair));
+    let weapons = system.inner::<BattleWeapons>();
+    let pairs = if scripted {
+        &weapons.stances
+    } else {
+        &weapons.pairs
+    };
+    pairs.borrow_mut().push((slot, pair));
     Ok(())
 }
 
@@ -332,6 +397,48 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires PAL3_ASSET_PATH and actor hand tags"]
+    fn shipped_script_stance_follows_the_sword_and_releases_it_on_idle() {
+        let assets = Rc::new(AssetManager::new(
+            crate::openpal3::scene::alpha_test_factory(),
+            Rc::new(packfs::init_virtual_fs(
+                std::env::var("PAL3_ASSET_PATH").unwrap(),
+                None,
+            )),
+        ));
+        let scene = CoreScene::create();
+        let actor = create_mv3_entity(assets.clone(), "101", "c01", "ROLE_0".into(), true).unwrap();
+        let ctl = RoleController::get_role_controller(actor.clone()).unwrap();
+        let role = ctl.inner::<RoleController>();
+        scene.add_entity(actor.clone());
+        scene.load();
+        scene.set_active(true);
+        let children = actor.children().len();
+        for _ in 0..2 {
+            role.play_script_action("z04", RoleAnimationRepeatMode::Loop);
+            for _ in 0..2 {
+                attach_script_stance(&assets, &scene, 0, actor.clone(), 6603).unwrap();
+                scene.update(1. / 30.);
+                assert_eq!(actor.children().len(), children + 1);
+                let sword = actor
+                    .children()
+                    .into_iter()
+                    .find(|e| e.name() == "battle-weapon-0-1")
+                    .unwrap();
+                assert!(sword.visible() && sword.get_rendering_component().is_some());
+                assert_eq!(
+                    sword.transform().borrow().matrix().floats(),
+                    role.attachment_transform("tag_weapon1").unwrap().floats()
+                );
+            }
+            role.idle();
+            scene.update(1. / 30.);
+            assert_eq!(actor.children().len(), children);
+        }
+        scene.unload();
     }
 
     #[test]

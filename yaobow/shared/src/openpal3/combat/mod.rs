@@ -60,6 +60,7 @@ pub mod timeline;
 pub(crate) mod trial;
 pub mod ui;
 mod weapons;
+pub(crate) use weapons::attach_script_stance;
 
 // Field lineup uses the same checkboxes and world ordering as the battle editor.
 pub(crate) fn toggle_lineup(flags: [u8; 6], option: i32) -> Option<[u8; 6]> {
