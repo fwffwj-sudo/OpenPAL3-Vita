@@ -16,6 +16,9 @@ use crate::openpal3::scene::{ClickTarget, LadderTestResult};
 use crate::openpal3::states::persistent_state::PAL3_APP_NAME;
 use std::collections::VecDeque;
 
+#[path = "voyage_tests.rs"]
+mod voyage_tests;
+
 const DT: f32 = 1. / 30.;
 type Cell = (i32, i32);
 
