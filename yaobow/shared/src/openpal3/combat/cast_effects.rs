@@ -68,7 +68,7 @@ impl CastEffects {
 
     fn start(
         &mut self,
-        catalog: Option<&EffectCatalog>,
+        catalog: Option<&Rc<EffectCatalog>>,
         stage: Option<EffectStage>,
         kind: CastKind,
     ) -> u32 {
@@ -80,7 +80,7 @@ impl CastEffects {
 
     pub(super) fn start_at(
         &mut self,
-        catalog: &EffectCatalog,
+        catalog: &Rc<EffectCatalog>,
         root: i32,
         origin: [f32; 3],
         kind: Option<CastKind>,
@@ -136,13 +136,14 @@ impl CastEffects {
         let mut cues = Vec::new();
         for (world, clock) in [(&mut self.normal, now), (&mut self.unscaled, raw)] {
             if let Some(world) = world {
-                cues.extend(world.advance_cast(
+                let next = world.advance_cast(
                     clock,
                     raw,
                     raw_delta as f32,
                     &mut self.scale,
                     self.previous_over,
-                )?);
+                )?;
+                super::audio_playback::append_cues(&mut cues, next);
             }
         }
         Ok(cues)
@@ -163,7 +164,7 @@ impl CastVisuals {
         &mut self,
         start: bool,
         effects: &mut CastEffects,
-        catalog: Option<&EffectCatalog>,
+        catalog: Option<&Rc<EffectCatalog>>,
         stage: Option<EffectStage>,
     ) -> bool {
         if start {
@@ -178,7 +179,7 @@ impl CastVisuals {
         kind: CastKind,
         step: &SpellPresentationStep,
         effects: &mut CastEffects,
-        catalog: Option<&EffectCatalog>,
+        catalog: Option<&Rc<EffectCatalog>>,
         stages: [Option<EffectStage>; 2],
     ) {
         let sword = kind == CastKind::Sword;

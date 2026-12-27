@@ -16,6 +16,29 @@ pub enum PlaybackError {
     Finished,
 }
 
+// Preserve the native eight-track limit and first free slot. Do not pay
+// for eight 124-byte packets plus their clocks in every single-track effect.
+pub(super) fn track_slot<T>(
+    tracks: &mut Vec<Option<T>>,
+    active: impl Fn(&T) -> bool,
+) -> Result<usize, PlaybackError> {
+    if let Some(slot) = tracks
+        .iter()
+        .position(|t| t.as_ref().is_none_or(|t| !active(t)))
+    {
+        return Ok(slot);
+    }
+    let slot = tracks.len();
+    if slot == 8 {
+        return Err(PlaybackError::QueueFull);
+    }
+    tracks
+        .try_reserve_exact(1)
+        .map_err(|_| PlaybackError::AllocationFailed)?;
+    tracks.push(None);
+    Ok(slot)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NestedEffectRequest {
     pub effect_id: i32,
@@ -136,7 +159,7 @@ impl CallbackTrack {
 /// Child requests retain their visual-effect group and authored position.
 /// That group is independent of the actor's central presentation group.
 pub struct CallbackPlayback {
-    tracks: [Option<CallbackTrack>; 8],
+    tracks: Vec<Option<CallbackTrack>>,
     origin: [f32; 3],
     group_id: u32,
     time: f32,
@@ -152,7 +175,7 @@ impl CallbackPlayback {
             return Err(PlaybackError::InvalidParameters);
         }
         Ok(Self {
-            tracks: std::array::from_fn(|_| None),
+            tracks: Vec::new(),
             origin,
             group_id,
             time: now,
@@ -206,11 +229,7 @@ impl CallbackPlayback {
                 return Err(PlaybackError::InvalidParameters);
             }
         }
-        let slot = self
-            .tracks
-            .iter()
-            .position(|track| track.as_ref().is_none_or(|track| !track.active))
-            .ok_or(PlaybackError::QueueFull)?;
+        let slot = super::effect_playback::track_slot(&mut self.tracks, |track| track.active)?;
         self.tracks[slot] = Some(CallbackTrack {
             slot,
             active: true,
@@ -370,7 +389,13 @@ fn emit_nested(
 ) {
     if !track.consumed[0] {
         track.consumed = [true; 4];
-        events.extend(nested_effects(&track.track, origin, group_id));
+        for child in nested_effects(&track.track, origin, group_id) {
+            if events.try_reserve(1).is_err() {
+                log::warn!("PAL3 nested effect queue full, omitting remaining visual requests");
+                break;
+            }
+            events.push(child);
+        }
     }
 }
 
@@ -378,18 +403,16 @@ pub(super) fn nested_effects(
     track: &EffectTrack,
     origin: [f32; 3],
     group_id: u32,
-) -> Vec<NestedEffectRequest> {
-    let mut events = Vec::new();
+) -> impl Iterator<Item = NestedEffectRequest> + '_ {
     // Native 0x4c2f30 visits these four child channels in this order.
-    for (id, position) in [
+    [
         (0, [1, 2, 3]),
         (8, [10, 11, 12]),
         (5, [6, 7, 9]),
         (14, [15, 16, 17]),
-    ] {
+    ].into_iter().filter_map(move |(id, position)| {
         let value = f32::from_bits(track.words[id]);
-        if value != 0.0 {
-            events.push(NestedEffectRequest {
+        (value != 0.0).then(|| NestedEffectRequest {
                 effect_id: native_integer(value),
                 position: std::array::from_fn(|axis| {
                     (f64::from(origin[axis])
@@ -397,10 +420,8 @@ pub(super) fn nested_effects(
                         as f32
                 }),
                 group_id,
-            });
-        }
-    }
-    events
+            })
+    })
 }
 
 fn finish_phase(track: &mut CallbackTrack, index: usize, now: f32, duration: f32) {

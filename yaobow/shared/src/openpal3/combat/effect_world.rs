@@ -1,7 +1,6 @@
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    rc::Rc,
-};
+#[cfg(test)]
+use std::collections::BTreeSet;
+use std::{collections::BTreeMap, rc::Rc};
 
 use fileformats::pal3::effect::{EffectCatalog, EffectKind, EffectObject, EffectTemplate};
 
@@ -47,7 +46,51 @@ struct PlannedObject {
     object: EffectObject,
 }
 
-impl PlannedObject {
+struct ObjectView<'a> {
+    timing_only: bool,
+    template: &'a EffectTemplate,
+    object: &'a EffectObject,
+}
+
+enum ObjectSet {
+    Owned(Vec<PlannedObject>),
+    Shared(Rc<EffectCatalog>, i32),
+}
+
+impl ObjectSet {
+    fn len(&self) -> usize {
+        match self {
+            Self::Owned(objects) => objects.len(),
+            Self::Shared(catalog, id) => catalog.effect(*id).unwrap().objects.len(),
+        }
+    }
+
+    fn get(&self, index: usize) -> Result<ObjectView<'_>, EffectWorldError> {
+        Ok(match self {
+            Self::Owned(objects) => {
+                let item = &objects[index];
+                ObjectView {
+                    timing_only: item.timing_only,
+                    template: &item.template,
+                    object: &item.object,
+                }
+            }
+            Self::Shared(catalog, id) => {
+                let object = &catalog.effect(*id).unwrap().objects[index];
+                let template = catalog
+                    .template(object.template_id)
+                    .ok_or(PlaybackError::UnknownTemplate)?;
+                ObjectView {
+                    timing_only: true,
+                    template,
+                    object,
+                }
+            }
+        })
+    }
+}
+
+impl ObjectView<'_> {
     fn instantiate(
         &self,
         origin: [f32; 3],
@@ -56,15 +99,15 @@ impl PlannedObject {
     ) -> Result<Playback, EffectWorldError> {
         Ok(match self.template.kind {
             EffectKind::Callback => Playback::Callback(CallbackPlayback::from_template(
-                &self.template,
-                &self.object,
+                self.template,
+                self.object,
                 origin,
                 group,
                 now,
             )?),
             EffectKind::Audio => Playback::Audio(AudioPlayback::from_template(
-                &self.template,
-                &self.object,
+                self.template,
+                self.object,
                 now,
             )?),
             EffectKind::Quad if self.timing_only => {
@@ -72,15 +115,15 @@ impl PlannedObject {
                 for track in &self.object.tracks {
                     clock.queue(track)?;
                 }
-                Playback::QuadClock(Box::new(clock))
+                Playback::QuadClock(clock)
             }
-            EffectKind::Quad => Playback::Quad(QuadPlayback::new(self, origin, now)?),
+            EffectKind::Quad => Playback::Quad(Box::new(QuadPlayback::new(self, origin, now)?)),
             // Combat groups 11 and 12 poll the lifetime of their graph, even
             // when the desktop scene does not own the renderer for an object.
             // These scheduled classes use delay/duration words 18/19. Keep
             // callbacks, audio, and the four-phase quad path distinct.
             EffectKind::Action if self.timing_only => {
-                Playback::Action(ActionClock::new(&self.object, group, now)?)
+                Playback::Action(ActionClock::new(self.object, group, now)?)
             }
             EffectKind::Camera
             | EffectKind::Cylinder
@@ -109,7 +152,7 @@ impl PlannedObject {
 /// sufficient: every descendant must have an implemented backend.
 pub struct EffectPlan {
     root: i32,
-    effects: BTreeMap<i32, Vec<PlannedObject>>,
+    effects: Vec<(i32, ObjectSet)>,
     // Only a group with an actor-aware host may take model ownership.
     pub(super) drive_actors: bool,
 }
@@ -119,13 +162,18 @@ impl EffectPlan {
         Self::from_catalog(catalog, root, false)
     }
 
-    /// CPU group clocks are deliberately opt-in. A timing probe must not
-    /// make an unsupported render graph pass full rendering preflight.
+    // The live manager already owns the decoded, immutable catalog. Reference
+    // its objects rather than copying names, templates and tracks per cast.
     pub(super) fn prepare_clocks(
-        catalog: &EffectCatalog,
+        catalog: &Rc<EffectCatalog>,
         root: i32,
     ) -> Result<Self, EffectWorldError> {
-        Self::from_catalog(catalog, root, true)
+        Self::prepare_sets(root, |id| {
+            catalog
+                .effect(id)
+                .ok_or(EffectWorldError::UnknownEffect(id))?;
+            Ok(ObjectSet::Shared(catalog.clone(), id))
+        })
     }
 
     fn from_catalog(
@@ -157,20 +205,40 @@ impl EffectPlan {
         root: i32,
         mut resolve: impl FnMut(i32) -> Result<Vec<PlannedObject>, EffectWorldError>,
     ) -> Result<Self, EffectWorldError> {
+        Self::prepare_sets(root, |id| resolve(id).map(ObjectSet::Owned))
+    }
+
+    fn objects(&self, id: i32) -> Result<&ObjectSet, EffectWorldError> {
+        self.effects
+            .iter()
+            .find(|(key, _)| *key == id)
+            .map(|(_, set)| set)
+            .ok_or(EffectWorldError::UnknownEffect(id))
+    }
+
+    fn prepare_sets(
+        root: i32,
+        mut resolve: impl FnMut(i32) -> Result<ObjectSet, EffectWorldError>,
+    ) -> Result<Self, EffectWorldError> {
         fn visit(
             id: i32,
-            effects: &mut BTreeMap<i32, Vec<PlannedObject>>,
-            visiting: &mut BTreeSet<i32>,
-            resolve: &mut impl FnMut(i32) -> Result<Vec<PlannedObject>, EffectWorldError>,
+            effects: &mut Vec<(i32, ObjectSet)>,
+            visiting: &mut Vec<i32>,
+            resolve: &mut impl FnMut(i32) -> Result<ObjectSet, EffectWorldError>,
         ) -> Result<(), EffectWorldError> {
-            if effects.contains_key(&id) {
+            if effects.iter().any(|(key, _)| *key == id) {
                 return Ok(());
             }
-            if !visiting.insert(id) {
+            if visiting.contains(&id) {
                 return Err(EffectWorldError::Cycle(id));
             }
+            visiting
+                .try_reserve(1)
+                .map_err(|_| PlaybackError::AllocationFailed)?;
+            visiting.push(id);
             let objects = resolve(id)?;
-            for object in &objects {
+            for index in 0..objects.len() {
+                let object = objects.get(index)?;
                 // Vita has no quad renderer.
                 #[cfg(vita)]
                 if !object.timing_only && object.template.kind == EffectKind::Quad {
@@ -188,12 +256,15 @@ impl EffectPlan {
                     }
                 }
             }
-            visiting.remove(&id);
-            effects.insert(id, objects);
+            visiting.pop();
+            effects
+                .try_reserve(1)
+                .map_err(|_| PlaybackError::AllocationFailed)?;
+            effects.push((id, objects));
             Ok(())
         }
-        let mut effects = BTreeMap::new();
-        visit(root, &mut effects, &mut BTreeSet::new(), &mut resolve)?;
+        let mut effects = Vec::new();
+        visit(root, &mut effects, &mut Vec::new(), &mut resolve)?;
         Ok(Self {
             root,
             effects,
@@ -206,8 +277,9 @@ enum Playback {
     Callback(CallbackPlayback),
     Action(ActionClock),
     Audio(AudioPlayback),
-    Quad(QuadPlayback),
-    QuadClock(Box<QuadTimeline>),
+    Quad(Box<QuadPlayback>),
+    QuadClock(QuadTimeline),
+    Retired,
     Clock(CallbackPlayback, EffectKind),
 }
 
@@ -217,8 +289,8 @@ struct QuadPlayback {
 }
 
 impl QuadPlayback {
-    fn new(object: &PlannedObject, origin: [f32; 3], clock: f32) -> Result<Self, PlaybackError> {
-        let template = Rc::new(QuadTemplate::from_template(&object.template)?);
+    fn new(object: &ObjectView<'_>, origin: [f32; 3], clock: f32) -> Result<Self, PlaybackError> {
+        let template = Rc::new(QuadTemplate::from_template(object.template)?);
         let mut playback = Self {
             timeline: QuadTimeline::new(clock)?,
             primitives: QuadPrimitives::new(template, origin)?,
@@ -229,7 +301,7 @@ impl QuadPlayback {
         Ok(playback)
     }
 
-    fn reset(&mut self, object: &PlannedObject, origin: [f32; 3]) -> Result<(), PlaybackError> {
+    fn reset(&mut self, object: &ObjectView<'_>, origin: [f32; 3]) -> Result<(), PlaybackError> {
         self.primitives.reset(origin)?;
         self.timeline.reset(|_| {});
         for track in &object.object.tracks {
@@ -251,10 +323,15 @@ impl QuadPlayback {
 }
 
 struct Instance {
-    plan: Rc<EffectPlan>,
+    plan: Option<Rc<EffectPlan>>,
     playback: Playback,
     clock: f32,
 }
+
+// Keep every 16-slot page at or below 3 KiB on both Vita and desktop.
+const _: () = assert!(
+    std::mem::size_of::<Option<super::effect_instances::EffectInstance<Instance>>>() <= 192
+);
 
 /// Owns effect tracks, not sound voices. Returned cues use the existing global
 /// audio bank; collecting/clearing a finished track must not stop its sample.
@@ -263,6 +340,7 @@ pub struct EffectWorld {
     actor_tracks: Vec<ActorTrack>,
     time: f32,
     faulted: bool,
+    pressure_reported: bool,
     #[cfg(test)]
     pub(super) children: Vec<i32>,
 }
@@ -274,6 +352,7 @@ impl EffectWorld {
             actor_tracks: Vec::new(),
             time: now,
             faulted: false,
+            pressure_reported: false,
             #[cfg(test)]
             children: Vec::new(),
         })
@@ -291,68 +370,82 @@ impl EffectWorld {
         if origin.iter().any(|value| !value.is_finite()) {
             return Err(PlaybackError::InvalidParameters.into());
         }
-        self.pool.check_admission(plan.effects[&plan.root].len())?;
+        self.pool.check_admission(plan.objects(plan.root)?.len())?;
         let group = ids.resolve(0)?;
         let root = plan.root;
-        Self::spawn(&mut self.pool, plan, root, origin, group)?;
+        Self::spawn(
+            &mut self.pool,
+            &mut self.actor_tracks,
+            plan,
+            root,
+            origin,
+            group,
+        )?;
         Ok(group)
-    }
-
-    fn prepare_instances(
-        plan: &EffectPlan,
-        effect: i32,
-        origin: [f32; 3],
-        group: u32,
-    ) -> Result<Vec<Playback>, EffectWorldError> {
-        if origin.iter().any(|value| !value.is_finite()) {
-            return Err(PlaybackError::InvalidParameters.into());
-        }
-        plan.effects
-            .get(&effect)
-            .ok_or(EffectWorldError::UnknownEffect(effect))?
-            .iter()
-            .map(|object| object.instantiate(origin, group, 0.))
-            .collect()
     }
 
     fn spawn(
         pool: &mut EffectInstancePool<Instance>,
+        actor_tracks: &mut Vec<ActorTrack>,
         plan: Rc<EffectPlan>,
         effect: i32,
         origin: [f32; 3],
         group: u32,
     ) -> Result<(), EffectWorldError> {
-        let prepared = Self::prepare_instances(&plan, effect, origin, group)?;
-        pool.check_admission(prepared.len())?;
-        for (playback, object) in prepared.into_iter().zip(&plan.effects[&effect]) {
-            pool.insert_with(object.template.kind, object.template.id, group, |old| {
-                // Native reset preserves the object's last scan clock; a new
-                // object's constructor starts at zero, not admission time.
-                let clock = old.as_ref().map_or(0., |instance| instance.clock);
-                let playback = if let Some(Instance {
-                    playback: Playback::Quad(mut quad),
-                    ..
-                }) = old
-                    && !object.timing_only
-                {
-                    quad.reset(object, origin)
-                        .map_err(|_| InstanceError::Initialization)?;
-                    Playback::Quad(quad)
-                } else if clock == 0. {
-                    playback
-                } else {
-                    object
-                        .instantiate(origin, group, clock)
-                        .map_err(|_| InstanceError::Initialization)?
-                };
-                Ok(Instance {
-                    plan: plan.clone(),
-                    playback,
-                    clock,
-                })
-            })?;
+        if origin.iter().any(|value| !value.is_finite()) {
+            return Err(PlaybackError::InvalidParameters.into());
         }
-        Ok(())
+        let objects = plan.objects(effect)?;
+        pool.check_admission(objects.len())?;
+        if plan.drive_actors {
+            let mut actions = 0;
+            for index in 0..objects.len() {
+                actions += usize::from(objects.get(index)?.template.kind == EffectKind::Action);
+            }
+            if actions > 0 {
+                // Reserve before publishing a group. Even a low-memory later scan
+                // must be able to release every actor it already took ownership of.
+                let live = pool
+                    .instances()
+                    .filter(|(_, e)| !e.finished && e.kind == EffectKind::Action)
+                    .count();
+                // Eight tracks and one final release per live Action.
+                actor_tracks
+                    .try_reserve((actions + live) * 9)
+                    .map_err(|_| PlaybackError::AllocationFailed)?;
+            }
+        }
+        pool.insert_batch(|pool| {
+            for index in 0..objects.len() {
+                let object = objects.get(index)?;
+                pool.try_insert_with(
+                    object.template.kind,
+                    object.template.id,
+                    group,
+                    |old| -> Result<_, EffectWorldError> {
+                        // Native reset preserves the last scan clock. A fresh slot starts at zero.
+                        let clock = old.as_ref().map_or(0., |instance| instance.clock);
+                        let playback = if let Some(Instance {
+                            playback: Playback::Quad(mut quad),
+                            ..
+                        }) = old
+                            && !object.timing_only
+                        {
+                            quad.reset(&object, origin)?;
+                            Playback::Quad(quad)
+                        } else {
+                            object.instantiate(origin, group, clock)?
+                        };
+                        Ok(Instance {
+                            plan: Some(plan.clone()),
+                            playback,
+                            clock,
+                        })
+                    },
+                )?;
+            }
+            Ok(())
+        })
     }
 
     pub fn group_active(&self, group: u32) -> Result<bool, EffectWorldError> {
@@ -388,29 +481,49 @@ impl EffectWorld {
         self.actor_tracks.clear();
         let result: Result<(), EffectWorldError> = self.pool.advance_with(now, |pool, id, now| {
             let instance = pool.payload_mut(id)?;
-            let plan = instance.plan.clone();
+            let plan = instance
+                .plan
+                .as_ref()
+                .ok_or(InstanceError::StaleInstance)?
+                .clone();
             let dt = now - instance.clock;
             instance.clock = now;
-            match &mut instance.playback {
+            let result: Result<bool, EffectWorldError> = match &mut instance.playback {
+                Playback::Retired => return Err(InstanceError::StaleInstance.into()),
                 Playback::Callback(playback) => {
                     let children = playback.advance_to(now)?;
                     let finished = playback.finished();
                     for child in children {
                         #[cfg(test)]
                         self.children.push(child.effect_id);
-                        Self::spawn(
+                        match Self::spawn(
                             pool,
+                            &mut self.actor_tracks,
                             plan.clone(),
                             child.effect_id,
                             child.position,
                             child.group_id,
-                        )?;
+                        ) {
+                            Ok(()) => {}
+                            Err(EffectWorldError::Instances(
+                                InstanceError::AllocationFailed | InstanceError::Full,
+                            ) | EffectWorldError::Playback(PlaybackError::AllocationFailed)) => {
+                                if !self.pressure_reported {
+                                    self.pressure_reported = true;
+                                    log::warn!(
+                                        "PAL3 effect {} skipped under memory pressure in group {}",
+                                        child.effect_id, child.group_id
+                                    );
+                                }
+                            }
+                            Err(e) => return Err(e),
+                        }
                     }
 
                     Ok(finished)
                 }
                 Playback::Audio(playback) => {
-                    cues.extend(playback.advance_to(now)?);
+                    super::audio_playback::append_cues(&mut cues, playback.advance_to(now)?);
                     Ok(playback.finished())
                 }
                 Playback::Action(clock) => Ok(clock.advance(
@@ -440,7 +553,17 @@ impl EffectWorld {
                         clock.finished()
                     })
                 }
+            };
+            let finished = result?;
+            if finished {
+                // Keep native slot identity and clock for re-use, not the graph or its tracks.
+                let instance = pool.payload_mut(id)?;
+                instance.plan = None;
+                if !matches!(instance.playback, Playback::Quad(_)) {
+                    instance.playback = Playback::Retired;
+                }
             }
+            Ok(finished)
         });
         self.time = now;
         if result.is_err() {
@@ -489,15 +612,20 @@ impl EffectWorld {
     }
 
     pub fn collect_finished(&mut self) {
-        self.pool.collect_finished();
+        self.pool.discard_finished();
     }
 
     pub fn clear(&mut self) {
-        self.pool.clear();
+        self.pool.discard_all();
+        self.pressure_reported = false;
         self.actor_tracks.clear();
         self.faulted = false;
     }
 }
+
+#[cfg(test)]
+#[path = "effect_memory_tests.rs"]
+mod memory_tests;
 
 #[cfg(test)]
 mod tests {
@@ -663,7 +791,7 @@ mod tests {
                 .pool
                 .insert_with(EffectKind::Audio, 2, 71, |_| {
                     Ok(Instance {
-                        plan: plan.clone(),
+                        plan: Some(plan.clone()),
                         playback: Playback::Audio(AudioPlayback::new("wd".into(), 0.).unwrap()),
                         clock: 0.,
                     })
@@ -677,6 +805,54 @@ mod tests {
         assert_eq!(world.pool.instances().count(), 2047);
         assert_eq!(world.group_active(71), Ok(true));
         assert_eq!(ids.resolve(0), Ok(1));
+    }
+
+    #[test]
+    fn failed_page_does_not_split_a_batch_or_suppress_the_next_group() {
+        let mut ids = EffectGroupIds::default();
+        let mut world = EffectWorld::new(0.).unwrap();
+        let root = object(EffectKind::Callback, 1, 1.);
+        let child = object(EffectKind::Audio, 2, 168.);
+        let graph = Rc::new(
+            plan(
+                0,
+                &BTreeMap::from([(0, vec![root]), (1, vec![child.clone(); 3])]),
+            )
+            .unwrap(),
+        );
+        world.pool.fail_next_page_at(0);
+        assert_eq!(
+            world.start(&mut ids, graph.clone(), [0.; 3]),
+            Err(InstanceError::AllocationFailed.into())
+        );
+        assert_eq!(world.pool.instances().count(), 0);
+
+        // Thirty ongoing tracks, a parent and one child fit. The next child would
+        // grow 32 -> 64 in the old pool. Reject that page and roll back its sibling.
+        let mut slow = object(EffectKind::Audio, 3, 0.);
+        slow.object.tracks[0].words[19] = 10f32.to_bits();
+        let other = Rc::new(plan(2, &BTreeMap::from([(2, vec![slow; 30])])).unwrap());
+        let busy = world.start(&mut ids, other, [0.; 3]).unwrap();
+        let group = world.start(&mut ids, graph.clone(), [0.; 3]).unwrap();
+        world.pool.fail_next_page_at(32);
+        for i in 1..=8 {
+            assert!(world.advance_to(i as f32 / 30.).unwrap().is_empty());
+        }
+        assert!(world.pressure_reported);
+        assert!(world.group_active(busy).unwrap());
+        assert!(!world.group_active(group).unwrap());
+        assert!(world.pool.instances().all(|(_, e)| e.template_id != 2));
+        let next = world.start(&mut ids, graph, [0.; 3]).unwrap();
+        let cues: usize = (9..=19)
+            .map(|i| world.advance_to(i as f32 / 30.).unwrap().len())
+            .sum();
+        assert_eq!(cues, 3);
+        assert!(!world.group_active(next).unwrap());
+        assert!(world.group_active(busy).unwrap());
+        for i in 20..=330 {
+            world.advance_to(i as f32 / 30.).unwrap();
+        }
+        assert!(!world.group_active(busy).unwrap());
     }
 
     #[test]
@@ -1049,6 +1225,7 @@ mod tests {
                 }
                 let entries: Vec<Value> = world.pool.instances().map(|(id, instance)| {
                                         let ended = match &instance.payload.playback {
+                                            Playback::Retired => true,
                                             Playback::Callback(playback) => playback.finished(),
                                             Playback::Audio(playback) => playback.finished(),
                                             Playback::Quad(playback) => playback.timeline.finished(),

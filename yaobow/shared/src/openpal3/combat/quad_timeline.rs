@@ -38,7 +38,7 @@ struct QuadTrack {
 /// A host must consume every event in order, even a spawn immediately followed
 /// by clear.
 pub struct QuadTimeline {
-    tracks: [Option<QuadTrack>; 8],
+    tracks: Vec<Option<QuadTrack>>,
     time: f32,
     repeat_limit: i32,
     finished: bool,
@@ -52,7 +52,7 @@ impl QuadTimeline {
             return Err(PlaybackError::InvalidClock);
         }
         Ok(Self {
-            tracks: std::array::from_fn(|_| None),
+            tracks: Vec::new(),
             time: clock,
             repeat_limit: 0x00ff_ffff,
             finished: false,
@@ -72,11 +72,7 @@ impl QuadTimeline {
         }
         // Native admission changes this object-wide limit even on queue overflow.
         self.repeat_limit = track.words[20] as i32;
-        let slot = self
-            .tracks
-            .iter()
-            .position(|track| track.as_ref().is_none_or(|track| !track.active))
-            .ok_or(PlaybackError::QueueFull)?;
+        let slot = super::effect_playback::track_slot(&mut self.tracks, |track| track.active)?;
         self.tracks[slot] = Some(QuadTrack {
             track: track.clone(),
             active: true,

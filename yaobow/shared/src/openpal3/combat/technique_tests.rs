@@ -432,7 +432,7 @@ fn native_technique_clocks_match_admission_hit_release_and_time_scale() {
         fs.read_to_end(&format!("/basedata/basedata/cbdata/{f}"))
             .unwrap()
     };
-    let fx = EffectCatalog::read(&read("flexeff.data")).unwrap();
+    let fx = std::rc::Rc::new(EffectCatalog::read(&read("flexeff.data")).unwrap());
     let links = EffectLinks::read(&read("efflinker.dat")).unwrap();
     let cases: Vec<serde_json::Value> = serde_json::from_slice(
         &std::fs::read(std::env::var("PAL3_TECHNIQUE_TRACE").unwrap()).unwrap(),
@@ -568,7 +568,7 @@ fn native_combat_effect_graphs_visit_children_in_order_and_retire_at_the_pc_mark
         fs.read_to_end(&format!("/basedata/basedata/cbdata/{f}"))
             .unwrap()
     };
-    let fx = EffectCatalog::read(&read("flexeff.data")).unwrap();
+    let fx = std::rc::Rc::new(EffectCatalog::read(&read("flexeff.data")).unwrap());
     let links = EffectLinks::read(&read("efflinker.dat")).unwrap();
     let expected: BTreeSet<_> = links
         .iter()

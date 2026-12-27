@@ -161,7 +161,12 @@ impl AudioPlayback {
             .audio_prefix
             .as_ref()
             .ok_or(PlaybackError::InvalidParameters)?;
-        let mut playback = Self::new(prefix.clone(), now)?;
+        let mut owned = String::new();
+        owned
+            .try_reserve_exact(prefix.len())
+            .map_err(|_| PlaybackError::AllocationFailed)?;
+        owned.push_str(prefix);
+        let mut playback = Self::new(owned, now)?;
         for track in &object.tracks {
             playback.queue(track)?;
         }
@@ -196,13 +201,25 @@ impl AudioPlayback {
                     && f64::from(now) - f64::from(track.starts[2]) >= f64::from(delay)
                 {
                     track.consumed[channel] = true;
-                    cues.push(AudioCue {
-                        name: format!("{prefix}{:03}", native_integer(value)),
-                    });
+                    use std::fmt::Write;
+                    // Consume a missed cue as the native player does. i32 needs at most 11 bytes.
+                    let mut name = String::new();
+                    if cues.try_reserve(1).is_ok() && name.try_reserve_exact(prefix.len()+11).is_ok() {
+                        let _ = write!(name, "{prefix}{:03}", native_integer(value));
+                        cues.push(AudioCue { name });
+                    }
                 }
             }
         })?;
         Ok(cues)
+    }
+}
+
+pub(super) fn append_cues(out: &mut Vec<AudioCue>, mut next: Vec<AudioCue>) {
+    if out.is_empty() {
+        *out = next;
+    } else if out.try_reserve(next.len()).is_ok() {
+        out.append(&mut next);
     }
 }
 

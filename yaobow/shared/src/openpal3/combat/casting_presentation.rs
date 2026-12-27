@@ -412,7 +412,7 @@ impl CastingPresentation {
                                         return visuals.sword_wait(
                                             start_visual,
                                             cast_effects,
-                                            catalog.as_deref(),
+                                            catalog.as_ref(),
                                             plan.stages[0],
                                         );
                                     }
@@ -464,7 +464,7 @@ impl CastingPresentation {
                                 kind,
                                 &callback.presentation,
                                 cast_effects,
-                                catalog.as_deref(),
+                                catalog.as_ref(),
                                 plan.stages,
                             );
                             (cancelled && kind == CastKind::Combined)

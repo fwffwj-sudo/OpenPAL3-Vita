@@ -1,5 +1,33 @@
 use fileformats::pal3::effect::EffectKind;
 
+// Match VitaSDK newlib <malloc.h>. arena is memory obtained by malloc,
+// not the configured heap limit. Neither free nor top is the largest hole.
+#[cfg(vita)]
+pub(super) fn log_heap(phase: &str, slots: usize) {
+    #[repr(C)]
+    struct MallInfo {
+        arena: usize,
+        ordblks: usize,
+        unused: [usize; 5],
+        uordblks: usize,
+        fordblks: usize,
+        keepcost: usize,
+    }
+    unsafe extern "C" {
+        fn mallinfo() -> MallInfo;
+    }
+    // SAFETY: the SDK returns ten size_t fields by value. No borrowed pointers.
+    let m = unsafe { mallinfo() };
+    log::info!(
+        "PAL3 battle heap {phase} slots={slots} arena={} used={} free={} free_chunks={} top={}",
+        m.arena,
+        m.uordblks,
+        m.fordblks,
+        m.ordblks,
+        m.keepcost
+    );
+}
+
 const CAPACITY: usize = 2048;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -8,6 +36,7 @@ pub enum InstanceError {
     InvalidGroup,
     Exhausted,
     Full,
+    AllocationFailed,
     StaleInstance,
     Initialization,
 }
@@ -54,11 +83,18 @@ pub struct EffectInstance<T> {
     generation: u64,
 }
 
+// Avoid reallocating a single large contiguous array while a scene is resident.
+// Pages keep native slot numbers stable even across a nested spawn.
+const PAGE: usize = 16;
+type Page<T> = Vec<Option<EffectInstance<T>>>;
+
 /// Native 0x4cdca0/0x4cdb70 slot ownership, not a particle or quad renderer.
 /// Payload initialization must reset tracks/origin while retaining reusable
 /// backend resources. An initialization error retires only that selected slot.
 pub struct EffectInstancePool<T> {
-    instances: Vec<Option<EffectInstance<T>>>,
+    pages: Vec<Page<T>>,
+    #[cfg(test)]
+    fail_growth_at: Option<usize>,
     generation: u64,
     time: f32,
 }
@@ -69,15 +105,60 @@ impl<T> EffectInstancePool<T> {
             return Err(InstanceError::InvalidClock);
         }
         Ok(Self {
-            instances: Vec::new(),
+            pages: Vec::new(),
+            #[cfg(test)]
+            fail_growth_at: None,
             generation: 0,
             time: now,
         })
     }
 
+    fn entries(&self) -> impl Iterator<Item = &Option<EffectInstance<T>>> {
+        self.pages.iter().flatten()
+    }
+
+    fn entries_mut(&mut self) -> impl Iterator<Item = &mut Option<EffectInstance<T>>> {
+        self.pages.iter_mut().flatten()
+    }
+
+    fn len(&self) -> usize {
+        self.pages
+            .last()
+            .map_or(0, |p| (self.pages.len() - 1) * PAGE + p.len())
+    }
+
+    fn append_slot(&mut self) -> Result<(), InstanceError> {
+        if self.len() % PAGE == 0 {
+            #[cfg(test)]
+            if self.fail_growth_at == Some(self.len()) {
+                self.fail_growth_at = None;
+                return Err(InstanceError::AllocationFailed);
+            }
+            self.pages
+                .try_reserve(1)
+                .map_err(|_| InstanceError::AllocationFailed)?;
+            let mut page = Vec::new();
+            page.try_reserve_exact(PAGE)
+                .map_err(|_| InstanceError::AllocationFailed)?;
+            self.pages.push(page);
+            // One sample at slot 33 (Beta 69 crash) and then only when doubling.
+            #[cfg(vita)]
+            if self.pages.len() >= 3 && (self.pages.len() - 1).is_power_of_two() {
+                log_heap("grow", (self.pages.len() - 1) * PAGE + 1);
+            }
+        }
+        // A page always owns PAGE slots before its first push.
+        self.pages.last_mut().unwrap().push(None);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn fail_next_page_at(&mut self, slot: usize) {
+        self.fail_growth_at = Some(slot);
+    }
+
     pub fn instances(&self) -> impl Iterator<Item = (EffectInstanceId, &EffectInstance<T>)> {
-        self.instances
-            .iter()
+        self.entries()
             .enumerate()
             .filter_map(|(slot, entry)| {
                 entry.as_ref().map(|instance| {
@@ -93,24 +174,23 @@ impl<T> EffectInstancePool<T> {
     }
 
     pub(super) fn active_payloads_mut(&mut self) -> impl Iterator<Item = &mut T> {
-        self.instances
-            .iter_mut()
+        self.entries_mut()
             .flatten()
             .filter(|instance| !instance.finished)
             .map(|instance| &mut instance.payload)
     }
 
     pub fn instance(&self, id: EffectInstanceId) -> Result<&EffectInstance<T>, InstanceError> {
-        self.instances
-            .get(id.slot)
+        self.pages.get(id.slot / PAGE)
+            .and_then(|p| p.get(id.slot % PAGE))
             .and_then(Option::as_ref)
             .filter(|instance| instance.generation == id.generation)
             .ok_or(InstanceError::StaleInstance)
     }
 
     pub fn payload_mut(&mut self, id: EffectInstanceId) -> Result<&mut T, InstanceError> {
-        self.instances
-            .get_mut(id.slot)
+        self.pages.get_mut(id.slot / PAGE)
+            .and_then(|p| p.get_mut(id.slot % PAGE))
             .and_then(Option::as_mut)
             .filter(|instance| instance.generation == id.generation)
             .map(|instance| &mut instance.payload)
@@ -124,39 +204,50 @@ impl<T> EffectInstancePool<T> {
         group_id: u32,
         initialize: impl FnOnce(Option<T>) -> Result<T, InstanceError>,
     ) -> Result<EffectInstanceId, InstanceError> {
+        self.try_insert_with(kind, template_id, group_id, initialize)
+    }
+
+    pub(super) fn try_insert_with<E: From<InstanceError>>(
+        &mut self,
+        kind: EffectKind,
+        template_id: u32,
+        group_id: u32,
+        initialize: impl FnOnce(Option<T>) -> Result<T, E>,
+    ) -> Result<EffectInstanceId, E> {
         if group_id == 0 {
-            return Err(InstanceError::InvalidGroup);
+            return Err(InstanceError::InvalidGroup.into());
         }
         let generation = self
             .generation
             .checked_add(1)
             .ok_or(InstanceError::Exhausted)?;
-        let reusable = self.instances.iter().position(|entry| {
+        let reusable = self.entries().position(|entry| {
             entry.as_ref().is_some_and(|instance| {
                 instance.finished && instance.kind == kind && instance.template_id == template_id
             })
         });
         if reusable.is_none()
-            && self.instances.len() == CAPACITY
-            && self.instances.iter().all(Option::is_some)
+            && self.len() == CAPACITY
+            && self.entries().all(Option::is_some)
         {
-            self.collect_finished();
+            self.discard_finished();
         }
         let slot = reusable
-            .or_else(|| self.instances.iter().position(Option::is_none))
-            .unwrap_or(self.instances.len());
+            .or_else(|| self.entries().position(Option::is_none))
+            .unwrap_or(self.len());
         if slot == CAPACITY {
             // Native falls back to clearing even live visuals. Fail closed
             // instead of evicting an unrelated active presentation.
-            return Err(InstanceError::Full);
+            return Err(InstanceError::Full.into());
         }
-        if slot == self.instances.len() {
-            self.instances.push(None);
+        if slot == self.len() {
+            self.append_slot()?;
         }
-        let old = self.instances[slot].take().map(|instance| instance.payload);
+        let entry = &mut self.pages[slot / PAGE][slot % PAGE];
+        let old = entry.take().map(|instance| instance.payload);
         let payload = initialize(old)?;
         self.generation = generation;
-        self.instances[slot] = Some(EffectInstance {
+        *entry = Some(EffectInstance {
             kind,
             template_id,
             group_id,
@@ -165,6 +256,25 @@ impl<T> EffectInstancePool<T> {
             generation,
         });
         Ok(EffectInstanceId { slot, generation })
+    }
+
+    // A batch can grow across a page boundary. If the next allocation fails,
+    // roll back only newly inserted members, never the calling parent or a
+    // sibling group. Do not rewind generations (stale handles stay invalid).
+    pub(super) fn insert_batch<E>(
+        &mut self,
+        insert: impl FnOnce(&mut Self) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let before = self.generation;
+        let result = insert(self);
+        if result.is_err() {
+            for entry in self.entries_mut() {
+                if entry.as_ref().is_some_and(|e| e.generation > before) {
+                    *entry = None;
+                }
+            }
+        }
+        result
     }
 
     pub(super) fn check_admission(&self, count: usize) -> Result<(), InstanceError> {
@@ -211,7 +321,11 @@ impl<T> EffectInstancePool<T> {
         }
         self.time = now;
         for slot in 0..CAPACITY {
-            let Some(instance) = self.instances.get(slot).and_then(Option::as_ref) else {
+            // A callback can add pages during the scan.
+            if slot == self.len() {
+                break;
+            }
+            let Some(instance) = self.pages[slot / PAGE][slot % PAGE].as_ref() else {
                 continue;
             };
             if instance.finished {
@@ -222,7 +336,7 @@ impl<T> EffectInstancePool<T> {
                 generation: instance.generation,
             };
             let finished = advance(self, id, now)?;
-            let instance = self.instances[slot]
+            let instance = self.pages[slot / PAGE][slot % PAGE]
                 .as_mut()
                 .filter(|instance| instance.generation == id.generation)
                 .ok_or(InstanceError::StaleInstance)?;
@@ -231,10 +345,22 @@ impl<T> EffectInstancePool<T> {
         Ok(())
     }
 
+    // Reclamation must not need an output Vec on a memory-pressure path.
+    pub(super) fn discard_finished(&mut self) {
+        for entry in self.entries_mut() {
+            if entry.as_ref().is_some_and(|e| e.finished) {
+                *entry = None;
+            }
+        }
+    }
+
+    pub(super) fn discard_all(&mut self) {
+        self.pages.clear();
+    }
+
     /// Native 0x4ceaf0 releases finished allocations, not active groups.
     pub fn collect_finished(&mut self) -> Vec<T> {
-        self.instances
-            .iter_mut()
+        self.entries_mut()
             .filter(|entry| entry.as_ref().is_some_and(|instance| instance.finished))
             .filter_map(|entry| entry.take().map(|instance| instance.payload))
             .collect()
@@ -242,8 +368,7 @@ impl<T> EffectInstancePool<T> {
 
     /// Explicit teardown, unlike an actor-group cancellation or graceful abort.
     pub fn clear(&mut self) -> Vec<T> {
-        self.instances
-            .iter_mut()
+        self.entries_mut()
             .filter_map(|entry| entry.take().map(|instance| instance.payload))
             .collect()
     }

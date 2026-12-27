@@ -18,14 +18,14 @@ use crate::openpal3::{asset_manager::AssetManager, states::global_state::GlobalS
 
 struct MovieEffect {
     number: u16,
-    playback: CallbackPlayback,
+    playback: Option<CallbackPlayback>,
     clock: f32,
 }
 
 #[derive(Default)]
 pub(super) struct PearlEffects {
     ids: EffectGroupIds,
-    pool: Option<EffectInstancePool<Box<MovieEffect>>>,
+    pool: Option<EffectInstancePool<MovieEffect>>,
 }
 
 impl PearlEffects {
@@ -65,7 +65,7 @@ impl PearlEffects {
             let mut playback = CallbackPlayback::new([0.; 3], group, clock)
                 .map_err(|_| InstanceError::Initialization)?;
             playback.queue(track).map_err(|_| InstanceError::Initialization)?;
-            Ok(Box::new(MovieEffect { number: number as u16, playback, clock }))
+            Ok(MovieEffect { number: number as u16, playback: Some(playback), clock })
         }).ok()?;
         Some(group)
     }
@@ -83,16 +83,22 @@ impl PearlEffects {
         pool.advance_to(now, |pool, id, now| {
             let effect = pool.payload_mut(id)?;
             effect.clock = now;
-            effect
-                .playback
-                .advance_with(now, |track, _| {
-                    movies.push_back(effect.number);
+            let playback = effect.playback.as_mut().ok_or(InstanceError::StaleInstance)?;
+            playback.advance_with(now, |track, _| {
+                    if movies.try_reserve(1).is_ok() {
+                        movies.push_back(effect.number);
+                    }
                     // MovieLoop blocks the entire scan. Hold the combat frame
                     // until all these callbacks return, then publish on the next scan.
                     track.finish_request();
                 })
                 .map_err(|_| InstanceError::InvalidClock)?;
-            Ok(effect.playback.finished())
+            let finished = playback.finished();
+            if finished {
+                // Same-template reuse needs this slot's last clock, not the movie track.
+                effect.playback = None;
+            }
+            Ok(finished)
         }).map_err(|error| anyhow::anyhow!("Cannot advance pearl effect: {error:?}"))?;
         Ok(movies)
     }
