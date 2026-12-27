@@ -25,7 +25,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
-      OPENPAL3_VITA_BETA_BUILD: ${{ inputs.beta_build || '68' }}
+      OPENPAL3_VITA_BETA_BUILD: ${{ inputs.beta_build || '69' }}
       RUSTUP_TOOLCHAIN: nightly-2026-12-02
       CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
       CARGO_NET_RETRY: '5'
