@@ -45,15 +45,47 @@ impl SceVm {
         self.state.context.waits().any(|cmd| cmd.world_map_open())
     }
 
-    pub(crate) fn recover_escort_lesson(&mut self) {
-        // Before Beta 72, Q03/441 set the completion flag after ignoring
-        // op 111. Replay just the choice, without replaying the story.
-        let state = self.global_state().persistent_state();
-        let pending = state.get_global(-32758) == Some(1)
-            && !state.formulas.contains_key(&6223);
+    pub(crate) fn recover_story_lessons(&mut self) {
+        let data = self.state.asset_mgr().stats_data();
+        let mut state = self.global_state_mut().persistent_state_mut();
+        // Only use flags that imply the grant on every path. Q05/1302,
+        // for example, sets -32752 on both branches but teaches on one.
+        let pending = [
+            (6204, -32761, 5..=5),
+            (6223, -32758, 1..=1),
+            (6202, -32754, 1..=1),
+            (6224, -32748, 2..=2),
+            (6208, -32743, 1..=1),
+            (6210, -32742, 2..=3),
+            (6206, -32734, 1..=2),
+        ].into_iter().filter_map(|(product, var, range)| {
+            (state.get_global(var).is_some_and(|v| range.contains(&v))
+                && !state.formulas.contains_key(&product))
+                .then_some(product)
+        }).collect::<Vec<_>>();
+
+        // M10/1005 and M22/1008 are unconditional main-story grants.
+        // Never infer a side quest from the main-story counter.
+        for (role, id, var, range) in [
+            (0, 4103, -32762, 3..=3),
+            (1, 4201, -32756, 4..=4),
+            (0, 4104, -32755, 3..=4),
+            (2, 4305, -32741, 1..=1),
+            (3, 4402, -32737, 2..=3),
+            (0, 4101, i16::MIN, 50100..=151100),
+            (0, 4106, i16::MIN, 131000..=151100),
+        ] {
+            if state.get_global(var).is_some_and(|v| range.contains(&v))
+                && state.magic().progress(role, id).is_none()
+            {
+                state.magic_mut().learn(role, id, &data);
+            }
+        }
         drop(state);
-        if pending {
-            self.state.context.task_mut().waits.push(Box::new(SceCommandRecipe::new(6223)));
+        // Blocking commands run serially. Resolve the available learners
+        // when each picker opens, as an earlier choice may fill a role.
+        for product in pending {
+            self.state.context.task_mut().waits.push(Box::new(SceCommandRecipe::new(product as i32)));
         }
     }
 
@@ -1951,3 +1983,7 @@ impl SceExecutionContext {
 #[cfg(test)]
 #[path = "arrival_tests.rs"]
 mod arrival_tests;
+
+#[cfg(test)]
+#[path = "lesson_tests.rs"]
+mod lesson_tests;

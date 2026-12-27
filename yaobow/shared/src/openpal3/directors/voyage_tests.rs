@@ -148,7 +148,7 @@ fn shipped_zhenjiang_vendor_escort_lesson_and_old_slot() {
             // Simulate a Beta 70 save at the same point.
             st.formulas.clear();
         }
-        j.route.director.sce_vm_mut().recover_escort_lesson();
+        j.route.director.sce_vm_mut().recover_story_lessons();
         j.route.tick(DT);
         j.press(Key::GamePadDPadDown);
         j.press(Key::GamePadEast);
@@ -178,7 +178,7 @@ fn shipped_zhenjiang_vendor_escort_lesson_and_old_slot() {
         assert_eq!(saved.formulas[&6223].learner, 1);
         assert_eq!(saved.formulas[&6223].practice, 2);
         assert_eq!(saved.inventory().quantity(6223), 1);
-        j.route.director.sce_vm_mut().recover_escort_lesson();
+        j.route.director.sce_vm_mut().recover_story_lessons();
         assert!(!j.route.director.sce_vm().is_busy());
     });
 }
@@ -243,4 +243,112 @@ fn shipped_formula_catalog_menu_and_transactions() {
     assert_eq!(rng.draws(), 1);
     assert_eq!(st.inventory().quantity(6230), 99);
     assert!([6216,6219,6224].into_iter().all(|id| !st.inventory().contains(id)));
+}
+
+const STORY_SKILLS: [(i32, u32); 7] = [
+    (0, 4101), (0, 4103), (0, 4104), (0, 4106), (1, 4201), (2, 4305), (3, 4402),
+];
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
+fn shipped_lesson_scan_executes_all_grants_and_preserves_progress() {
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let dir = slot.0.join(PAL3_APP_NAME);
+        let app = dir.to_str().unwrap();
+        let mut j = checkpoint(assets, ui, app, ("Q03", "q03", 21000, (101, 89)), |seed| {
+            for role in 1..5 {
+                seed.party_mut().set_in_team(role, true);
+            }
+        });
+        j.advance();
+        let menu = j.route.director.sce_vm().global_state().menu_state();
+        for (role, id) in STORY_SKILLS {
+            assert_eq!(menu.magic_level(role, id as i32), 0);
+        }
+        for pass in 0..2 {
+            j.route.director.sce_vm_mut().queue_shipped_lessons();
+            j.advance();
+            assert_eq!(menu.formula_item(7), 6208);
+            assert_eq!(menu.formula_item(8), 0);
+            for (role, id) in STORY_SKILLS {
+                assert_eq!(menu.magic_level(role, id as i32), 1);
+                assert!((0..menu.magic_count(role, 0))
+                    .any(|i| menu.magic_item(role, 0, i) == id as i32));
+                assert!(!menu.magic_name(id as i32).is_empty());
+                assert_eq!(menu.magic_level((role+1)%5, id as i32), 0);
+            }
+            let mut vm = j.route.director.sce_vm_mut();
+            let mut st = vm.global_state_mut().persistent_state_mut();
+            assert_eq!(st.formulas.values().filter(|f| f.learner == 0).count(), 6);
+            assert_eq!(st.formulas.values().filter(|f| f.learner == 1).count(), 2);
+            if pass == 0 {
+                for (role, id) in STORY_SKILLS {
+                    st.magic_mut().record_cast(role as usize, id);
+                }
+                st.formulas.get_mut(&6208).unwrap().practice = 7;
+            }
+            let file = dir.join("Save/4.json");
+            st.save_to_path(&file).unwrap();
+            let restored = PersistentState::load_from_path(app, &file).unwrap();
+            assert_eq!(restored.formulas, st.formulas);
+            assert_eq!(restored.formulas[&6208].practice, 7);
+            for (role, id) in STORY_SKILLS {
+                assert_eq!(restored.magic().progress(role,id).unwrap().uses, 1);
+            }
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
+fn shipped_lesson_recovery_requires_unambiguous_flags() {
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let dir = slot.0.join(PAL3_APP_NAME);
+        let mut j = checkpoint(assets, ui, dir.to_str().unwrap(), ("Q03", "q03", 21000, (101, 89)), |seed| {
+            seed.party_mut().set_in_team(1, true);
+            for (key, value) in [
+                (-32761,4), (-32758,0), (-32754,0), (-32752,1), (-32748,1), (-32743,0),
+                (-32742,1), (-32734,0), (-32762,2), (-32756,5), (-32755,2), (-32741,0), (-32737,1),
+            ] {
+                seed.set_global(key,value);
+            }
+        });
+        j.advance();
+        {
+            let mut vm = j.route.director.sce_vm_mut();
+            let mut st = vm.global_state_mut().persistent_state_mut();
+            assert!(st.formulas.is_empty());
+            for (role, id) in STORY_SKILLS {
+                assert!(st.magic().progress(role,id).is_none());
+            }
+            for (key, value) in [
+                (-32761,5), (-32758,1), (-32754,1), (-32748,2), (-32743,1),
+                (-32742,3), (-32734,2), (-32762,3), (-32756,4), (-32755,4), (-32741,1),
+                (-32737,3), (i16::MIN,130900),
+            ] {
+                st.set_global(key,value);
+            }
+            drop(st);
+            vm.recover_story_lessons();
+        }
+        j.advance();
+        let mut vm = j.route.director.sce_vm_mut();
+        {
+            let mut st = vm.global_state_mut().persistent_state_mut();
+            assert_eq!(st.formulas.len(), 7);
+            assert!(!st.formulas.contains_key(&6230));
+            for (role, id) in STORY_SKILLS {
+                assert_eq!(st.magic().progress(role,id).is_some(), id != 4106);
+            }
+            st.magic_mut().record_cast(0,4101);
+            st.set_global(i16::MIN,131000);
+        }
+        vm.recover_story_lessons();
+        assert!(!vm.is_busy());
+        let st = vm.global_state().persistent_state();
+        assert!(st.magic().progress(0,4106).is_some());
+        assert_eq!(st.magic().progress(0,4101).unwrap().uses, 1);
+    });
 }
