@@ -863,7 +863,7 @@ impl AdventureDirectorProps {
         let script_was_busy = self.sce_vm.is_busy();
         let free_before = self.field_pointer_enabled();
         if self.update_combat_trial(delta_sec) {
-            self.map = Default::default();
+            self.map.suspend();
             return None;
         }
         // Consume the entire gesture including its closing release before

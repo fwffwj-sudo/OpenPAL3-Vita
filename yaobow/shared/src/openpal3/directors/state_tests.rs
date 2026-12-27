@@ -77,7 +77,7 @@ fn shipped_skip_field_battles_blocks_contact_only_until_reenabled() {
 
 #[test]
 #[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
-fn shipped_bishan_compass_pauses_exploration_through_the_closing_release() {
+fn shipped_bishan_compass_allows_exploration_and_consumes_touch_release() {
     use radiance::imgui::MouseInput;
     with_scene_assets(|assets, ui| {
         crate::openpal3::ui_art::fixture::install(assets);
@@ -89,6 +89,10 @@ fn shipped_bishan_compass_pauses_exploration_through_the_closing_release() {
         let route =
             Route::load_with_audio(slot.app(), assets, ui, "wg005", Default::default(), NoHooks);
         let scene = route.manager.scene().unwrap();
+        let field = route.manager.scn_scene().unwrap();
+        // This synthetic slot starts at world zero, outside Bishan's walkable path.
+        let start = field_cell(field.inner::<ScnScene>(), 82, 220);
+        assert!(route.director.teleport_controlled_role(start));
         let context = ui.imgui_context();
         let click = || {
             let ctx = context.context_mut();
@@ -112,26 +116,34 @@ fn shipped_bishan_compass_pauses_exploration_through_the_closing_release() {
         assert!(!scene.is_active());
         tick();
         tick();
-        assert!(!scene.is_active());
+        assert!(scene.is_active());
+        assert!(route.director.props_mut().map.open);
         click();
         tick();
         tick();
-        assert!(!scene.is_active());
         tick();
         assert!(scene.is_active());
+        assert!(!route.director.props_mut().map.open);
 
         for close in [Key::GamePadSouth, Key::GamePadL] {
             route.input.borrow().tap(Key::GamePadL);
             tick();
             route.input.borrow().end_frame();
-            assert!(!scene.is_active());
-            tick();
-            assert!(!scene.is_active());
+            assert!(scene.is_active());
+            assert!(route.director.props_mut().map.open);
+            let before = route.director.controlled_role_position().unwrap();
+            for (dx,dz) in [(1.,0.),(0.,1.),(-1.,0.),(0.,-1.)] {
+                route.step_toward(dx,dz,6.);
+                if Vec3::sub(&route.director.controlled_role_position().unwrap(), &before).norm() > 1. {
+                    break;
+                }
+            }
+            assert!(Vec3::sub(&route.director.controlled_role_position().unwrap(), &before).norm() > 1.);
+            assert!(route.director.props_mut().map.open);
             route.input.borrow().tap(close);
-            route.input.borrow().tap(Key::GamePadEast);
             tick();
             route.input.borrow().end_frame();
-            assert!(!scene.is_active(), "closing frame belongs to the map");
+            assert!(!route.director.props_mut().map.open);
             tick();
             assert!(scene.is_active());
         }

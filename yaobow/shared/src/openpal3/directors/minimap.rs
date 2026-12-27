@@ -1,7 +1,7 @@
 //! Current-area view. The scene supplies the active NAV layer; these cells
 //! are a snapshot for display only, never a second pathfinding authority.
 use super::*;
-use crate::openpal3::ui_art::{Art, Canvas, Flex, Tile};
+use crate::openpal3::ui_art::{Art, Canvas, Tile};
 use imgui::{MouseButton, Ui};
 use radiance_scripting::{comdef::services::ISprite, services::sprite::SpriteUploader};
 
@@ -9,7 +9,7 @@ use radiance_scripting::{comdef::services::ISprite, services::sprite::SpriteUplo
 pub(super) struct Map {
     held: Option<Hit>,
     releasing: bool,
-    open: bool,
+    pub(super) open: bool,
     area: Option<(String, String, usize)>,
     surface: Option<ComRc<ISprite>>,
 }
@@ -18,8 +18,7 @@ pub(super) struct Map {
 enum Hit {
     Flight,
     Compass,
-    Close,
-    Outside,
+    Panel,
 }
 
 impl AdventureDirectorProps {
@@ -31,7 +30,7 @@ impl AdventureDirectorProps {
             || state.curtain().abs() > f32::EPSILON
             || state.fast_forward()
         {
-            self.map = Map::default();
+            self.map.suspend();
             return false;
         }
         let Some(scn) = self.scene_manager.scn_scene() else {
@@ -40,7 +39,7 @@ impl AdventureDirectorProps {
         };
         let scene = scn.inner::<ScnScene>();
         if scene.mechanism_input_locked() || scene.treasure_mouse_active() {
-            self.map = Map::default();
+            self.map.suspend();
             return false;
         }
         if scene.scene_type() == 0 && state.asset_mgr().game() == crate::GameType::PAL3
@@ -98,6 +97,11 @@ impl AdventureDirectorProps {
         let transform = transform.borrow();
         let m = transform.matrix();
         let yaw = (-m[0][2]).atan2(m[2][2]);
+        let north = self.scene_manager.scene().map_or(0., |world| {
+            let camera = world.camera();
+            let m = camera.transform().matrix();
+            north_bearing(m[0][0], m[2][0])
+        });
         let input = self.input_engine.borrow();
         let controls = [Key::GamePadL, Key::GamePadSouth]
             .map(|key| input.get_key_state(key).pressed());
@@ -108,13 +112,18 @@ impl AdventureDirectorProps {
             scene,
             layer,
             transform.position(),
-            yaw,
+            [yaw, north],
             controls,
         )
     }
 }
 
 impl Map {
+    pub(super) fn suspend(&mut self) {
+        self.held = None;
+        self.releasing = false;
+    }
+
     fn frame(
         &mut self,
         ui: &Ui,
@@ -123,10 +132,14 @@ impl Map {
         scene: &ScnScene,
         layer: usize,
         position: Vec3,
-        yaw: f32,
+        [yaw, north]: [f32; 2],
         [toggle, back]: [bool; 2],
     ) -> bool {
-        if scene.scene_type() != 2 || layer >= scene.nav().layer_count() || !yaw.is_finite() {
+        if scene.scene_type() != 2
+            || layer >= scene.nav().layer_count()
+            || !yaw.is_finite()
+            || !north.is_finite()
+        {
             *self = Self::default();
             return false;
         }
@@ -153,39 +166,31 @@ impl Map {
         let over = corner.hit(ui, 10., 508., 72., 86.);
         let hit = if over {
             Some(Hit::Compass)
-        } else if self.open && c.hit(ui, 655., 54., 64., 64.) {
-            Some(Hit::Close)
-        } else if self.open && !c.hit(ui, 80., 50., 640., 500.) {
-            Some(Hit::Outside)
+        } else if self.open && corner.hit(ui, 12., 366., 176., 136.) {
+            Some(Hit::Panel)
         } else {
             None
         };
-        let was_open = self.open;
-        if ui.is_mouse_clicked(MouseButton::Left) && (self.open || !ui.io().want_capture_mouse) {
+        if ui.is_mouse_clicked(MouseButton::Left) && !ui.io().want_capture_mouse {
             self.held = hit;
         }
         let captured = self.held.is_some() || self.releasing;
-        if toggle || (back && was_open) || self.releasing {
+        let closing = self.open && back;
+        if toggle || closing || self.releasing {
             self.held = None;
             if !self.releasing {
-                self.open = !back && !was_open;
+                self.open = !back && !self.open;
             }
-            self.releasing = ui.is_mouse_down(MouseButton::Left);
+            self.releasing = captured && ui.is_mouse_down(MouseButton::Left);
         } else if ui.is_mouse_released(MouseButton::Left) {
-            if let Some(start) = self.held.take()
-                && hit == Some(start)
-            {
-                self.open = !self.open && start == Hit::Compass;
+            if self.held.take() == Some(Hit::Compass) && over {
+                self.open = !self.open;
             }
         } else if !ui.is_mouse_down(MouseButton::Left) {
             self.held = None;
         }
-        if self.open
-            && (ui.is_key_pressed_no_repeat(imgui::Key::Escape)
-                || ui.is_mouse_clicked(MouseButton::Right))
-        {
+        if self.open && ui.is_key_pressed_no_repeat(imgui::Key::Escape) {
             self.open = false;
-            self.held = None;
         }
         if let Some(base) = art.loose(assets, "scene/map/base") {
             corner.paint(ui, base, 12., 570.);
@@ -201,72 +206,53 @@ impl Map {
         let probe = art
             .loose(assets, &format!("scene/map/probe{frame}"))
             .unwrap_or(needle);
-        pointer(ui, probe, corner.pos(46., 544.), c.scale, yaw);
+        pointer(ui, probe, corner.pos(46., 544.), c.scale, north);
         if self.open {
             if self.surface.is_none() {
                 self.surface = raster(scene, layer, art);
             }
-            let _font = radiance::imgui::game_font(radiance::imgui::GameFontSize::LARGE)
-                .map(|font| ui.push_font(font));
+            let center = corner.pos(100., 434.);
             let draw = ui.get_background_draw_list();
-            draw.add_rect([0., 0.], ui.io().display_size, [0., 0., 0., 0.48])
-                .filled(true)
-                .build();
-            draw.add_rect(c.pos(86., 56.), c.pos(714., 544.), [0.04, 0.09, 0.15, 0.96])
-                .filled(true)
-                .build();
-            if let Some(frame) = Flex::load(assets, "map") {
-                frame.paint(
-                    &draw,
-                    c.pos(80., 50.),
-                    [640. * c.scale, 500. * c.scale],
-                    32. * c.scale,
-                );
-            }
-            let names = assets.scene_names();
-            let title = names
-                .lookup(scene.name(), scene.sub_name())
-                .unwrap_or(scene.name());
-            draw.add_text(
-                c.pos(117., 78.),
-                [1., 0.91, 0.66, 1.],
-                format!("{title}  ·  第 {} 层", layer + 1),
-            );
-            if let Some(exit) = art.atlas(if hit == Some(Hit::Close) {
-                "ui/menu/sub_exit1.tga"
-            } else {
-                "ui/menu/sub_exit0.tga"
-            }) {
-                exit.paint(&draw, c.pos(659., 54.), [56. * c.scale, 64. * c.scale]);
-            } else {
-                draw.add_text(c.pos(662., 72.), [1., 1., 1., 1.], "关闭");
-            }
+            let min = corner.pos(12., 366.);
+            let max = corner.pos(188., 502.);
+            draw.add_rect(min, max, [0.025, 0.065, 0.10, 0.78])
+                .filled(true).rounding(6. * c.scale).build();
+            draw.add_rect(min, max, [0.86, 0.75, 0.48, 0.88])
+                .rounding(6. * c.scale).build();
             if let Some(map) = self.surface.as_ref().and_then(|s| art.tile(s)) {
-                let [w, h] = map.size;
-                let k = (552. / w).min(388. / h);
-                let (x, y) = (400. - w * k * 0.5, 313. - h * k * 0.5);
-                map.paint(&draw, c.pos(x, y), [w * k * c.scale, h * k * c.scale]);
-                if let Some((ix, iz)) = scene.nav().cell_at(layer, &position)
-                    && ix >= 0
-                    && iz >= 0
-                    && (ix as f32) < w
-                    && (iz as f32) < h
-                {
-                    let p = c.pos(x + (ix as f32 + 0.5) * k, y + (iz as f32 + 0.5) * k);
-                    draw.add_circle(p, 12. * c.scale, [1., 0.88, 0.47, 1.])
-                        .filled(true)
-                        .build();
-                    drop(draw);
-                    pointer(ui, needle, p, c.scale, yaw);
-                }
+                // One north-up NAV sprite per layer. Pan its UV window instead
+                // of rebuilding the raster as the player moves.
+                let [w,h] = map.size;
+                let (ix,iz) = scene.scene_coord_to_nav_coord(layer, &position);
+                let (ix,iz) = (ix.clamp(0., w), iz.clamp(0., h));
+                let k = (164. / w).min(124. / h).clamp(1.8, 4.);
+                let (x,z) = ((ix - 82. / k).max(0.), (iz - 62. / k).max(0.));
+                let (u,v) = ((ix + 82. / k).min(w), (iz + 62. / k).min(h));
+                let scale = k * c.scale;
+                map.crop(x, z, u - x, v - z).paint(
+                    &draw,
+                    [center[0] + (x-ix)*scale, center[1] + (z-iz)*scale],
+                    [(u-x)*scale, (v-z)*scale],
+                );
+                draw.add_circle(center, 10. * c.scale, [0.09, 0.15, 0.19, 0.93]).filled(true).build();
+                draw.add_text(corner.pos(18., 370.), [1., 0.92, 0.64, 1.], format!("L{}",layer+1));
+                drop(draw);
+                pointer(ui, needle, center, c.scale * 0.73, yaw);
             } else {
-                draw.add_text(c.pos(302., 289.), [1., 1., 1., 1.], "当前区域暂无地图");
+                draw.add_text(corner.pos(46., 421.), [1., 1., 1., 1.], "暂无地图");
             }
         } else {
             self.surface = None;
         }
-        toggle || captured || self.open || was_open
+        // Do not take ownership of movement or field events while the overlay is up.
+        captured || closing
     }
+}
+
+// North is decreasing NAV z. The horizontal camera right vector describes
+// the screen bearing independently of both player heading and camera pitch.
+fn north_bearing(right_x: f32, right_z: f32) -> f32 {
+    (-right_z).atan2(right_x)
 }
 
 fn pointer(ui: &Ui, needle: Tile, [x, y]: [f32; 2], scale: f32, yaw: f32) {
@@ -311,6 +297,19 @@ fn raster(scene: &ScnScene, layer: usize, art: &Art) -> Option<ComRc<ISprite>> {
 mod tests {
     use super::*;
     use crate::openpal3::comdef::IScnSceneComponent;
+    #[test]
+    fn needle_tracks_camera_north_through_a_full_orbit() {
+        for i in 0..8 {
+            let a = i as f32 * std::f32::consts::FRAC_PI_4;
+            let mut camera = radiance::math::Transform::new();
+            camera
+                .set_position(&Vec3::new(a.sin(), 1., a.cos()))
+                .look_at(&Vec3::new(0., 0., 0.));
+            let m = camera.matrix();
+            let bearing = north_bearing(m[0][0], m[2][0]);
+            assert!((bearing - a).cos() > 0.9999);
+        }
+    }
     #[test]
     #[ignore = "local PAL3_ASSET_PATH"]
     fn shipped_maze_compass_raster_matches_each_m_pack_nav_layer() {
@@ -416,17 +415,14 @@ mod tests {
                             0.
                         };
                         let captured =
-                            map.frame(ctx.frame(), &assets, &art, scene, layer, position, yaw, [false; 2]);
+                            map.frame(ctx.frame(), &assets, &art, scene, layer, position, [yaw, 0.], [false; 2]);
                         let frame = ctx.render();
                         assert_eq!(frame.total_vtx_count > 0, scene.scene_type() == 2);
                         if bishan && map.open {
-                            // M01/1 grid 261x293, player at cell (65,73), centered at (400,313).
-                            // Probe's top-left corner turns clockwise by 90 degrees on the held frame.
-                            let k = 388. / 293.;
                             let scale = 544. / 600.;
-                            let (dx, dy) = if held { (13., -9.5) } else { (-9.5, -13.) };
-                            let px = 480. + (-65. * k + dx) * scale;
-                            let py = (313. - 73. * k + dy) * scale;
+                            let (dx,dy) = if held { (13.,-9.5) } else { (-9.5,-13.) };
+                            let px = (100. + dx * 0.73) * scale;
+                            let py = (434. + dy * 0.73) * scale;
                             assert!(frame.draw_lists().flat_map(|list| list.vtx_buffer()).any(
                                 |v| (v.pos[0] - px).abs() < 0.01
                                     && (v.pos[1] - py).abs() < 0.01
@@ -447,16 +443,21 @@ mod tests {
                     assert!(tick(&mut map, 300., 200., false));
                     assert!(!map.open);
                     assert!(tick(&mut map, 42., 493., true));
+                    assert!(tick(&mut map, 42., 493., false));
+                } else {
+                    assert!(!tick(&mut map, 300., 200., false));
                 }
-                assert!(tick(&mut map, 42., 493., false));
                 assert!(map.open);
                 let tile = art.tile(map.surface.as_ref().unwrap()).unwrap();
                 assert_eq!(tile.size, [w as f32, h as f32]);
                 println!("layer={layer} {w}x{h}");
                 assert_eq!(map.area.as_ref().unwrap().2, layer);
                 if name == "m01" && block == "1" {
-                    assert!(tick(&mut map, 734., 76., true));
-                    assert!(tick(&mut map, 734., 76., false));
+                    assert!(!tick(&mut map, 734., 76., true));
+                    assert!(!tick(&mut map, 734., 76., false));
+                    assert!(map.open);
+                    assert!(tick(&mut map, 42., 493., true));
+                    assert!(tick(&mut map, 42., 493., false));
                     assert!(!map.open);
                     assert!(!tick(&mut map, 734., 76., false));
                 }
