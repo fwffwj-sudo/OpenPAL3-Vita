@@ -1,4 +1,5 @@
-#[cfg_attr(any(android, vita), path = "clipboard_nop.rs")]
+#[cfg(not(vita))]
+#[cfg_attr(android, path = "clipboard_nop.rs")]
 mod clipboard;
 
 pub mod additive;
@@ -120,6 +121,8 @@ impl ImguiContext {
 
         context.io_mut().config_flags |= imgui::ConfigFlags::DOCKING_ENABLE;
 
+        // Vita has no system clipboard backend.
+        #[cfg(not(vita))]
         match clipboard::init() {
             Some(backend) => {
                 context.set_clipboard_backend(backend);

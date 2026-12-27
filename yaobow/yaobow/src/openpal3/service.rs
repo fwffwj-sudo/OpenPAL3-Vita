@@ -226,7 +226,7 @@ impl Pal3Service {
             Pal3UiAtlas::manifest_path(kind),
         )
         .ok()?;
-        let atlas = Pal3UiAtlas::create(sprites, &manifest, kind);
+        let atlas = Pal3UiAtlas::create_from_vfs(sprites, &manifest, kind, asset_mgr.vfs());
         asset_mgr.install_ui_art(cache, atlas.clone());
         *self.ui_atlas.borrow_mut() = Some((asset_mgr, atlas.clone()));
         Some(atlas)

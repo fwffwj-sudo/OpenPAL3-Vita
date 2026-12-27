@@ -18,7 +18,8 @@ pub(crate) fn install(assets: &AssetManager) {
         .vfs()
         .read_to_end(Pal3UiAtlas::manifest_path(kind))
         .unwrap();
-    assets.install_ui_art(cache, Pal3UiAtlas::create(service, &data, kind));
+    let atlas = Pal3UiAtlas::create_from_vfs(service, &data, kind, assets.vfs());
+    assets.install_ui_art(cache, atlas);
 }
 
 pub(crate) fn shipped() -> Rc<AssetManager> {

@@ -9,7 +9,8 @@
 //! composes itself by name through this.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use mini_fs::{MiniFs, StoreExt};
 
 use crosscom::ComRc;
 use radiance_scripting::comdef::services::{IAtlasPage, ISprite, ISpriteService};
@@ -63,6 +64,34 @@ impl Pal3UiAtlas {
         manifest_bytes: &[u8],
         kind: AtlasManifest,
     ) -> ComRc<IPal3UiAtlas> {
+        Self::build(sprites, manifest_bytes, kind, None)
+    }
+
+    pub fn create_from_vfs(
+        sprites: ComRc<ISpriteService>,
+        manifest_bytes: &[u8],
+        kind: AtlasManifest,
+        vfs: &MiniFs,
+    ) -> ComRc<IPal3UiAtlas> {
+        // The PAL3 TLI lists TGA names even for pages shipped only as DDS.
+        // Enumerate once to avoid deliberately failing an open on every page.
+        let mut files = HashSet::new();
+        if kind == AtlasManifest::Tli
+            && let Ok(entries) = vfs.entries(UILIB_DIR.trim_end_matches('/'))
+        {
+            for entry in entries.flatten() {
+                files.insert(entry.name.to_string_lossy().to_ascii_lowercase());
+            }
+        }
+        Self::build(sprites, manifest_bytes, kind, Some(&files))
+    }
+
+    fn build(
+        sprites: ComRc<ISpriteService>,
+        manifest_bytes: &[u8],
+        kind: AtlasManifest,
+        files: Option<&HashSet<String>>,
+    ) -> ComRc<IPal3UiAtlas> {
         let tli = match kind {
             AtlasManifest::Tli => TliDict::parse(manifest_bytes),
             AtlasManifest::Plug => pos::parse(manifest_bytes),
@@ -73,7 +102,8 @@ impl Pal3UiAtlas {
             if pages.contains_key(&key) {
                 continue;
             }
-            pages.insert(key, load_page(&sprites, &lib));
+            let file = files.and_then(|f| alternate_page(&key, f));
+            pages.insert(key, load_page(&sprites, file.as_deref().unwrap_or(&lib)));
         }
         // The native cover loads this standalone image, absent from UI_opt.tli.
         let credits = (kind == AtlasManifest::Tli)
@@ -113,6 +143,23 @@ impl Pal3UiAtlas {
             .cloned()
             .flatten()
     }
+}
+
+fn alternate_page(key: &str, files: &HashSet<String>) -> Option<String> {
+    if files.contains(key) {
+        return None;
+    }
+    let dds = format!("{}.dds", key.strip_suffix(".tga")?);
+    files.contains(&dds).then_some(dds)
+}
+
+#[test]
+fn prefer_existing_atlas_names_and_use_dds_for_missing_tga_only() {
+    let files = ["3.dds", "7.tga", "7.dds"].map(String::from).into_iter().collect();
+    assert_eq!(alternate_page("3.tga", &files).as_deref(), Some("3.dds"));
+    assert_eq!(alternate_page("7.tga", &files), None);
+    assert_eq!(alternate_page("8.tga", &files), None);
+    assert_eq!(alternate_page("3.dds", &files), None);
 }
 
 /// Load a single atlas page by manifest `lib` name. PAL3 atlases are
