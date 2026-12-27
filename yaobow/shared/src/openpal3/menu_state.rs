@@ -748,6 +748,16 @@ impl IPal3MenuStateImpl for Pal3MenuState {
         self.data.is_some()
     }
 
+    fn skip_field_battles(&self) -> bool {
+        self.state.borrow().skip_field_battles
+    }
+
+    fn set_skip_field_battles(&self, skip: bool) {
+        if self.available() {
+            self.state.borrow_mut().skip_field_battles = skip;
+        }
+    }
+
     fn menu_page_enabled(&self, page: i32) -> bool {
         self.available() && match page {
             0..=4 | 7 => true,

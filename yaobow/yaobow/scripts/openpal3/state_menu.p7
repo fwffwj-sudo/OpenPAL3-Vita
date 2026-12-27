@@ -76,6 +76,7 @@ pub struct MenuState(
     lineup_focus: int = -1, lineup_slot: int = 0, lineup_option: int = 5,
     lineup_dx: int = 0, lineup_dy: int = 0,
     exit_pad: bool = false, tab_step: int = 0, exit_pressed: bool = false,
+    encounter_pressed: bool = false,
 ) {
     // Original 0x402a90: release-idle >100ms resets the cycle, not press duration.
     pub fn tick(self: &Self, now: int, down: bool) -> bool {
@@ -105,11 +106,13 @@ pub struct MenuState(
     }
 
     pub fn read_save_controls(self: &Self, input: &scripting_services.IInputService) {
-        self.tab_step = 0; self.exit_pressed = false;
+        self.tab_step = 0; self.exit_pressed = false; self.encounter_pressed = false;
         if !self.exit_confirmation && self.browser.confirmation == 0 && !save_load.pad_back(input) {
             self.tab_step = (if input.key_pressed(53) { 1 } else { 0 })
                 - (if input.key_pressed(52) { 1 } else { 0 });
             self.exit_pressed = self.tab == 7 && input.key_pressed(46) && self.tab_step == 0;
+            self.encounter_pressed = self.tab == 7 && input.key_pressed(45) && self.tab_step == 0
+                && !self.exit_pressed && !save_load.pad_confirm(input);
         }
         if self.tab == 7 && !self.exit_confirmation {
             self.pad_back = false; self.pad_confirm = false;
@@ -413,6 +416,22 @@ pub struct MenuState(
             }
             self.audio.paint(ui, atlas, gameplay, mx, my, press, release, down,
                 modal || self.browser.confirmation > 0 || self.exit_confirmation);
+            if gameplay.available() && !modal && self.browser.confirmation == 0
+                && !self.exit_confirmation && slot == 0 {
+                let over = inside(nx, ny, 382.0, 503.0, 218.0, 36.0);
+                let tapped = self.button(24, over, press, release);
+                if tapped || (self.encounter_pressed && !down && !release) {
+                    gameplay.set_skip_field_battles(!gameplay.skip_field_battles());
+                }
+                c.shade(382.0, 503.0, 218.0, 36.0);
+                let label = if gameplay.skip_field_battles() {
+                    "□ 免遇敌 开  剧情战保留"
+                } else { "□ 免遇敌 关  正常遇敌" };
+                c.ui.text_at_size(c.x + 391.0 * s, c.y + 512.0 * s, 16.0 * s,
+                    0.94, 0.94, 0.80, 1.0, label);
+                if over { c.line(387.0, 536.0, 595.0, 536.0, 2.0, 1.0); }
+            }
+            self.encounter_pressed = false;
             if slot > 0 {
                 if self.browser.saving {
                     let saved = gameplay.save_slot(slot);

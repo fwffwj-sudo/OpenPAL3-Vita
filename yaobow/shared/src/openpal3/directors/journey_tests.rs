@@ -83,7 +83,7 @@ impl Journey {
             ComRc::from_object(Dialog),
             ComRc::from_object(Hud::default()),
         );
-        // No random encounters on desktop. Provide combat stats for the
+        // Provide combat stats for the
         // compulsory fights without recruiting anyone or changing inventory.
         {
             use crate::openpal3::states::stats::Attributes;
@@ -194,6 +194,7 @@ impl Journey {
                 "role_controlled",
                 "nav_layer",
                 "world_destinations",
+                "skip_field_battles",
                 "favor",
                 "huaying_favor",
                 "huaying_mode",
@@ -217,6 +218,10 @@ impl Journey {
             Default::default(),
             self.trace.clone(),
         );
+        if saved["skip_field_battles"] == true {
+            self.route.director.props.borrow_mut().simulate_beta_encounters = true;
+            assert!(self.route.director.sce_vm().global_state().menu_state().skip_field_battles());
+        }
         Self::install_filter(&self.route, &self.trace);
         assert_eq!(self.at(), at);
         let offset = Vec3::sub(&self.position(), &p);
@@ -1120,6 +1125,12 @@ fn play(ending: Ending, reload: bool, stride: f32) {
         let dir = slot.0.join(PAL3_APP_NAME);
         let app = dir.to_str().unwrap();
         let mut j = Journey::start(assets, ui, app, ending.defend());
+        j.route.director.props.borrow_mut().simulate_beta_encounters = true;
+        let menu = j.route.director.sce_vm().global_state().menu_state();
+        assert!(!menu.skip_field_battles());
+        menu.set_skip_field_battles(true);
+        assert!(menu.skip_field_battles());
+        drop(menu);
         j.stride = stride;
         eprintln!("stick update limit {stride} units, field speed 175 units per second");
         j.advance();

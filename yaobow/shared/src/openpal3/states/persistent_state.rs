@@ -71,6 +71,9 @@ pub struct PersistentState {
     play_seconds: f64,
     #[serde(default, skip_serializing_if = "EncounterItems::inactive")]
     encounter_items: EncounterItems,
+    // Old slots and new adventures start with ordinary map contact enabled.
+    #[serde(default)]
+    pub(crate) skip_field_battles: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     thumbnail_png: Option<Vec<u8>>,
     stats: StatsState,
@@ -124,6 +127,7 @@ impl PersistentState {
             hide_fight_elapsed: None,
             play_seconds: 0.0,
             encounter_items: EncounterItems::default(),
+            skip_field_battles: false,
             thumbnail_png: None,
             stats: StatsState::default(),
             inventory: InventoryState::default(),

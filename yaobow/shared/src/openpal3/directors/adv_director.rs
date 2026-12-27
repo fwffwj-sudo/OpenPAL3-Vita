@@ -161,6 +161,8 @@ impl AdventureDirector {
                 ui,
                 combat_trial: StoryBattleTrial::default(),
                 encounter_rng: CombatRng::new(if cfg!(test) { 6 } else { rand::random() }),
+                #[cfg(test)]
+                simulate_beta_encounters: false,
                 map: minimap::Map::default(),
                 field_jump: None,
                 ladder: None,
@@ -251,6 +253,8 @@ impl AdventureDirector {
                 ui,
                 combat_trial: StoryBattleTrial::default(),
                 encounter_rng: CombatRng::new(if cfg!(test) { 6 } else { rand::random() }),
+                #[cfg(test)]
+                simulate_beta_encounters: false,
                 map: minimap::Map::default(),
                 field_jump: None,
                 ladder: None,
@@ -465,6 +469,8 @@ struct AdventureDirectorProps {
     combat_trial: StoryBattleTrial,
     // Shared over field updates and encounters, separate from the battle RNG.
     encounter_rng: CombatRng,
+    #[cfg(test)]
+    simulate_beta_encounters: bool,
     field_jump: Option<FieldJump>,
     ladder: Option<ladder::Motion>,
     pointer: field_pointer::FieldPointer,
@@ -1131,9 +1137,14 @@ impl AdventureDirectorProps {
         let beta_encounters = crate::ydirs::VITA_BETA_BUILD.is_some();
         #[cfg(not(vita))]
         let beta_encounters = false;
+        #[cfg(test)]
+        let beta_encounters = beta_encounters || self.simulate_beta_encounters;
+        // Only stop ordinary contact and pursuit. Region scripts, patrols,
+        // mechanisms and SCE battle requests keep their normal paths.
         let encounters_enabled = !self.sce_vm.is_busy()
             && native_pal3
-            && beta_encounters;
+            && beta_encounters
+            && !self.sce_vm.global_state().persistent_state().skip_field_battles;
         let scene = scene_rc.inner::<crate::openpal3::scene::ScnScene>();
         scene.step_patrols(delta_sec, encounters_enabled);
         let items = self

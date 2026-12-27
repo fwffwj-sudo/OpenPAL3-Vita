@@ -119,6 +119,7 @@ fn sword_route(assets: &Rc<AssetManager>, ui: &Rc<UiManager>, pick: Key, win: bo
             ui: ui.clone(),
             combat_trial: StoryBattleTrial::default(),
             encounter_rng: CombatRng::new(6),
+            simulate_beta_encounters: false,
             map: Default::default(),
             field_jump: None,
             ladder: None,

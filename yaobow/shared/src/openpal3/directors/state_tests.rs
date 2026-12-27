@@ -25,6 +25,58 @@ fn check_layer(route: &Route, app: &str, expected: usize) {
 
 #[test]
 #[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
+fn shipped_skip_field_battles_blocks_contact_only_until_reenabled() {
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let mut seed = PersistentState::new(slot.app().into());
+        seed.set_scene_name("M01".into(), "1".into());
+        seed.stats_mut().fill_all_resources(&assets.stats_data());
+        let mut legacy = serde_json::to_value(&seed).unwrap();
+        legacy.as_object_mut().unwrap().remove("skip_field_battles");
+        let seed: PersistentState = serde_json::from_value(legacy).unwrap();
+        assert!(!seed.skip_field_battles);
+        seed.try_save(1).unwrap();
+        let load = || {
+            let route = Route::load_with_audio(
+                slot.app(), assets, ui, "wg005", Default::default(), NoHooks,
+            );
+            route.director.props.borrow_mut().simulate_beta_encounters = true;
+            route
+        };
+        let contact = |route: &Route| {
+            let component = route.manager.scn_scene().unwrap();
+            let enemy = component.inner::<ScnScene>().get_role_entity(11).unwrap();
+            assert!(enemy.visible());
+            let mut spot = enemy.transform().borrow().position();
+            spot.x += 1.;
+            assert!(route.director.teleport_controlled_role(spot));
+            route.tick(1. / 30.);
+        };
+        let route = load();
+        let menu = route.director.sce_vm().global_state().menu_state();
+        assert!(!menu.skip_field_battles());
+        menu.set_skip_field_battles(true);
+        for _ in 0..8 {
+            contact(&route);
+            assert!(route.director.sce_vm().global_state().story_battle().current().is_none());
+        }
+        assert_eq!(route.director.props.borrow().encounter_rng.draws(), 0);
+        route.director.sce_vm().global_state().persistent_state().try_save(1).unwrap();
+        let route = load();
+        let menu = route.director.sce_vm().global_state().menu_state();
+        assert!(menu.skip_field_battles());
+        contact(&route);
+        assert!(route.director.sce_vm().global_state().story_battle().current().is_none());
+        menu.set_skip_field_battles(false);
+        contact(&route);
+        let vm = route.director.sce_vm();
+        let req = vm.global_state().story_battle().current().expect("M01 contact");
+        assert_eq!(req.encounter_role, Some(11));
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and a desktop ImGui context"]
 fn shipped_bishan_compass_pauses_exploration_through_the_closing_release() {
     use radiance::imgui::MouseInput;
     with_scene_assets(|assets, ui| {

@@ -773,7 +773,26 @@ fn system_menu_keeps_slider_capture_and_requires_confirmation_to_return_to_menu(
     tap(Key::GamePadR);
     tap(Key::GamePadR);
     tap(Key::GamePadL);
+    // Only the system tab owns the field encounter switch. Its touch area
+    // sits below the save rows and left of the sliders and exit button.
+    assert!(!service.skip_field_battles());
+    tap(Key::GamePadWest);
+    assert!(service.skip_field_battles());
+    assert!(recorder.calls.borrow().iter().any(|call| matches!(call,
+        UiCall::TextAt { s, .. } if s.contains("免遇敌") && s.contains("剧情战保留"))));
+    frame(885., 520., true, false, true);
+    frame(1020., 520., false, true, false);
+    assert!(service.skip_field_battles(), "drag off cancels");
+    click(885., 520.);
+    assert!(!service.skip_field_battles());
+    tap(Key::GamePadR);
+    tap(Key::GamePadWest);
+    assert!(!service.skip_field_battles(), "unrelated pages");
+    tap(Key::GamePadL);
     tap(Key::GamePadNorth);
+    tap(Key::GamePadWest);
+    click(885., 520.);
+    assert!(!service.skip_field_battles(), "exit confirmation owns input");
     tap(Key::GamePadR); // A modal must keep ownership of the shoulder buttons.
     assert_eq!(tap(Key::GamePadEast), Data::Int(1));
     assert!(!requested_exit(), "default No");
