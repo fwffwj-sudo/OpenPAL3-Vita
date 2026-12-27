@@ -599,11 +599,15 @@ fn shipped_creek_from_yuzhou_through_jiulong_to_binhua() {
         let scene = comp.inner::<ScnScene>();
         let at = route.director.controlled_role_position().unwrap();
         assert_eq!(scene.nav().cell_at(0, &at), Some((41, 207)));
+        let xue = scene.get_role_entity(1).unwrap();
+        assert!(!xue.visible(), "Q02/1003 must close the party after recruiting Xuejian");
         assert!(scene.get_distance_to_border_by_scene_coord(0, &at) > 0.);
         walk_to(&route, 0, Event(1003));
         route.play_story_battles(20201, &[]);
         walk_to(&route, 0, Event(1004));
         route.play_story_battles(20300, &[[0,0,0,701,701,0], [0,0,0,704,704,0]]);
+        assert!(!xue.visible(), "Q02/1004 must close the party again");
+        assert!(route.director.sce_vm().global_state().persistent_state().party().contains(1));
         walk_to(&route, 0, Event(2007));
         route.play_story_battles(20300, &[]);
         let comp = route.manager.scn_scene().unwrap();

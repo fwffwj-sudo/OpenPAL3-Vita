@@ -1602,5 +1602,30 @@ fn shipped_dadukou_rest_stages_xuejian_and_returns_control() {
         assert!(vm.global_state().adv_input_enabled());
         assert!(!xue.visible());
         assert!(vm.global_state().persistent_state().party().contains(1));
+        drop(vm);
+
+        // The next trigger opens the party again on the bank. Xuejian does
+        // not get an explicit RoleActive until *after* the four-enemy battle.
+        dialogue.set(false);
+        j.walk(Goal::Event(1002)).unwrap();
+        for _ in 0..(30 * 20) {
+            r.tick(DT);
+            if dialogue.get() {
+                break;
+            }
+        }
+        assert!(dialogue.get(), "no dock dialogue at {}", j.at());
+        assert!(xue.visible() && xue.get_rendering_component().is_some());
+        let position = xue.transform().borrow().position();
+        assert!(Vec3::sub(&position, &j.position()).norm() < 120.);
+        let world = r.manager.scene().unwrap();
+        let camera = world.camera();
+        use radiance::math::Mat44;
+        let view = Mat44::multiplied(camera.projection_matrix(), &Mat44::inversed(&camera.transform().matrix()));
+        let [x, y] = crate::scripting::sce::project_world_point(
+            &view, Vec3::new(position.x, position.y + 36., position.z), [960., 544.],
+        ).expect("Xuejian must be in front of the dock camera");
+        eprintln!("M03/1002 first line: Xuejian at {position:?}, projected {x},{y}");
+        assert!((0.0..960.).contains(&x) && (0.0..544.).contains(&y));
     });
 }

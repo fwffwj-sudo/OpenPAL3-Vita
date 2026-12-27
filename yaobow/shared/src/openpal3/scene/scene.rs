@@ -370,6 +370,24 @@ impl ScnScene {
                 SceneRoles::bind(self.scene.root_entities(), &self.scn_file.roles),
                 self.nav.layer_count(),
             );
+            // Older saves captured an open party because TeamClose was ignored.
+            // Only repair free-roam stages immediately following a verified close.
+            let stage = state.get_global(i16::MIN);
+            let closed = (self.name().eq_ignore_ascii_case("Q02")
+                && self.sub_name().eq_ignore_ascii_case("q02")
+                && matches!(stage, Some(20201 | 20300)))
+                || (self.name().eq_ignore_ascii_case("M03")
+                    && self.sub_name() == "1"
+                    && stage == Some(20500));
+            if closed && matches!(state.role_controlled(), 0 | 1) {
+                let companion = 1 - state.role_controlled();
+                if state.party().contains(companion)
+                    && let Some(entity) = self.get_role_entity(companion)
+                    && let Some(role) = RoleController::get_role_controller(entity)
+                {
+                    role.inner::<RoleController>().set_active(false);
+                }
+            }
             // Both keepers start hidden. Q01/1508 activates just one on entry
             // and on load. Beta 63 saves can have both standing at this desk.
             if self.name().eq_ignore_ascii_case("Q01")
