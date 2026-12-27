@@ -757,6 +757,74 @@ fn shipped_quest_objects_have_interaction_routes() {
 
 #[test]
 #[ignore = "requires original PAL3_ASSET_PATH"]
+fn shipped_all_field_role_headings_match_scn() {
+    let assets = crate::openpal3::ui_art::fixture::shipped();
+    let path = std::env::var("PAL3_ASSET_PATH").unwrap();
+    let (mut rooms, mut loaded, mut skipped, mut npcs, mut reflected) = (0, 0, 0, 0, 0);
+    for item in std::fs::read_dir(Path::new(&path).join("scene")).unwrap() {
+        let item = item.unwrap().path();
+        if !item
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("cpk"))
+        {
+            continue;
+        }
+        let name = item.file_stem().unwrap().to_str().unwrap();
+        for file in assets.vfs().entries(format!("/scene/{name}")).unwrap() {
+            let file = file.unwrap();
+            let path = Path::new(&file.name);
+            if !path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("scn"))
+            {
+                continue;
+            }
+            let block = path.file_stem().unwrap().to_str().unwrap();
+            let core = assets.load_scn_deferred(name, block);
+            let comp = core
+                .get_component(IScnSceneComponent::uuid())
+                .unwrap()
+                .query_interface::<IScnSceneComponent>()
+                .unwrap();
+            let scene = comp.inner::<ScnScene>();
+            rooms += 1;
+            for role in &scene.scn_file.roles {
+                let Some(actor) = scene.load_role(role) else {
+                    skipped += 1;
+                    eprintln!(
+                        "unloaded {name}/{block} #{} {}/{}",
+                        role.index, role.name, role.action_name
+                    );
+                    continue;
+                };
+                let m = *actor.transform().borrow().matrix();
+                let (x, z) = role.facing.to_radians().sin_cos();
+                assert!(
+                    (m[0][2] + x).abs() < 0.00001 && (m[2][2] + z).abs() < 0.00001,
+                    "{name}/{block} #{} {}° -> ({},{})",
+                    role.index,
+                    role.facing,
+                    -m[0][2],
+                    -m[2][2]
+                );
+                loaded += 1;
+                if role.encounter_palette().is_none() {
+                    npcs += 1;
+                    reflected += usize::from(x.abs() > 0.00001);
+                }
+                actor.unload();
+            }
+            core.unload();
+        }
+    }
+    eprintln!(
+        "TOTAL {rooms} SCNs, {loaded} actors, {skipped} missing, {npcs} non-enemies, {reflected} with X component"
+    );
+    assert_eq!((rooms, loaded, skipped), (533, 2068, 0));
+}
+
+#[test]
+#[ignore = "requires original PAL3_ASSET_PATH"]
 fn shipped_save_points_have_one_visible_marker_and_a_reachable_stand() {
     let assets = crate::openpal3::ui_art::fixture::shipped();
     let path = std::env::var("PAL3_ASSET_PATH").unwrap();
