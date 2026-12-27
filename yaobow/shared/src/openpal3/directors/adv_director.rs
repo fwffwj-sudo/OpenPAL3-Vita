@@ -132,6 +132,7 @@ impl AdventureDirector {
                 ladder: None,
                 pointer: Default::default(),
                 camera_rotation: 0.,
+                portal_view_offset: None,
                 layer_switch_triggered: false,
                 hazard_cooldown: 0.,
                 pending_load: None,
@@ -227,6 +228,7 @@ impl AdventureDirector {
                 ladder: None,
                 pointer: Default::default(),
                 camera_rotation: 0.,
+                portal_view_offset: None,
                 layer_switch_triggered: false,
                 hazard_cooldown: 0.,
                 pending_load: native_pal3.then_some(SaveLoadPhase::Paint),
@@ -443,6 +445,7 @@ struct AdventureDirectorProps {
     ladder: Option<ladder::Motion>,
     pointer: field_pointer::FieldPointer,
     camera_rotation: f32,
+    portal_view_offset: Option<f32>,
     layer_switch_triggered: bool,
     hazard_cooldown: f32,
     pending_load: Option<SaveLoadPhase>,
@@ -680,7 +683,7 @@ impl AdventureDirectorProps {
                 .camera_mut()
                 .transform_mut()
                 .set_position(&Vec3::new(offset, offset, offset))
-                .rotate_axis_angle(&Vec3::UP, self.camera_rotation)
+                .rotate_axis_angle(&Vec3::UP, self.camera_rotation + self.portal_view_offset.unwrap_or(0.))
                 .translate(position)
                 .look_at(position);
         }
@@ -867,6 +870,7 @@ impl AdventureDirectorProps {
             // Field view starts on the (+X,+Z) diagonal. PAL3 yaw is
             // measured from -Z towards +X along the viewing direction.
             self.camera_rotation = -yaw - std::f32::consts::FRAC_PI_4;
+            self.portal_view_offset = Some(0.); // A scripted heading takes precedence.
         }
         #[cfg(target_os = "vita")]
         if adv_enabled
@@ -901,6 +905,21 @@ impl AdventureDirectorProps {
                     let controller = RoleController::get_role_controller(entity.clone())?;
                     Some((entity, controller.inner::<RoleController>().nav_layer()))
                 });
+            // The two underground return rooms have high walls on opposite
+            // sides. Choose the open side once. Keep stick rotation relative
+            // to it, and discard the offset when returning to the upper map.
+            if !native_pal3 || scene.sub_name() != "3" || !scene.name().eq_ignore_ascii_case("m06") {
+                self.portal_view_offset = None;
+            } else if adv_enabled && self.portal_view_offset.is_none()
+                && let Some((role, layer)) = &player
+            {
+                let pos = role.transform().borrow().position();
+                let yaw = scene.portal_entry_rotation(*layer, &pos);
+                self.portal_view_offset = Some(yaw.map_or(0., |a| a - self.camera_rotation));
+                if yaw.is_some() {
+                    self.track_field_camera(&pos);
+                }
+            }
             scene.set_mechanism_player(player.clone());
             scene.set_mechanism_script_running(self.sce_vm.state().context().is_running());
             scene.set_mechanism_party_count(

@@ -125,6 +125,7 @@ fn sword_route(assets: &Rc<AssetManager>, ui: &Rc<UiManager>, pick: Key, win: bo
             ladder: None,
             pointer: Default::default(),
             camera_rotation: 0.,
+            portal_view_offset: None,
             layer_switch_triggered: false,
             hazard_cooldown: 0.,
             pending_load: None,

@@ -15,6 +15,11 @@ mod flying_rocks;
 mod interaction_grid;
 #[path = "crates.rs"]
 mod crates;
+#[path = "portals.rs"]
+mod portals;
+#[cfg(test)]
+#[path = "portal_tests.rs"]
+mod portal_tests;
 #[path = "barriers.rs"]
 mod barriers;
 
@@ -86,6 +91,7 @@ pub struct ScnScene {
     pointer_pickup_layers: BTreeMap<u16, usize>,
     save_points: Vec<(u16, usize, Vec3)>,
     save_markers: RefCell<Vec<crate::openpal3::save_marker::SaveMarker>>,
+    portals: RefCell<portals::Portals>,
     mechanism_procs: RefCell<Vec<u32>>,
     pickup_rewards: RefCell<Vec<(i32, i32)>>,
     chest_rewards: RefCell<Vec<ChestReward>>,
@@ -129,7 +135,8 @@ impl IComponentImpl for ScnScene {
 
     fn on_updating(&self, delta_sec: f32) {
         let mut markers = self.save_markers.borrow_mut();
-        if markers.is_empty() {
+        let mut portals = self.portals.borrow_mut();
+        if markers.is_empty() && portals.is_empty() {
             return;
         }
         let player = self.mechanism_player.borrow();
@@ -139,6 +146,9 @@ impl IComponentImpl for ScnScene {
         });
         for marker in markers.iter_mut() {
             marker.update(layer, delta_sec);
+        }
+        if !portals.is_empty() {
+            portals.update(&self.nav_triggers.borrow(), layer, delta_sec);
         }
     }
 }
@@ -228,6 +238,7 @@ impl ScnScene {
             pointer_pickup_layers,
             save_points,
             save_markers: RefCell::default(),
+            portals: RefCell::default(),
             mechanism_procs: RefCell::new(vec![]),
             pickup_rewards: RefCell::new(vec![]),
             chest_rewards: RefCell::new(vec![]),
@@ -4061,7 +4072,9 @@ impl ScnScene {
             if self.nav.native && obj.node_type == ScnNodeTypes::WELL_LIFT {
                 self.well_lifts.present.set(true);
             }
-            self.nav_triggers.borrow_mut().push(SceNavTrigger {
+            let mut gates = self.nav_triggers.borrow_mut();
+            let gate_index = gates.len();
+            gates.push(SceNavTrigger {
                 id: obj.index,
                 active: !self.nav.native || obj.active != 0,
                 // One-shot walk-on mechanisms (M22/4) spend their use on
@@ -4075,6 +4088,15 @@ impl ScnScene {
                 layer: obj.nav_layer,
                 sce_proc_id: obj.sce_proc_id,
             });
+            // Register the original gate even if its optional art is missing.
+            // Three distinct lower pads share proc 118, so key by gate, not proc.
+            if self.nav.native && obj.node_type == 0 && obj.name == "+1"
+                && obj.sce_proc_id != 0 && self.cpk_name.eq_ignore_ascii_case("m06")
+            {
+                return self.portals.borrow_mut().create(
+                    &self.asset_mgr, gate_index, obj.index, obj.position,
+                );
+            }
         }
 
         if self.nav.native && obj.node_type == 42 {

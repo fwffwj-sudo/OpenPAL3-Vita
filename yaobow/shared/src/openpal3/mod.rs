@@ -16,6 +16,7 @@ pub(crate) mod menu_preview;
 pub mod menu_state;
 pub mod movie_gallery;
 pub(crate) mod pad_focus;
+mod marker_light;
 pub(crate) mod save_marker;
 pub mod save_slots;
 pub mod scene;

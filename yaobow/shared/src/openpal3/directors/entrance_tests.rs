@@ -219,6 +219,40 @@ fn shipped_rare_exits_zhenjiang_guild_hall_stairs() {
 
 #[test]
 #[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
+fn shipped_penglai_portal_crossings_and_return_markers() {
+    with_scene_assets(|assets, ui| {
+        // The upper pad also warps within M06/2. The three lower pads
+        // deliberately share a callback but have separate entry cells.
+        for (room, edge, pid, dest) in [
+            ("2", (26, 142), 114, (21., 40.)),
+            ("3", (203, 94), 118, (183., 198.)),
+            ("3", (233, 194), 118, (183., 198.)),
+            ("3", (13, 5), 118, (183., 198.)),
+        ] {
+            let slot = TestSlot::new();
+            let (r, calls) = walk_into(assets, ui, &slot, "M06", room, edge, pid, 21300);
+            r.settle();
+            let comp = r.manager.scn_scene().unwrap();
+            let scene = comp.inner::<ScnScene>();
+            assert!(r.director.props.borrow().portal_view_offset.is_none());
+            let at = r.director.controlled_role_position().unwrap();
+            let to = scene.player_script_position(0, dest.0, dest.1);
+            assert_eq!(scene.sub_name(), "2");
+            assert_eq!(calls.0.borrow().iter().filter(|&&n| n == pid).count(), 1);
+            assert!((at.x - to.x).abs() < 1. && (at.z - to.z).abs() < 1., "{at:?} != {to:?}");
+            assert!(r.director.sce_vm().global_state().adv_input_enabled());
+            let world = r.manager.scene().unwrap();
+            let marker = world.find_named("PAL3_PORTAL_8", false).unwrap();
+            assert!(marker.visible());
+            assert_eq!(scene.test_nav_trigger(0, &marker.world_transform().position()), Some(114));
+            assert!(world.find_named("PAL3_PORTAL_6", false).is_none());
+            assert!(world.find_named("PAL3_PORTAL_7", false).is_none());
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
 fn shipped_rare_exits_penglai_trap_floor_transfers() {
     with_scene_assets(|assets, ui| {
         for (proc_id, edge) in [(113, (12, 63)), (115, (207, 34)), (116, (200, 54))] {
@@ -229,6 +263,25 @@ fn shipped_rare_exits_penglai_trap_floor_transfers() {
             let scene = comp.inner::<ScnScene>();
             assert!(scene.sub_name().eq_ignore_ascii_case("3"));
             assert_eq!(calls.0.borrow().iter().filter(|&&n| n == proc_id).count(), 1);
+            if proc_id == 116 {
+                let world = route.manager.scene().unwrap();
+                let player = route.director.controlled_role_position().unwrap();
+                let eye = || Vec3::sub(&world.camera().transform().position(), &player);
+                // Face pad 6 from the open side of the room. Allow manual
+                // rotation, and do not snap back after the stick is released.
+                let start = eye();
+                assert!(start.x.abs() < 1. && start.z < -550., "{start:?}");
+                route.input.borrow().set_axis(Axis::RightStickX, 1.);
+                for _ in 0..5 {
+                    route.tick(1. / 30.);
+                }
+                route.input.borrow().clear_axis(Axis::RightStickX);
+                route.tick(1. / 30.);
+                let turned = eye();
+                assert!(turned.x.abs() > 80.);
+                route.tick(1. / 30.);
+                assert!(Vec3::sub(&turned, &eye()).norm() < 1.);
+            }
             assert!(scene.get_distance_to_border_by_scene_coord(0,
                 &route.director.controlled_role_position().unwrap()) > 0.);
         }

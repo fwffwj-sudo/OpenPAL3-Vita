@@ -1,13 +1,15 @@
 //! PAL3 type 42 (+2). Draw the effect with the scene's camera and depth buffer.
 //! Only the save action belongs to the menu. No screen-space marker survives it.
-use super::{asset_manager::AssetManager, loaders::pol};
-use common::store_ext::StoreExt2;
+use super::{
+    asset_manager::AssetManager,
+    loaders::pol,
+    marker_light::{effect_image, light_mesh},
+};
 use crosscom::ComRc;
 use radiance::{
     comdef::{IEntity, IEntityExt, IStaticMeshComponent},
-    components::mesh::{Geometry, StaticMeshComponent, TexCoord},
+    components::mesh::StaticMeshComponent,
     math::{Transform, Vec3},
-    rendering::{BlendMode, CullMode, SimpleMaterialDef},
     scene::CoreEntity,
 };
 use std::f32::consts::TAU;
@@ -41,19 +43,8 @@ impl SaveMarker {
     ) -> Option<Self> {
         let root = CoreEntity::create(format!("PAL3_SAVE_{index}"), false);
         root.transform().borrow_mut().set_position(&point);
-        let read = |name: &str| {
-            let bytes = assets
-                .vfs()
-                .read_to_end(format!("/basedata/basedata/effect/{name}.dds"))
-                .ok()?;
-            Some(
-                image::load_from_memory_with_format(&bytes, image::ImageFormat::Dds)
-                    .ok()?
-                    .into_rgba8(),
-            )
-        };
         let mut meshes = Vec::new();
-        if let Some(mut ring) = read("save") {
+        if let Some(mut ring) = effect_image(assets, "save") {
             // The original image stores emitted colour on black. Keep the
             // dark texels dark; the additive pass will preserve terrain there.
             for pixel in ring.pixels_mut() {
@@ -70,7 +61,7 @@ impl SaveMarker {
                     [-RADIUS, BIAS, RADIUS],
                 ]],
             ));
-            if let Some(mut flare) = read("flare5") {
+            if let Some(mut flare) = effect_image(assets, "flare5") {
                 // Use a single batch of crossed, upright light shafts. These
                 // are world vertices, not camera-sized or projected sprites.
                 let mut beams = Vec::with_capacity(8);
@@ -154,22 +145,6 @@ impl SaveMarker {
     }
 }
 
-fn light_mesh(name: &str, image: image::RgbaImage, quads: &[[[f32; 3]; 4]]) -> Geometry {
-    let mut vertices = Vec::new();
-    let mut uv = Vec::new();
-    let mut indices = Vec::new();
-    for quad in quads {
-        let base = vertices.len() as u32;
-        vertices.extend(quad.iter().map(|&[x, y, z]| Vec3::new(x, y, z)));
-        uv.extend([[0., 0.], [1., 0.], [1., 1.], [0., 1.]].map(|[u, v]| TexCoord::new(u, v)));
-        indices.extend([0, 2, 1, 0, 3, 2].map(|i| base + i));
-    }
-    let material = SimpleMaterialDef::create_with_image(name, Some(image))
-        .with_blend(BlendMode::Additive)
-        .with_cull(CullMode::None);
-    Geometry::new(&vertices, None, &[uv], indices, material)
-}
-
 #[test]
 fn save_ring_hits_stay_within_the_ground_disc() {
     let center = Vec3::new(70., 20., 60.);
@@ -183,7 +158,7 @@ fn save_ring_hits_stay_within_the_ground_disc() {
 fn shipped_save_ring_animates_in_world_space_and_respects_terrain_and_layer() {
     use super::{comdef::IScnSceneComponent, scene::ScnScene};
     use radiance::comdef::{IComponentImpl, ISceneExt};
-    use radiance::rendering::DepthMode;
+    use radiance::rendering::{BlendMode, DepthMode};
 
     let assets = super::ui_art::fixture::shipped();
     for (map, room) in [("M01", "1"), ("M02", "1"), ("M23", "3")] {
