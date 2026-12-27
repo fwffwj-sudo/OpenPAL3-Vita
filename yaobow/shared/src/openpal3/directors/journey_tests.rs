@@ -1275,6 +1275,69 @@ fn step(j: &mut Journey, seq: &str) {
 
 #[test]
 #[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
+fn shipped_penglai_entry_roles_follow_the_story_and_answer_both_inputs() {
+    with_scene_assets(|assets, ui| {
+        let slot = TestSlot::new();
+        let dir = slot.0.join(PAL3_APP_NAME);
+        let app = dir.to_str().unwrap();
+        let visible = |j: &Journey| {
+            let comp = j.route.manager.scn_scene().unwrap();
+            let scene = comp.inner::<ScnScene>();
+            (12..=25).filter(|&id| scene.get_role_entity(id).unwrap().visible()).collect::<Vec<_>>()
+        };
+        for (stage, expected) in [
+            (21400, vec![12, 23, 24, 25]),
+            (21500, vec![12]),
+            (110900, (12..=22).collect()),
+            (21300, vec![23, 24, 25]),
+        ] {
+            let mut j = checkpoint(assets, ui, app, ("Q04", "Q04", stage, (56, 147)), |_| {});
+            assert_eq!(visible(&j), expected, "stage {stage}");
+            if stage != 21300 {
+                continue;
+            }
+
+            // Reproduce a Beta 76 slot with all ten later residents visible.
+            let comp = j.route.manager.scn_scene().unwrap();
+            let scene = comp.inner::<ScnScene>();
+            for id in 13..=22 {
+                let e = scene.get_role_entity(id).unwrap();
+                RoleController::get_role_controller(e).unwrap().inner::<RoleController>().set_active(true);
+            }
+            assert_eq!(visible(&j).len(), 13);
+            j.route.director.sce_vm().global_state().persistent_state().try_save(1).unwrap();
+            drop(comp);
+            drop(j);
+            let trace = Trace::default();
+            let r = Route::load_with_audio(app, assets, ui, "wg005", Default::default(), trace.clone());
+            j = Journey::from_route(r, trace, false);
+            assert_eq!(visible(&j), expected);
+            let messages = Rc::new(std::cell::Cell::new(0));
+            let seen = messages.clone();
+            j.route.director.sce_vm_mut().state_mut().context_mut().command_filter =
+                Some(Box::new(move |op, _| {
+                    if op == 62 {
+                        seen.set(seen.get() + 1);
+                    }
+                    true
+                }));
+            for id in [23, 24, 25] {
+                j.walk(Goal::Use(ClickTarget::Role(id, 1215))).unwrap();
+                for input in ["p".to_owned(), format!("xr{id}")] {
+                    let before = messages.get();
+                    let calls = j.trace.calls.borrow().len();
+                    step(&mut j, &input);
+                    assert_eq!(messages.get(), before + 1, "role {id}, {input}");
+                    assert_eq!(&j.trace.calls.borrow()[calls..], &[("Q04".into(), 1215)]);
+                    assert!(j.route.director.sce_vm().global_state().adv_input_enabled());
+                }
+            }
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires PAL3_ASSET_PATH and desktop ImGui"]
 fn shipped_penglai_censer_returns_home_after_each_underground_trip() {
     with_scene_assets(|assets, ui| {
         let slot = TestSlot::new();

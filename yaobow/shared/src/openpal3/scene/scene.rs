@@ -374,6 +374,15 @@ impl ScnScene {
         }
     }
 
+    // Q04/1501 and /1502 explicitly reveal these actors by story stage.
+    // A dialogue procedure supplies an interaction, not initial visibility.
+    fn penglai_entry_actor(&self, role: &ScnRole) -> bool {
+        self.nav.native && self.name().eq_ignore_ascii_case("Q04")
+            && role.flag_0x54 as u8 == 0
+            && ((self.sub_name().eq_ignore_ascii_case("Q04") && (13..=25).contains(&role.index))
+                || (self.sub_name().eq_ignore_ascii_case("N01") && matches!(role.index, 17 | 18)))
+    }
+
     pub(crate) fn bind_current_roles(&self, state: &mut PersistentState) {
         use crate::openpal3::states::scene_roles::SceneRoles;
         if self.asset_mgr.game() == crate::GameType::PAL3 {
@@ -381,6 +390,19 @@ impl ScnScene {
                 SceneRoles::bind(self.scene.root_entities(), &self.scn_file.roles),
                 self.nav.layer_count(),
             );
+            // Earlier saves can contain both the casualties and the later
+            // residents. Clear only the entry-controlled roles before the
+            // named SCE runs again. Preserve player and cutscene poses.
+            if self.name().eq_ignore_ascii_case("Q04") {
+                for source in self.scn_file.roles.iter().filter(|r| self.penglai_entry_actor(r)) {
+                    if let Some(entity) = self.get_role_entity(i32::from(source.index))
+                        && let Some(role) = RoleController::get_role_controller(entity)
+                        && role.inner::<RoleController>().is_active()
+                    {
+                        role.inner::<RoleController>().set_active(false);
+                    }
+                }
+            }
             // Older saves captured an open party because TeamClose was ignored.
             // Only repair free-roam stages immediately following a verified close.
             let stage = state.get_global(i16::MIN);
@@ -4426,7 +4448,7 @@ impl ScnScene {
             if role.sce_proc_id != 0 {
                 {
                     let rc = role_controller.inner::<RoleController>();
-                    rc.set_active(true);
+                    rc.set_active(!self.penglai_entry_actor(role));
                     rc.set_proc_id(role.sce_proc_id as i32);
                 };
             }
